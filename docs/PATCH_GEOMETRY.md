@@ -1,11 +1,11 @@
 # Patch components, fragment changes and observed effects
 
-Use these reports with a [checkpoint export](USAGE.md). The joins use the
+Use these reports with a [checkpoint export](USAGE.md#export). The joins use the
 main stream. Each command takes a new output directory outside the export.
 
 ```bash
-python tools/extract_patch_geometry.py --export-dir <export> --out-dir <geometry>
-python tools/extract_patch_effects.py --export-dir <export> --out-dir <effects>
+python tools/extract_patch_geometry.py --export-dir match-export --out-dir patch-geometry
+python tools/extract_patch_effects.py --export-dir match-export --out-dir patch-effects
 ```
 
 To find a damage or effect reference, start with `observations.ndjson` in
@@ -22,8 +22,11 @@ receipts in `ground/`. The effects report also keeps the
 `effects/`. Rejected windows keep their audit records. If a retained
 `raw_bits` value is neither binary nor null, the reader cannot publish the
 report. Check the parent and nested receipts before using the results.
-Counts below cover 1,073 replays across 29 builds, including files with
-no patches.
+The [ground reader](GROUND_VOLUMES.md#current-route-selection) admits
+different builds for the bare and declared routes. On a rejected prefix
+or window, check `rejection_reasons` and `unassigned_window_ordinals`
+in the geometry receipt. Counts below cover a historical run of 1,073
+replays across 29 builds, including files with no patches.
 
 ## Which actors send cells
 

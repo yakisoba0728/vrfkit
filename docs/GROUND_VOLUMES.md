@@ -1,49 +1,57 @@
-# Ground-area volumes: GroundVolumeComponent cells
+# Ground volume cells
 
-The item schema of the `PatchVolume` windows, and a separate tool that decodes
-them; Parquet output is unchanged. Figures are from the 1,018 exports of the
-common audit (builds 11.06 to 13.06, checkpoints on).
-
-For the 1,073-replay extension see
-[Patch components, fragment changes and observed effects](PATCH_GEOMETRY.md).
-The extension reads the bare prefix and follows same-delta replacements,
-reproduces the per-point mean in f32 and compares direct causers with
-the polygons and player position. The measurements below describe the
-original audit.
+Use `extract_ground_volumes.py` to decode `FragmentInfo` updates from a
+[checkpoint export](USAGE.md#export). Give it a new directory outside the
+export. For component history, polygon changes and effect evidence see
+[patch geometry](PATCH_GEOMETRY.md). For the separate slow-field node
+grid see [cellular patches](CELLULAR_PATCHES.md).
 
 ```bash
-python tools/extract_ground_volumes.py --export-dir <export-directory> --out-dir <new-output-directory>
+python tools/extract_ground_volumes.py --export-dir match-export --out-dir ground-volumes
 ```
 
-The output directory holds `items.ndjson` (one record per decoded cell
-update), `windows.ndjson` (every selected source window with its raw bits and
-a status) and `receipt.json` (counts including zeros, rejection reasons, the
-replay's resolved declarations and the [member names](#names) they resolve
-to, input hashes before/after, and the hashes of the tool and of
-`wire_bits.py`). Rejected windows, including missing payloads, keep their
-status and cause a nonzero exit. A non-null `raw_bits` value of the wrong
-data type stops publication because it cannot be preserved as bytes.
-A raw window with a typed value, a checksum or inconsistent coordinates
-cannot supply any cells. A missing class on one open and a named class on
-another open of the same actor leave its owner class ambiguous.
+Start with the schema-2 `receipt.json`. It includes zero-valued counts,
+rejection reasons, the declarations and [resolved names](#names), hashes
+of the inputs before and after reading, and hashes of the Python sources
+and output streams.
+
+| Output | Contents |
+|---|---|
+| `windows.ndjson` | Each selected window, its stream, physical row ordinal, raw bits, status and decoded entries when available |
+| `items.ndjson` | One changed cell per row. Use the source ordinal, `entry_index` and `item_index` to trace it. Check `complete` and `owner_class_status` before grouping cells. |
+
+## Current route selection
+
+[The reader](../tools/extract_ground_volumes.py) admits main-stream windows
+by **both** route and exact build. A checkpoint export is required for
+declaration evidence. Checkpoint windows themselves are unmeasured and
+rejected as `unvalidated_checkpoint_route`.
+
+| Route | Main builds admitted |
+|---|---|
+| `bare_patch_volume` | 11.06–11.11, 12.00–12.09, 13.01, 13.02, 13.04–13.06, 13.08, 13.10, 13.11 and china-13.11 |
+| `declared_class` | 12.09, 13.01, 13.02, 13.04, 13.05, 13.10 and china-13.11 |
+
+An out-of-scope main window gets `unvalidated_build`. Missing payloads,
+a populated typed column, a checksum or inconsistent coordinates can
+also cause rejection. Rejected windows retain their status and give a
+nonzero exit. A non-null, non-binary `raw_bits` value stops publication.
+An open with no class and another with a named class for the same actor
+make the owner class ambiguous.
 
 ## What was established
 
-A ground-area patch actor -- the `Patch_*` classes below: molotov, slow,
-net-toss and barbed-wire patches and one circular `X` patch, going by their
-class names -- owns a `/Script/DynamicVolume.GroundVolumeComponent`. The
-component's cells travel as the FastArray property `FragmentInfo`, handle 0 of
-the replay's `GroundVolumeComponent_ClassNetCache` group. Each changed item is
-one cell: an integer grid position `X`/`Y`, a polygon of world-space points
-(`ConvexHullPoints`), per-point ceilings and travel distances, a floor, a
-ceiling, a mean travel distance, a 3-bit `Status`, a `bIsActive` bit, the
-item value the replay names `253`, and `ExteriorSegments` index pairs into the
-polygon. Every name here is the one the replay itself declares. Two need a
-note, both shown by the declared checksums ([Types](#types)): `253` is the
-engine's name index for the member `ID`, and `X`/`Y` are the members of
-`GridPos`, not of the cell itself.
+A `Patch_*` actor owns a `/Script/DynamicVolume.GroundVolumeComponent`.
+Its cells arrive as `FragmentInfo` at ClassNetCache handle 0. A changed
+cell can carry a grid position, world-space polygon, per-point ceilings
+and travel distances, floor, ceiling, mean travel distance, a three-bit
+status, an active flag, a numeric ID and exterior segment indices.
+The [declaration checks](#types) resolve `253` to `ID` and `X` and `Y` to
+children of `GridPos`.
 
-The original comparison covered these rows.
+The following measurements describe the original 1,018 checkpoint
+exports on 11.06 through 13.06. The [extended comparison](PATCH_GEOMETRY.md#which-actors-send-cells)
+covers 1,073 replays and 37,811 windows.
 
 | Population | Count |
 |---|---:|
@@ -65,17 +73,15 @@ Neither route has a checkpoint row.
 
 ## The two routes
 
-The parser does not decode custom-delta properties, so it preserves these
-windows raw. Both kinds of window start at the first ClassNetCache field
-header.
+The exporter preserves these custom deltas as raw windows. Both forms
+start at the first ClassNetCache field header.
 
 | Route | `group_path` | Windows | Why the parser leaves it raw |
 |---|---|---|---|
 | `bare_patch_volume` | `PatchVolume` | whole payloads (`__vrfkit_unresolved_class_net_cache_payload__`, handle u32::MAX) and tails (`__vrfkit_unparsed_rep_layout_tail__`, handle 0) | The subobject `PatchVolume` is stably named under its patch actor; the parser cannot resolve its class, groups its rows by the object name, and its RepLayout prefix rows carry no names |
 | `declared_class` | `/Script/DynamicVolume.GroundVolumeComponent` | tails only | The class resolves, but the ClassNetCache tail is a custom-delta property |
 
-`PatchVolume` is a GroundVolumeComponent by the replay's own evidence, not by
-its name:
+Three observations link `PatchVolume` to the declared class.
 
 - every one of the 36,599 bare windows decodes exactly under its replay's
   GroundVolumeComponent declaration, and every member handle in them maps to a
@@ -89,12 +95,11 @@ its name:
 - the decoded cells lie on a grid anchored at the owning actor's spawn
   position (below).
 
-`tools/extract_component_classes` reached the same class from the game's
-IoStore containers ([DATA.md](DATA.md#reading-component-classes-out-of-the-game),
-"Not added, and why"). The same strict decoder, run on every other preserved
+[The component class scan](DATA.md#reading-component-classes-out-of-the-game)
+reached the same class from the game's IoStore containers. The same strict decoder, run on every other preserved
 ClassNetCache window of all 1,018 exports (5,241,978 tried), decodes none.
 
-Owners, by the class of the actor that owns the object:
+The component outer resolves to one of these owner classes.
 
 | Owner class | Route | Objects | Cell updates |
 |---|---|---:|---:|
@@ -143,15 +148,11 @@ array   := count:packed (index+1:packed members)* 0:packed
 
 ## Item schema per build, from the replays' declarations
 
-Method: for each export, the union of the main-stream declaration
-(`manifest.json` `net_field_export_groups`) and every checkpoint declaration
-(`checkpoint_export_groups` joined to `checkpoint_export_fields` on
-`checkpoint_index` and `path_name_index`) of both groups; then, per build, the
-set of (name, compatible_checksum) seen at each handle. No handle carries two
-identities in any export, in any build, or between the main stream and the
-checkpoints.
-
-Member handles, element member handles in parentheses:
+The original reader combined main `net_field_export_groups` and the
+checkpoint declarations for each export, then compared the name and
+checksum at each handle within each build. No handle had conflicting
+identities within a build. The table shows member handles with element
+handles in parentheses.
 
 | Member (name, compatible_checksum) | 11.06-11.09 | 11.10-12.02 | 12.03-12.04 | 12.05-12.07 | 12.08-13.06 |
 |---|---:|---:|---:|---:|---:|
@@ -261,7 +262,9 @@ zeros included. These are names, not measured behaviour.
   lowest polygon Z rounded to f32 on every cell (on 11.06--12.05, before the
   per-point arrays carried data, 17,872 of 17,954); `Ceiling` is the largest
   per-point ceiling and `TravelDistance` the mean per-point travel distance
-  (within 1.35e-6) on every cell with points; every `ExteriorSegments` pair
+  (within 1.35e-6) on this sample. The [larger study](PATCH_GEOMETRY.md#travel-and-observed-paths)
+  found three exceptions to that tolerance and reproduced the exact f32
+  accumulation order. In the original sample, every `ExteriorSegments` pair
   indexes its polygon.
 - **The polygons sit on a grid at the owner's spawn.** Fitting a cell size
   (160 units bare, 200 declared), origin and axis-aligned frame per object,
@@ -273,32 +276,18 @@ zeros included. These are names, not measured behaviour.
   follows its last `close`. The 120 updates that re-send an item ID change
   only `Status`; `253`, `X`, `Y` and `TravelDistance` never change for an ID.
 
-`tools/tests/test_extract_ground_volumes.py` builds every fixture bit by bit
-from the grammar above (no replay bytes), and each test is named for the
-property it breaks when the tool is mutated.
+[The tests](../tools/tests/test_extract_ground_volumes.py) construct
+synthetic bit windows from this grammar.
 
 ## Limits of the original cell reader
 
-- What the `Status` states do in play -- only their 13.06 names are known
-  ([Names](#names)) -- and the meaning of `bIsActive` (true on 994 of 340,994
-  bare cells but 5,176 of 5,192 declared ones), of `ID` (declared `253`)
-  beyond its name, of the per-point travel distance, and of the elements
-  `TJunctions` never sent.
-- Which player or ability cast a volume belongs to, beyond its owner actor's
-  class, and whether a cell's presence means an effect is applied there.
-- Anything in the checkpoint stream: neither route has a checkpoint row.
-- Builds outside the measured list. `ACCEPTED_BUILDS` in the tool is exactly
-  the builds with windows in this corpus; 12.10, 12.11 and 13.00 have none,
-  and the declared-class route has none before 12.09 or in 13.06. Rows from
-  any other build are kept raw and rejected as `unvalidated_build`.
-- The RepLayout prefix of the bare rows (`FinalCount`,
-  `VolumeMaxExtentShape`, attachment and scale) stays unnamed in the export;
-  this tool reads only the ClassNetCache windows.
+The cell reader does not assign casts, effects or player credit. It leaves
+the bare component prefix, including `FinalCount` and attachment fields,
+to the [component reader](PATCH_GEOMETRY.md#reading-the-component). Both
+readers keep the Parquet export unchanged.
 
-Parquet is unchanged. Two parser changes would move this into the export: a
-component remap of the `PatchVolume` subobject to
-`/Script/DynamicVolume.GroundVolumeComponent`, which would name the prefix
-rows; and a custom-delta reader for `FragmentInfo` -- the FastArray body in
-`crates/vrf-decode/src/fastarray.rs` with no per-item checksum, then the
-member grammar above -- emitting item members as rows typed by declared
-(name, checksum). Neither is attempted here.
+The meaning of `ID` beyond its name and the element type of `TJunctions`
+remain open. In the original sample only 994 of 340,994 bare cell writes
+set `bIsActive`, compared with 5,176 of 5,192 declared ones. Check the
+[direct causer evidence](PATCH_GEOMETRY.md#direct-causers-and-player-position)
+before using a flag or a polygon to interpret damage.

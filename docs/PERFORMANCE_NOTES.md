@@ -1,9 +1,16 @@
 # Performance notes
 
-The measurements behind the code comments that point here: each section names
-the code it explains, the rule, its key number and how it was taken. They are
-measurements on one build and one reference replay (02d4d478 unless named),
-not guarantees, and nothing re-verifies them.
+Use these measurements to understand a design choice or compare revisions
+on the **same** workload. The default input below is the 13.01 reference
+replay. Builds, overlays, writer queues and even the work done by `validate`
+have changed. Historical field counts and timings apply to the revisions
+named in each experiment. For current counts see the [export tables](USAGE.md#3-output).
+
+[Run a paired comparison](RESOURCE_BENCHMARKS.md) for `export`.
+The harness compares Parquet bytes, summary counters and the manifest
+excluding `source_file` and `elapsed_ms`. Time `validate`, other CLI
+commands and Python tools separately. The checks in CI do not repeat
+these performance experiments.
 
 ## Bit reader (vrf-bitio)
 
@@ -135,32 +142,30 @@ the corpus guards, keeps every pass's tally wired.
 
 ### FxHash over SipHash
 
-Code: `crates/vrf-schema/src/hash.rs`, the hasher `NetGuidCache`'s internal
-maps use.
+`NetGuidCache` probes replay keys when the sink resolves a group or looks
+up a GUID. [Memoization](#group-path-resolution-memo) can now avoid
+repeating those lookups. The local `FxHasher` in
+`crates/vrf-schema/src/hash.rs` uses a rotate, XOR and multiply per word.
+The fixed setup and finalization costs of SipHash-1-3 mattered even on
+a `u32` probe. Switching the replication maps to FxHash reduced wall time
+by 0.3% to 2.7% across three replays in 11 interleaved rounds.
+Low channel indices now use [dense storage](#allocation-strategy).
 
-Those maps are keyed by replay data and probed on the hottest path: a group is
-resolved for each of the reference replay's 608,080 content blocks, each
-costing several `get_group_by_path` probes plus a `get_path_by_guid` per GUID
-touched. SipHash-1-3's keying, setup and finalisation cost far more than a
-`u32` probe; this hasher (rustc's `FxHasher`, reproduced rather than depended
-on) is one rotate, one XOR and one multiply. vrfkit's sink maps and vrf-net's
-per-bunch maps (`ChannelTable`, `partial_bunches`, `in_reliable_sequence`,
-`fragments`, bounded by `MAX_ACTIVE_CHANNELS`) make the same trade: on vrf-net
-it measured wall -0.3% to -2.7% over three replays, 11 interleaved rounds.
-
-**What is given up.** It is not HashDoS-resistant: a crafted replay could make
-probes collide. The maps are bounded by the replay's own range-checked counts
-(`MAX_GUID_ENTRIES`, `MAX_GROUPS`, `MAX_ACTIVE_CHANNELS`) and the input is a
-local file the operator chose. **If this ever moves behind a network boundary,
-revert the vrf-schema, vrf-net and vrfkit maps to `std`'s default hasher.**
+FxHash lacks collision resistance. [Schema limits](SCHEMA_LIMITS.md)
+bound registered groups, field slots, GUIDs and retained text. Channel
+tables also cap their population. These limits do not guarantee short
+probes on crafted data. For a network service handling untrusted uploads,
+review the hashers in vrf-schema, vrf-net and vrfkit and prefer the
+standard library's randomized defaults.
 
 ### Path alias enumeration
 
 Code: `for_each_replay_path_key` in `crates/vrf-schema/src/path.rs`.
 
-The sink calls it once per content block (608,080 times per replay). A visitor
-handing out `&str` makes the common no-alias case allocation-free; returning a
-`Vec<String>` cost two heap allocations per call. Stripping a prefix or
+On a cache miss the sink may probe several aliases. The original
+measurement predated the block memo. Passing `&str` to a visitor avoids
+two allocations that returning a `Vec<String>` cost even for a key
+without aliases. Stripping a prefix or
 suffix borrows a slice of the original key. Joined aliases up to 256 bytes
 use a stack buffer for the callback, with a sized `String` for longer keys.
 
@@ -222,11 +227,10 @@ either API leaves the schema generation and resource accounting unchanged.
 The 2026-11-16 experiment measured a large
 reduction in work for repeated declarations. Its six public fixtures contained
 **zero repeated declarations** in their main streams and 76 checkpoint streams.
-Full-export timings changed direction on a follow-up run, and an identical-binary
-control also varied substantially. This change therefore has a measured benefit
-for repeated-declaration API and wire workloads; **ordinary replay throughput
-and peak-RSS benefits have not been established**. The linked report retains
-every series, including the initial slower results.
+Full-export timings changed direction on a follow-up run, and an
+identical-binary control also varied substantially. Repeated declarations
+benefit. The experiment did not establish a throughput or memory benefit
+on those replays.
 
 ## Replication pipeline (vrf-net)
 
@@ -235,17 +239,19 @@ every series, including the initial slower results.
 Code: the module docs of `crates/vrf-net/src/pipeline/` (`mod.rs`,
 `framing.rs`, `spawn.rs`) and of `crates/vrfkit/src/sink/mod.rs`.
 
-530,401 packets and bunches, 608,080 content blocks, 2,028 actor opens and
-232 distinct channel indices (`tools/baselines/export_02d4d478.json`
-counters; the channel peak is `MAX_ACTIVE_CHANNELS`'s doc).
+The [main baseline](../tools/baselines/export_02d4d478.json) records
+530,401 packets, 530,401 bunches, 608,080 content blocks and 2,028 actor
+opens. The comment on `MAX_ACTIVE_CHANNELS` in `crates/vrf-net/src/types.rs`
+reports a peak of 232 live channels on this input.
 
 ### Allocation strategy
 
 Code: the module doc of `crates/vrf-net/src/pipeline/mod.rs`.
 
 The reader borrows ordinary packets, bunches and content blocks. Each partial
-assembly owns a buffer. The channel table grows once per distinct channel
-index (232 on the reference replay).
+assembly owns a buffer. `ChannelMap` grows a dense vector on demand
+through index 511. Higher indices use an overflow map. The active
+channel limit of 4,096 counts entries across both.
 
 ### Packet processing is interleaved
 
@@ -260,12 +266,16 @@ passes over ~108 MB of payload on the reference replay.
 
 ### Decode stays sequential within a replay
 
-Only the payload transform is per-block pure (`(bits, seed)`), and it was 3.4%
-of an instrumented export. Decode is not: channel opens register paths in the
-`NetGuidCache`, `on_actor_open` writes the archetypes `on_content_block` reads,
-and the resolved group sets `function_count`, hence the handle read width. A
-block decoded against a stale cache misframes from its first field. Parallelise
-across replays (`VRFKIT_JOBS`), not within one.
+The payload transform uses the block bits and seed independently. It
+accounted for 3.4% of one instrumented export. The decoder must preserve
+order within a stream. Channel opens register paths, `on_actor_open`
+records archetypes and the resolved group's `function_count` determines
+the handle width. A stale cache can misframe the first field.
+
+The CLI can overlap decompression, table encoding and an independent
+checkpoint pass. `VRFKIT_JOBS` controls parallel replay processes in
+`tools/validate_corpus.py`. Use `export --low-resource` for serial
+processing inside the exporter.
 
 ## Export sink (vrfkit)
 
@@ -297,14 +307,17 @@ memos and cloned pools keep their strings shared. Live names can exceed
 
 Code: the memo in `crates/vrfkit/src/sink/paths.rs`.
 
-Counted on 02d4d478 `validate` with stderr-only counters on
-`BlockPathMemo::get`: 608,071 probes. Before 0.8.2 the memo hit 73.8% and was
-cleared whole 6,634 times (GUID stamp 3,516, resolution stamp 3,097, schema
-stamp 155), about every 92 blocks. Since 0.8.2 the key includes the channel
-archetype and the GUID cache tracks insert and mutate generations apart, so a
-new GUID invalidates only missing-GUID observations: 84.2% hits and 155
-whole-memo clears (the schema stamp alone). What still clears the memo is the
-schema stamp; see [the 0.8.2 pass](#tier-1-hot-path-pass-and-rejected-experiments-082).
+An instrumented `validate` in the [0.8.2 experiment](#tier-1-hot-path-pass-and-rejected-experiments-082)
+made 608,071 `BlockPathMemo::get` probes. Adding the channel archetype
+to the key and separating GUID insertions from mutations raised the
+hit rate from 73.8% to 84.2%. Whole-memo clears fell from 6,634 to 155.
+All 155 followed a schema change on this replay.
+
+A schema change or a GUID mutation clears both tables. A new GUID
+clears only provisional results that depended on an absent path. Each
+table starts over at 16,384 entries or before a new entry would exceed
+8 MiB of charged path bytes. A single path larger than that is never
+cached.
 
 ### RPC parameter walking
 
@@ -337,11 +350,11 @@ machine before relying on the size of the gain.
 Code: the module doc of `crates/vrfkit/src/sink/mod.rs`.
 
 At the time of this measurement, `vrfkit validate` built every sink record and
-wrote no files. Five interleaved runs on 02d4d478 against the binary before the
+wrote no files. Five interleaved runs against the binary before the
 memo and the name pool gave a median 1.395 s -> 1.062 s, and peak working set
 64.5 MB -> 65.0 MB (the two together held under a megabyte).
 
-Today `diag` runs the value decoders and counts rows without retaining
+In the current implementation, `diag` runs the value decoders and counts rows without retaining
 field or movement records. `validate` stops at network framing. It still
 resolves groups, classifies post-RepLayout tails and reports network
 diagnostics. An export measures the additional cost of building rows and
@@ -360,11 +373,16 @@ them keeps one allocation for the run.
 
 Code: `crates/vrfkit/src/driver/`.
 
-The driver decompresses the next ReplayData chunk while the current one is
-walked, reuses the writer batches, and runs the checkpoint pass on its own
-thread. Interleaved A/B on 02d4d478, 7 rounds, medians: export -184 ms,
-`--checkpoints` -499 ms, `validate` -149 ms, at +7 to +16 MiB peak working set
-(one chunk held ahead, plus the concurrent checkpoint pass).
+By default, the driver can decompress the next ReplayData chunk during
+the current walk. Export reuses writer batches and can run a requested
+checkpoint pass on its own thread. `export --low-resource` turns off
+prefetch and writes inline. With both flags, the checkpoint walk starts
+after the main walk and the `net_guids` write. The `partials` writer stays
+open for both streams.
+
+In seven interleaved pairs on the reference replay, median wall time
+fell by 184 ms for `export`, 499 ms with `--checkpoints` and 149 ms for
+`validate`. Peak working set rose by 7 to 16 MiB.
 
 The producer moves a packet into its queued batch in one operation when
 it fits below both the 8,192-row limit and any byte budget. It splits
@@ -474,14 +492,38 @@ have to travel with the rows to the writer thread; bounding the writer's
 buffer (`writer::MAX_BUFFERED_ROWS`) had already cut the live payload vectors
 from ~390,000 to ~90,000.
 
+## Reader file input
+
+An early comparison based on `d44bcd2` measured `ReplayReader::read_path`
+against buffering the same file before calling `read`. With Rust 1.86
+release builds, one warm-up pair and five alternating measured pairs per
+input, median paired peak RSS fell 53.68% on 12.09 and 63.53% on 12.05.
+Paired wall changes were −2.59% and +1.70%. An identical file/file control
+varied by −8.35% on 12.09, so these timings do not establish a speedup.
+
+A rejected design synchronized both cursors at every Event. On 12.09 the
+8–21 non-data chunks between ReplayData chunks stalled prefetch and paired
+wall time rose 26.95%. Independent header scans preserved lookahead.
+These measurements predate the native movement changes and later codec
+streaming. See [CLI file input](CLI_INPUT_STREAMING.md) for current behavior.
+
+To check the two input modes at your revision, compare the aggregate
+fingerprints for the same unchanged replay. They exercise one decoder.
+
+```bash
+cargo +1.86.0 build --release -p vrfkit --no-default-features --example reader_input_probe --locked
+./target/release/examples/reader_input_probe buffered match.vrf --fingerprint
+./target/release/examples/reader_input_probe file match.vrf --fingerprint
+```
+
 ## Tier-1 hot-path pass and rejected experiments (0.8.2)
 
-Measured on Windows 11 (Ryzen 7 8845HS, 8C/16T) with Rust 1.86.0 (`--release
---locked`) using `tools/benchmark_resources.py` (1 warmup + 7 interleaved pairs
-on `02d4d478`, 1 warmup + 5 pairs on `11.06`/`13.11`/`china-13.11`) against the
-published `v0.8.1` release binary. Every kept change preserves 100%
-byte-identical Parquet SHA-256 digests and manifest values across all 6 main
-and 7 checkpoint tables (plus a 24-build cross-check from 11.06 through 13.10).
+The Windows 11 comparison used a Ryzen 7 8845HS (8 cores, 16 threads),
+Rust 1.86.0 (`--release --locked`) and the published `v0.8.1` binary.
+One warmup preceded seven interleaved pairs on 13.01 or five pairs on
+11.06, 13.11 and China 13.11. The export checks matched Parquet hashes
+and nonvolatile manifest values for six main and seven checkpoint tables.
+The cross-check covered 24 builds from 11.06 through 13.10.
 
 ### Kept (main-thread Rust and Python tools)
 
@@ -494,7 +536,7 @@ and 7 checkpoint tables (plus a 24-build cross-check from 11.06 through 13.10).
   `crates/vrf-schema/src/cache.rs`): adds the channel archetype to `BlockKey`
   (removing `resolution_generation` clears), splits `NetGuidCache` tracking
   into insert vs mutate generations (so new GUIDs invalidate only missing-GUID
-  observations), and caches `GroupHashState` in `Resolution`. On `02d4d478`,
+  observations), and caches `GroupHashState` in `Resolution`. On `13.01`,
   memo hits rose from 73.8% to 84.2% and whole-memo clears fell from 6,634 to
   155.
 - **Per-replay route plan and borrowed `ExportStats`** (`crates/vrfkit/src/pass.rs`,
@@ -517,7 +559,7 @@ and 7 checkpoint tables (plus a 24-build cross-check from 11.06 through 13.10).
   skips `format!` once the 32-entry failure list is full.
 - **Python tooling** (`tools/export_jsonl.py`, `tools/verify_build_corpus.py`,
   `tools/benchmark_resources.py`): batch `column.to_pylist()` cut `export_jsonl.py`
-  median wall time on `02d4d478` `fields.parquet` (559.6 MB JSONL, 5 alternating
+  median wall time on the reference `fields.parquet` (559.6 MB JSONL, 5 alternating
   pairs) from 27.75 s to 19.91 s (-28.3%, SHA-256 identical); `ProgressThrottle`
   bounds `progress.json` rewrites to every 2 s / 25 replays plus final write;
   Windows `GetProcessTimes` + `K32GetProcessMemoryInfo` supplies real CPU and
@@ -527,12 +569,12 @@ Paired medians vs published `v0.8.1` (all exports byte-identical):
 
 | Workload | `v0.8.1` wall | New wall | Delta | CPU delta | Peak RSS |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `13.01` `02d4d478` `validate` | 635.8 ms | 540.3 ms | -15.0% | -11.1% | 30.3 -> 31.0 MiB |
-| `13.01` `02d4d478` `export` | 773.4 ms | 675.9 ms | -12.6% | -9.3% | 62.4 -> 65.1 MiB |
-| `13.01` `02d4d478` `export --checkpoints` | 793.2 ms | 687.3 ms | -13.4% | -2.7% | 101.0 -> 103.7 MiB |
-| `13.01` `02d4d478` `export --low-resource` | 1623.3 ms | 1518.0 ms | -6.5% | -5.8% | 47.5 -> 47.3 MiB |
-| `13.01` `02d4d478` `export --checkpoints --low-resource` | 1936.2 ms | 1836.0 ms | -5.2% | -4.9% | 63.1 -> 62.9 MiB |
-| `11.06` `sample-1` `export --checkpoints` | 890.3 ms | 786.1 ms | -11.7% | -4.6% | 97.8 -> 100.0 MiB |
+| `13.01` `validate` | 635.8 ms | 540.3 ms | -15.0% | -11.1% | 30.3 -> 31.0 MiB |
+| `13.01` `export` | 773.4 ms | 675.9 ms | -12.6% | -9.3% | 62.4 -> 65.1 MiB |
+| `13.01` `export --checkpoints` | 793.2 ms | 687.3 ms | -13.4% | -2.7% | 101.0 -> 103.7 MiB |
+| `13.01` `export --low-resource` | 1623.3 ms | 1518.0 ms | -6.5% | -5.8% | 47.5 -> 47.3 MiB |
+| `13.01` `export --checkpoints --low-resource` | 1936.2 ms | 1836.0 ms | -5.2% | -4.9% | 63.1 -> 62.9 MiB |
+| `11.06` sample `export --checkpoints` | 890.3 ms | 786.1 ms | -11.7% | -4.6% | 97.8 -> 100.0 MiB |
 | `13.11` largest `export --checkpoints` | 1390.6 ms | 1221.7 ms | -12.1% | -4.1% | 114.0 -> 113.5 MiB |
 | `china-13.11` largest `export --checkpoints` | 1037.7 ms | 914.3 ms | -11.9% | -7.2% | 108.6 -> 112.6 MiB |
 
@@ -540,7 +582,7 @@ Paired medians vs published `v0.8.1` (all exports byte-identical):
 
 - **Single-pass AoS-to-Arrow `fields` batch builder (F1):** byte-identical,
   but measured neutral (1758 -> 1760 ms `--low-resource`, 824 -> 827 ms default
-  on `02d4d478`). An 8,192-row batch already fits in L2 cache and ~60% of
+  on `13.01`). An 8,192-row batch already fits in L2 cache and ~60% of
   `build_batch` is dictionary hashing (`field_name`, `value_str`, `group_path`).
 - **Bulk `TableWriter::push_rows` drain copy elimination (E):** byte-identical,
   but within run-to-run noise (839 -> 836 ms default over 21 pairs; 1823 -> 1798
@@ -549,7 +591,7 @@ Paired medians vs published `v0.8.1` (all exports byte-identical):
 - **Per-column parallel row-group encoding (F2):** ceiling is the ~13 ms
   `fields` writer tail while buffering a full 128 Ki-row group and spawning
   extra threads.
-- **Tier-2 Parquet writer knobs (7 interleaved repeats rewriting `02d4d478`
+- **Tier-2 Parquet writer knobs (7 interleaved repeats rewriting the reference
   `fields` and `movement` with parquet 59):** `zstd` level 1 is already the
   fastest valid zstd level (`1..=22`); `zstd2`/`zstd3` saved <=3.4% bytes at
   1.12x-1.55x writer time; `snappy` and `uncompressed` inflated file size by
@@ -563,13 +605,13 @@ Paired medians vs published `v0.8.1` (all exports byte-identical):
 
 ## 0.9.0 performance and peak-RSS pass
 
-Paired medians against the published `v0.8.2` binary on the reference replay
-`02d4d478` (13.01), measured with `tools/benchmark_resources.py`. The
-performance commits were verified byte-identical to `v0.8.2` (Parquet and
-manifest, ten corpus specs); the `FieldRecord` compaction was byte-identical to
-the commit before it on `02d4d478` and four other builds. The typed fields and
+Paired medians compare the 13.01 reference replay with `v0.8.2`.
+The performance changes alone preserved Parquet bytes and nonvolatile
+manifest values on ten corpus selections. The `FieldRecord` compaction
+matched its parent commit on the reference replay and four other builds.
+The typed fields and
 array routes added in 0.9.0 change output on purpose
-([DATA.md](DATA.md#whats-new-in-090)), so rerun the exact-output gate of
+([DATA.md](DATA.md#export-changes-in-090)), so rerun the exact-output gate of
 [RESOURCE_BENCHMARKS.md](RESOURCE_BENCHMARKS.md) only against a baseline built
 from the same overlay.
 
@@ -582,7 +624,9 @@ from the same overlay.
 | `export --checkpoints` peak RSS | 102.9 MiB | 94.3 MiB | -8.4% |
 | `export --checkpoints --low-resource` peak RSS | 64.1 MiB | 48.2 MiB | -24.8% |
 
-What changed (all kept; details in the code's doc comments):
+These implementation details describe `v0.9.0`. See the
+[driver section](#driver-prefetch-batch-reuse-and-the-checkpoint-thread)
+for the current writer queue and pass order.
 
 - **Monomorphized replication pipeline.** `vrf-net` is generic over its sink
   (`S: ReplicationSink + ?Sized`), and `FieldPlan` / `ParamPlan` fuse the
@@ -594,23 +638,23 @@ What changed (all kept; details in the code's doc comments):
   allocation (probed fallibly first) rather than a `resize`, because zero-filling
   touched every page: with the helper thread one chunk ahead, `validate`'s peak
   working set had risen from 31 to 39 MiB on a 48 MB replay. Each chunk gets its
-  own buffer and none is held past it, so `export --low-resource` stays at the
-  `v0.8.2` figure (47.0 MiB, paired median of 9).
-- **Release the main pass before the snapshot pass.** `--low-resource --checkpoints`
-  closes the main tables and drops the main pass's decode state before it opens
-  the snapshot writers, so the two never coexist (the -24.8% row above).
-  This release used a two-batch queue with 8,192 rows per batch. It measured
-  `export` -3.0% and
-  `export --checkpoints` -5.4% peak RSS for +0.7% to +1.6% wall (15 pairs).
+  own buffer in this measurement. `export --low-resource` stayed at the
+  `v0.8.2` figure (47.0 MiB, paired median of nine).
+- **Sequential checkpoint encoding.** Deferring the snapshot encoders
+  until the main field and movement writers closed reduced peak RSS by
+  24.8% with `--low-resource --checkpoints`. This release used a
+  two-batch queue for threaded exports with 8,192 rows per batch. Across
+  15 pairs, peak RSS fell 3.0% for `export` and 5.4% with `--checkpoints`.
+  Wall time rose by 0.7% to 1.6%.
 - **Dense channel tables and one-lookup reliable sequence**, untracked packet
   reads, pointer-keyed dictionary columns built inline (Fx-hashed, string and
   `Arc` pointer keyed) instead of Arrow's builder, one-lookup field exports,
   a merged GUID path/outer table and `net_guids` written from borrowed sorted
   entries.
 
-Python tooling: `export_jsonl.py` against `v0.8.2` on `02d4d478`
-`fields.parquet`; the other rows against the previous `main` (outputs identical
-apart from implementation hashes embedded in provenance sections):
+The Python timings for `export_jsonl.py` use the reference `fields.parquet`
+and a `v0.8.2` baseline. The remaining rows use the previous `main`.
+Outputs matched apart from implementation hashes in provenance sections.
 
 | Tool | Before | 0.9.0 |
 | --- | ---: | ---: |
@@ -632,27 +676,27 @@ Measured on an idle Ubuntu Linux host (64-core Intel Xeon Gold 6448Y, 179 GiB
 RAM, local NVMe, load average <= 0.20) with Rust 1.86.0 (`--release --locked`,
 separate target directories per revision), 1 warmup + 7 interleaved rounds per
 workload, and a fresh child worker per run (`getrusage(RUSAGE_CHILDREN)` for
-CPU and peak RSS). Because 0.9.0 and the unreleased tree emit additive typed
+CPU and peak RSS). Because 0.9.0 and `0c9bc6c` emit additive typed
 values and route children, neither table is a byte-identical comparison across
 those overlay boundaries (see [RESOURCE_BENCHMARKS.md](RESOURCE_BENCHMARKS.md)).
 
 ### Release trajectory (`v0.8.1` -> `v0.8.2` -> `v0.9.0`)
 
-Medians across 7 interleaved rounds on the reference replay `02d4d478` (13.01)
+Medians across 7 interleaved rounds on the 13.01 reference replay
 and one local NVMe sample each of 11.06, 13.11 and china-13.11:
 
 | Workload | `v0.8.1` wall | `v0.8.2` wall | `v0.9.0` wall | Wall delta (`0.8.1->0.9.0`) | Peak RSS (`0.8.1->0.8.2->0.9.0`) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `02d4d478` `validate` | 867.8 ms | 783.4 ms | 750.4 ms | -13.5% | 33.4 -> 34.9 -> 36.7 MiB |
-| `02d4d478` `export` | 1004.0 ms | 1002.2 ms | 855.0 ms | -14.8% | 77.4 -> 80.1 -> 77.0 MiB |
-| `02d4d478` `export --checkpoints` | 1092.7 ms | 1007.3 ms | 862.6 ms | -21.1% | 110.4 -> 114.8 -> 109.8 MiB |
-| `02d4d478` `export --low-resource` | 2159.7 ms | 2059.7 ms | 2002.5 ms | -7.3% | 54.3 -> 54.4 -> 52.7 MiB |
-| `02d4d478` `export --low-resource --checkpoints` | 2556.4 ms | 2463.2 ms | 2386.8 ms | -6.6% | 67.7 -> 69.0 -> 55.6 MiB (-17.9%) |
+| `13.01` `validate` | 867.8 ms | 783.4 ms | 750.4 ms | -13.5% | 33.4 -> 34.9 -> 36.7 MiB |
+| `13.01` `export` | 1004.0 ms | 1002.2 ms | 855.0 ms | -14.8% | 77.4 -> 80.1 -> 77.0 MiB |
+| `13.01` `export --checkpoints` | 1092.7 ms | 1007.3 ms | 862.6 ms | -21.1% | 110.4 -> 114.8 -> 109.8 MiB |
+| `13.01` `export --low-resource` | 2159.7 ms | 2059.7 ms | 2002.5 ms | -7.3% | 54.3 -> 54.4 -> 52.7 MiB |
+| `13.01` `export --low-resource --checkpoints` | 2556.4 ms | 2463.2 ms | 2386.8 ms | -6.6% | 67.7 -> 69.0 -> 55.6 MiB (-17.9%) |
 | `11.06` sample `export --checkpoints` | 1115.3 ms | 1118.8 ms | 1064.2 ms | -4.6% | 109.5 -> 107.8 -> 104.9 MiB |
 | `13.11` sample `export --checkpoints` | 1581.8 ms | 1468.2 ms | 1372.4 ms | -13.2% | 126.1 -> 127.0 -> 133.8 MiB |
 | `china-13.11` sample `export --checkpoints` | 408.6 ms | 394.2 ms | 364.9 ms | -10.7% | 72.6 -> 73.1 -> 72.0 MiB |
 
-Wall time fell on every workload; peak RSS rose on `02d4d478` `validate`
+Wall time fell on every workload. Peak RSS rose on `13.01` `validate`
 (33.4 -> 36.7 MiB, +9.9%) and the `13.11` sample (126.1 -> 133.8 MiB, +6.1%),
 while falling on `--low-resource --checkpoints` (67.7 -> 55.6 MiB, -17.9%).
 
@@ -662,26 +706,26 @@ Paired medians on the same idle host (load 0.07, 1 warmup + 7 interleaved
 rounds) comparing `v0.9.0` (`db3989f`) against `0c9bc6c` (which adds the
 `SoundTheAlarm` and `EffectLocations` routes, ten more `FocusProjectiles`
 builds, `SelectedV2` A-D, `HUDConfig`, Cypher cage `ReplicatedMovement` and the
-`FizzleTimerStateMachine` remap). `02d4d478` is the same reference replay as
-above; the 11.06, 13.11 and china-13.11 rows use the largest replay in each
+`FizzleTimerStateMachine` remap). The reference replay is unchanged.
+The 11.06, 13.11 and china-13.11 rows use the largest replay in each
 local build folder (different files from the earlier sample rows above, paired
 within each row):
 
 | Workload | `v0.9.0` wall | `0c9bc6c` wall | Wall delta | CPU delta | Peak RSS (`0.9.0 -> 0c9bc6c`) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `02d4d478` `validate` | 749.5 ms | 745.2 ms | -0.6% | -0.8% | 36.6 -> 36.6 MiB (+0.1%) |
-| `02d4d478` `export` | 888.1 ms | 854.1 ms | -3.8% | -1.9% | 76.3 -> 75.9 MiB (-0.5%) |
-| `02d4d478` `export --checkpoints` | 860.3 ms | 936.3 ms | +8.8% | +1.8% | 111.2 -> 110.6 MiB (-0.5%) |
-| `02d4d478` `export --low-resource` | 1987.9 ms | 1999.5 ms | +0.6% | +0.6% | 55.2 -> 55.2 MiB (0.0%) |
-| `02d4d478` `export --low-resource --checkpoints` | 2385.6 ms | 2403.7 ms | +0.8% | +0.8% | 53.7 -> 55.6 MiB (+3.6%) |
+| `13.01` `validate` | 749.5 ms | 745.2 ms | -0.6% | -0.8% | 36.6 -> 36.6 MiB (+0.1%) |
+| `13.01` `export` | 888.1 ms | 854.1 ms | -3.8% | -1.9% | 76.3 -> 75.9 MiB (-0.5%) |
+| `13.01` `export --checkpoints` | 860.3 ms | 936.3 ms | +8.8% | +1.8% | 111.2 -> 110.6 MiB (-0.5%) |
+| `13.01` `export --low-resource` | 1987.9 ms | 1999.5 ms | +0.6% | +0.6% | 55.2 -> 55.2 MiB (0.0%) |
+| `13.01` `export --low-resource --checkpoints` | 2385.6 ms | 2403.7 ms | +0.8% | +0.8% | 53.7 -> 55.6 MiB (+3.6%) |
 | `11.06` largest `export --checkpoints` | 1302.4 ms | 1320.7 ms | +1.4% | -1.1% | 113.1 -> 114.0 MiB (+0.8%) |
 | `13.11` largest `export --checkpoints` | 1349.3 ms | 1271.8 ms | -5.7% | -5.2% | 131.4 -> 131.2 MiB (-0.2%) |
 | `china-13.11` largest `export --checkpoints` | 1197.2 ms | 1249.7 ms | +4.4% | +4.3% | 120.8 -> 120.8 MiB (+0.1%) |
 
-Additive routes and typing add work on checkpoint passes (`02d4d478` `export
+Additive routes and typing add work on checkpoint passes (`13.01` `export
 --checkpoints` +8.8% wall / +1.8% CPU, `china-13.11` +4.4% wall / +4.3% CPU,
-`02d4d478` `--low-resource --checkpoints` +1.9 MiB / +3.6% RSS, `11.06` +0.9
-MiB RSS), while `02d4d478` `validate`/`export` and `13.11` `export
+`13.01` `--low-resource --checkpoints` +1.9 MiB / +3.6% RSS, `11.06` +0.9
+MiB RSS), while `13.01` `validate`/`export` and `13.11` `export
 --checkpoints` measured faster. Percentage deltas are computed from unrounded
 medians (so displayed 0.1-MiB columns can differ by 0.1 percentage point).
 
@@ -695,7 +739,7 @@ Cargo target directory for each revision. The Linux host reported 24 CPUs
 includes all threads. Treat wall time as a measurement under that load.
 
 The [resource harness](RESOURCE_BENCHMARKS.md) ran one warmup pair and
-nine measured pairs on `02d4d478` (13.01), alternating order. Each export
+nine measured pairs on 13.01, alternating order. Each export
 passed the byte, normalized manifest and summary gates, including warmups.
 Validation used the same measurement worker and order, checking the CLI
 output except the elapsed-time line. Entries show baseline and candidate
@@ -721,7 +765,7 @@ each build, `export --checkpoints` also passed every output gate.
 
 ### Where the CPU and allocations went
 
-On `02d4d478`, five additional alternating pairs with
+On `13.01`, five additional alternating pairs with
 `perf stat -e instructions:u,cycles:u,branches:u,branch-misses:u`
 measured retired user instructions. One Valgrind DHAT run per binary and
 mode counted allocated blocks and cumulative bytes requested. A growing
@@ -772,7 +816,7 @@ the existing dependency and wire format.
 
 ### Python conversion on the same export
 
-The input for each pair was the same `02d4d478` checkpoint export from
+The input for each pair was the same 13.01 checkpoint export from
 `b851b1aa`. Each tool ran in a fresh process using Python 3.13, PyArrow 27
 and NumPy 2.5 on the shared Linux host. One warmup and five measured pairs
 alternated the order of the baseline and the scripts at `ab7fcd37`.
@@ -823,7 +867,7 @@ Events and partials JSONL took 1.7% and 0.9% more CPU respectively.
 
 ### Sequential export and conversion
 
-Each run on `02d4d478` started with `export --checkpoints`, then wrote
+Each run on `13.01` started with `export --checkpoints`, then wrote
 a full bundle and separate fields and movement JSONL files in sequence.
 CPU and wall time are the totals for the four commands. Peak RSS is the
 largest child peak. Verification of all files ran outside the timing.
@@ -840,21 +884,21 @@ With the default allocator, the paired reductions were 51.5% CPU, 54.5%
 peak RSS and 53.7% wall time. Switching the updated Python commands from
 this Linux wheel's default mimalloc to the system pool cut another 26.3%
 off the peak at a 0.6% CPU cost. A POSIX shell can select the system
-pool for a single command.
+pool for a single command on an existing `match-export` directory.
 
 ```sh
 ARROW_DEFAULT_MEMORY_POOL=system python tools/export_jsonl.py \
-  --export "$EXPORT" --table movement --out "$OUTPUT"
+  --export match-export --table movement --out movement.jsonl
 ```
 
 On the largest replay in each build, the same setting reduced peak RSS
 in all 145 pairs across five workloads. These were bundle, timeline and
 JSONL for fields, movement and checkpoint net GUIDs. Per-command median
 RSS fell by 24.0% to 27.6%. Paired CPU changes ranged from -1.0% to
-+1.6%. The tools leave the allocator to the caller. Wheels and platforms
-can differ, and so can the host: [a later measurement](#python-tooling-follow-up)
-found a CPU cost of 9% to 12%. The PyArrow 15 environment used for compatibility tests
-already selected jemalloc.
++1.6%. The tools leave the allocator to the caller. In [eight further
+pairs](#python-tooling-follow-up) pinned to one core, the system pool
+cost 2.2% to 14.1% more CPU. The PyArrow 15 wheel in the compatibility
+test used jemalloc by default.
 
 Allow space for temporary files when using the streaming extractors.
 At the atomic rename, the reference `section_timeline` run still had a
@@ -897,7 +941,7 @@ across the two field tables for the whole corpus.
 An isolated build of `b851b1aa` also let us disable those four route
 families (including previously supported children) and select either
 checksum table in the same binary. With one warmup and four balanced
-measurement rounds, restoring both features on `02d4d478` added 0.078%
+measurement rounds, restoring both features on `13.01` added 0.078%
 to retired user instructions in `validate` and 0.090% in serial
 checkpoint export. These differences isolate the two features within
 one build. The comparison with PR 104's parent includes other code
@@ -945,7 +989,7 @@ The largest CPU drops were one `check_entry_survival` workload (-91.9%),
 Measured on the 13.01 reference replay's export (Python 3.13, one shared
 24-core Linux host). Outputs were compared by SHA-256.
 
-**The Arrow system pool is a trade, not a default.** `export_jsonl.py` on
+**Arrow allocator choice.** `export_jsonl.py` on
 `fields`, two runs of each setting on each of three pinned cores:
 
 | Setting | CPU seconds | Peak RSS MiB |

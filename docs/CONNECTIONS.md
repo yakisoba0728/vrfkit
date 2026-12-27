@@ -5,11 +5,17 @@ The same player can appear in several copies of
 give an old status. Use the owner reference, the PlayerState and the team
 component to distinguish the copies.
 
-```text
-vrfkit export <replay.vrf> --out <export> --checkpoints --low-resource
-python tools/check_connection_status.py --export-dir <export>
-python tools/extract_connection_changes.py --export-dir <export> --out-dir <changes>
+From a [source build](ADOPTION.md), run the checker on a checkpoint
+export and write the main history to a separate directory.
+
+```bash
+./target/release/vrfkit export match.vrf --out match-export --checkpoints --low-resource
+python tools/check_connection_status.py --export-dir match-export
+python tools/extract_connection_changes.py --export-dir match-export --out-dir changes
 ```
+
+See [the Rust connection history](GAMEPLAY_API.md#connection-history)
+for queries directly against the main replay stream.
 
 The checker reads the original export. Its JSON contains only counts for
 `fields`, `checkpoint_fields` and `events`. Keep the export private.
@@ -41,6 +47,7 @@ separate expanded children.
 | `BaseObserverPlayerState` | 29 | 13.04 | 0 | 1 |
 
 The intervals include only [measured builds](BUILD_VERIFICATION.md).
+On 12.10, 12.11 and 13.00 the checker admits only owner handle 47.
 The Janus and replay routes together are called `base` in the counts.
 Check the full build string, opening class, actor lifetime and channel,
 and require a top-level parent with checksum 1349268968.

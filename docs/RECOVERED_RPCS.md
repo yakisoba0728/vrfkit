@@ -9,9 +9,9 @@ quality counters, CLI and Parquet schemas intact.
 ## Start with the original row
 
 ```bash
-python tools/check_preserved_windows.py --export-dir <export>
-python tools/extract_recovered_rpcs.py --export-dir <export> --out-dir <new-dir>
-python tools/extract_map_targeting.py --export <export> --out map_targeting.json --recover-unresolved
+python tools/check_preserved_windows.py --export-dir match-export
+python tools/extract_recovered_rpcs.py --export-dir match-export --out-dir recovered-rpcs
+python tools/extract_map_targeting.py --export match-export --out map_targeting.json --recover-unresolved
 ```
 
 The first command checks both streams. The second writes `calls.ndjson`
@@ -173,8 +173,8 @@ for the empty state and projectile commands.
 ## Check the declaration order
 
 ```bash
-cargo run --release --locked -p vrfkit --example field_exports -- <file.vrf> > <trace.tsv>
-python tools/check_rpc_frames.py --export-dir <export> --trace <trace.tsv>
+cargo +1.86.0 run --release --locked -p vrfkit --example field_exports -- match.vrf > trace.tsv
+python tools/check_rpc_frames.py --export-dir match-export --trace trace.tsv
 ```
 
 Use the **same recording** for both commands and check the first command's

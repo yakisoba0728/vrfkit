@@ -15,24 +15,26 @@ same length and are valid only during the callback.
 use std::convert::Infallible;
 use vrfkit::{ReplayEvent, ReplayReader};
 
-ReplayReader::new().read_path("match.vrf", |event| {
-    if let ReplayEvent::Records(batch) = event {
-        for (movement, provenance) in batch.movement.iter()
-            .zip(batch.movement_provenance)
-        {
-            if let Some(source) = provenance.source {
-                println!("{} -> {}, update {}, move {}: {}",
-                    source.initial_packet_id,
-                    source.completion_packet_id,
-                    provenance.update_index,
-                    provenance.move_index,
-                    movement.timestamp);
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    ReplayReader::new().read_path("match.vrf", |event| {
+        if let ReplayEvent::Records(batch) = event {
+            for (movement, provenance) in batch.movement.iter()
+                .zip(batch.movement_provenance)
+            {
+                if let Some(source) = provenance.source {
+                    println!("{} -> {}, update {}, move {}: {}",
+                        source.initial_packet_id,
+                        source.completion_packet_id,
+                        provenance.update_index,
+                        provenance.move_index,
+                        movement.timestamp);
+                }
             }
         }
-    }
-    Ok::<(), Infallible>(())
-})?;
-# Ok::<(), Box<dyn std::error::Error>>(())
+        Ok::<(), Infallible>(())
+    })?;
+    Ok(())
+}
 ```
 
 This example prints replay-derived identifiers; keep such output private when
@@ -51,20 +53,22 @@ without moves.
 use std::convert::Infallible;
 use vrfkit::{ReadOptions, ReplayEvent, ReplayReader};
 
-let options = ReadOptions::default().with_movement_wire(true);
-let mut optional_bytes = 0_u64;
-let summary = ReplayReader.read_path_with_options("match.vrf", options, |event| {
-    if let ReplayEvent::Records(rows) = event {
-        let wire = rows.movement_wire.expect("requested above");
-        for (sample, raw) in rows.movement.iter().zip(wire) {
-            assert_eq!(raw.variant1_flag.is_some(), sample.move_type == 1);
-            optional_bytes += u64::from(raw.optional_byte.is_some());
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let options = ReadOptions::default().with_movement_wire(true);
+    let mut optional_bytes = 0_u64;
+    let summary = ReplayReader.read_path_with_options("match.vrf", options, |event| {
+        if let ReplayEvent::Records(rows) = event {
+            let wire = rows.movement_wire.expect("requested above");
+            for (sample, raw) in rows.movement.iter().zip(wire) {
+                assert_eq!(raw.variant1_flag.is_some(), sample.move_type == 1);
+                optional_bytes += u64::from(raw.optional_byte.is_some());
+            }
         }
-    }
-    Ok::<(), Infallible>(())
-})?;
-assert!(optional_bytes <= summary.movement_rows);
-# Ok::<(), Box<dyn std::error::Error>>(())
+        Ok::<(), Infallible>(())
+    })?;
+    assert!(optional_bytes <= summary.movement_rows);
+    Ok(())
+}
 ```
 
 `MovementWire` exposes `rotation_yaw_multiplier`, `unused_byte`,
@@ -216,8 +220,5 @@ cargo +1.86.0 test -p vrfkit --no-default-features --locked
 The synthetic tests do not establish support for
 previously unobserved game builds or reference emission contracts.
 
-Independent Reader integration testing
-subsequently found a packet-local RPC ordinal error caused by reusing a
-cumulative counter.
-The initial measurements remain intact; they do not validate the later
-corrected binary or the separate Reader hookup by themselves.
+A regression test covers a packet-local RPC ordinal that once came from a
+cumulative counter. The earlier five-build measurements predate that fix.

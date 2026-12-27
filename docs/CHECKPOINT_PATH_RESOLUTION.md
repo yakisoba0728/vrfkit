@@ -15,10 +15,10 @@ table. The rule is:
 The default checkpoint readers and sink path use
 `CheckpointPathMode::LiteralPathTable`. A caller that needs the historical
 decimal rendering can explicitly select `CheckpointPathMode::LegacyDecimal`.
-The export manifest identifies the default as
-`checkpoint_path_resolution_mode = "preceding_literal_zero_based"` and reports
-literal, indexed, and resolved-index counts. The CLI prints the same three
-counts for every checkpoint export.
+For a checkpoint export, `manifest.json` records the default under
+`quality.checkpoints.checkpoint_path_resolution_mode` as
+`"preceding_literal_zero_based"`. The same object and the CLI summary
+report the literal, indexed and resolved-index counts.
 
 `checkpoint_guid_entries.parquet` remains the raw declaration record. Its
 `path_is_string`, `literal_path`, `name_index`, `outer_net_guid`, `flags`, and
@@ -31,7 +31,7 @@ can repeat, and a main-stream GUID with the same number is a different scope.
 ## Evidence
 
 An independent Python oracle rebuilt the final checkpoint GUID cache from the
-raw entries of 714 replays (13.01--13.05; 58,509,199 entries, 17,251,536
+raw entries of 714 replays (13.01, 13.02, 13.04 and 13.05, 58,509,199 entries, 17,251,536
 blocks) and matched every file, and rejected each of eight negative fixtures
 (wrong base, cross-checkpoint leak, a reference appended to the table, and
 so on).
@@ -66,7 +66,6 @@ the two sources for one export:
    outer of 0 must meet a null main outer, and any other value must meet the
    same main value. A null is never read as 0, so a main table that started
    writing 0 would fail.
-
 5. Count a case-only indexed leaf difference as `indexed_case_alias` only
    when both spellings are ASCII identifiers, the contributing literal
    exactly matches its own main GUID, and both GUIDs match their distinct,
@@ -80,9 +79,9 @@ count, zeros included. `check_export_baseline.py --checkpoints` runs it after
 the export and exits non-zero on failure; `verify_build_corpus.py` runs it on
 every export and reports the counts per build as `guid_crosscheck_*`.
 
-On all 1,018 exports of the common audit (every unique replay of the 24
-builds, `--checkpoints`), the check and a separately written rebuild agreed on
-every export, and every build agreed with the main stream:
+On the [original 1,018-replay audit](BUILD_VERIFICATION.md), the check and
+a separate rebuild agreed on every export. All 24 builds through 13.06
+agreed with the main stream on the following entries.
 
 | Exports | Indexed joined | Indexed path equal | Literal joined | Literal path equal | Literal unjoined |
 |---:|---:|---:|---:|---:|---:|
@@ -110,14 +109,11 @@ The check's tests encode the three wrong index rules as serializer output, and
 edit one main-stream path, and the check rejects each; see
 [`tools/tests/test_check_export_baseline.py`](../tools/tests/test_check_export_baseline.py).
 
-This agreement is evidence for the path-index rule, not for actor identity.
-The join is by GUID number: it shows that each checkpoint entry and the main
-stream associate that number with the same path and outer, not that a
-checkpoint GUID denotes a particular actor at a particular time, so the
-caution about joining the streams by number still applies. The check also
-assumes that a GUID's path does not change within a replay:
-`net_guids.parquet` is the main stream's final registry, while each checkpoint
-is a snapshot. That held for every compared entry. A future difference
-therefore means either a different index rule or a GUID whose path changed
-during the replay, and needs investigating before the rule is trusted for that
-build.
+This comparison tests the index rule. It joins the raw checkpoint entries
+to the **final main registry** by GUID number. It cannot establish actor
+identity at a particular time or verify a later change to the checkpoint
+cache. A difference may reflect a changed path between observations.
+Preserve both spellings when investigating it. The
+[13.08 exception](BUILD_VERIFICATION.md#1308) and
+[13.11 comparison](BUILD_VERIFICATION.md#1311-integration-run) illustrate
+why the case check needs both the literal and its outer.

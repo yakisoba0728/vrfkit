@@ -5,14 +5,11 @@ typed overlay as `vrfkit export`. It lends records to synchronous callbacks.
 The `validate` command shares its network framing and block verdict. Use
 the Reader or `diag` for value-decoder counters.
 
-Available from source only: the workspace crates are not published to
-crates.io, and API compatibility follows the source revision you pin (this
-page describes 0.9.0 and the [additions after it](#additions-after-090)).
-Moving from 0.8.2: [Migrating to 0.9.0](#migrating-from-082-to-090).
-From 0.5.x or earlier also read the
-[final consolidation migration](archive/FINAL_CONSOLIDATION_MIGRATION.md) and
-the [API and counter migration](archive/PHASE_C_MIGRATION.md). For a
-neighboring checkout:
+Use a [pinned source checkout](ADOPTION.md#select-and-record-the-source).
+This guide covers `main`, including [additions after 0.9.0](#additions-after-090).
+For an older client, review the [0.9.0 migration](#migrating-from-082-to-090)
+and [0.6.0 changes](../CHANGELOG.md#060). For an application next to the
+checkout, add the following dependency.
 
 ```toml
 [dependencies]
@@ -74,7 +71,7 @@ The complete runnable example prints aggregate counts without printing
 player identifiers or payload contents:
 
 ```bash
-cargo +1.86.0 run --release -p vrfkit --no-default-features --example stream_replay -- match.vrf
+cargo +1.86.0 run --locked --release -p vrfkit --no-default-features --example stream_replay -- match.vrf
 ```
 
 `read_path` opens the file read-only and reads it one container chunk at a
@@ -107,7 +104,7 @@ not an immutable snapshot. A detected length change or I/O failure aborts the
 read, but a same-length concurrent rewrite is not guaranteed to be detected.
 Use `read(&bytes, ...)` on an owned snapshot if that isolation is required.
 
-The [input-streaming measurements](archive/READER_INPUT_STREAMING.md) record the
+The [input-streaming measurements](PERFORMANCE_NOTES.md#reader-file-input) record the
 memory comparison, rejected scheduling experiment and exact evidence scope.
 
 ## Nonseekable input with an explicit byte cap
@@ -143,7 +140,7 @@ aggregate counts after a successful read. On a shell supporting input
 redirection:
 
 ```bash
-cargo +1.86.0 run -p vrfkit --no-default-features --example read_bounded_stdin -- 67108864 --checkpoints < match.vrf
+cargo +1.86.0 run --locked -p vrfkit --no-default-features --example read_bounded_stdin -- 67108864 --checkpoints < match.vrf
 ```
 
 | Condition | Behavior |
@@ -293,18 +290,21 @@ Inspect the separate evidence:
   omit a duplicate raw RPC, as in the existing export. Raw field windows
   remain available alongside typed field values.
 
-The shared CLI implementation is also callable through `run_cli`, which
-preserves command-line output and exit codes. Use `ReplayReader` for a
-library integration that owns its output and error handling.
+`vrfkit::run_cli(&args)` accepts an argument list beginning with the program
+name and writes CLI output. It returns `Result<u8, ReplayError>`. A validation
+verdict can be `Ok(1)` or `Ok(2)`. The executable prints dispatch errors and
+exits with 1. It rejects non-UTF-8 arguments with 2 before dispatch.
+Use `ReplayReader` to own the output and error handling.
 
 ### Resource limits
 
-`ReplayReader` uses the shared parser's default schema limits: at most 4,096
-registered export groups and 1,048,576 declared field slots, including empty
-slots. These are resource policies, not game-format limits or a bound on total
-process memory. The input buffer, decompressed chunks, strings, GUID mappings
-and retained consumer output require additional memory. See
-[Schema allocation limits](SCHEMA_LIMITS.md).
+Each main stream and each enabled checkpoint has a separate `SchemaLimits`
+budget. The defaults allow 4,096 groups, 1,048,576 declared slots including
+holes, 256 path spelling changes or index replacements, 1,000,000 live GUID
+mappings and 128 MiB of retained UTF-8 text. The text charge includes aliases,
+leaves, field names, group paths and GUID paths. See
+[Schema allocation limits](SCHEMA_LIMITS.md) for accounting and the separate
+checkpoint path expansion limit.
 
 Use `read_with_schema_limits` or `read_path_with_schema_limits` to choose
 budgets for one complete main-stream read:
@@ -316,7 +316,9 @@ use vrfkit::{ReplayReader, SchemaLimits};
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let limits = SchemaLimits::default()
         .with_max_groups(1_024)
-        .with_max_field_slots(65_536);
+        .with_max_field_slots(65_536)
+        .with_max_guids(250_000)
+        .with_max_retained_string_bytes(64 * 1024 * 1024);
     let summary = ReplayReader::new().read_path_with_schema_limits(
         "match.vrf",
         limits,
@@ -330,19 +332,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 For bytes already in memory, call
 `reader.read_with_schema_limits(&bytes, limits, callback)`. The configured
 cache accumulates declarations across every ReplayData chunk of this read.
-Each later read starts fresh; its limits never inherit another call's choices.
-`read` and `read_path` keep using `SchemaLimits::default()`.
+Each call starts fresh. `read` and `read_path` use `SchemaLimits::default()`.
 
-Zero is a real limit: zero groups rejects even empty group declarations, and
-zero slots allows only empty groups within the group limit. Raising a budget
-increases the allocation an input can request. These limits do not constrain
-the input file, native Event payloads, decompressed chunks, GUID mappings or
-consumer storage. `read_path_with_schema_limits` uses the same chunk-based
-file input as `read_path`. These legacy methods still skip checkpoints. The
-`ReadOptions` methods combine limits with optional snapshot decoding; each
-snapshot receives its own fresh cache with the same limits.
+Zero groups rejects any group declaration. Zero slots permits only empty
+groups within the group limit. Larger budgets let an input request more
+storage. These limits leave input buffers, native Event payloads, decompressed
+chunks and consumer storage outside the cache budget.
+`read_path_with_schema_limits` reads chunks like `read_path` and skips
+checkpoints. Use `ReadOptions::default().with_schema_limits(limits).with_checkpoints(true)`
+to apply the same policy to the main stream and each independent snapshot.
 
-A refused declaration fails the read before allocating its field slots.
+A group or slot budget refusal fails the read before allocating the new slots.
 Earlier callbacks remain provisional, and no successful summary is returned.
 The error reaches the Reader through `ReadError::Replay`; its
 `std::error::Error::source()` chain retains `SchemaError::ResourceLimit` with
@@ -371,7 +371,10 @@ It makes no claim about the payload layout.
 
 Use `ReadOptions::with_wire_routes(&[Route::MultiContents])` to select
 the observations you need alongside the original field rows. Pass
-`with_wire_values(true)` to request every route. The last selection
+`with_wire_values(true)` to request all 31 identities in `wire::Route::ALL`.
+These optional Reader values are separate from the exporter's
+[measured array routes](DATA.md#structured-array-children).
+The last selection
 replaces earlier choices for both the main stream and any enabled
 checkpoints. Repeating a route is harmless. An empty slice or
 `with_wire_values(false)` disables capture, the default.
@@ -732,8 +735,7 @@ CLI remains available for staged Parquet publication.
 Source API compatibility is not promised across revisions. Pin an exact
 revision ([adoption guide](ADOPTION.md#select-and-record-the-source)), commit
 the application's Cargo lockfile for reproducible dependencies, and review the
-[changelog](../CHANGELOG.md) and the
-[0.6.0 migration for errors, network callers and publication](archive/FINAL_CONSOLIDATION_MIGRATION.md)
+[changelog](../CHANGELOG.md) and [migration notes](#additions-after-090)
 before updating the pin.
 
 ### Typed schema errors
@@ -780,7 +782,7 @@ slice input. `stream_checkpoints` is a runnable example that prints aggregate
 counts only and works without default features:
 
 ```bash
-cargo +1.86.0 run -p vrfkit --no-default-features --example stream_checkpoints -- match.vrf
+cargo +1.86.0 run --locked -p vrfkit --no-default-features --example stream_checkpoints -- match.vrf
 ```
 
 Every snapshot is decoded at its container position. Its callbacks are:
@@ -813,8 +815,8 @@ every encountered snapshot must complete for a successful return.
 File input buffers one checkpoint body in the reusable event/checkpoint buffer
 and its decoded archive. It does not retain all snapshots or a whole-file copy.
 Record slices and declaration references are callback-scoped. Callers own any
-retained copies. Schema limits bound groups and field slots in each independent
-cache; they do not impose a fixed total memory bound.
+retained copies. Each cache has its own [resource limits](#resource-limits).
+Total memory also depends on buffers, parser state and retained output.
 
 Checkpoint GUID declarations also have a separate fixed 256 MiB cumulative
 resolved-path byte budget, including repeated/indexed paths. Excess is reported
@@ -854,8 +856,7 @@ failures inside a snapshot. The wrapper retains the zero-based chunk index
 and any wire ID read before the failure, including failures in the rest of
 the header. At the container layer, `parse_checkpoint_chunk_with_id` returns
 that optional ID alongside the original `ContainerError`. See the
-[final migration](archive/FINAL_CONSOLIDATION_MIGRATION.md#rust-api). CLI commands,
-Parquet columns and existing main counters are unchanged.
+[0.6.0 breaking changes](../CHANGELOG.md#060) for earlier callers.
 
 ## Direct checkpoint reads
 
@@ -928,9 +929,9 @@ range is relative to the payload and the input is left at its start.
 
 ## Migrating from 0.8.2 to 0.9.0
 
-CLI arguments and Parquet column schemas are unchanged (new manifest keys and
-summary lines are additive); only the Rust source API moved. Pin an exact
-revision and fix these at compile time:
+The 0.9.0 release added `inspect --json`, new manifest keys and summary
+lines. It kept the Parquet column schemas. Pin an exact revision and check
+these Rust API changes at compile time.
 
 | Crate | Change |
 |---|---|
@@ -940,18 +941,17 @@ revision and fix these at compile time:
 | `vrf-movement` | Opt-in `MovementWire`, `MovementMoveRaw` and `decode_movement_rpc_raw` keep the [raw movement inputs and flags](MOVEMENT_INPUTS.md). The ordinary `decode_movement_rpc` path is unchanged. Removed the dead `MovementUpdate`, `MovementError::UpdateIndexOutOfRange` and `MovementMove::mode_flags`. |
 | `vrf-frame` | New `FrameMeta` (frame index, exact `timeSeconds`, level index, streaming levels), `DetailedPacket` and `walk_frames_detailed`; `walk_demo_frames` is a wrapper over the same walk. |
 
-`vrfkit` itself adds `inspect --json` (see [USAGE](USAGE.md#inspect)) and the
-manifest keys listed in [DATA.md](DATA.md#manifest-keys-added-in-090); `FieldValue`
-is re-exported from the crate root. The 0.6.0 notes above still apply to older
-consumers. For output differences, read the [changelog](../CHANGELOG.md).
+See [inspect](USAGE.md#inspect), [manifest additions](DATA.md#manifest-keys-added-in-090)
+and the [changelog](../CHANGELOG.md) for output differences.
 
 ## Parquet writer limits
 
 `TableWriter` converts up to 8,192 rows at a time. A smaller row-group size
 also reduces that batch size. The writer tracks variable-width payload bytes
-across batches in the open row group. Events, partials and checkpoint tables
-use an 8 MiB budget, except for `checkpoint_fields` and
-`checkpoint_net_guids`, which use 32 MiB. Each checkpoint ID counts once per
+across batches in the open row group. `fields`, `checkpoint_fields` and
+`checkpoint_net_guids` use 32 MiB. `actors`, `events`, `partials` and the
+remaining checkpoint tables use 8 MiB. `movement` and `net_guids` have
+row limits only. Each checkpoint ID counts once per
 row, even when shared in memory. A row that would exceed the budget starts
 a new group. A single oversized row occupies its own group and retains all
 its bytes. This can change row-group boundaries for unusually large values.
@@ -973,8 +973,10 @@ custom schemas use multiple Arrow dictionaries.
 
 ## Additions after 0.9.0
 
-`ReplayReader`'s methods are unchanged, but some code written against 0.9.0
-needs edits: three public fields changed type and two enums gained variants.
+Existing `ReplayReader` calls still compile. Check any code that constructs
+records, matches enums or uses the lower-level crates directly. The examples
+below use `vrf-schema` and `vrf-decode` as direct dependencies from the same
+checkout, alongside `vrfkit`.
 
 | Field | 0.9.0 | Now |
 |---|---|---|
@@ -983,30 +985,33 @@ needs edits: three public fields changed type and two enums gained variants.
 | `vrf_decode::FlattenedField.raw_bits` | `Vec<u8>` | `SmallVec<[u8; 16]>` |
 
 ```rust
-// `NetGuidRecord.path`
-let owned: String = row.path.to_string(); // was: row.path.clone()
-let same = row.path.as_ref() == wanted; // was: row.path == wanted
+pub fn paths_match(
+    row: &vrfkit::NetGuidRecord,
+    entry: vrf_schema::NetGuidEntry<'_>,
+    wanted: &str,
+) -> bool {
+    let path: &str = entry.path;
+    row.path.as_ref() == wanted && path == wanted
+}
 
-// `NetGuidEntry.path`: passing it where a `&str` is expected still compiles.
-let path: &str = entry.path;
-let same = entry.path.as_ref() == wanted; // was: entry.path == wanted
-
-// `FlattenedField.raw_bits`: still reads as a `[u8]` slice.
-let bytes: Vec<u8> = field.raw_bits.into_vec(); // was: field.raw_bits
-field.raw_bits = bytes.into(); // was: field.raw_bits = bytes
+pub fn take_bytes(field: vrf_decode::FlattenedField) -> Vec<u8> {
+    field.raw_bits.into_vec()
+}
 ```
 
-Neither `vrf_decode::FieldType` nor `vrf_decode::DecodeError` is
-`#[non_exhaustive]`, so a match listing every variant needs the new ones:
+Use `row.path.to_string()` for an owned `String` and `field.raw_bits = bytes.into()`
+to assign a `Vec<u8>`. Both decoder enums allow exhaustive matching. Update
+any matches to account for the new variants.
 
 ```rust
-match field_type {
-    FieldType::UniqueNetIdRepl | FieldType::StationaryRepMovement { .. } => {}
-    _ => {} // your existing arms
+use vrf_decode::{DecodeError, FieldType};
+
+pub fn added_type(field_type: FieldType) -> bool {
+    matches!(field_type, FieldType::UniqueNetIdRepl | FieldType::StationaryRepMovement { .. })
 }
-match error {
-    DecodeError::UnsupportedStationaryMovement => {} // keep the raw window
-    _ => {} // your existing arms
+
+pub fn outside_stationary_layout(error: &DecodeError) -> bool {
+    matches!(error, DecodeError::UnsupportedStationaryMovement)
 }
 ```
 

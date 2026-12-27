@@ -1,7 +1,8 @@
 # Body resets, revivals and temporary deaths
 
-On a direct player body, both life numbers in a damage call match the
-number of earlier `MulticastResetForRespawn` calls on **that body**.
+On every direct player-body hit in the measured exports, both life
+numbers matched the number of earlier `MulticastResetForRespawn` calls
+on **that body**.
 To find the start of the life that took a hit, follow `life.preceding_reset`
 from `damage.ndjson` to `first_row_ordinal` in `calls.ndjson`. That reset
 gives the position and heading. A matching `revive_rows` entry identifies
@@ -11,7 +12,7 @@ a resurrection. A body with no previous reset has count zero.
 python tools/extract_lives.py --export-dir export --out-dir lives --with-checkpoints
 ```
 
-Use a new output directory outside the [export](USAGE.md). Omit
+Use a new output directory outside the [export](USAGE.md#export). Omit
 `--with-checkpoints` for main-only exports. The report contains eight
 NDJSON files and a `receipt.json` with counts, rejection reasons,
 comparison windows and hashes of the inputs, sources and outputs. A
@@ -64,7 +65,7 @@ python tools/extract_respawn_counts.py --export-dir export --out-dir respawn-cou
 ```
 
 Use this smaller report to check `NumResetsForRespawn` directly. It requires
-a checkpoint-enabled export. The character counter and the inventory counter
+a [checkpoint-enabled export](USAGE.md#export) and a new output directory. The character counter and the inventory counter
 are two distinct properties. Each uses the declaration and actor channel of
 its own checkpoint. The join key is checkpoint index, character NetGUID and
 time. The character reader checks a 32-bit signed integer and, where

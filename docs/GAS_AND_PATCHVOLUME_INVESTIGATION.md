@@ -14,7 +14,7 @@ slot count. The extractor checks that the measured checkpoint declarations
 agree on 37 slots before applying that count to the main stream.
 
 ```bash
-python tools/extract_gameplay_effects.py --export-dir <export-directory> --out-dir <new-output-directory>
+python tools/extract_gameplay_effects.py --export-dir match-export --out-dir gameplay-effects
 ```
 
 - `windows.ndjson` contains the original bit window, source table and
@@ -32,18 +32,25 @@ python tools/extract_gameplay_effects.py --export-dir <export-directory> --out-d
   and declaration matches for observed attribute names. The command exits
   nonzero on rejected windows. The exported Parquet tables stay unchanged.
 
-The Rust entry point is `vrf_decode::gameplay_effects::decode`. Select
-`Window::Body` or `Window::ClassNetCache` from the row's origin. The Rust
-reader checks the bits. The caller must establish the build, stream,
-declarations and component identity. The Python extractor checks these
-against the replay. Both readers reject a partial item or trailing data.
+For Rust callers, [`gameplay_effects::decode`](../crates/vrf-decode/src/gameplay_effects.rs)
+takes the payload bytes, logical bit count and either `Window::Body` or
+`Window::ClassNetCache`. Supply exactly `ceil(bit_count / 8)` bytes.
+Use `decode_reader` with a bounded bit reader for a window starting
+inside a byte. `class_net_cache_body` checks the wrapped handle and
+length before returning a view of the body.
+
+The Rust caller must establish the build, stream, declarations and
+component identity. The Python extractor checks these against the replay.
+Both readers reject a partial item or trailing data. For numeric handles
+and offsets alone, use [the structural reader](#extracting-the-numeric-observations).
 
 ## Finding the right window
 
-Across **1,073 replays on 29 builds**, the extractor read 4,733,600 windows
+In a study of **1,073 replays on 29 builds**, the extractor read 4,733,600 windows
 with zero rejections. There were 4,106,844 changed items and 1,347,127
-deletions. Counts below are observations and include sparse checkpoint
-state in its own rows.
+deletions. The six main routes and two checkpoint routes make eight stream and
+route combinations. The table combines the two main trap routes and
+keeps checkpoint state separate.
 
 | Stream and route | Framing | Builds | Windows | Changes | Deletions |
 |---|---|---:|---:|---:|---:|
@@ -161,7 +168,8 @@ exceptions matter for any attempt to use it for attribution.
 
 ### Compare the word with independent cast evidence
 
-Run `tools/extract_cast_effects.py` on the checkpoint export. It groups
+Run [`extract_cast_effects.py`](../tools/extract_cast_effects.py) on the
+checkpoint export. It groups
 main-stream changes by source, causer, associated actor and optional
 word. Keep the three distinct dynamic actors, then look up every
 candidate effect location for the source. The causer must open within
@@ -177,6 +185,11 @@ millisecond. Keep that group as `outside_actor_interval` even if a later
 spawn matches the location. Owner and slot writes must also belong to
 the actor's live channel, including any change after dormancy. The
 original open remains the evidence for the spawn position.
+
+For a comparison with the Rust API, apply the
+[single-position and packet checks](GAMEPLAY_API.md#cast-locations-and-effect-contexts).
+The [public recheck](GAMEPLAY_API.md#comparing-cast-links) records how
+many groups met both conditions.
 
 The earlier time-only comparison linked 61,596 groups covering
 1,204,142 changes. The measurements below describe that sample. For each
@@ -279,7 +292,7 @@ A cosmetic play can repeat or be absent. Keep the item, cue and
 ## Extracting the numeric observations
 
 ```bash
-python tools/extract_fastarray_observations.py --export-dir <export-directory> --out-dir <new-output-directory>
+python tools/extract_fastarray_observations.py --export-dir match-export --out-dir fastarray-observations
 ```
 
 For handle offsets and widths, the original numeric reader writes

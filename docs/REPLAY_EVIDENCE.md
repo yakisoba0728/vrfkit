@@ -13,10 +13,10 @@ layouts and route-specific coverage.
 
 ## Work from one export
 
-These tools are newer than the 0.9.0 tag. Use a `main` checkout.
+Use a [source build](ADOPTION.md) of `main` and run from the repository root.
 
 ```bash
-vrfkit export match.vrf --out match-export --checkpoints
+./target/release/vrfkit export match.vrf --out match-export --checkpoints
 python tools/check_preserved_windows.py --export-dir match-export
 python tools/extract_firing.py --export-dir match-export --out-dir firing
 python tools/extract_combat.py --export-dir match-export --out-dir combat

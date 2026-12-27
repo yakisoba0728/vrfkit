@@ -2,9 +2,8 @@
 
 `tools/compare_movement_provenance.py` checks every latest-move update in two
 compatible exports. It uses the actual initial-packet and update context
-provided by the Rust Reader. The existing sampled
-[`compare_with_csharp.py`](REFERENCE_COMPARISON.md) remains a separate report;
-its historical results are not rewritten by this tool.
+provided by the Rust Reader. Use the separate [`compare_with_csharp.py` report](REFERENCE_COMPARISON.md)
+for sampled movement and broader export coverage.
 
 ## Reproduce
 
@@ -33,9 +32,10 @@ match or empty comparison cannot pass. Report publication is atomic, and an
 output path resolving to an input or implementation file is refused. Before
 reading any input the tool replaces an existing report with an `error`
 report. Both inputs must retain the same file identity, size and timestamps
-through the comparison, including the time spent reading the other stream. A run that cannot complete the comparison -- a truncated or corrupt
-gzip input included -- exits 2 with an `error` report, and even an
-unexpected crash leaves that `error` report behind, never an earlier `pass`.
+through the comparison, including the time spent reading the other stream.
+Once the initial `error` report has been written, an interrupted comparison
+cannot leave a stale `pass`. An incomplete read, including a truncated or
+corrupt gzip input, exits 2.
 
 ## Identity before values
 
@@ -144,13 +144,12 @@ The 12.09 input is the
 [public full match at a pinned revision](https://media.githubusercontent.com/media/Matthias1590/unsupported-replays/c5ba8419b96afa8e88e7afb3e594cf4cce9c75fe/replays/12.09/sample-1.replay),
 61,015,648 bytes, SHA-256
 `925fe2d1dfce6dff071df724bff03faa7220ffd209bdf795b76888b65157efff`.
-The original bytes were unchanged after the new Reader traversal. The three
+The original bytes were unchanged after the Reader traversal. The three
 small inputs are the same pinned public fixtures required by normal CI.
 
 On the full match, actual reassembly provenance identifies **6,330 fragmented
-move rows**. The original strict 50,000-row sample remains an immutable
-measurement; the new format resolves the origin convention without applying
-a fixed offset. The full maximum original position delta is
+move rows**. The earlier 50,000-row sample used a different origin
+convention. The provenance stream supplies both packet IDs directly. The full maximum original position delta is
 `0.0018750000017462298`, velocity delta `0.00009765625009094947`, and both angle
 deltas are zero. All eight fields match after f32 quantization.
 

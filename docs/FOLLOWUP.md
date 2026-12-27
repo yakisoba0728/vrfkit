@@ -1,25 +1,8 @@
-# Follow-up
+# Interpretation limits and open questions
 
-The open work, the decisions deliberately not taken, and the one record the
-reference export lacks.
-
-## Resolved records
-
-Point-in-time records live in [`archive/`](archive/): the
-[2026-10-16 code review](archive/CODE_REVIEW.md) (fourteen findings F01--F14;
-its [resolution ledger](archive/CODE_REVIEW.md#resolution-ledger) records every
-fix, the failing-before regressions and the remaining Windows and
-private-corpus limits) and the
-[`FocusProjectiles` route evidence](archive/PHASE_C_FOCUS_PROJECTILES.md).
-
-`UniqueId` and `SubjectUniqueId` are typed as
-[`UniqueNetIdRepl`](DATA.md#round-2-data-typing). A scan of 1,073 replays also
-found [34 observer records](DATA.md#checking-playerstate-account-identity)
-outside the player roster. `tools/extract_unique_ids.py` compares typed values
-with manifest subjects, and `tools/check_unique_ids.py` checks the PlayerState
-and observer identities, reporting counts only.
-The [connection comparison](CONNECTIONS.md) also verifies subjects in
-all six array routes, including the extra player and observer slots.
+Use [the data catalogue](DATA.md) for current typing and
+[the build audit](BUILD_VERIFICATION.md) for measured scope.
+The items below describe evidence still missing from those results.
 
 ## Remaining work
 
@@ -68,39 +51,21 @@ all six array routes, including the extra player and observer slots.
   `EffectLocations` on 12.10, 12.11 and 13.00); admit one only after a replay
   with the array and every counter at zero.
 
-## Considered and not done
+## Boundaries to preserve
 
-- **The `BitReader::with_bit_len` failure arm after `take_completed`**
-  (`crates/vrf-net/src/pipeline/mod.rs`). The accumulator sizes the buffer to
-  the bit count it returns, so no input reaches it; preserving its payload
-  would need a new `PartialPayloadReason` for a path nothing reaches.
-- **Deleting the packet reader's partial tracker** (`track_partial_bunch`,
-  `crates/vrf-net/src/packet.rs`). Nothing in the workspace reads it, but
-  `RawPacketReader::read_packet` and `PacketReadResult::partial_error_count`
-  are published API; deleting it would leave a field that is always 0.
-- **Counting the bits after a cleanly read package-map export list.**
-  `process_complete_payload` returns after the exports, so what follows is
-  never read. No replay carries such a bunch to check reading on or a bit
-  counter against, so the bunch fails `validate` and `verify_build_corpus.py`.
-- **A team roster.** `Rounds[].Reports[].Interactions[].{ParticipantSubject,ParticipantTeamName}`
-  gives one: in the 1,015 corpus replays that carry it (Bomb and Swiftplay; the
-  public fixtures carry none), 364,312 pairs name `Red` or `Blue`, 0 subjects
-  under both and 5 manifest players under neither, and the spike carrier's team
-  is `extract_rounds.py`'s `attacker_team` on all 36,277 held custody intervals.
-  valplay derives teams itself, and a second file would repeat account UUIDs.
-- **Committing raw bits cut from private replays** so CI's real-bytes type
-  check covers more fields: it would put private replay content in this
-  public repository. The machine-local corpus sweeps cover them.
-
-The package-map item has no input: over the 1,018 exports of the common audit,
-`package_map_exports`, `must_be_mapped_guids`, `bunch_header_failures`,
-`channel_state_limit_failures`, `channel_reopens_while_open` and
-`partial_errors` are 0 on 563,030,549 main and 4,346,884 checkpoint bunches;
-`vrfkit diag` on the same replays agrees, `rep_layout_export_bunches` included.
+- The [Rust roster](GAMEPLAY_API.md#roster-and-reconnects) and
+  [Python match report](USAGE.md#tactical-engagements-and-match-reports)
+  use team evidence from combat reports. A player can lack an assignment.
+  Keep player subjects out of shared summaries.
+- In the 1,018-replay audit through 13.06, no package-map export bunch
+  exercised a trailing payload. Do not infer support from zero errors on
+  that population. Check new observations against both streams.
+- Keep raw private payloads outside the repository. Use synthetic edge
+  cases and record aggregate results with their denominators.
 
 ## The damage record only vrfkit emits
 
-On `02d4d478` vrfkit exports one `MulticastNotifyDamage_Point` the reference
+On the 13.01 reference replay vrfkit exports one `MulticastNotifyDamage_Point` the reference
 export `compare_rpc_params.py` reads lacks: packet 391880, actor 27232,
 subobject 27244, channel 194, a killing blow of 29.45 dealt / 20 taken on
 Gekko's Dizzy (`Projectile_E_Aggrobot_DiscTurret_PowerWave_C`). The record is

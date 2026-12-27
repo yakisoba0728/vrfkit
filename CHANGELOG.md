@@ -2,302 +2,97 @@
 
 ## [Unreleased]
 
-Changes after 0.9.0 (#101-#111): more typed fields and array routes, readers for
-the RPC windows an export preserves raw, native Rust gameplay/match summary CLI
-and checkpoint indexing, a large set of Python tactical & evidence tools, and
-whole-codebase correctness and performance passes.
-No Parquet column was removed; `vrfkit gameplay [--json]` adds a new match
-summary subcommand. Re-export to pick up the new values: they add child rows and
-fill cells that were null.
-Measurements and method: [DATA.md](docs/DATA.md#whats-new-after-090) and
-[PERFORMANCE_NOTES.md](docs/PERFORMANCE_NOTES.md#whole-codebase-passes-107-109).
+Build from source for these changes. The tagged 0.9.0 CLI and the current
+checkout report the same version. Record the source revision, re-export to
+populate new typed cells and child rows, and check any Rust code that
+constructs records or matches enums. The Parquet columns are unchanged.
 
-### Verification and publication
+### CLI and Rust API
 
-- The workspace selects 1677 Rust tests (Linux), 1658 Rust tests (Windows)
-  and 1671 Rust tests (other Unix). CI runs the Rust example tests
-  separately. The tools suite has 5168 Python tests.
-- Added `vrfkit gameplay <file.vrf> [--json]` for identifier-free native match
-  summaries without Parquet export, `CheckpointReader` for indexed per-snapshot
-  seeking, opt-in declaration-checked wire routes (`ReadOptions::with_wire_values`),
-  count-only movement mode, and native Rust `gameplay` modules (`economy`,
-  `connections`, `targets`, `abilities`, `effects`, `health`, `inputs`).
-- Hardened vendored `oozextract` codecs (Mermaid, Kraken, Leviathan, tANS,
-  Huffman, 32-bit bounds) and optimized Mermaid short copies, bitio overlapping
-  word copies, nullable Arrow column building, grammar-only `validate`, and
-  `vrf-schema` incremental alias accounting.
-- `verify_build_corpus.py --executor process` can run the per-replay checks
-  in parallel interpreters. The verifier checks oracle rates against the
-  printed block counts and uses one manifest snapshot for all checks.
-  The raw-field catalog shares paths between entries and merges repeated
-  keys in bounded Arrow batches.
-- `inspect --json --redact-identifiers` clears the friendly name, session
-  GUID and timestamp ticks. Terminal reports escape control characters in
-  replay text. Review local paths before sharing diagnostics.
-- Export checks a nonempty destination for an existing export manifest,
-  preserves Unix directory permissions and syncs each table and the manifest.
-  On Unix it syncs directory entries before removing a prior copy. Windows
-  retries transient rename failures. A failed final rename reports the
-  completed stage for recovery. See [interrupted exports](docs/USAGE.md#if-an-export-is-interrupted).
-- The component extractor refuses output in the input Paks tree. Report
-  writers reject links and special files. Bundle publication checks that
-  source files stayed unchanged.
-- Bound decompression depth, pending network data and schema growth. The
-  export summary records skipped movement properties and fast-forward flags.
+- `vrfkit gameplay match.vrf --json` produces a main-stream match summary
+  without an export. It omits account IDs and player names and reports
+  coverage, rounds, teams, spike custody, deaths and rewards. The
+  [gameplay API](docs/GAMEPLAY_API.md) also exposes histories for inputs,
+  economy, connections, abilities, effects, targets and health.
+- [`CheckpointReader`](docs/RUST_API.md#direct-checkpoint-reads) indexes
+  snapshots for direct reads. `ReadOptions` can select individual wire
+  routes, all 31 routes, raw movement inputs or movement counts without
+  sample rows. Field declaration observers preserve declaration order.
+- `inspect --redact-identifiers` also removes the session GUID and timestamp
+  ticks. Terminal output escapes control characters. Path options reject
+  missing or empty values. `--` ends option parsing.
+- The exporter checks a nonempty destination for an existing export
+  manifest. It syncs tables and the manifest, preserves Unix directory
+  permissions and retries transient Windows rename failures. See
+  [recovery after an interrupted export](docs/USAGE.md#if-an-export-is-interrupted).
+- **Source compatibility.** `NetGuidRecord.path` uses `Arc<str>`,
+  `NetGuidEntry.path` borrows that type and `FlattenedField.raw_bits` uses
+  `SmallVec<[u8; 16]>`. `FieldType` gained `UniqueNetIdRepl` and
+  `StationaryRepMovement`. `DecodeError` gained `UnsupportedStationaryMovement`.
+  Several low-level helpers and error variants were removed. See the
+  [migration table](docs/RUST_API.md#additions-after-090) for replacements.
 
-### Typed output
+### Parser and typed output
 
-- Type `PersonalizationComponent.SelectedV2[].{A,B,C,D}` (`Int32`),
-  `Bomb_CombatReportComponent_C.HUDConfig` (`ObjectNetGuid`) and the Cypher cage
-  projectiles' `ReplicatedMovement` (`Projectile_Gumshoe_4_CageTrap_C`,
-  `Projectile_Gumshoe_Q_CageTrap_C`) (#102).
-- Type `bInPersistentData` (`Bool`, checksum 4104327948; 189 groups, 4,416,215
-  rows), `bShouldBeAttached` (`Bool`, 338,266 rows), `SpeedAlongSpline`
-  (`Float`, 267,110 rows), `Life` (`Float`, 224,044 rows),
-  `CachedAttributeSet` (`ObjectNetGuid`, 455,121 rows) and the three
-  `BombPlayerState` component references (`ObjectNetGuid`, 210,473 rows each)
-  (#104).
-- Add the `UniqueNetIdRepl` type for `BombPlayerState.UniqueId` and
-  `AllPlayersObfuscatedPlayerInformation[].SubjectUniqueId`: compact JSON in
-  `value_str`. The id is an account UUID, not a display name; keep it private
-  (#105).
-- Type the seven remaining `ReplicatedMovement` classes. Three stationary actors
-  use a form that refuses any present rotation angle, because no replay shows its
-  width (#107).
-- Check `checksum_table.rs` against all 1,073 manifests. Its 720 mappings
-  include 154 from #104, 96 from #105 and four measured promotions
-  (`RelativeScale3D`, `CreatedByCharacter`, `LocationOffset`, `RotationOffset`).
-  The 18 weapon and melee groups now decode scale by checksum. The scoped
-  evidence file holds 237 identities.
-- Remap six component instances to their declaring class:
-  `FizzleTimerStateMachine` (#102), `DashStateMachine`, `SlowRoundStateMachine`,
-  `ReclaimStateMachine`, `EquippableStateMachine_FireLaser` and
-  `EquipmentChargeComp` (#105). `MapTargetingState` stays unmapped: the Blueprint
-  and native classes share its name.
-- Decode measured armor RPC parameters by declaration and retain markers for
-  zero-bit calls. The armor reader checks the named and raw forms.
+- The [18 measured array routes](docs/DATA.md#structured-array-children)
+  include six additions since the tag, covering spotted characters,
+  effect locations, actor lists, authorized playspaces, attached children
+  and attachment assets. The reader accepts more projectile and Swiftplay
+  layouts. Ambiguous or incomplete arrays keep the parent and withhold
+  children. Both passes report route counts and leaf refusals.
+- Added typed inventory, personalization, movement, component, armor and
+  effect fields. The checksum table covers 720 mappings and scoped
+  evidence covers 237 identities. Some `value_str` cells now carry account
+  identifiers. Keep exports private. See [typing evidence](docs/DATA.md#typing-and-array-evidence-after-090).
+- Shared [Event validation](docs/USAGE.md#eventsparquet) checks the known
+  layout for exports and adds framing and terminator checks for gameplay.
+  Actor lifetime and partial-reassembly fixes preserve the completing
+  fragment, handle failed reopens and reject truncated controller indices.
+- The parser bounds decompression depth, pending network data, path text,
+  Arrow offsets and [schema growth](docs/SCHEMA_LIMITS.md). It rejects
+  conflicting checkpoint aliases and limits lookup rebuilds. The summary
+  reports movement properties skipped and fast-forward flags.
 
-### Array routes
+### Analysis and verification
 
-- Match measured `ServerActiveEffects` members by handle and name. Decode
-  `EffectID`, `SourceID`, `Socket` and `249`. The `array_leaf_refusals` counter
-  appears for both main and checkpoint fields, including at zero.
-- 18 measured routes, up from 12. New: `SoundTheAlarm.SpottedCharactersOnDeath`
-  and the nested `AbilityCastsThisRound[].EffectLocations` (#102),
-  `ActorListTransitionContext.Actors` (1,037,606 children) and
-  `PlayspaceComponent.AuthPlayspaces` (940,823 children) (#104), `AttachChildren`
-  (134,599 children) and `AttachmentDataAssets` (369,301 children) (#105).
-- Widen `FocusProjectiles` to every character PC group and both declaration
-  layouts on 26 builds (505,194 parents, 190,919 children, 2,365 trailers), and
-  admit Swiftplay's `SoundTheAlarm` group (2,664 parents, 6,100 children).
-- Each new route has its own `route_children_*` manifest key and entry in the
-  `Route children:` line; empty-delta trailers and, on the single-object routes,
-  declaration refusals are counted too. Every counter prints at zero.
-- Withhold the children of an array that is incomplete or ambiguous, and keep the
-  raw parent: combat-report and ability arrays that fail partway, partial
-  inventory and life-change arrays, and arrays that repeat a wire index or handle
-  (one `array_leaf_decode_errors` refusal in an otherwise clean walk) (#108).
-- Round, economy, effect-location and array-owner expansion requires the declaring
-  class. A look-alike name stays raw (#108).
+- [Tactical reports](docs/USAGE.md#tactical-engagements-and-match-reports)
+  join damage, alerts, deaths, assists and round evidence. Reports include
+  opening pairs, trade windows, retake denominators and observations at
+  plant. Separate tools check sparse round penalty lists and checkpoint
+  respawn counts.
+- New [analysis helpers](docs/USAGE.md#analysis-helpers) cover combat,
+  lives, resources, effects, input, movement and connections. The
+  [preserved-window readers](docs/RECOVERED_RPCS.md) analyze raw calls
+  without changing the original unresolved counters.
+- Spike and defuse reports respect actor lifetimes, clears and ambiguous
+  sites. Reward comparisons handle both serialization orders at the same
+  timestamp. Readers check checkpoint scope, declaration keys, typed/raw
+  agreement, complete arrays and unambiguous Parquet projections.
+- Bundle conversion streams complete packets and keeps schema version 2.
+  Shared report writers stage output and check destinations. The bundle
+  publisher rechecks source files before replacement.
+- `verify_build_corpus.py` checks the printed oracle rate, reuses one
+  manifest snapshot per export and supports `--executor process`.
+  Corpus checks distinguish missing evidence from successful comparisons.
+  `benchmark_resources.py` supports `--low-resource`.
+- Optimizations include the bit reader, Mermaid decompression, Arrow
+  column construction, validation and bounded Python scans. The
+  [measurements](docs/PERFORMANCE_NOTES.md) identify each workload and
+  reference revision.
 
-### Parser and CLI fixes (#108)
+### Documentation
 
-- A packet with a truncated controller index no longer publishes an actor, and a
-  failed partial reopen retires only the actor it displaced.
-- Reassembled-bunch diagnostics name the completing fragment, and an unnamed
-  channel close reason keeps its raw number.
-- A checkpoint alias that would overwrite an earlier group's key is refused.
-- A missing or empty path is refused in both the `--name value` and `--name=value`
-  spellings, another option is never taken as a path, and `--help`/`--version` are
-  not read past `--`.
-- Bound diagnostic path text (8 MiB), struct-array path text (16 MiB per walk) and
-  formatted-name caches. An Arrow offset overflow is an error instead of a panic.
-- 32-bit x86 builds write dictionary footers that PyArrow can open.
-
-### Rust API
-
-Source-breaking for some callers; existing `ReplayReader` calls still compile. See
-[Additions after 0.9.0](docs/RUST_API.md#additions-after-090).
-
-- Limit schema lookup rebuilds and keep canonical paths ahead of aliases.
-  `SchemaLimits::with_max_lookup_rebuilds` sets the budget. Register groups
-  via the cache. The unused mutable group lookup and direct group merge,
-  transform integer helpers, three unused network error variants and unused
-  overlay entry points have been removed. The [migration guide](docs/RUST_API.md#additions-after-090)
-  lists the names and replacements.
-- `vrf_decode::FieldType` gains `UniqueNetIdRepl` and
-  `StationaryRepMovement { location }`, and `DecodeError` gains
-  `UnsupportedStationaryMovement`: an exhaustive `match` needs new arms.
-- `vrf_export::NetGuidRecord.path` is `Arc<str>` (was `String`),
-  `vrf_schema::NetGuidEntry.path` is `&Arc<str>` (was `&str`), and
-  `vrf_decode::FlattenedField.raw_bits` is `SmallVec<[u8; 16]>` (was `Vec<u8>`).
-- `vrf_container::validate_known_event` is the one Event validator behind the
-  export writer (`Layout`) and `vrfkit::gameplay::native_event` (`Strict`).
-- `vrfkit::gameplay` gains `damage_events`, `round_result_events`,
-  `team_economy_events`, `kill_events` and `round_info_events`, and accepts the
-  Swiftplay round-phase group.
-- `ReadOptions::with_movement_wire` opts in to raw movement input records
-  (default off).
-- New `vrf-decode` readers: `gameplay_effects`, `cellular_patch`, `input_event`,
-  `unique_net_id`, `connection_status`, `damage_assists`, `reset_pose` and
-  `temporary_death`.
-- New lower-level entry points: `read_chunk_header`, `read_replay_data`,
-  `StructArrayDecoder`, `validate_field_reader`, `validate_effect_blob_reader`,
-  `TableWriter::push_buffer`, field declaration observers
-  (`walk_frames_with_exports`), and the `field_exports` and `movement_wire`
-  examples.
-
-### Python tools
-
-- Retain conflicting death-event labels for diagnosis. Require the
-  measured group, name, tag and complete payload before using a death,
-  ultimate or objective in verified tactical evidence.
-- Refuse ambiguous Parquet columns and filters that do not give one
-  Boolean per input row, including probes used to skip row groups.
-- Protect replay filenames and headers across shared file writers. Keep
-  absent checkpoint paths available for the exporter. Read UTF-8 manifest
-  objects consistently across the main stream and checkpoints.
-- Check that every dense array index and terminator is present, preserving
-  the error labels of each reader. Reject ambiguous Rust table declarations
-  before checking overlay coverage and documentation.
-- Scope spike attempts to the round, component and bomb lifetime. Count
-  repeated switch events, respect defuser clears and require a shared
-  defuser for checkpoint credit. Clear unreadable defuse snapshots, require
-  usable progress for a restart and keep ambiguous bomb sites unknown.
-  Refuse conflicting typed and raw scalar
-  evidence in the spike interaction and gunfight reports.
-- Reject invalid checkpoint declaration keys and non-text names in the
-  shared readers. A member with an out-of-range handle or a different
-  exported slot invalidates its own checkpoint scope. Match snapshot labels
-  across selected fields, actor opens, NetGUIDs and declarations. Repeated
-  IDs at different indices still belong to independent snapshots.
-- Reject conflicting typed values on raw FastArray and ground-volume
-  windows. Check the original row and coordinate types when reusing an
-  RPC decode in the preserved-window audit.
-- Tie spike custody to one actor lifetime and retain the order of inventory
-  changes within a frame. Map clicks use the ability actor's owner through
-  the click row. Multi-click vector checks require exact finite coordinates.
-- Compare reward payments in both serialization orders at the same replay
-  timestamp. Record overtime resets with a separate missing-player grant
-  when both grants and the resulting balance agree.
-- Check both unsigned coordinates before pairing damage and rope evidence.
-  These lookups now handle the full actor and timestamp range.
-- Add [tactical reports](docs/USAGE.md#tactical-engagements-and-match-reports).
-  `extract_engagements.py` joins damage, alerts, deaths, assists and rounds
-  for opening pairs, trades, last-player windows and the observed lineup
-  at plant. `match_report.py` includes those files and writes JSON and
-  three Parquet tables for match, team, round and player review. Compare
-  opening trades and outnumbered retakes using the reported denominators.
-  Both tools compare `characterUltimateUsed` events with `bUltimateActive`
-  writes and distinguish an initial true flag from an observed rise.
-- Add `extract_round_participants.py` for sparse `PenalizedPlayers` lists,
-  with independent round event and optional checkpoint comparisons.
-- Add `extract_respawn_counts.py` to compare checkpoint character and
-  inventory counters with prior reset calls on the same body.
-
-- Earlier work added 32 extractors and 6 checks. [USAGE.md](docs/USAGE.md#analysis-helpers)
-  lists what each writes.
-  - #101: `extract_gunfight_state.py`, `extract_spike_interactions.py`,
-    `extract_map_targeting.py`, `extract_input_events.py`.
-  - #105: `extract_unique_ids.py`.
-  - #107, combat and lives: `extract_combat.py`, `extract_firing.py`,
-    `extract_health.py`, `extract_armor.py`, `extract_lives.py`.
-  - #107, abilities and effects: `extract_ability_outcomes.py`,
-    `extract_ability_resources.py`, `extract_cast_effects.py`,
-    `extract_gameplay_effects.py`, `extract_effect_states.py`,
-    `extract_continuous_effects.py`, `extract_blinds.py`, `extract_smoke_aim.py`,
-    `extract_levitation.py`, `extract_cellular_patches.py`,
-    `extract_patch_effects.py`, `extract_patch_geometry.py`,
-    `extract_force_modules.py`.
-  - #107, input, movement and other streams: `extract_input_actions.py`,
-    `extract_item_sequences.py`, `extract_slot_modifiers.py`,
-    `extract_hold_interactions.py`, `extract_movement_inputs.py`,
-    `extract_movement_effects.py`, `extract_aim_targets.py`,
-    `extract_connection_changes.py`, `extract_recovered_rpcs.py`.
-  - #107 checks: `check_preserved_windows.py`, `check_rpc_frames.py`,
-    `check_unique_ids.py`, `check_connection_status.py`,
-    `check_paprika_movement.py`, `check_spawn_rotations.py`.
-- The readers account for all 5,872,420 main-stream windows that exports of the
-  1,073-replay corpus preserve raw ([inventory](docs/RECOVERED_RPCS.md)). The
-  export itself is unchanged: the raw rows and the `unresolved` counter remain.
-- `extract_ability_stats.py` reads the typed `EffectLocations` rows, and
-  `extract_map_targeting.py --recover-unresolved` adds declaration-checked calls.
-- Extractors keep an actor's lifetime across `dormant`, read the 11.06-12.00
-  health RPC handles, and take the plant site from the replicated value (#104,
-  #105).
-- `to_valplay_bundle.py` streams complete packets instead of loading
-  `fields.parquet`, and drops every decoded RPC array child because the parent
-  blob carries it. The bundle schema version is still 2 (#105, #106).
-- `export_jsonl.py` formats in Arrow buffers, and `benchmark_resources.py` gains
-  `--low-resource` (#106).
-- Tools refuse duplicate JSON keys, non-finite numbers, out-of-range clocks and
-  NetGUIDs, conflicting typed values and unreadable optional tables instead of
-  publishing partial output (#109).
-- Outputs are staged, rechecked and replaced atomically; paired outputs roll back
-  together. Text I/O is UTF-8 with LF, and diagnostics survive CP949 and CP1252
-  consoles (#109).
-
-- Checks no longer pass without evidence. `check_decode_errors_corpus.py` gates
-  every network loss counter in the main and checkpoint passes (it read 7 of 19,
-  and none with `--checkpoints`), and `benchmark_resources.py` gates the same
-  lines. `check_unique_ids.py` fails on a listed player without a verified id,
-  `check_paprika_movement.py` on an unexplained anchor and `validate_corpus.py`
-  on a replay with 0 content blocks. `check_entry_survival.py`,
-  `check_rpc_frames.py`, `validate_ability_array_evidence.py` and an empty corpus
-  exit 2 when nothing could be checked.
-- `validate_ability_array_evidence.py` reads 11.06 member handles from the
-  export's declarations, `validate_metrics_corpus.py` tells `1` from `1.0`,
-  `compare_with_csharp.py` no longer reads a NaN as a match, and
-  `check_docs.py` checks wrapped links and the measured route count.
-- `to_valplay_bundle.py` publishes `null` for an effect value that does not fill
-  its declared bits and for a missing spawn axis, passes an undecoded shot flag
-  through, and counts non-finite event values, repeated effect tags and
-  unpublished attack vectors. Events are unchanged on five exports.
-- `export_replays.py` cancels its running export on SIGTERM and SIGHUP and kills it
-  on a second signal, prints the corpus scope and result counts each pass, exits 1
-  when it finds no replay and survives a passing read error under `--watch`.
-- Published files and report directories get ordinary (umask) permissions, not
-  0600 and 0700, and a rewrite keeps the target's mode. An output that names an
-  input in another letter case is refused.
-- `check_entry_survival.py` finds a `*` route whose field changed checksum,
-  `check_checksum_types.py` prints every resolution step and untestable reason at
-  zero, and `apply_type_corrections.py` refuses a glob that reaches only entries an
-  exact correction already pins.
-- `check_export_baseline.py --update` refuses to pin another replay under the
-  stored name. `validate_type_evidence.py` reports a null `typed_mismatch_count`
-  when it compared no typed values.
-- The export discovery skips the `.working-*` directories of a killed
-  `export_replays.py`, so a complete export inside one is not counted twice.
-- A roster that gives one PlayerState two subjects is rejected.
-  `verify_build_corpus.py` survives a failed progress write, and an interrupt
-  cancels queued replays in the corpus audits and summaries.
-
-### Performance
-
-Blind, smoke, patch, ability and recovered RPC reports share field scans
-with bounded buffers and independent fallback reads. Smoke and cellular
-reports retain the movement samples around their queries. Movement-level
-checks store compact numeric arrays for corpus statistics.
-
-Each figure compares one pull request with its own base on the 13.01 reference
-replay, so the rows do not add up ([method](docs/PERFORMANCE_NOTES.md)).
-
-| Change | Workload | CPU | Peak RSS |
-|---|---|---:|---:|
-| #106 | `export --checkpoints` | -3.9% | -5.5% |
-| #106 branch against #104 | export, bundle and two JSONL tables in sequence | -51.5% | -54.5% |
-| #108 | `validate` | -8.96% | -1.54% |
-| #108 | `export` | -5.40% | -0.75% |
-| #109 against #107 | 15 Python workflows | -20.4% | -25.6% |
+- Updated the reader, CLI, column reference and build evidence. Consolidated
+  the historical plans and reviews into the [current guides](docs/README.md).
 
 ## [0.9.0] - 2026-12-18
 
-Minor release: the Rust API changed (`FieldRecord.value`, several wire types), the
-CLI gained `inspect --json` and order-independent arguments, and sixteen more
-fields and three more array routes are typed on every build that carries them.
-Rust API migration: [RUST_API.md](docs/RUST_API.md#migrating-from-082-to-090).
-New output columns and manifest keys: [DATA.md](docs/DATA.md#whats-new-in-090).
-Measurements and method: [PERFORMANCE_NOTES.md](docs/PERFORMANCE_NOTES.md#090-performance-and-peak-rss-pass).
+This release changed `FieldRecord.value` and several wire types. The CLI gained
+`inspect --json` and order-independent arguments. Sixteen more fields and three
+more array routes are typed on every build that carries them. See the
+[Rust migration guide](docs/RUST_API.md#migrating-from-082-to-090),
+[new output columns and manifest keys](docs/DATA.md#export-changes-in-090)
+and [performance measurements](docs/PERFORMANCE_NOTES.md#090-performance-and-peak-rss-pass).
 
 ### Security & Reliability
 
@@ -316,11 +111,10 @@ Measurements and method: [PERFORMANCE_NOTES.md](docs/PERFORMANCE_NOTES.md#090-pe
 
 ### Performance & memory
 
-Paired medians on the reference replay `02d4d478` against `v0.8.2`: `validate`
-537.8 -> 519.4 ms (-3.4%), `export` 671.8 -> 645.5 ms (-3.9%) with peak RSS
-64.1 -> 59.9 MiB (-6.6%), `export --checkpoints` 685.9 -> 658.2 ms (-4.0%) with
-peak RSS 102.9 -> 94.3 MiB (-8.4%), and `export --checkpoints --low-resource`
-peak RSS 64.1 -> 48.2 MiB (-24.8%).
+On the 13.01 reference replay, median wall time fell by 3.4% for `validate`,
+3.9% for `export` and 4.0% for `export --checkpoints` compared with `v0.8.2`.
+Peak RSS fell by 6.6% for `export`, 8.4% with `--checkpoints` and 24.8%
+with both `--checkpoints` and `--low-resource`.
 
 - Fuse overlay resolution into `FieldPlan`/`ParamPlan` (one memo lookup per
   field row), monomorphize the replication pipeline over its sink, use dense
@@ -387,8 +181,8 @@ peak RSS 64.1 -> 48.2 MiB (-24.8%).
 
 ### Documentation
 
-- Nine resolved point-in-time documents moved to [`docs/archive/`](docs/archive/)
-  (indexed in [`docs/README.md`](docs/README.md)); links into them were updated.
+- Archived nine point-in-time documents. The current [index](docs/README.md)
+  points to the consolidated evidence and migration notes.
 - `README.md` and `docs/USAGE.md` were condensed and refreshed for 0.9.0.
 - `tools/check_docs.py` now always runs its mojibake check (Hangul or U+FFFD in a
   checked doc); `--check-mojibake` is accepted and does nothing extra. One
@@ -401,7 +195,7 @@ peak RSS 64.1 -> 48.2 MiB (-24.8%).
 
 All optimizations keep **100% byte-identical** Parquet output across all six
 main and seven checkpoint tables, with zero `unsafe` code and zero new
-dependencies. On the reference 13.01 replay (`02d4d478`, paired medians vs
+dependencies. On the reference 13.01 replay (paired medians vs
 `v0.8.1`), `validate` runs 15.0% faster (635.8 ms -> 540.3 ms), `export` runs
 12.6% faster (773.4 ms -> 675.9 ms), and `export --checkpoints` runs 13.4%
 faster (793.2 ms -> 687.3 ms), with matching 11.7-12.1% gains on 11.06, 13.11,
@@ -413,7 +207,7 @@ for methods, CPU/RSS metrics, and measured-rejected experiments.
   route classification) with a last-key fast path.
 - Refine `BlockPathMemo` by including the channel archetype in `BlockKey`,
   splitting `NetGuidCache` into insert vs mutate generations (73.8% -> 84.2%
-  hit rate, 6,634 -> 155 whole-memo clears on `02d4d478`), and caching
+  hit rate, 6,634 -> 155 whole-memo clears on the reference replay), and caching
   `GroupHashState` in `Resolution`.
 - Resolve `ArrayRoutePlan` once per replay and lend `&mut ExportStats` across
   packets instead of resetting and swapping per packet.
@@ -422,7 +216,7 @@ for methods, CPU/RSS metrics, and measured-rejected experiments.
   `parse_bunch_header` fill, targeted movement/bit-copy inlining, compile-time
   adjacent S-box fusion on 11.06 and 13.08, and a 32-entry stream-failure
   formatting cap.
-- Speed up `tools/export_jsonl.py` by 28.3% on `02d4d478` `fields.parquet`
+- Speed up `tools/export_jsonl.py` by 28.3% on the reference `fields.parquet`
   (27.75 s -> 19.91 s, SHA-256 identical) via batched `column.to_pylist()`, and
   throttle `progress.json` rewrites in `tools/verify_build_corpus.py`.
 
@@ -560,11 +354,9 @@ and output schemas are unchanged):
 
 0.6.0 changes what `vrfkit export` writes to the manifest and summary, so it
 is a minor version bump. It also turns the `vrfkit` crate into a library with
-a public Rust reader API. Read the two migration guides before updating a
-consumer or a strict output validator:
-
-- [Output counters and the Reader API](docs/archive/PHASE_C_MIGRATION.md)
-- [Error, network and publication changes](docs/archive/FINAL_CONSOLIDATION_MIGRATION.md)
+a public Rust reader API. The changes below cover the
+[Reader contract](docs/RUST_API.md), [counter migration](docs/NATIVE_MOVEMENT_COMPONENTS.md#counter-and-source-api-migration)
+and publication behavior.
 
 The Windows CLI is still the only packaged distribution. Rust consumers pin a
 source revision such as the `v0.6.0` tag; the Python tools are source-only.
@@ -650,7 +442,7 @@ Rust API:
   [CLI input](docs/CLI_INPUT_STREAMING.md).
 - The 12.05 `Clay_PC_C.FocusProjectiles` array route: exact child rows before
   the unchanged raw parent, on that build only; see
-  [the route](docs/archive/PHASE_C_FOCUS_PROJECTILES.md).
+  [the original measurement](docs/LEGACY_BUILD_SUPPORT.md#focusprojectiles-evidence).
 - `tools/export_jsonl.py`: selected Parquet columns to schema-described JSONL;
   see [JSONL](docs/JSONL.md).
 - `tools/benchmark_resources.py`: paired export comparisons with CPU, RSS and
@@ -680,8 +472,10 @@ Rust API:
   earlier valid rows and the complete raw RPC are kept.
 - Resolved checkpoint GUID paths are bounded to 256 MiB per archive before
   indexed-string copying, observer delivery and cache insertion.
-- Short direct partial-bunch buffers are refused explicitly, and packet bit
-  lengths use checked wide arithmetic.
+- A short buffer passed to `PartialBunchAccumulator::add_fragment` sets
+  `has_partial_error` and returns the previous assembly in `displaced`.
+  Handle `PayloadOverrun` explicitly. Packet bit lengths use checked wide
+  arithmetic.
 - The native movement decoder validates component envelopes and keeps
   unsupported component bodies as raw RPCs instead of reading them as
   tail/trailer bits.
@@ -734,8 +528,8 @@ Rust API:
 - VALORANT 13.10 replays are supported: its payload transform is
   registered, and the CombatReport regional arrays and damage life-change
   members follow the handles 13.10 declares.
-- The structured-array routes admitted on 13.01--13.06 are admitted on 13.10
-  too, so its ActiveBlinds, KillData assist and other route children are
-  emitted, and the kill extractors accept the build.
+- Enable the structured-array routes from 13.01, 13.02 and 13.04–13.06
+  on 13.10. This adds ActiveBlinds, KillData assists and other child rows.
+  The kill extractors accept the build.
 - CombatReport `DamageIcon` references and the 13.10 `TemporaryDeath`
   life-change array are typed.
