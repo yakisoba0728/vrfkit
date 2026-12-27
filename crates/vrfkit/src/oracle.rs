@@ -1,10 +1,5 @@
-//! `validate` subcommand -- RepLayout grammar oracle.
-//!
-//! The scored scope is framed content blocks in the **ReplayData** stream;
-//! Checkpoint chunks are counted, skipped and declared under `NOT COVERED`
-//! ([`checkpoint_scope_note`]). A decoded RepLayout property prefix satisfies
-//! this grammar, and a valid zero terminator may be followed by a separate
-//! ClassNetCache tail in the block:
+//! ReplayData block validation. Checkpoints are counted and skipped.
+//! A RepLayout prefix may end before a separate ClassNetCache tail.
 //!
 //! ```text
 //! checksum_bit : 1 bit
@@ -15,11 +10,8 @@
 //! property prefix + decoded or preserved tail == declared bit_count
 //! ```
 //!
-//! A wrong transform makes `IntPacked` return nonsense or leaves the consumed
-//! bits short of the declared size. This is evidence about blocks that reached
-//! framing, not a whole-file losslessness proof. [`verdict_from_stats`] lists
-//! what fails the verdict; an unresolved ClassNetCache block whose whole
-//! decoded payload was kept is reported apart and is not loss.
+//! Only blocks that reached framing contribute to this grammar check.
+//! A preserved unresolved payload counts separately from a lost block.
 
 use std::io::{self, Write};
 use std::path::Path;
@@ -33,11 +25,7 @@ use crate::reader_input::FileInput;
 use crate::report;
 use crate::terminal::{safe, status};
 
-/// What a validation run concluded, and the exit code it earns.
-///
-/// The two failure outcomes stay apart: "found problems" and "had nothing to
-/// look at" are different answers, and a corpus sweep that merged them could
-/// not tell a broken build from a file carrying no replication stream.
+/// Result of the ReplayData validation pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Verdict {
@@ -45,13 +33,12 @@ pub enum Verdict {
     Passed,
     /// At least one failure covered by ReplayData block validation.
     ValidationFailed,
-    /// No RepLayout or ClassNetCache blocks at all -- nothing was validated.
+    /// No classified RepLayout or ClassNetCache blocks.
     NoContentBlocks,
 }
 
 impl Verdict {
-    /// Absence of evidence outranks: a file with no content blocks validated
-    /// nothing, whatever its other counters say.
+    /// An empty population takes precedence over the failure count.
     #[must_use]
     pub fn decide(total_with_content: u64, validation_failures: u64) -> Self {
         if total_with_content == 0 {
@@ -73,18 +60,9 @@ impl Verdict {
     }
 }
 
-/// Decide from the hard-failure counters inside the scored validation scope.
-///
-/// Not terms: `partial_errors` (rejected before a complete bunch reaches
-/// framing, so unscored), `unopened_channel_bits` (moves only with
-/// `bunches_on_unopened_channel`) and a failed reopen (it fails the bunch
-/// header, or retires its actor so the bunches after it count as unopened).
-/// `unfinished_partials` is loss: bytes present at EOF and abandoned. The
-/// depth sum is `NetStats::lost_content_blocks`'s alone, so this verdict and
-/// `quality.content_blocks_lost` cannot drift. `bunches_on_unopened_channel`
-/// is 0 across the measured builds, main and checkpoint passes.
-/// `package_map_exports` (a superset of `rep_layout_export_bunches`) fails the
-/// run: the bunch content after the exports is never read. 0 in the corpus.
+/// Rejected partials before framing are outside the verdict. Unfinished
+/// chains at EOF and unread content after package-map exports count as loss.
+/// Use the same block-loss total as the manifest.
 pub(crate) fn verdict_from_stats(stats: &NetStats, replay_data_trailing_bytes: u64) -> Verdict {
     let failed = [
         stats.malformed_packets,
@@ -102,8 +80,7 @@ pub(crate) fn verdict_from_stats(stats: &NetStats, replay_data_trailing_bytes: u
     Verdict::decide(stats.classified_content_blocks(), u64::from(failed))
 }
 
-/// Run the validate oracle; `diagnostics` prints every retained event in full.
-/// A file that cannot be read is an error, not a verdict.
+/// Print the verdict and optionally the retained diagnostics.
 pub fn run(path: &str, diagnostics: bool) -> Result<Verdict, CliError> {
     let start = Instant::now();
 
@@ -134,7 +111,6 @@ pub fn run(path: &str, diagnostics: bool) -> Result<Verdict, CliError> {
 
     writeln!(out)?;
     writeln!(out, "  Elapsed: {:.2?}", elapsed)?;
-    // The exit code in words, so a terminal and `$?` cannot disagree.
     writeln!(out, "  VERDICT: {}", verdict_line(verdict))?;
 
     Ok(verdict)
@@ -143,7 +119,6 @@ pub fn run(path: &str, diagnostics: bool) -> Result<Verdict, CliError> {
 /// The finished ReplayData walk, and what it passed over.
 struct Walk<'a> {
     pass: Pass<'a>,
-    /// Counted, not merely skipped: see [`checkpoint_scope_note`].
     checkpoint_chunks: u64,
     /// Decompressed ReplayData bytes no reader consumed.
     trailing_bytes: u64,
@@ -175,7 +150,6 @@ fn walk_replay_data<'a>(input: FileInput, replay: &Replay<'a>) -> Result<Walk<'a
     })
 }
 
-/// The report's opening block: content blocks and why any were lost.
 fn print_block_counts(out: &mut dyn Write, branch: &str, stats: &NetStats) -> io::Result<()> {
     writeln!(out)?;
     writeln!(out, "=== Validation Oracle ===")?;
@@ -248,7 +222,6 @@ fn print_block_counts(out: &mut dyn Write, branch: &str, stats: &NetStats) -> io
     Ok(())
 }
 
-/// What the walk emitted, left unread and did not cover.
 fn print_stream_counts(out: &mut dyn Write, walk: &Walk<'_>, stats: &NetStats) -> io::Result<()> {
     writeln!(out, "  Fields emitted:       {}", stats.fields)?;
     writeln!(out, "  RPCs emitted:         {}", stats.rpcs)?;
@@ -304,10 +277,7 @@ fn print_pass_rate(out: &mut dyn Write, stats: &NetStats) -> io::Result<()> {
     Ok(())
 }
 
-/// Which payload-stage failures the counters above count: the retained stream
-/// failure lines, then the diagnostic events. Both headers print at zero: a
-/// section that appears only when non-empty cannot tell "nothing failed" from
-/// "this report stopped running".
+/// Keep both headings visible even when no diagnostic was retained.
 fn print_failures(
     out: &mut dyn Write,
     stream_failures: &[String],
@@ -357,9 +327,7 @@ fn print_failures(
     Ok(())
 }
 
-/// The `NOT COVERED` line for the Checkpoint chunks this oracle skips, stated
-/// rather than implied: walking them would move every counter `validate`'s
-/// pinned baselines hold, and `export --checkpoints` decodes them.
+/// Checkpoint validation belongs to the separate checkpoint pass.
 fn checkpoint_scope_note(checkpoint_chunks: u64) -> Option<String> {
     (checkpoint_chunks > 0).then(|| {
         format!(
@@ -381,11 +349,8 @@ fn partial_reassembly_scope_note(partial_errors: u64) -> Option<String> {
     })
 }
 
-/// The `ORACLE PASS RATE` line for `failed` of `total_with_content` blocks.
-/// `failed` can exceed the classified total (a block whose header could not be
-/// read is lost unclassified), so `passed` and the rate saturate at 0; the
-/// rate stays `1 - failed / total`, whose last bit can differ from
-/// `passed / total`.
+/// Unclassified losses can exceed the denominator. Clamp at zero and
+/// preserve the report's floating-point order of operations.
 fn pass_rate_line(total_with_content: u64, failed: u64) -> String {
     let passed = total_with_content.saturating_sub(failed);
     let pass_rate = 1.0 - (failed.min(total_with_content) as f64 / total_with_content as f64);
@@ -397,7 +362,6 @@ fn pass_rate_line(total_with_content: u64, failed: u64) -> String {
     )
 }
 
-/// The one-line conclusion printed under `VERDICT:`.
 fn verdict_line(verdict: Verdict) -> &'static str {
     match verdict {
         Verdict::Passed => "PASS - ReplayData block validation passed (exit 0)",
@@ -412,12 +376,7 @@ fn diagnostic_total(shown: usize, dropped: u64) -> u128 {
     shown as u128 + u128::from(dropped)
 }
 
-/// Print a breakdown of where skipped bits come from, zeros included, so a
-/// category that stops being recorded stays visible. It tallies the retained
-/// events only: those dropped at the log's cap, counted in the header above,
-/// are in no row. `SkipReason` is
-/// `#[non_exhaustive]`: a reason this match has no case for is tallied as
-/// `Unclassified`, never dropped from the breakdown.
+/// Tally retained skip events, grouping future variants under Unclassified.
 fn print_skip_breakdown(out: &mut dyn Write, events: &[DiagnosticEvent]) -> io::Result<()> {
     let mut tally = [(0usize, 0u128); 5];
     for ev in events {
@@ -439,8 +398,6 @@ fn print_skip_breakdown(out: &mut dyn Write, events: &[DiagnosticEvent]) -> io::
     Ok(())
 }
 
-/// The skip-breakdown row of `reason`; the last row takes any reason added to
-/// `SkipReason` after this match.
 fn skip_reason_row(reason: &SkipReason) -> usize {
     match reason {
         SkipReason::ContentBitsOverrun { .. } => 0,
@@ -451,7 +408,6 @@ fn skip_reason_row(reason: &SkipReason) -> usize {
     }
 }
 
-/// Print full details for one diagnostic event.
 fn print_diagnostic_event(
     out: &mut dyn Write,
     index: usize,
@@ -528,8 +484,6 @@ mod tests {
         assert_eq!(super::diagnostic_total(1, u64::MAX), 1 << 64);
     }
 
-    /// Each known reason has its own breakdown row; the `Unclassified` row
-    /// (the last) is reserved for reasons this match does not know.
     #[test]
     fn every_known_skip_reason_has_its_own_row() {
         let rows: Vec<usize> = [
@@ -577,8 +531,6 @@ mod tests {
         );
     }
 
-    /// A negative rate would not match the corpus sweeps' `([\d.]+)%`, so they
-    /// would report no rate at all.
     #[test]
     fn the_pass_rate_saturates_like_the_passed_count() {
         assert_eq!(
@@ -602,9 +554,6 @@ mod tests {
         assert_eq!(Verdict::decide(0, 0), Verdict::NoContentBlocks);
     }
 
-    /// Each hard-failure term alone fails a replay that otherwise passes; an
-    /// unresolved RPC whose whole payload was kept and a reassembly rejection
-    /// (reported as unscored) do not.
     #[test]
     fn every_unfinished_or_payload_failure_prevents_a_pass() {
         let failures: [fn(&mut NetStats); 11] = [

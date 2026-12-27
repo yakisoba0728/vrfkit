@@ -1,21 +1,8 @@
-//! Sink implementation connecting `vrf-net` events to `vrf-export` records.
-//!
-//! # Design: no skipping
-//!
-//! Every walked field and RPC is emitted, even when its group path or field name
-//! does not resolve: then `group_path = "<unknown:{guid}>"` and
-//! `field_name = None`. A block an unresolved ClassNetCache function table leaves
-//! unsplittable is emitted whole as one marked preservation row, never as
-//! fabricated fields.
-//!
-//! The output is not unconditionally lossless. A block whose walk fails part way
-//! (`ReadError`, `AbandonedTail`) keeps the rows emitted before the failure and
-//! gets no raw row for the rest, and framing failures drop bits too. Read the
-//! stream-failure and framing counters.
-//!
-//! Diagnostics count the same rows, checking plain fields in place.
-//! Validation needs only network framing, including block resolution and
-//! the disposition of any post-RepLayout tail.
+//! Convert network callbacks to export records. Unresolved ClassNetCache
+//! blocks have a marked raw row. A failed stream walk can keep earlier
+//! rows and lose the suffix, so check framing and stream-failure counters.
+//! Diagnostics count rows without materializing every value. Validation
+//! checks framing and tail disposition.
 
 mod blobs;
 mod failure_stats;
@@ -53,19 +40,13 @@ use paths::{BlockPathMemo, ChannelArchetype};
 
 static TABLE: OverlayTable = OverlayTable::with_handles(&OVERLAY_TABLE, &OVERLAY_HANDLE_TABLE);
 
-/// How many stream-failure lines to retain. See [`ChannelState::stream_failures`].
 const MAX_STREAM_FAILURE_RECORDS: usize = 32;
 
-/// One BombPlayerState actor's identity for the manifest `players` array:
-/// `Subject`, the account UUID, and `SpawnedCharacter`, the character actor
-/// NetGUID (equal to `movement.character_net_guid`). Together they join every
-/// actor-keyed table to a stable account -- what `playerLoadouts`'
-/// `characterId` cannot do when two players pick the same agent.
+/// Manifest identity from BombPlayerState Subject and SpawnedCharacter.
 #[derive(Debug, Clone, Default)]
 pub struct PlayerIdentity {
     pub subject: Option<String>,
-    /// Every non-zero `SpawnedCharacter`, once each, ordered by its last write:
-    /// the last is the current body, earlier ones pawns a reconnect replaced.
+    /// Distinct nonzero character GUIDs ordered by their last write.
     pub character_net_guids: Vec<u32>,
 }
 
@@ -76,9 +57,7 @@ struct ArrayDecoders {
     nested: vrf_decode::StructArrayDecoder,
 }
 
-/// State that must outlive a packet. `ExportSink` is rebuilt for every packet
-/// (it borrows the `NetGuidCache` mutably), so persistent state and warm caches
-/// live here.
+/// State and decoder storage shared by successive packet sinks.
 #[derive(Debug, Clone, Default)]
 pub struct ChannelState {
     /// channel_index -> archetype, stamped with its actor ([`ChannelArchetype`]).
@@ -94,9 +73,7 @@ pub struct ChannelState {
     arrays: ArrayDecoders,
     names: NameInterner,
     effects: rpc::EffectMemo,
-    /// One line per block whose inner stream did not walk, capped at
-    /// [`MAX_STREAM_FAILURE_RECORDS`]: a wrong transform fails nearly every
-    /// block and the first few dozen say it all; the population is in `failures`.
+    /// First stream failures, capped at [`MAX_STREAM_FAILURE_RECORDS`].
     stream_failures: Vec<String>,
     /// Opt-in for `diag`; `None` elsewhere, so export pays no sampling cost.
     failures: Option<FailureAggregate>,
@@ -105,9 +82,7 @@ pub struct ChannelState {
 }
 
 impl ChannelState {
-    /// Record one stream failure, up to the cap. `line` is built only while the
-    /// list has room: a stream that fails every block would otherwise format
-    /// and drop one line per block.
+    /// Delay formatting until a diagnostic slot is available.
     pub fn push_stream_failure(&mut self, line: impl FnOnce() -> String) {
         if self.stream_failures.len() < MAX_STREAM_FAILURE_RECORDS {
             self.stream_failures.push(line());
@@ -124,10 +99,7 @@ impl ChannelState {
         self.failures = Some(FailureAggregate::new(retain_payloads));
     }
 
-    /// Take the failure aggregate out, which turns aggregation off: later
-    /// failures are not recorded and `wants_stream_failure_details` reads false.
-    /// The checkpoint pass drains each chunk's channel state into the caller's
-    /// totals, and both callers are finished with the state by then.
+    /// Drain the completed pass and disable further aggregation.
     #[must_use]
     pub fn take_failure_aggregate(&mut self) -> FailureAggregate {
         self.failures.take().unwrap_or_default()
@@ -141,98 +113,51 @@ impl ChannelState {
     }
 }
 
-/// Everything one pass's sink counted: `Pass::walk` lends the pass's totals
-/// to each packet's sink, so they accumulate in place.
+/// Counters for one pass. Empty-trailer variants retain the final zero
+/// byte in the raw parent. Declaration refusals retain the parent alone.
 #[derive(Debug, Clone, Default)]
 pub struct ExportStats {
-    /// Every row `push_field` wrote: the `fields.parquet` (or
-    /// `checkpoint_fields.parquet`) row count, not NetStats' `fields`.
+    /// Rows in the main or checkpoint fields table, including expanded children.
     pub fields_emitted: u64,
-    /// The sink's own count of four events vrf-net counts beside the same
-    /// callbacks, so each must equal its `NetStats` twin: a difference is a
-    /// missing or extra `+= 1` here, never framing. The manifest prefixes them
-    /// `sink_`; `tools/verify_build_corpus.py` fails a replay whose pair differs.
+    /// These four callback counts must agree with the matching network counters.
     pub rpcs_emitted: u64,
     pub actor_opens: u64,
     pub actor_closes: u64,
     pub content_blocks: u64,
-    /// Its `error_report` holds the pass's decode errors.
     pub overlay: OverlayStats,
     pub array: ArrayDecodeStats,
-    /// Exact 24-bit `TrackedRewards` windows with the measured opaque zero
-    /// byte. They preserve their parent raw row and emit no child rows.
+    /// Opaque 24-bit TrackedRewards variants with no child rows.
     pub tracked_rewards_opaque_empty_variants: u64,
-    /// Empty ActiveBlinds deltas whose trailing zero IntPacked was spared
-    /// (`strip_empty_trailer`); the parent row keeps the byte, and no other
-    /// number moves if a build makes such trailers common.
     pub active_blinds_empty_trailers: u64,
-    /// Empty VisibleCharacterOverrides deltas whose one trailing zero byte was
-    /// spared, as for ActiveBlinds; the parent row keeps the byte.
     pub visible_character_overrides_empty_trailers: u64,
-    /// Empty FocusProjectiles deltas carrying exactly one final zero byte.
-    /// The measured route keeps that byte in its raw parent.
     pub focus_projectiles_empty_trailers: u64,
-    /// Empty `EffectLocations` deltas inside `AbilityCastsThisRound` carrying
-    /// exactly one extra zero IntPacked, spared like the ActiveBlinds trailer;
-    /// the raw container row keeps the byte and no child rows are emitted.
+    /// Nested EffectLocations inside AbilityCastsThisRound.
     pub ability_effect_locations_empty_trailers: u64,
-    /// FocusProjectiles parents routed on the observed build whose parent
-    /// handle or handle-46 member declaration differ from the measured ones:
-    /// raw parent kept, no child rows.
     pub focus_projectiles_declaration_refusals: u64,
-    /// Empty ActorListTransitionContext.Actors deltas carrying exactly one
-    /// final zero byte. The measured route keeps that byte in its raw parent.
     pub actor_list_actors_empty_trailers: u64,
-    /// ActorListTransitionContext.Actors parents routed on the observed build
-    /// whose parent/member declarations differ: raw parent kept, no children.
     pub actor_list_actors_declaration_refusals: u64,
-    /// Empty PlayspaceComponent.AuthPlayspaces deltas carrying exactly one
-    /// final zero byte. The measured route keeps that byte in its raw parent.
     pub playspace_auth_playspaces_empty_trailers: u64,
-    /// PlayspaceComponent.AuthPlayspaces parents routed on the observed build
-    /// whose parent/member declarations differ: raw parent kept, no children.
     pub playspace_auth_playspaces_declaration_refusals: u64,
-    /// Empty AttachChildren deltas carrying exactly one final zero byte. The
-    /// measured route keeps that byte in its raw parent.
     pub attach_children_empty_trailers: u64,
-    /// AttachChildren parents routed on the observed build whose parent/member
-    /// declarations differ: raw parent kept, no children.
     pub attach_children_declaration_refusals: u64,
-    /// Empty AttachmentDataAssets deltas carrying exactly one final zero byte.
-    /// The measured route keeps that byte in its raw parent.
     pub attachment_data_assets_empty_trailers: u64,
-    /// AttachmentDataAssets parents routed on the observed build whose
-    /// parent/member declarations differ: raw parent kept, no children.
     pub attachment_data_assets_declaration_refusals: u64,
-    /// EffectContainer RPC parameters turned into a `value_str` JSON array:
-    /// the decoder's only success signal there, as the overlay buckets are
-    /// filled first. Failures land in `overlay.decoded_err`; the
-    /// `ServerActiveEffects` members it types are array leaves, not counted here.
+    /// EffectContainer parameters rendered as JSON, excluding array leaves.
     pub effect_blobs_decoded: u64,
 
-    /// Struct-blob (`RoundResults`, `TeamEconomy`, `RoundInfos`) parent rows
-    /// whose dedicated decoder produced elements.
+    /// Expanded RoundResults, TeamEconomy and RoundInfos parents.
     pub struct_blobs_decoded: u64,
 
-    /// Item NetGUID rows from the `MultiItemSlot.MultiContents` decoder, one per
-    /// item reference. The parent stays `Raw` (`not_in_table`), so as with
-    /// [`Self::effect_blobs_decoded`] this is the decoder's only signal.
+    /// Child rows emitted from MultiItemSlot.MultiContents.
     pub multi_contents_items_emitted: u64,
 
-    /// RPC rows from the fc=34 ClassNetCache decoder for
-    /// `AbilitiesAndBuffsComponent` -- extra rows beside an unresolved
-    /// payload's preservation row, and verified RepLayout-tail bodies. The only
-    /// signal that decoder produced RPC structure.
+    /// RPC rows from unresolved ability payloads and verified RepLayout tails.
     pub cnc_rpcs_emitted: u64,
 
-    /// Unresolved `AbilitiesAndBuffsComponent` payloads offered to that
-    /// brute-force walk: the denominator [`Self::cnc_rpcs_emitted`] does not
-    /// have, since that counter also counts RepLayout-tail decodes.
+    /// Unresolved AbilitiesAndBuffsComponent payloads offered to the 34-function walk.
     pub cnc_bruteforce_payloads_attempted: u64,
 
-    /// Of those, payloads the fc=34 walk did not fit: only the preservation row,
-    /// which keeps every bit. 34 is empirical, so if an update breaks the walk
-    /// `CNC RPC rows` shrinks and this says why.
+    /// Attempts that retained only the original preservation row.
     pub cnc_bruteforce_payloads_unwalked: u64,
 
     /// Post-RepLayout ClassNetCache tails decoded under verified component
@@ -243,21 +168,14 @@ pub struct ExportStats {
     /// was not sufficient for the verified decoder.
     pub rep_layout_cnc_tails_preserved: u64,
 
-    /// Struct-blob decodes that returned an error: additive, so no row or bit is
-    /// lost, but a moved `RoundResults` handle would otherwise export a clean
-    /// run with no match score.
+    /// Failed struct decodes retain the parent row.
     pub struct_blobs_failed: u64,
 
-    /// The first failure verbatim, never overwritten: it names the member and
-    /// handle a build moved.
     pub struct_blob_first_error: Option<String>,
 
-    /// Movement-decode problems: soft errors counted per occurrence
-    /// (`RpcDecodeResult.error_count`) plus hard `Err`s. Without it a changed
-    /// section format shortens `movement.parquet` with every counter clean.
+    /// Soft component errors plus hard RPC failures.
     pub movement_rpc_errors: u64,
 
-    /// The first movement-decode problem verbatim, for the summary to name.
     pub movement_first_error: Option<String>,
 
     /// Unexpected properties at either movement framing level and their
@@ -266,38 +184,27 @@ pub struct ExportStats {
     pub movement_skipped_property_bits: u64,
     pub movement_fast_forward_flags: u64,
 
-    /// Native component attempts, completions, failures and empty envelopes.
-    /// Hard RPC framing errors return no RpcDecodeResult and count above.
+    /// Component outcomes exclude failures before component framing.
     pub movement_component_streams: u64,
     pub movement_component_complete: u64,
     pub movement_component_errors: u64,
     pub movement_component_empty: u64,
-    /// Structurally valid byte-array envelopes, their payload bytes and unused
-    /// high padding bits; counted before parsing their logical component data.
+    /// Valid byte-array envelopes, counted before decoding their contents.
     pub movement_component_envelopes: u64,
     pub movement_component_payload_bytes: u64,
     pub movement_component_unused_bits: u64,
-    /// Recognized input/discrepancy headers. Extra bodies still fail and keep
-    /// the complete RPC raw; header recognition does not decode such bodies.
+    /// Recognized input and discrepancy headers, even for unsupported bodies.
     pub movement_component_input_headers: u64,
     pub movement_component_discrepancy_headers: u64,
 
-    /// RPCs with an unreadable parameter header or a payload length past
-    /// the end of the RPC. The reader keeps any complete parameters and
-    /// preserves the full RPC when capturing rows.
+    /// Incomplete RPC parameter walks retain earlier parameters and the full RPC.
     pub truncated_rpcs: u64,
 
-    /// RPC parameter walks begun after resolving a function name and
-    /// reading the property checksum bit.
+    /// Walks begun after resolving a function name and reading the checksum flag.
     pub rpc_param_walks: u64,
 
-    /// Total bits left after the zero-handle terminator in RPCs with more
-    /// than one bit left. A single alignment bit contributes zero. Longer
-    /// suffixes count in full. When capturing rows, the reader preserves
-    /// the entire payload in `raw_bits`, including the suffix.
-    /// `ActiveGameplayEffects` on `AresAbilitySystemComponent_ClassNetCache`
-    /// carries custom-delta data past the zero handle. See the description
-    /// of `ActiveGameplayEffects` in docs/DATA.md.
+    /// Full suffix length after a zero handle when more than one bit remains.
+    /// Includes custom-delta data. The original RPC retains every bit.
     pub rpc_suffix_bits_dropped: u64,
 
     /// Failed typed leaves and clean array walks refused during projection,
@@ -314,10 +221,7 @@ pub struct ExportStats {
     /// Typed world-location children emitted from the guarded map-click array.
     pub targeting_world_locations_decoded: u64,
 
-    /// Child rows each measured array route emitted ([`Self::route_children`]):
-    /// a route that refuses its array falls to zero here while the others keep
-    /// the array totals up. A leaf that fits no rule is still emitted, untyped,
-    /// and counted, except on the routes that require exact members.
+    /// Per-route counts include untyped leaves on routes that permit them.
     pub route_children_player_information: u64,
     pub route_children_tracked_rewards: u64,
     pub route_children_selected_v2: u64,
@@ -338,14 +242,11 @@ pub struct ExportStats {
     pub route_children_attachment_data_assets: u64,
 }
 
-/// `counters` and `counters_mut` over one list per struct. Each destructure
-/// has no `..`, so a new counter does not compile until it is listed, and each
-/// name is its field's (the decoder structs' prefixed).
+/// Exhaustive destructuring keeps new counters from silently disappearing.
 macro_rules! export_counters {
     ($($prefix:literal $ty:ident $(.$place:ident)? { $($field:ident),* } except { $($skip:ident),* })*) => {
         impl ExportStats {
-            /// Every counter by its published name; the two first-error strings
-            /// and the overlay's error report are not counters.
+            /// Every numeric counter by its published name.
             pub(crate) fn counters(&self) -> Vec<(&'static str, u64)> {
                 let mut all = Vec::new();
                 $({
@@ -423,8 +324,7 @@ impl ExportStats {
         rows
     }
 
-    /// Count a plain field during diagnostics. There is no
-    /// additive pass, identity lookup or output row that needs its value.
+    /// Validate a plain diagnostic field in place.
     fn check_plain_field(
         &mut self,
         resolution: OverlayResolution,
@@ -451,8 +351,6 @@ impl ExportStats {
         r: &vrf_movement::RpcDecodeResult,
         failure: Option<&vrf_movement::MovementError>,
     ) {
-        // No `..`: a counter added to the decoder's result must be
-        // read here, or it would reach nothing.
         let vrf_movement::RpcDecodeResult {
             total_moves: _,
             update_count: _,
@@ -509,7 +407,6 @@ mod stats_tests {
         use std::sync::Arc;
         use vrf_net::field::FieldSink;
 
-        // Given: the recorded 33-bit RPC and its declared movement field.
         let data = [0x08, 0x20, 0x04, 0, 0];
         let path = "/Script/Test.Movement_ClassNetCache";
         let mut rig = Rig::default();
@@ -518,10 +415,8 @@ mod stats_tests {
         sink.set_current_group_path(Arc::from(path));
         let reader = vrf_bitio::BitReader::with_bit_len(&data, 33).unwrap();
 
-        // When: the actual RPC callback routes the bounded payload.
         sink.on_rpc(0, 33, reader);
 
-        // Then: one loss retains the full raw input and exact length.
         assert_eq!(sink.stats.movement_rpc_errors, 1);
         assert_eq!(rig.records.fields.len(), 1);
         assert_eq!(rig.records.fields[0].bit_count, 33);
@@ -531,7 +426,6 @@ mod stats_tests {
         );
     }
 
-    /// Every native counter reaches the sink even when an RPC has soft errors.
     fn batch(error_count: u32, t: [u32; 9]) -> RpcDecodeResult {
         RpcDecodeResult {
             error_count,
@@ -575,9 +469,6 @@ mod stats_tests {
         assert_eq!(s.movement_rpc_errors, 2, "the soft error and the Err");
     }
 
-    /// A clean decode records nothing; soft errors count per occurrence and
-    /// keep the first text; a later hard error adds one without overwriting
-    /// it; a first hard error records its Display.
     #[test]
     fn movement_errors_count_every_occurrence_and_keep_the_first() {
         let mut s = ExportStats::default();
@@ -601,13 +492,12 @@ mod stats_tests {
             Some(&MovementError::ErrorSentinel),
         );
         assert_eq!(hard.movement_rpc_errors, 1);
-        let msg = hard.movement_first_error.expect("first error recorded");
-        assert!(msg.contains("sentinel"), "got: {msg}");
+        assert_eq!(
+            hard.movement_first_error.as_deref(),
+            Some("movement error sentinel was set")
+        );
     }
 
-    /// Two struct blobs that fail differently: both are counted and the first
-    /// failure's text stays (`Pass::walk` lends one `ExportStats` to every
-    /// packet, so this holds across packets too).
     #[test]
     fn a_later_struct_blob_failure_keeps_the_first_error() {
         use std::sync::Arc;
@@ -641,8 +531,7 @@ mod stats_tests {
     }
 }
 
-/// Every retained Reader row has its source context. Export and counts
-/// modes allocate neither companion buffer.
+/// Optional reader provenance, omitted in export and counts modes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum MovementCapture {
     #[default]
@@ -652,10 +541,7 @@ pub(crate) enum MovementCapture {
     Counts,
 }
 
-/// The record buffers a sink fills for one packet, lent so their capacity
-/// survives it (docs/PERFORMANCE_NOTES.md#recordbuffers-are-lent-not-owned).
-/// [`ExportSink::new`] clears them, so a caller that never drains them does not
-/// accumulate the whole replay.
+/// Packet buffers cleared on reuse by [`ExportSink::new`].
 #[derive(Debug, Default)]
 pub struct RecordBuffers {
     pub fields: Vec<FieldRecord>,
@@ -693,8 +579,7 @@ impl RecordBuffers {
 // the rows retained until the pass can call the drain, including their text.
 const MAX_PACKET_FIELD_BYTES: usize = 64 * 1024 * 1024;
 
-/// Only the network reader counts framed fields and RPCs. A grammar-only
-/// pass can omit their value decoders and still get those exact counts.
+/// Framing alone provides network counts.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SinkMode {
     Rows,
@@ -708,10 +593,7 @@ impl SinkMode {
     }
 }
 
-/// The export sink: turns `vrf-net` events into records for the Parquet
-/// writers. It borrows the `NetGuidCache` mutably because `vrf-net` calls
-/// `GuidPathSink::register_path` mid-packet, for package-map export bunches
-/// that declare GUID -> path mappings inline.
+/// Packet sink with a mutable schema cache for inline GUID registrations.
 pub struct ExportSink<'a> {
     pub cache: &'a mut NetGuidCache,
     /// A refusal from an infallible sink callback. The pass returns it
@@ -723,22 +605,17 @@ pub struct ExportSink<'a> {
     pub packet_id: u32,
     records: &'a mut RecordBuffers,
     pub(crate) mode: SinkMode,
-    /// The pass's running totals, lent for the sink's lifetime: counted in
-    /// place, so a packet neither zeroes nor swaps a whole `ExportStats`.
+    /// Pass totals updated in place.
     pub stats: &'a mut ExportStats,
     array_routes: ArrayRoutePlan,
     checkpoint_block_scope: Option<(CheckpointIdentity, u64, u32)>,
 
-    // -- per-content-block context (set by on_content_block) ----------------
     current_channel: u32,
     current_actor_guid: u32,
-    /// Subobject GUID of the block being walked; `None` for actor blocks.
+    /// Absent on actor blocks.
     current_object_guid: Option<u32>,
-    /// Interned: a block's rows share one allocation of the path ([`intern`]).
     current_group_path: Arc<str>,
-    /// The half-finished overlay key hash for [`current_group_path`](Self::current_group_path),
-    /// so each of ~2M probes per replay hashes only the field name. A stale
-    /// value turns hits into misses (`raw_bits` only), never a wrong type.
+    /// Overlay hash prefix for the current group. Update both together.
     current_group_hash: GroupHashState,
     current_group_resolution_source: &'static str,
     current_function_count_source: &'static str,
@@ -749,8 +626,7 @@ pub struct ExportSink<'a> {
 }
 
 impl<'a> ExportSink<'a> {
-    /// Build a sink for one packet; clears `records` (see [`RecordBuffers`])
-    /// and counts into `stats`, which keeps what earlier packets added.
+    /// Clear the reusable packet buffers while preserving pass totals.
     pub fn new(
         cache: &'a mut NetGuidCache,
         channel_state: &'a mut ChannelState,
@@ -794,8 +670,7 @@ impl<'a> ExportSink<'a> {
         }
     }
 
-    /// Admit a replay's routes and layout, resolved once by
-    /// [`ArrayRoutePlan::for_branch`] rather than per packet.
+    /// Apply the route plan selected once per replay.
     pub(crate) fn set_array_routes(&mut self, plan: ArrayRoutePlan) {
         self.array_routes = plan;
     }
@@ -822,16 +697,13 @@ impl<'a> ExportSink<'a> {
         self.checkpoint_block_scope = Some((checkpoint, field_row_offset, block_index_offset));
     }
 
-    /// Set `current_group_path` and refresh its cached hash together; every
-    /// assignment goes through here, or
-    /// [`current_group_hash`](Self::current_group_hash) goes stale.
+    /// Keep the group and its cached hash in sync.
     fn set_current_group_path(&mut self, path: Arc<str>) {
         self.current_group_hash = group_hash_state(&path);
         self.current_group_path = path;
     }
 
-    /// [`Self::set_current_group_path`] with `hash` already known to be
-    /// `group_hash_state` of `path` (a memoised resolution carries it).
+    /// Reuse the hash from a memoized path resolution.
     fn set_current_group_path_hashed(&mut self, path: Arc<str>, hash: GroupHashState) {
         debug_assert_eq!(hash, group_hash_state(&path));
         self.current_group_hash = hash;
@@ -852,11 +724,8 @@ impl<'a> ExportSink<'a> {
         result
     }
 
-    /// Push one field row, stamped with the current block context. Every
-    /// `FieldRecord` this crate produces is built and counted here, so no call
-    /// site can get the six block-context columns wrong. Keep decoding and
-    /// accounting outside `build`. Stats-only walks skip just the row's name,
-    /// raw copy and columns, and count plain fields in [`ExportStats::check_plain_field`].
+    /// Stamp all rows with their block context. Stats-only modes can skip
+    /// `build`, so keep decoding and accounting outside the closure.
     fn push_field(&mut self, build: impl FnOnce(&mut NameInterner) -> FieldValues) {
         self.stats.fields_emitted += 1;
         if !self.mode.retain_rows() || self.schema_error.is_some() {
@@ -869,7 +738,6 @@ impl<'a> ExportSink<'a> {
             channel_index: self.current_channel,
             actor_net_guid: self.current_actor_guid,
             object_net_guid: self.current_object_guid,
-            // A refcount bump, not a copy: the column the interning exists for.
             group_path: Arc::clone(&self.current_group_path),
             handle: row.handle,
             field_name: row.field_name,
@@ -913,9 +781,7 @@ struct FieldValues {
     value: FieldValue,
 }
 
-/// The group path and hash state a sink starts with: one process-wide empty
-/// `Arc`, not an allocation or a hash per packet. Observable only if a field
-/// arrived before its content block, which the framer never does.
+/// Shared empty group and hash until the first block callback.
 fn empty_group() -> (Arc<str>, GroupHashState) {
     use std::sync::OnceLock;
     static EMPTY: OnceLock<(Arc<str>, GroupHashState)> = OnceLock::new();
