@@ -11,6 +11,9 @@ use vrf_export::FieldRecord;
 use vrf_net::field::FieldSink;
 use vrf_testkit::{BitWrite, pack, unpack};
 
+type Parent<'a> = (&'a str, &'a str, u32);
+type Member<'a> = (u32, &'a str, u32);
+
 const OWNER: &str = "/Script/ShooterGame.OwnerExclusivePlayerInfo";
 const OWNER_PARENT: &str = "AllPlayersObfuscatedPlayerInformation";
 const OWNER_CHECKSUM: u32 = 1_349_268_968;
@@ -179,8 +182,8 @@ fn kill_weapon_theme_payload(value: &str, utf16: bool) -> Vec<bool> {
 }
 
 fn export_array(
-    identity: (&str, &str, u32),
-    leaves: &[(u32, &str, u32)],
+    identity: Parent<'_>,
+    leaves: &[Member<'_>],
     bits: &[bool],
     branch: Option<&str>,
 ) -> (RecordBuffers, ExportStats) {
@@ -195,7 +198,7 @@ fn export_array(
     export_array_at(parent_handle, identity, leaves, bits, branch)
 }
 
-fn array_rig(parent_handle: u32, identity: (&str, &str, u32), leaves: &[(u32, &str, u32)]) -> Rig {
+fn array_rig(parent_handle: u32, identity: Parent<'_>, leaves: &[Member<'_>]) -> Rig {
     let (group, parent, checksum) = identity;
     let mut rig = Rig::default();
     rig.declare_group(
@@ -209,8 +212,8 @@ fn array_rig(parent_handle: u32, identity: (&str, &str, u32), leaves: &[(u32, &s
 
 fn export_array_at(
     parent_handle: u32,
-    identity: (&str, &str, u32),
-    leaves: &[(u32, &str, u32)],
+    identity: Parent<'_>,
+    leaves: &[Member<'_>],
     bits: &[bool],
     branch: Option<&str>,
 ) -> (RecordBuffers, ExportStats) {
@@ -226,7 +229,83 @@ fn export_array_at(
         bits.len() as u32,
         BitReader::with_bit_len(&raw, bits.len() as u64).unwrap(),
     );
+    let parent = rig.records.fields.last().expect("raw parent");
+    // Some negative cases overwrite the parent with an overlapping declaration.
+    let (_, name, crc) = leaves
+        .iter()
+        .rev()
+        .find(|m| m.0 == parent_handle)
+        .copied()
+        .unwrap_or((parent_handle, identity.1, identity.2));
+    assert_eq!(parent.field_name.as_deref(), Some(name));
+    assert_eq!(parent.handle, parent_handle);
+    assert_eq!(parent.compatible_checksum, Some(crc));
+    assert_bits(parent, bits);
+    assert_eq!(rig.stats.fields_emitted, rig.records.fields.len() as u64);
     (rig.records, rig.stats)
+}
+
+#[track_caller]
+fn assert_bits(row: &FieldRecord, bits: &[bool]) {
+    assert_eq!(row.bit_count as usize, bits.len());
+    if bits.is_empty() {
+        assert_eq!(row.raw_bits, None);
+    } else {
+        assert_eq!(row.raw_bits.as_deref(), Some(pack(bits).as_slice()));
+    }
+}
+
+fn focus(bits: &[bool]) -> (RecordBuffers, ExportStats) {
+    export_array(FOCUS_PARENT, &[FOCUS_MEMBER], bits, Some(FOCUS_BUILD))
+}
+
+#[track_caller]
+fn raw_focus(raw: &[u8]) -> ExportStats {
+    let (records, stats) = focus(&unpack(raw));
+    assert_eq!(records.fields.len(), 1, "{raw:?}");
+    assert_eq!(records.fields[0].raw_bits.as_deref(), Some(raw));
+    stats
+}
+
+#[track_caller]
+fn reference_child(
+    handle: u32,
+    parent: Parent<'_>,
+    member: Member<'_>,
+    branch: &str,
+    name: &str,
+) -> ExportStats {
+    let raw = packed(5);
+    let bits = one_leaf(member.0, &raw);
+    let (records, stats) = export_array_at(handle, parent, &[member], &bits, Some(branch));
+    assert_eq!(records.fields.len(), 2);
+    let child = &records.fields[0];
+    assert_eq!(child.handle, member.0);
+    assert_eq!(child.field_name.as_deref(), Some(name));
+    assert_eq!(values(child), (Some(5), None, None, None));
+    assert_eq!(child.compatible_checksum, None);
+    assert_bits(child, &raw);
+    assert!(stats.array.is_clean());
+    assert_eq!(stats.array_leaf_decode_errors, 0);
+    stats
+}
+
+#[track_caller]
+fn retained(
+    parent: Parent<'_>,
+    members: &[Member<'_>],
+    bits: &[bool],
+    branch: Option<&str>,
+) -> ExportStats {
+    let (records, stats) = export_array(parent, members, bits, branch);
+    assert_eq!(
+        records.fields.len(),
+        1,
+        "{parent:?} {members:?} width {}",
+        bits.len()
+    );
+    assert_eq!(values(&records.fields[0]), (None, None, None, None));
+    stats
 }
 
 #[test]
@@ -243,15 +322,10 @@ fn struct_blob_children_require_the_declaring_class() {
         (OWNER, "RoundInfos", "RoundNumber", &int),
     ] {
         let bits = one_leaf(1, payload);
-        let raw = pack(&bits);
         for suffix in ["", "_ClassNetCache", ":SomeFunction"] {
             let group = format!("{class}{suffix}");
             let (records, stats) =
                 export_array((&group, parent, 0), &[(1, member, 0)], &bits, None);
-            let last = records.fields.last().unwrap();
-            assert_eq!(last.field_name.as_deref(), Some(parent));
-            assert_eq!(last.raw_bits.as_deref(), Some(raw.as_slice()));
-            assert_eq!(last.bit_count as usize, bits.len());
             assert_eq!(stats.struct_blobs_failed, 0);
             assert_eq!(
                 records.fields.len() > 1,
@@ -279,7 +353,7 @@ fn focus_projectiles_emits_exact_guids_in_wire_order_before_the_raw_parent() {
         expected.push((index, guid, payload));
     }
     bits.int_packed(0);
-    let (records, stats) = export_array(FOCUS_PARENT, &[FOCUS_MEMBER], &bits, Some(FOCUS_BUILD));
+    let (records, stats) = focus(&bits);
     assert_eq!(records.fields.len(), 3);
     for (child, (index, guid, payload)) in records.fields.iter().zip(expected) {
         assert_eq!(child.handle, 46);
@@ -288,18 +362,10 @@ fn focus_projectiles_emits_exact_guids_in_wire_order_before_the_raw_parent() {
             Some(format!("FocusProjectiles[{index}].FocusProjectiles").as_str())
         );
         assert_eq!(child.compatible_checksum, None);
-        assert_eq!(child.bit_count, payload.len() as u32);
-        assert_eq!(child.raw_bits.as_deref(), Some(pack(&payload).as_slice()));
+        assert_bits(child, &payload);
         assert_eq!(values(child), (Some(i64::from(guid)), None, None, None));
     }
-    let parent = &records.fields[2];
-    assert_eq!(parent.field_name.as_deref(), Some("FocusProjectiles"));
-    assert_eq!(parent.handle, 45);
-    assert_eq!(parent.compatible_checksum, Some(957_945_936));
-    assert_eq!(parent.bit_count, bits.len() as u32);
-    assert_eq!(parent.raw_bits.as_deref(), Some(pack(&bits).as_slice()));
-    assert_eq!(values(parent), (None, None, None, None));
-    assert_eq!(stats.fields_emitted, 3);
+    assert_eq!(values(&records.fields[2]), (None, None, None, None));
     assert_eq!(stats.array.elements_decoded, 2);
     assert_eq!(stats.array.fields_emitted, 2);
     assert!(stats.array.is_clean());
@@ -312,14 +378,7 @@ fn focus_projectiles_emits_exact_guids_in_wire_order_before_the_raw_parent() {
 #[test]
 fn focus_projectiles_empty_deltas_preserve_and_count_only_the_zero_trailer() {
     for (raw, trailers) in [(&[0, 0][..], 0), (&[2, 0, 0][..], 1), (&[4, 0, 0][..], 1)] {
-        let (records, stats) = export_array(
-            FOCUS_PARENT,
-            &[FOCUS_MEMBER],
-            &unpack(raw),
-            Some(FOCUS_BUILD),
-        );
-        assert_eq!(records.fields.len(), 1);
-        assert_eq!(records.fields[0].raw_bits.as_deref(), Some(raw));
+        let stats = raw_focus(raw);
         assert!(stats.array.is_clean());
         assert_eq!(stats.route_children_focus_projectiles, 0);
         assert_eq!(stats.focus_projectiles_empty_trailers, trailers);
@@ -327,127 +386,60 @@ fn focus_projectiles_empty_deltas_preserve_and_count_only_the_zero_trailer() {
     }
     for byte in 1..=255 {
         let raw = [2, 0, byte];
-        let (records, stats) = export_array(
-            FOCUS_PARENT,
-            &[FOCUS_MEMBER],
-            &unpack(&raw),
-            Some(FOCUS_BUILD),
-        );
-        assert_eq!(records.fields.len(), 1, "trailer {byte}");
-        assert_eq!(records.fields[0].raw_bits.as_deref(), Some(raw.as_slice()));
+        let stats = raw_focus(&raw);
         assert_eq!(stats.array.errors, 1, "trailer {byte}");
         assert_eq!(stats.focus_projectiles_empty_trailers, 0, "trailer {byte}");
     }
 }
 
-/// The route is chosen by the parent's group, name and checksum on the
-/// admitted build; the handle and member checks come after, so only those
-/// cases are refusals. The others never reach the route. Both measured
-/// layouts (45/46 and 47/48) and any inherited group are admitted.
+/// Only a matched route with a bad handle or member counts as a declaration refusal.
 #[test]
 fn focus_projectiles_requires_both_exact_declarations_and_the_observed_build() {
     let raw = [2, 2, 94, 16, 14, 0, 0];
     let old_raw = [2, 2, 98, 16, 14, 0, 0];
-    let wrong_name = [(46, "Other", 831_657_485)];
-    let wrong_checksum = [(46, "FocusProjectiles", 831_657_484)];
-    let wrong_handle = [(47, "FocusProjectiles", 831_657_485)];
-    let right = [FOCUS_MEMBER];
-    let old_right = [(48, "FocusProjectiles", 831_657_485)];
+    let p = FOCUS_PARENT;
+    let right = &[FOCUS_MEMBER][..];
+    let old = &[(48, "FocusProjectiles", 831_657_485)][..];
+    let old_bad = &[(48, "FocusProjectiles", 831_657_484)][..];
+    let bad_parent = (FOCUS_GROUP, "FocusProjectiles", 957_945_937);
+    let inherited = ("/Other/Clay_PC.Clay_PC_C", "FocusProjectiles", 957_945_936);
+    let wraith = (
+        "/Game/Characters/Wraith/Wraith_PC.Wraith_PC_C",
+        "FocusProjectiles",
+        957_945_936,
+    );
+    let measured = Some(FOCUS_BUILD);
+    let early = Some("++Ares-Core+release-12.03");
     for (parent_handle, identity, members, branch, children, refused) in [
-        (44, FOCUS_PARENT, &right[..], Some(FOCUS_BUILD), 0, 1),
+        (44, p, right, measured, 0, 1),
+        (45, bad_parent, right, measured, 0, 0),
+        (45, inherited, right, measured, 1, 0),
+        (45, p, &[(46, "Other", 831_657_485)], measured, 0, 1),
         (
             45,
-            (FOCUS_GROUP, "FocusProjectiles", 957_945_937),
-            &right,
-            Some(FOCUS_BUILD),
-            0,
-            0,
-        ),
-        (
-            45,
-            ("/Other/Clay_PC.Clay_PC_C", "FocusProjectiles", 957_945_936),
-            &right,
-            Some(FOCUS_BUILD),
-            1,
-            0,
-        ),
-        (45, FOCUS_PARENT, &wrong_name, Some(FOCUS_BUILD), 0, 1),
-        (45, FOCUS_PARENT, &wrong_checksum, Some(FOCUS_BUILD), 0, 1),
-        (45, FOCUS_PARENT, &wrong_handle, Some(FOCUS_BUILD), 0, 1),
-        (45, FOCUS_PARENT, &[], Some(FOCUS_BUILD), 0, 1),
-        (
-            45,
-            FOCUS_PARENT,
-            &right,
-            Some("++Ares-Core+release-12.04"),
-            1,
-            0,
-        ),
-        (
-            45,
-            FOCUS_PARENT,
-            &right,
-            Some("++Ares-Core+release-13.09"),
-            1,
-            0,
-        ),
-        (
-            45,
-            FOCUS_PARENT,
-            &right,
-            Some("++Ares-Core+release-12.07"),
-            1,
-            0,
-        ),
-        (
-            45,
-            FOCUS_PARENT,
-            &right,
-            Some("++Ares-Core+release-12.10"),
-            0,
-            0,
-        ),
-        (45, FOCUS_PARENT, &right, None, 0, 0),
-        // 11.06-12.03 declare the array at handles 47 and 48; every PC
-        // group carries it, not only Clay.
-        (
-            47,
-            (
-                "/Game/Characters/Wraith/Wraith_PC.Wraith_PC_C",
-                "FocusProjectiles",
-                957_945_936,
-            ),
-            &old_right,
-            Some("++Ares-Core+release-12.03"),
-            1,
-            0,
-        ),
-        // The old layout is refused when its member checksum differs.
-        (
-            47,
-            (
-                "/Game/Characters/Wraith/Wraith_PC.Wraith_PC_C",
-                "FocusProjectiles",
-                957_945_936,
-            ),
-            &[(48, "FocusProjectiles", 831_657_484)],
-            Some("++Ares-Core+release-12.03"),
+            p,
+            &[(46, "FocusProjectiles", 831_657_484)],
+            measured,
             0,
             1,
         ),
-        // 12.04+ other character PC groups inherit the same array.
         (
             45,
-            (
-                "/Game/Characters/Wraith/Wraith_PC.Wraith_PC_C",
-                "FocusProjectiles",
-                957_945_936,
-            ),
-            &right,
-            Some(FOCUS_BUILD),
-            1,
+            p,
+            &[(47, "FocusProjectiles", 831_657_485)],
+            measured,
             0,
+            1,
         ),
+        (45, p, &[], measured, 0, 1),
+        (45, p, right, Some("++Ares-Core+release-12.04"), 1, 0),
+        (45, p, right, Some("++Ares-Core+release-13.09"), 1, 0),
+        (45, p, right, Some("++Ares-Core+release-12.07"), 1, 0),
+        (45, p, right, Some("++Ares-Core+release-12.10"), 0, 0),
+        (45, p, right, None, 0, 0),
+        (47, wraith, old, early, 1, 0),
+        (47, wraith, old_bad, early, 0, 1),
+        (45, wraith, right, measured, 1, 0),
     ] {
         let case = format!("{parent_handle} {identity:?} {members:?} {branch:?}");
         let raw = if parent_handle == 47 { old_raw } else { raw };
@@ -485,14 +477,7 @@ fn overlong_array(index: usize, handle: u8) -> Vec<u8> {
 fn single_reference_arrays_reject_overlong_controls_and_values() {
     for i in 0..7 {
         let raw = overlong_array(i, 46);
-        let (records, stats) = export_array(
-            FOCUS_PARENT,
-            &[FOCUS_MEMBER],
-            &unpack(&raw),
-            Some(FOCUS_BUILD),
-        );
-        assert_eq!(records.fields.len(), 1, "column {i}");
-        assert_eq!(records.fields[0].raw_bits.as_deref(), Some(raw.as_slice()));
+        let stats = raw_focus(&raw);
         assert_eq!(stats.array.errors, 1);
         assert_eq!(stats.route_children_focus_projectiles, 0);
         assert_eq!(stats.focus_projectiles_empty_trailers, 0);
@@ -557,14 +542,7 @@ fn focus_projectiles_malformed_windows_never_emit_partial_children() {
         &duplicate_index,
     ];
     for raw in cases {
-        let (records, stats) = export_array(
-            FOCUS_PARENT,
-            &[FOCUS_MEMBER],
-            &unpack(raw),
-            Some(FOCUS_BUILD),
-        );
-        assert_eq!(records.fields.len(), 1, "{raw:?}");
-        assert_eq!(records.fields[0].raw_bits.as_deref(), Some(*raw));
+        let stats = raw_focus(raw);
         assert_eq!(stats.array.errors, 1, "{raw:?}");
         assert_eq!(stats.route_children_focus_projectiles, 0);
         assert_eq!(stats.focus_projectiles_empty_trailers, 0);
@@ -573,134 +551,62 @@ fn focus_projectiles_malformed_windows_never_emit_partial_children() {
     // A zero-width parent retains the existing absent-raw contract.
     let bits = unpack(&good);
     for width in 0..bits.len() {
-        let (records, stats) = export_array(
-            FOCUS_PARENT,
-            &[FOCUS_MEMBER],
-            &bits[..width],
-            Some(FOCUS_BUILD),
-        );
+        let (records, stats) = focus(&bits[..width]);
         assert_eq!(records.fields.len(), 1, "width {width}");
-        assert_eq!(records.fields[0].bit_count, width as u32);
-        if width == 0 {
-            assert_eq!(records.fields[0].raw_bits, None);
-        } else {
-            assert_eq!(
-                records.fields[0].raw_bits.as_deref(),
-                Some(pack(&bits[..width]).as_slice())
-            );
-        }
         assert_eq!(stats.array.errors, u64::from(width != 0), "width {width}");
     }
 }
 
 #[test]
 fn actor_list_and_playspace_routes_emit_single_object_children() {
-    let mut reference = Vec::new();
-    reference.int_packed(5);
-    const ACTOR_LIST: (&str, &str, u32) = (
+    const ACTORS: Parent<'_> = (
         "/Script/ShooterGame.ActorListTransitionContext",
         "Actors",
         898_531_397,
     );
-    const ACTOR_MEMBER: (u32, &str, u32) = (2, "Actors", 4_246_115_841);
-    const PLAYSPACE: (&str, &str, u32) = (
-        "/Script/ShooterGame.PlayspaceComponent",
-        "AuthPlayspaces",
-        3_019_321_445,
-    );
-    const PLAYSPACE_MEMBER: (u32, &str, u32) = (3, "AuthPlayspaces", 2_423_962_200);
-
-    // ActorListTransitionContext.Actors: 13.05 layout 1/2, child at 2.
-    let (records, stats) = export_array(
-        ACTOR_LIST,
-        &[ACTOR_MEMBER],
-        &one_leaf(2, &reference),
-        Some(MEASURED_BUILD),
-    );
-    assert_eq!(records.fields.len(), 2);
-    assert_eq!(records.fields[0].handle, 2);
-    assert_eq!(
-        records.fields[0].field_name.as_deref(),
-        Some("Actors[0].Actors")
-    );
-    assert_eq!(values(&records.fields[0]), (Some(5), None, None, None));
+    const MEMBER: Member<'_> = (2, "Actors", 4_246_115_841);
+    let stats = reference_child(1, ACTORS, MEMBER, MEASURED_BUILD, "Actors[0].Actors");
     assert_eq!(stats.route_children_actor_list_actors, 1);
     assert_eq!(stats.actor_list_actors_declaration_refusals, 0);
     assert_eq!(stats.route_children_playspace_auth_playspaces, 0);
-
-    // 11.06 declares the same property at parent 0 and member 1.
-    let old_member = (1, "Actors", 4_246_115_841);
-    let old_bits = one_leaf(1, &reference);
-    let (records, stats) = export_array_at(
+    let old = reference_child(
         0,
-        ACTOR_LIST,
-        &[old_member],
-        &old_bits,
-        Some("++Ares-Core+release-11.06"),
+        ACTORS,
+        (1, "Actors", 4_246_115_841),
+        "++Ares-Core+release-11.06",
+        "Actors[0].Actors",
     );
-    assert_eq!(records.fields.len(), 2);
-    assert_eq!(records.fields[0].handle, 1);
-    assert_eq!(
-        records.fields[0].field_name.as_deref(),
-        Some("Actors[0].Actors")
+    assert_eq!(old.route_children_actor_list_actors, 1);
+    let stats = reference_child(
+        2,
+        (
+            "/Script/ShooterGame.PlayspaceComponent",
+            "AuthPlayspaces",
+            3_019_321_445,
+        ),
+        (3, "AuthPlayspaces", 2_423_962_200),
+        MEASURED_BUILD,
+        "AuthPlayspaces[0].AuthPlayspaces",
     );
-    assert_eq!(stats.route_children_actor_list_actors, 1);
-
-    // PlayspaceComponent.AuthPlayspaces: parent 2, member 3.
-    let (records, stats) = export_array(
-        PLAYSPACE,
-        &[PLAYSPACE_MEMBER],
-        &one_leaf(3, &reference),
-        Some(MEASURED_BUILD),
-    );
-    assert_eq!(records.fields.len(), 2);
-    assert_eq!(records.fields[0].handle, 3);
-    assert_eq!(
-        records.fields[0].field_name.as_deref(),
-        Some("AuthPlayspaces[0].AuthPlayspaces")
-    );
-    assert_eq!(values(&records.fields[0]), (Some(5), None, None, None));
     assert_eq!(stats.route_children_playspace_auth_playspaces, 1);
     assert_eq!(stats.playspace_auth_playspaces_declaration_refusals, 0);
 
-    // Empty deltas spare and count exactly one final zero byte.
-    let (records, stats) = export_array(
-        ACTOR_LIST,
-        &[ACTOR_MEMBER],
-        &unpack(&[2, 0, 0]),
-        Some(MEASURED_BUILD),
-    );
-    assert_eq!(records.fields.len(), 1);
+    let branch = Some(MEASURED_BUILD);
+    let stats = retained(ACTORS, &[MEMBER], &unpack(&[2, 0, 0]), branch);
     assert_eq!(stats.route_children_actor_list_actors, 0);
     assert_eq!(stats.actor_list_actors_empty_trailers, 1);
     assert!(stats.array.is_clean());
-
-    // A mismatched member checksum refuses the route and keeps the raw parent.
-    let bad_member = (2, "Actors", 4_246_115_840);
-    let (records, stats) = export_array(
-        ACTOR_LIST,
-        &[bad_member],
-        &one_leaf(2, &reference),
-        Some(MEASURED_BUILD),
-    );
-    assert_eq!(records.fields.len(), 1);
+    let bad = (2, "Actors", 4_246_115_840);
+    let stats = retained(ACTORS, &[bad], &one_leaf(2, &packed(5)), branch);
     assert_eq!(stats.route_children_actor_list_actors, 0);
     assert_eq!(stats.actor_list_actors_declaration_refusals, 1);
     assert!(stats.array.is_clean());
-
-    // Malformed windows emit no partial children and move the array error.
     for raw in [
         &[2, 2, 6, 8, 14, 0][..],    // missing root terminator
         &[2, 2, 5, 8, 14, 0, 0][..], // wrong encoded member handle
-        &[2, 0, 1][..],              // nonzero empty-delta trailer
+        &[2, 0, 1][..],              // nonzero trailer
     ] {
-        let (records, stats) = export_array(
-            ACTOR_LIST,
-            &[ACTOR_MEMBER],
-            &unpack(raw),
-            Some(MEASURED_BUILD),
-        );
-        assert_eq!(records.fields.len(), 1, "{raw:?}");
+        let stats = retained(ACTORS, &[MEMBER], &unpack(raw), branch);
         assert_eq!(stats.route_children_actor_list_actors, 0, "{raw:?}");
         assert_eq!(stats.array.errors, 1, "{raw:?}");
         assert_eq!(stats.actor_list_actors_empty_trailers, 0, "{raw:?}");
@@ -709,118 +615,65 @@ fn actor_list_and_playspace_routes_emit_single_object_children() {
 
 #[test]
 fn attach_children_and_attachment_data_assets_routes_emit_single_object_children() {
-    let mut reference = Vec::new();
-    reference.int_packed(5);
-    const ATTACH: (&str, &str, u32) = (
+    const ATTACH: Parent<'_> = (
         "/Script/InputTooling.AimToolingPointsTargetComponent",
         "AttachChildren",
         810_359_350,
     );
-    const ATTACH_MEMBER: (u32, &str, u32) = (5, "AttachChildren", 204_961_225);
-    const ASSETS: (&str, &str, u32) = (
+    const CHILD: Member<'_> = (5, "AttachChildren", 204_961_225);
+    const ASSETS: Parent<'_> = (
         "/Script/ShooterGame.EquippableComponent",
         "AttachmentDataAssets",
         1_096_870_928,
     );
-    const ASSETS_MEMBER_20: (u32, &str, u32) = (20, "AttachmentDataAssets", 412_140_949);
-    const ASSETS_MEMBER_19: (u32, &str, u32) = (19, "AttachmentDataAssets", 412_140_949);
-
-    // AttachChildren: 13.05 layout 4/5, typed child at handle 5.
-    let (records, stats) = export_array(
+    const ASSET: Member<'_> = (20, "AttachmentDataAssets", 412_140_949);
+    let stats = reference_child(
+        4,
         ATTACH,
-        &[ATTACH_MEMBER],
-        &one_leaf(5, &reference),
-        Some(MEASURED_BUILD),
+        CHILD,
+        MEASURED_BUILD,
+        "AttachChildren[0].AttachChildren",
     );
-    assert_eq!(records.fields.len(), 2);
-    assert_eq!(records.fields[0].handle, 5);
-    assert_eq!(
-        records.fields[0].field_name.as_deref(),
-        Some("AttachChildren[0].AttachChildren")
-    );
-    assert_eq!(values(&records.fields[0]), (Some(5), None, None, None));
     assert_eq!(stats.route_children_attach_children, 1);
     assert_eq!(stats.attach_children_declaration_refusals, 0);
     assert_eq!(stats.route_children_attachment_data_assets, 0);
-
-    // AttachmentDataAssets: both measured layouts, 19/20 and 18/19.
-    let (records, stats) = export_array(
-        ASSETS,
-        &[ASSETS_MEMBER_20],
-        &one_leaf(20, &reference),
-        Some(MEASURED_BUILD),
-    );
-    assert_eq!(records.fields.len(), 2);
-    assert_eq!(records.fields[0].handle, 20);
-    assert_eq!(
-        records.fields[0].field_name.as_deref(),
-        Some("AttachmentDataAssets[0].AttachmentDataAssets")
-    );
-    assert_eq!(values(&records.fields[0]), (Some(5), None, None, None));
-    assert_eq!(stats.route_children_attachment_data_assets, 1);
-    assert_eq!(stats.attachment_data_assets_declaration_refusals, 0);
-    let (records, stats) = export_array_at(
-        18,
-        ASSETS,
-        &[ASSETS_MEMBER_19],
-        &one_leaf(19, &reference),
-        Some(MEASURED_BUILD),
-    );
-    assert_eq!(records.fields.len(), 2);
-    assert_eq!(stats.route_children_attachment_data_assets, 1);
-    assert_eq!(stats.attachment_data_assets_declaration_refusals, 0);
-
-    // Empty deltas spare and count exactly one final zero byte.
-    let (records, stats) = export_array(
-        ATTACH,
-        &[ATTACH_MEMBER],
-        &unpack(&[2, 0, 0]),
-        Some(MEASURED_BUILD),
-    );
-    assert_eq!(records.fields.len(), 1);
+    for (h, member) in [(19, ASSET), (18, (19, "AttachmentDataAssets", 412_140_949))] {
+        let stats = reference_child(
+            h,
+            ASSETS,
+            member,
+            MEASURED_BUILD,
+            "AttachmentDataAssets[0].AttachmentDataAssets",
+        );
+        assert_eq!(stats.route_children_attachment_data_assets, 1);
+        assert_eq!(stats.attachment_data_assets_declaration_refusals, 0);
+    }
+    let empty = unpack(&[2, 0, 0]);
+    let branch = Some(MEASURED_BUILD);
+    let stats = retained(ATTACH, &[CHILD], &empty, branch);
     assert_eq!(stats.attach_children_empty_trailers, 1);
     assert!(stats.array.is_clean());
-    let (records, stats) = export_array(
-        ASSETS,
-        &[ASSETS_MEMBER_20],
-        &unpack(&[2, 0, 0]),
-        Some(MEASURED_BUILD),
-    );
-    assert_eq!(records.fields.len(), 1);
+    let stats = retained(ASSETS, &[ASSET], &empty, branch);
     assert_eq!(stats.attachment_data_assets_empty_trailers, 1);
     assert!(stats.array.is_clean());
-
-    // A mismatched declaration refuses the route and keeps the raw parent.
-    let (records, stats) = export_array(
-        ATTACH,
-        &[(5, "AttachChildren", 204_961_224)],
-        &one_leaf(5, &reference),
-        Some(MEASURED_BUILD),
-    );
-    assert_eq!(records.fields.len(), 1);
+    let invalid = (5, "AttachChildren", 204_961_224);
+    let stats = retained(ATTACH, &[invalid], &one_leaf(5, &packed(5)), branch);
     assert_eq!(stats.route_children_attach_children, 0);
     assert_eq!(stats.attach_children_declaration_refusals, 1);
     assert!(stats.array.is_clean());
-    let (records, stats) = export_array(
-        ASSETS,
-        &[(20, "WrongName", 412_140_949)],
-        &one_leaf(20, &reference),
-        Some(MEASURED_BUILD),
-    );
-    assert_eq!(records.fields.len(), 1);
+    let invalid = (20, "WrongName", 412_140_949);
+    let stats = retained(ASSETS, &[invalid], &one_leaf(20, &packed(5)), branch);
     assert_eq!(stats.route_children_attachment_data_assets, 0);
     assert_eq!(stats.attachment_data_assets_declaration_refusals, 1);
     assert!(stats.array.is_clean());
-
-    // Non-admitting branch: raw parent, no child, no refusal.
-    for (identity, member) in [(ATTACH, ATTACH_MEMBER), (ASSETS, ASSETS_MEMBER_20)] {
-        let (records, stats) = export_array(
+    for (identity, member) in [(ATTACH, CHILD), (ASSETS, ASSET)] {
+        let bits = one_leaf(member.0, &packed(5));
+        let stats = retained(
             identity,
             &[member],
-            &one_leaf(member.0, &reference),
+            &bits,
             Some("++Ares-Core+release-12.10"),
         );
-        assert_eq!(records.fields.len(), 1, "{identity:?}");
         assert_eq!(stats.route_children_attach_children, 0);
         assert_eq!(stats.route_children_attachment_data_assets, 0);
         assert_eq!(stats.attach_children_declaration_refusals, 0);
