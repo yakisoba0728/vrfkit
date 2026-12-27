@@ -1101,6 +1101,7 @@ fn effect_error_kind(err: &EffectBlobError) -> DecodeErrorKind {
 
 #[cfg(test)]
 mod tests {
+    use crate::sink::{ExportStats, RecordBuffers, test_fixtures::Rig};
     use std::collections::BTreeSet;
     use std::sync::Arc;
 
@@ -1330,7 +1331,6 @@ mod tests {
 
     #[test]
     fn life_change_cannot_relabel_a_shifted_or_retyped_declaration() {
-        use crate::sink::test_fixtures::Rig;
         let function = "MulticastNotifyDamage_Point";
         let mut array = BitWriter::new();
         array.int_packed(1).int_packed(1);
@@ -1397,14 +1397,13 @@ mod tests {
         bits
     }
 
-    fn parse_temporary_death(
-        branch: &str,
-        function: &str,
-        param: &str,
-        array: &BitWriter,
-    ) -> (crate::sink::RecordBuffers, crate::sink::ExportStats) {
-        parse_array_parameter(branch, function, param, array, true)
-    }
+    const POINT: &str = "MulticastReceivePlayerTemporaryDeathEvent_Point";
+    const CHANGES: &str = "LifeChangeEvents";
+    const LATE: [&str; 3] = [
+        "++Ares-Core+release-13.10",
+        "++Ares-Core+release-13.11",
+        "++Ares-Core+release-china-13.11",
+    ];
 
     fn parse_array_parameter(
         branch: &str,
@@ -1412,9 +1411,7 @@ mod tests {
         param: &str,
         array: &BitWriter,
         retain: bool,
-    ) -> (crate::sink::RecordBuffers, crate::sink::ExportStats) {
-        use crate::sink::test_fixtures::Rig;
-
+    ) -> (RecordBuffers, ExportStats) {
         let mut rig = Rig::default();
         rig.declare_group(
             7,
@@ -1438,20 +1435,30 @@ mod tests {
         (rig.records, rig.stats)
     }
 
+    fn parse_both(
+        function: &str,
+        param: &str,
+        array: &BitWriter,
+    ) -> (RecordBuffers, ExportStats, ExportStats) {
+        let run = |retain| parse_array_parameter(LATE[0], function, param, array, retain);
+        let (rows, retained) = run(true);
+        let (empty, checked) = run(false);
+        assert!(empty.fields.is_empty());
+        assert_eq!(checked.counters(), retained.counters());
+        let parent = rows.fields.last().unwrap();
+        assert_eq!(
+            parent.raw_bits.as_deref(),
+            Some(array.finish().0.as_slice())
+        );
+        assert_eq!(parent.bit_count, array.bit_len());
+        (rows, retained, checked)
+    }
+
     #[test]
     fn temporary_death_measured_point_adds_typed_children_and_keeps_raw_parent() {
-        for branch in [
-            "++Ares-Core+release-13.10",
-            "++Ares-Core+release-13.11",
-            "++Ares-Core+release-china-13.11",
-        ] {
+        for branch in LATE {
             let array = temporary_death_array(32);
-            let (records, stats) = parse_temporary_death(
-                branch,
-                "MulticastReceivePlayerTemporaryDeathEvent_Point",
-                "LifeChangeEvents",
-                &array,
-            );
+            let (records, stats) = parse_array_parameter(branch, POINT, CHANGES, &array, true);
             assert_eq!(records.fields.len(), 5);
             let children = &records.fields[..4];
             let parent = &records.fields[4];
@@ -1496,38 +1503,18 @@ mod tests {
     fn temporary_death_array_expansion_requires_the_measured_branch_rpc_and_param() {
         let array = temporary_death_array(32);
         for (branch, function, param) in [
+            ("++Ares-Core+release-13.08", POINT, CHANGES),
+            ("++Ares-Core+release-13.09", POINT, CHANGES),
+            ("++Ares-Core+release-13.12", POINT, CHANGES),
             (
-                "++Ares-Core+release-13.08",
-                "MulticastReceivePlayerTemporaryDeathEvent_Point",
-                "LifeChangeEvents",
-            ),
-            (
-                "++Ares-Core+release-13.09",
-                "MulticastReceivePlayerTemporaryDeathEvent_Point",
-                "LifeChangeEvents",
-            ),
-            (
-                "++Ares-Core+release-13.12",
-                "MulticastReceivePlayerTemporaryDeathEvent_Point",
-                "LifeChangeEvents",
-            ),
-            (
-                "++Ares-Core+release-13.10",
+                LATE[0],
                 "MulticastReceivePlayerTemporaryDeathEvent_Base",
-                "LifeChangeEvents",
+                CHANGES,
             ),
-            (
-                "++Ares-Core+release-13.10",
-                "MulticastReceivePlayerDownedEvent_Point",
-                "LifeChangeEvents",
-            ),
-            (
-                "++Ares-Core+release-13.10",
-                "MulticastReceivePlayerTemporaryDeathEvent_Point",
-                "LifeChangeBySection",
-            ),
+            (LATE[0], "MulticastReceivePlayerDownedEvent_Point", CHANGES),
+            (LATE[0], POINT, "LifeChangeBySection"),
         ] {
-            let (records, stats) = parse_temporary_death(branch, function, param, &array);
+            let (records, stats) = parse_array_parameter(branch, function, param, &array, true);
             assert_eq!(records.fields.len(), 1, "{branch} {function} {param}");
             assert_eq!(
                 records.fields[0].raw_bits.as_deref(),
@@ -1537,27 +1524,14 @@ mod tests {
         }
     }
 
-    /// The sink reads the layout family from the branch for every registered
-    /// build: the temporary-death children appear on exactly the builds pinned
-    /// to the 13.10 layout, and on none of the others.
     #[test]
     fn temporary_death_children_follow_the_pinned_layout_of_every_supported_branch() {
         let array = temporary_death_array(32);
         let mut expanded = Vec::new();
         for version in vrf_transform::ALL_VERSIONS {
             let branch = version.branch();
-            let (records, stats) = parse_temporary_death(
-                branch,
-                "MulticastReceivePlayerTemporaryDeathEvent_Point",
-                "LifeChangeEvents",
-                &array,
-            );
-            let release_1310 = [
-                "++Ares-Core+release-13.10",
-                "++Ares-Core+release-13.11",
-                "++Ares-Core+release-china-13.11",
-            ]
-            .contains(&branch);
+            let (records, stats) = parse_array_parameter(branch, POINT, CHANGES, &array, true);
+            let release_1310 = LATE.contains(&branch);
             assert_eq!(
                 records.fields.len(),
                 if release_1310 { 5 } else { 1 },
@@ -1573,43 +1547,17 @@ mod tests {
 
     #[test]
     fn temporary_death_array_malformed_windows_keep_raw_and_count_failures() {
-        let parse = |array: &BitWriter, retain| {
-            parse_array_parameter(
-                "++Ares-Core+release-13.10",
-                "MulticastReceivePlayerTemporaryDeathEvent_Point",
-                "LifeChangeEvents",
-                array,
-                retain,
-            )
-        };
-
         let mut truncated = temporary_death_array(32);
         truncated.truncate(truncated.len() - 20);
-        let (rows, retained) = parse(&truncated, true);
-        let (empty, checked) = parse(&truncated, false);
-        assert!(empty.fields.is_empty());
-        assert_eq!(checked.counters(), retained.counters());
+        let (rows, retained, _) = parse_both(POINT, CHANGES, &truncated);
         assert_eq!(rows.fields.len(), 1, "only the raw parent");
-        let parent = &rows.fields[0];
-        assert_eq!(
-            parent.raw_bits.as_deref(),
-            Some(truncated.finish().0.as_slice())
-        );
-        assert_eq!(parent.bit_count, truncated.bit_len());
         assert!(!retained.array.is_clean());
         assert_eq!(retained.array.errors, 1);
         assert_eq!(retained.array.fields_emitted, 3, "attempted leaves");
         assert_eq!(retained.array_leaf_decode_errors, 0);
 
-        let bad = temporary_death_array(31);
-        let (rows, retained) = parse(&bad, true);
-        let (empty, checked) = parse(&bad, false);
-        assert!(empty.fields.is_empty());
-        assert_eq!(checked.counters(), retained.counters());
+        let (rows, retained, _) = parse_both(POINT, CHANGES, &temporary_death_array(31));
         assert_eq!(rows.fields.len(), 5, "four framed children and parent");
-        let parent = rows.fields.last().unwrap();
-        assert_eq!(parent.raw_bits.as_deref(), Some(bad.finish().0.as_slice()));
-        assert_eq!(parent.bit_count, bad.bit_len());
         assert!(retained.array.is_clean());
         assert_eq!(retained.array.fields_emitted, 4);
         assert_eq!(retained.array_leaf_decode_errors, 1);
@@ -1629,26 +1577,8 @@ mod tests {
             .extend_bits(body)
             .extend_bits(body)
             .int_packed(0);
-        let parse = |retain| {
-            parse_array_parameter(
-                "++Ares-Core+release-13.10",
-                "MulticastReceivePlayerTemporaryDeathEvent_Point",
-                "LifeChangeEvents",
-                &array,
-                retain,
-            )
-        };
-        let (rows, retained) = parse(true);
-        let (empty, checked) = parse(false);
-        assert!(empty.fields.is_empty());
-        assert_eq!(checked.counters(), retained.counters());
+        let (rows, retained, _) = parse_both(POINT, CHANGES, &array);
         assert_eq!(rows.fields.len(), 1, "only the raw parent");
-        let parent = &rows.fields[0];
-        assert_eq!(
-            parent.raw_bits.as_deref(),
-            Some(array.finish().0.as_slice())
-        );
-        assert_eq!(parent.bit_count, array.bit_len());
         assert!(retained.array.is_clean());
         assert_eq!(retained.array.fields_emitted, 8, "attempted leaves");
         assert_eq!(retained.array_leaf_decode_errors, 1);
@@ -1678,22 +1608,10 @@ mod tests {
             let (blob, width) = float_effect(value);
             let mut bits = vrf_testkit::unpack(&blob);
             bits.truncate(width as usize);
-            let parse = |retain| {
-                parse_array_parameter(
-                    "++Ares-Core+release-13.10",
-                    "PlayEffect",
-                    "FloatValues",
-                    &bits,
-                    retain,
-                )
-            };
-            let (rows, retained) = parse(true);
-            let (empty, checked) = parse(false);
-            assert!(empty.fields.is_empty());
+            let (rows, retained, checked) = parse_both("PlayEffect", "FloatValues", &bits);
             assert_eq!(rows.fields.len(), 1);
             assert_eq!(rows.fields[0].raw_bits.as_deref(), Some(blob.as_slice()));
             assert_eq!(rows.fields[0].value_str().is_some(), expected.is_none());
-            assert_eq!(checked.counters(), retained.counters());
             for stats in [checked, retained] {
                 assert_eq!(stats.effect_blobs_decoded, u64::from(expected.is_none()));
                 assert_eq!(stats.overlay.decoded_err, u64::from(expected.is_some()));
@@ -1758,14 +1676,9 @@ mod tests {
         assert!(memo.0.contains_key(empty.as_slice()));
     }
 
-    /// Effect-blob failures share the overlay's error report, so each cause
-    /// prints its own label. Every variant has a case, checked against the list
-    /// the variant match below is generated from: the match has no wildcard, so
-    /// a new variant does not compile until listed, and a listed variant without
-    /// a case fails here.
     #[test]
     fn effect_failures_print_the_label_of_their_cause() {
-        // Generated from one list, so the list and the match cannot disagree.
+        // The exhaustive match makes new error variants a compile-time failure.
         macro_rules! variants {
             ($($variant:ident),+ $(,)?) => {
                 (
@@ -1843,8 +1756,7 @@ mod tests {
             ),
             (EffectBlobError::NonZeroTerminator { value: 1 }, "Malformed"),
             (EffectBlobError::ElementFieldCount { found: 3 }, "Malformed"),
-            // A declared width past the window is an overlong length prefix,
-            // `Malformed` like an overlay string's, not an EOF.
+            // An excessive declared width invalidates the length prefix.
             (
                 EffectBlobError::PayloadTooLarge {
                     bits: 64,
@@ -1897,16 +1809,9 @@ mod tests {
                 "Malformed",
             ),
         ];
-        let printed: Vec<(String, String)> = cases
-            .iter()
-            .map(|(err, _)| (format!("{err:?}"), effect_error_kind(err).to_string()))
-            .collect();
-        let wanted: Vec<(String, String)> = cases
-            .iter()
-            .map(|(err, want)| (format!("{err:?}"), (*want).to_owned()))
-            .collect();
-        assert_eq!(printed, wanted);
-
+        for (err, label) in &cases {
+            assert_eq!(effect_error_kind(err).to_string(), *label, "{err:?}");
+        }
         let reached: BTreeSet<&str> = cases.iter().map(|(err, _)| variant_of(err)).collect();
         assert_eq!(
             reached,
