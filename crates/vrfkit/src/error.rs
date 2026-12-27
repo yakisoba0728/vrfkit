@@ -68,6 +68,10 @@ pub enum CliError {
 
     #[error("{0}")]
     Usage(String),
+
+    /// Fixed CLI diagnostic without the input name or replay-derived text.
+    #[error("{0}")]
+    Redacted(&'static str),
 }
 
 /// The wire id, or the zero-based chunk index when the id never parsed.
@@ -85,6 +89,30 @@ impl CliError {
             crate::ReadError::Consumer(e) => e.into(),
             crate::ReadError::InputLimit { .. } => io::Error::other(error).into(),
         }
+    }
+
+    pub(crate) fn redacted(self) -> Self {
+        let category = match self {
+            Self::Io(e) => {
+                return Self::Io(io::Error::new(e.kind(), "replay or output unavailable"));
+            }
+            Self::Container(_) => "invalid replay container",
+            Self::Frame(_) => "invalid replay frame",
+            Self::UnsupportedBranch { .. } => "unsupported replay build",
+            Self::Gameplay(_) => "gameplay evidence error",
+            #[cfg(feature = "export")]
+            Self::Viewer(crate::vrfview::Error::Roster) => {
+                "no players with verified roster identities"
+            }
+            #[cfg(feature = "export")]
+            Self::Viewer(crate::vrfview::Error::Movement) => {
+                "no movement with verified player identities"
+            }
+            #[cfg(feature = "export")]
+            Self::Viewer(_) => "viewer evidence error",
+            _ => "replay processing failed",
+        };
+        Self::Redacted(category)
     }
 
     /// Attach a snapshot's identity to a container or frame failure raised

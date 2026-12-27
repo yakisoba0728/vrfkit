@@ -95,7 +95,7 @@ fn input_errors_name_the_path() {
     let dir = scratch("cli-messages", "input");
     let missing = dir.join("missing.vrf");
     let out = dir.join("out");
-    for sub in subcommands() {
+    for sub in subcommands().into_iter().filter(|&s| s != "vrfview") {
         let mut args = vec![sub, path_arg(&dir)];
         if sub == "export" {
             args.extend(["--out", path_arg(&out)]);
@@ -111,6 +111,75 @@ fn input_errors_name_the_path() {
         let expected = format!("error: I/O error: {}: ", missing.display());
         assert!(run.stderr.contains(&expected), "{args:?}: {}", run.stderr);
     }
+}
+
+#[test]
+fn redacted_errors_never_echo_paths_arguments_or_replay_text() {
+    let dir = scratch("cli-messages", "hidden-directory");
+    let missing = dir.join("hidden-input.vrf");
+    let bad = dir.join("hidden-branch.vrf");
+    let mut data = replay_info(&Info::default());
+    data.extend(chunk(
+        0,
+        &header_payload_for_branch("hidden-text", 2, &[0; 4]),
+    ));
+    data.push(0);
+    fs::write(&bad, data).unwrap();
+    for command in [
+        &["inspect", "--redact-identifiers"][..],
+        &["inspect", "--json", "--redact-identifiers"],
+        &["gameplay", "--json"],
+        &["vrfview"],
+        &["vrfview", "--gzip"],
+    ] {
+        if command[0] == "vrfview" && !cfg!(feature = "export") {
+            continue;
+        }
+        for (tail, category) in [
+            (vec![path_arg(&dir)], "I/O error"),
+            (vec![path_arg(&missing)], "I/O error"),
+            (
+                vec![path_arg(&bad)],
+                if command[0] == "inspect" {
+                    "invalid replay container"
+                } else {
+                    "unsupported replay build"
+                },
+            ),
+            (vec![path_arg(&missing), "hidden-extra"], "surplus argument"),
+            (vec!["--hidden-option"], "surplus argument"),
+        ] {
+            let run = vrfkit(&[command, &tail].concat());
+            assert_eq!(run.code, Some(1));
+            assert!(run.stdout.is_empty());
+            assert!(run.stderr.contains(category), "{command:?} {}", run.stderr);
+            for forbidden in [
+                "hidden-",
+                path_arg(&dir),
+                path_arg(&missing),
+                path_arg(&bad),
+            ] {
+                assert!(!run.stderr.contains(forbidden));
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn invalid_utf8_diagnostic_omits_argument_bytes() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    let run = std::process::Command::new(env!("CARGO_BIN_EXE_vrfkit"))
+        .arg("vrfview")
+        .arg(OsStr::from_bytes(b"hidden-\xff"))
+        .output()
+        .unwrap();
+    assert_eq!(run.status.code(), Some(2));
+    assert!(run.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8(run.stderr).unwrap().trim(),
+        "error: argument is not valid UTF-8"
+    );
 }
 
 /// An output under an existing file cannot be created; the message says where.
@@ -336,13 +405,14 @@ fn gated_help_and_gzip_options_obey_compiled_availability() {
         (["--gzip", "--gzip"], "duplicate option: --gzip"),
         (
             ["--gzip", "--gzip=1"],
-            "unknown vrfview option or surplus argument: --gzip=1",
+            "unknown vrfview option or surplus argument",
         ),
     ] {
         let run = vrfkit(&["vrfview", "missing.vrf", options[0], options[1]]);
         assert_eq!(run.code, Some(1));
         assert!(run.stdout.is_empty());
         assert!(!run.stderr.contains("missing.vrf"));
+        assert!(!run.stderr.contains("--gzip=1"));
         let expected = if cfg!(feature = "export") {
             cause
         } else {

@@ -98,7 +98,8 @@ pub fn run(args: &[String]) -> Result<u8, CliError> {
         "inspect" => {
             let (file, [redact_identifiers, json], []) =
                 parse(args, ["--redact-identifiers", "--json"], [])?;
-            inspect::run(file, redact_identifiers, json).map(|()| 0)
+            let result = inspect::run(file, redact_identifiers, json);
+            public_result(result, redact_identifiers)
         }
         "validate" => {
             let (file, [diagnostics], []) = parse(args, ["--diagnostics"], [])?;
@@ -106,7 +107,7 @@ pub fn run(args: &[String]) -> Result<u8, CliError> {
         }
         "gameplay" => {
             let (file, [json], []) = parse(args, ["--json"], [])?;
-            crate::gameplay_cli::run(file, json).map(|()| 0)
+            public_result(crate::gameplay_cli::run(file, json), json)
         }
         "diag" => {
             let (file, [include_payloads], [json]) = parse(
@@ -138,6 +139,12 @@ pub fn run(args: &[String]) -> Result<u8, CliError> {
             USAGE.concat()
         ))),
     }
+}
+
+fn public_result(result: Result<(), CliError>, redact: bool) -> Result<u8, CliError> {
+    result
+        .map(|()| 0)
+        .map_err(|e| if redact { e.redacted() } else { e })
 }
 
 const SUBCOMMANDS: &[&str] = &[
@@ -229,10 +236,20 @@ fn parse<'a, const F: usize, const V: usize>(
             } else {
                 ""
             };
+            let sensitive = match args[1].as_str() {
+                "vrfview" => true,
+                "gameplay" => args[2..].iter().any(|v| v == "--json"),
+                "inspect" => args[2..].iter().any(|v| v == "--redact-identifiers"),
+                _ => false,
+            };
+            let detail = if sensitive {
+                String::new()
+            } else {
+                format!(": {}", safe(arg))
+            };
             CliError::Usage(format!(
-                "unknown {} option or surplus argument: {}{hint}",
-                args[1],
-                safe(arg)
+                "unknown {} option or surplus argument{detail}{hint}",
+                args[1]
             ))
         };
         let duplicate = |name: &str| CliError::Usage(format!("duplicate option: {name}"));
@@ -310,7 +327,9 @@ fn vrfview(args: &[String], terminal: bool) -> Result<(), CliError> {
             "refusing --gzip output to a terminal, redirect stdout to a file or pipe".into(),
         ));
     }
-    let (bundle, _) = options.read_path(file).map_err(CliError::from_read)?;
+    let (bundle, _) = options
+        .read_path(file)
+        .map_err(|e| CliError::from_read(e).redacted())?;
     let mut out = io::BufWriter::new(io::stdout().lock());
     if gzip {
         bundle.write_gzip(out)?;
