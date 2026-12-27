@@ -57,6 +57,7 @@ pub struct RewardLedger {
     pub windows: u64,
     pub info_actors: u64,
     pub linked_actors: u64,
+    verified: BTreeMap<u32, u32>,
     /// Resized away without any observation at the index.
     pub unobserved_slots_truncated: u64,
 }
@@ -64,7 +65,7 @@ pub struct RewardLedger {
 #[derive(Default)]
 pub(super) struct Builder {
     info_owners: BTreeMap<u32, BTreeSet<u32>>,
-    owner_states: BTreeMap<u32, Option<u32>>,
+    owner_states: BTreeMap<u32, BTreeSet<u32>>,
     windows: BTreeMap<u32, Vec<(RewardPosition, TrackedRewards)>>,
 }
 
@@ -84,20 +85,16 @@ impl Builder {
             return Err(error);
         }
         let owner = checked_guid(field).map_err(|_| error)?;
+        if owner == actor {
+            return Err(error);
+        }
         if owner == 0 {
             return Ok(());
         }
         if group == OWNER_EXCLUSIVE_PLAYER_INFO {
             self.info_owners.entry(actor).or_default().insert(owner);
         } else {
-            self.owner_states
-                .entry(owner)
-                .and_modify(|state| {
-                    if *state != Some(actor) {
-                        *state = None;
-                    }
-                })
-                .or_insert(Some(actor));
+            self.owner_states.entry(owner).or_default().insert(actor);
         }
         Ok(())
     }
@@ -134,26 +131,62 @@ impl Builder {
         Ok(())
     }
 
-    fn player(&self, info: u32) -> Option<u32> {
+    // Propagate competing claims even from actors without reward windows.
+    // Collapse per controller first to avoid a many-to-many expansion.
+    fn claims(&self) -> BTreeMap<u32, Option<u32>> {
+        fn claim(table: &mut BTreeMap<u32, Option<u32>>, key: u32, info: Option<u32>) {
+            let prior = table.entry(key).or_insert(info);
+            if *prior != info {
+                *prior = None;
+            }
+        }
+
+        let mut controllers = BTreeMap::new();
+        for (&info, owners) in &self.info_owners {
+            for &owner in owners {
+                claim(&mut controllers, owner, Some(info));
+            }
+        }
+        let mut claims = BTreeMap::new();
+        for (owner, info) in controllers {
+            if let Some(states) = self.owner_states.get(&owner) {
+                for &state in states {
+                    claim(&mut claims, state, info);
+                }
+            }
+        }
+        claims
+    }
+
+    fn player(&self, info: u32) -> Option<(u32, bool)> {
         let mut joined = None;
+        let mut complete = true;
         for owner in self.info_owners.get(&info)? {
-            if let Some(&state) = self.owner_states.get(owner) {
-                let candidate = state?;
-                if joined.is_some_and(|prior| prior != candidate) {
+            if let Some(states) = self.owner_states.get(owner) {
+                let &candidate = states.first()?;
+                if states.len() != 1 || joined.is_some_and(|prior| prior != candidate) {
                     return None;
                 }
                 joined = Some(candidate);
+            } else {
+                complete = false;
             }
         }
-        joined
+        joined.map(|state| (state, complete))
     }
 
     pub fn finish(mut self, counts: &RouteCounts) -> Result<RewardLedger, MatchError> {
         let mut result = RewardLedger::default();
+        let claims = self.claims();
         let mut actors: Vec<_> = std::mem::take(&mut self.windows).into_iter().collect();
         actors.sort_unstable_by_key(|(_, rows)| rows.first().map(|(at, _)| at.parent_row_ordinal));
         for (info, mut windows) in actors {
-            let player = self.player(info);
+            let player = self.player(info).map(|(state, complete)| {
+                if complete && claims.get(&state) == Some(&Some(info)) {
+                    result.verified.insert(info, state);
+                }
+                state
+            });
             result.info_actors += 1;
             result.linked_actors += u64::from(player.is_some());
             result.windows += windows.len() as u64;
@@ -172,6 +205,20 @@ impl Builder {
 }
 
 impl RewardLedger {
+    /// A stricter whole-replay link for an info actor with reward windows.
+    /// Every nonzero owner must identify the same PlayerState and no other
+    /// info actor may claim that state, even indirectly. The v1
+    /// [shared-owner link](RewardLife::player_state_net_guid) stays available.
+    #[must_use]
+    pub fn verified_player_state(&self, info_net_guid: u32) -> Option<u32> {
+        self.verified.get(&info_net_guid).copied()
+    }
+
+    /// Verified (info actor, PlayerState) pairs in info actor order.
+    pub fn verified_links(&self) -> impl ExactSizeIterator<Item = (u32, u32)> + '_ {
+        self.verified.iter().map(|(&info, &player)| (info, player))
+    }
+
     fn apply(
         &mut self,
         slots: &mut Vec<Option<RewardLife>>,

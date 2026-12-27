@@ -893,6 +893,57 @@ mod reward_ledger {
     }
 
     #[test]
+    fn neither_reward_actor_can_certify_itself() {
+        for group in [OWNER_EXCLUSIVE_PLAYER_INFO, BOMB_PLAYER_STATE] {
+            let mut b = rewards::Builder::default();
+            assert_eq!(
+                b.owner(&owner(group, 128, 128)),
+                Err(MatchError::Field("Owner"))
+            );
+            b.owner(&owner(group, 128, 0)).unwrap();
+            b.owner(&owner(group, 128, 144)).unwrap();
+        }
+    }
+
+    #[test]
+    fn strict_reward_links_require_all_controllers_and_unique_reverse_claims() {
+        for (owners, states, expected) in [
+            (vec![(2, 8), (2, 0)], vec![(10, 8)], Some(10)),
+            (vec![(2, 8), (2, 12)], vec![(10, 8), (10, 12)], Some(10)),
+            (vec![(2, 8), (2, 12)], vec![(10, 8)], None),
+            (vec![(2, 8), (4, 8)], vec![(10, 8)], None),
+            (
+                vec![(2, 8), (4, 12), (4, 14)],
+                vec![(10, 8), (10, 12)],
+                None,
+            ),
+            (
+                vec![(2, 8), (4, 12)],
+                vec![(10, 8), (10, 12), (16, 12)],
+                None,
+            ),
+        ] {
+            let mut b = rewards::Builder::default();
+            for (actor, controller) in owners {
+                b.owner(&owner(OWNER_EXCLUSIVE_PLAYER_INFO, actor, controller))
+                    .unwrap();
+            }
+            for (actor, controller) in states {
+                b.owner(&owner(BOMB_PLAYER_STATE, actor, controller))
+                    .unwrap();
+            }
+            b.observe(&[info(2)], &[delta(1, vec![named(0, "A")])], 1)
+                .unwrap();
+            let ledger = b.finish(&observed(1)).unwrap();
+            assert_eq!(ledger.linked_actors, 1);
+            assert_eq!(ledger.lives[0].player_state_net_guid, Some(10));
+            assert_eq!(ledger.verified_player_state(2), expected);
+            assert_eq!(ledger.verified_player_state(4), None);
+            assert!(ledger.verified_links().eq(expected.map(|state| (2, state))));
+        }
+    }
+
+    #[test]
     fn refused_or_unattributed_updates_cannot_publish_partial_lives() {
         let mut b = rewards::Builder::default();
         for i in 0..6 {
