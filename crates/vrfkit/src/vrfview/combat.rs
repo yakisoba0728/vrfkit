@@ -72,7 +72,8 @@ impl Timeline {
     fn combat_round(&self, time: u32) -> Option<u32> {
         let i = self.rounds.partition_point(|r| r.start <= time);
         let round = self.rounds.get(i.checked_sub(1)?)?;
-        (round.start < time && u64::from(time) < round.end).then_some(round.start)
+        let native = round.native_start?;
+        (native < time && u64::from(time) < round.end).then_some(native)
     }
 
     pub(super) fn combat(

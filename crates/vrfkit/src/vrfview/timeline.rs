@@ -128,7 +128,7 @@ impl Timeline {
         final_end: u64,
         players: &Players,
     ) -> Result<(), super::Error> {
-        if table.played.is_empty() {
+        if table.played.is_empty() && table.starts.is_empty() {
             count(&mut self.diagnostics, "unsegmented", 1);
             self.rounds.push(Round {
                 number: 1,
@@ -138,19 +138,36 @@ impl Timeline {
             });
             return Ok(());
         }
-        let start = |r: &crate::gameplay::PlayedRound| {
-            r.declaration
-                .map(|d| d.time_ms)
-                .unwrap_or_else(|| r.start_ms.unwrap_or(r.open_ms))
+        let fallback;
+        let played = if table.played.is_empty() {
+            count(&mut self.diagnostics, "missingRoundPhases", 1);
+            fallback = table
+                .starts
+                .iter()
+                .map(|&d| crate::gameplay::PlayedRound {
+                    open_ms: d.time_ms,
+                    declaration: Some(d),
+                    ..Default::default()
+                })
+                .collect::<Vec<_>>();
+            &fallback
+        } else {
+            &table.played
         };
-        for (i, r) in table.played.iter().enumerate() {
+        let start = |r: &crate::gameplay::PlayedRound| {
+            let native = r.declaration.map(|d| d.time_ms).or(r.start_ms);
+            r.reset_ms
+                .filter(|&t| native.is_none_or(|ms| t <= ms))
+                .or(native)
+                .unwrap_or(r.open_ms)
+        };
+        for (i, r) in played.iter().enumerate() {
             let t = start(r);
-            let end = table
-                .played
+            let end = played
                 .get(i + 1)
                 .map(|r| u64::from(start(r)))
                 .unwrap_or_else(|| final_end.max(u64::from(t) + 1));
-            if end <= u64::from(t) {
+            if end <= u64::from(t) || r.declaration.is_some_and(|d| u64::from(d.time_ms) >= end) {
                 return Err(super::Error::Rounds);
             }
             let within = |v: &u32| *v >= t && u64::from(*v) < end;
@@ -165,6 +182,7 @@ impl Timeline {
             self.rounds.push(Round {
                 number: i + 1,
                 source_number: r.round_number(),
+                native_start: r.declaration.map(|d| d.time_ms),
                 start: t,
                 end,
                 live,

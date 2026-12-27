@@ -418,7 +418,8 @@ fn combat(hits: Vec<scores::Hit>, deaths: Vec<gameplay::Death>) -> Timeline {
     let mut out = Timeline::default();
     for start in [100, 500] {
         out.rounds.push(Round {
-            start,
+            start: start - 20,
+            native_start: Some(start),
             end: u64::from(start) + 400,
             ..Default::default()
         });
@@ -636,4 +637,53 @@ fn casts_require_an_agreed_origin_and_a_time_inside_the_native_interval() {
             assert_eq!(out.diagnostics["unplacedCast"], 1);
         }
     }
+}
+
+#[test]
+fn verified_resets_precede_native_boundaries_without_changing_death_evidence() {
+    let starts = [100, 400].map(|time_ms| RoundStart {
+        round_number: time_ms / 100,
+        time_ms,
+        event_row_ordinal: 0,
+    });
+    let mut table = RoundTable {
+        starts: starts.to_vec(),
+        ..Default::default()
+    };
+    let players = Players::default();
+    let project = |table: &RoundTable| {
+        let mut out = Timeline::default();
+        out.rounds(table, 1, 500, &players).unwrap();
+        out
+    };
+    let fallback = project(&table);
+    assert_eq!(fallback.rounds.len(), 2);
+    assert_eq!(fallback.rounds[0].start, 100);
+    assert_eq!(fallback.rounds[0].end, 400);
+    for d in starts {
+        table.played.push(PlayedRound {
+            open_ms: d.time_ms - 10,
+            reset_ms: Some(d.time_ms - 10),
+            declaration: Some(d),
+            ..Default::default()
+        });
+    }
+    let out = project(&table);
+    assert_eq!(out.rounds[0].start, 90);
+    assert_eq!(out.rounds[0].end, 390);
+    assert_eq!(out.rounds[1].start, 390);
+    assert_eq!(out.rounds[1].native_start, Some(400));
+    assert!(
+        to_value(&out.rounds[0])
+            .unwrap()
+            .get("nativeStart")
+            .is_none()
+    );
+    table.played[1].reset_ms = Some(401);
+    assert_eq!(project(&table).rounds[1].start, 400);
+    table.played[1].reset_ms = Some(100);
+    assert!(matches!(
+        Timeline::default().rounds(&table, 1, 500, &players),
+        Err(Error::Rounds)
+    ));
 }

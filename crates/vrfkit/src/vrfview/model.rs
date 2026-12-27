@@ -80,6 +80,8 @@ pub(super) struct Round {
     pub number: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_number: Option<u32>,
+    #[serde(skip)]
+    pub native_start: Option<u32>,
     pub start: u32,
     pub end: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
