@@ -130,7 +130,7 @@ def _prediction(size, children):
     return tuple(points)
 
 
-def _decode(row, spec):
+def _decode(row, spec, *, build=None):
     raw, count = row["raw_bits"], row["bit_count"]
     if not valid_window(raw, count):
         raise ValueError("invalid raw_bits or bit_count")
@@ -150,7 +150,7 @@ def _decode(row, spec):
     points = _prediction(size, children) if path_point else ()
     issue = None
     if not path_point:
-        issue = shape_issue(size, seen, trailer)
+        issue = shape_issue(size, seen, trailer, build=build, leaves=leaves if spec == ROUTES[BLINDS] else None)
         if len({j for j, *_ in leaves}) != seen:
             issue = "blind_profile_empty_item"
         elif any(a[:2] >= b[:2] for a, b in zip(leaves, leaves[1:])):
@@ -163,11 +163,11 @@ def inspect(row: dict, spec: dict) -> tuple[int, Counter, dict]:
     return _decode(row, spec)[0]
 
 
-def inspect_blind(row, spec):
+def inspect_blind(row, spec, *, build=None):
     """Return syntax observations and an independent measured-shape refusal, if any."""
     if (row.get("group_path"), row.get("field_name"), row.get("compatible_checksum")) != BLINDS:
         raise ValueError("wrong ActiveBlinds route")
-    parsed, _, issue = _decode(row, spec)
+    parsed, _, issue = _decode(row, spec, build=build)
     return parsed, issue
 
 
@@ -200,13 +200,17 @@ def _blind_spec(members: dict) -> dict:
 
 
 def declared_specs(export: Path) -> tuple[dict, dict]:
-    """`(specs, problems)`: the member spec each route of one export is read
-    with, and `{route, or None for the manifest: why}` for the unusable ones."""
+    """Return route specifications and problems keyed by route or None for the manifest."""
+    return _export_specs(export)[:2]
+
+
+def _export_specs(export):
     specs = {PATH: ROUTES[PATH]}
     try:
-        groups = main_declarations(load_manifest(export), paths={BLINDS[0], PATH_GROUP})
+        manifest = load_manifest(export)
+        groups = main_declarations(manifest, paths={BLINDS[0], PATH_GROUP})
     except (OSError, TypeError, ValueError) as exc:
-        return specs, {None: exc}
+        return specs, {None: exc}, None
     problems = {}
     try:
         specs[BLINDS] = _blind_spec(groups[BLINDS[0]])
@@ -220,7 +224,7 @@ def declared_specs(export: Path) -> tuple[dict, dict]:
         if observed is not None and observed.get(handle) != declaration:
             problems[PATH] = ValueError(f"{label} handle {handle}: {observed.get(handle)} != {declaration}")
             break
-    return specs, problems
+    return specs, problems, manifest.get("replay_build")
 
 
 def compare_children(parent: dict, expected: dict, emitted: list[dict]) -> None:
@@ -288,7 +292,7 @@ def check_export(export: Path, compare_typed: bool, *, require_blind_shape=False
     typed = Counter({key[1]: 0 for key in ROUTES})
     shapes = Counter()
     pending = {key[1]: [] for key in ROUTES}
-    specs, problems = declared_specs(export)
+    specs, problems, build = _export_specs(export)
     routes = {key[:2]: key for key in ROUTES}
     seen = set()
     for i, row in relevant_rows(export, compare_typed, with_ordinals=True):
@@ -316,7 +320,7 @@ def check_export(export: Path, compare_typed: bool, *, require_blind_shape=False
             continue
         try:
             if key == BLINDS:
-                parsed, issue = inspect_blind(row, specs[key])
+                parsed, issue = inspect_blind(row, specs[key], build=build)
                 shapes[issue or "measured"] += 1
                 failed |= bool(issue and require_blind_shape)
             else:

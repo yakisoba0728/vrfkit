@@ -109,7 +109,7 @@ def read(rows, build, scopes, registries, actors):
                 record["value"] = decoder.duration(row)
             else:
                 delta = record["delta"] = decoder.array(batch)
-                issue = shape_issue(delta["size"], delta["writes"], delta["extra_zero"])
+                issue = shape_issue(delta["size"], delta["writes"], delta["extra_zero"], build=build)
                 record["array_shape"] = issue or "measured"
                 if issue:
                     raise WireError(issue)

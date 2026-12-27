@@ -12,6 +12,52 @@ from wire_bits import WireError
 
 
 class TestManager(unittest.TestCase):
+    def test_fourth_slot_requires_one_complete_append_on_the_measured_build(self):
+        build = f.PREFIX + "13.11"
+        spec = arrays.ROUTES[arrays.BLINDS]
+        item = f.item()
+        append = [(3, item)]
+        decoder = f.decoder(build)
+
+        def check(rows, release, expected="blind_profile_capacity"):
+            frame = decoder.array(rows)
+            self.assertEqual(shape_issue(frame["size"], frame["writes"], frame["extra_zero"],
+                                         build=release), expected)
+            parsed, issue = arrays.inspect_blind(rows[-1][1], spec, build=release)
+            self.assertEqual(parsed[0], len(frame["writes"]))
+            self.assertEqual(issue, expected)
+
+        rows = f.delta(4, append)
+        check(rows, build, None)
+        reordered = spec | {6: spec[7], 7: spec[6]}
+        self.assertEqual(arrays.inspect_blind(rows[-1][1], reordered, build=build)[1], "blind_profile_capacity")
+        for release in (None, f.PREFIX + "13.10", f.PREFIX + "china-13.11", f.PREFIX + "13.12"):
+            with self.subTest(release=release):
+                check(rows, release)
+        for missing in item:
+            with self.subTest(missing=missing):
+                check(f.delta(4, [(3, {h: v for h, v in item.items() if h != missing})]), build)
+        for changes in ([(2, item)], [(3, f.item(source=0))], [(0, item), *append]):
+            check(f.delta(4, changes), build)
+        check(f.delta(4, [], extra=True), build)
+        check(f.delta(5, append), build)
+        self.assertEqual(shape_issue(4, 1, False, build=build), "blind_profile_capacity")
+        with self.assertRaises(ValueError):
+            arrays.inspect_blind(f.delta(4, append, extra=True)[-1][1], spec, build=build)
+
+    def test_readable_fourth_slot_needs_valid_literal_members(self):
+        build = f.PREFIX + "13.11"
+        flag = f.member(bytes([1]), "value_bool", True, 1)
+        for item in (f.item(effect=-1), f.item(build=f.MIDDLE), f.item(duration=0), f.item(seconds=1.1),
+                     f.item(source=423), f.item() | {6: flag}, f.item() | {7: flag},
+                     f.item() | {10: f.item()[11]}):
+            rows = f.delta(4, [(3, item)])
+            with self.assertRaises(WireError):
+                f.decoder(build).array(rows)
+            parsed, issue = arrays.inspect_blind(rows[-1][1], arrays.ROUTES[arrays.BLINDS], build=build)
+            self.assertEqual(len(parsed[2]), 9)
+            self.assertEqual(issue, "blind_profile_capacity")
+
     def test_order_name_form_and_field_coordinates(self):
         for build, source, slot, bits in ((f.OLD, "0", 4, 9), (f.MIDDLE, "0", 5, 9),
                                           (f.MODERN, "DedicatedServerWorldSourceID", 5, 297)):

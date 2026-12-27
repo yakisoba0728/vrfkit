@@ -11,8 +11,9 @@ from unittest import mock
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import (TempDirTestCase, declaration_fields, malformed_manifests, read_parquet,
+from support import (TempDirTestCase, declaration_fields, declaration_groups, malformed_manifests, read_parquet,
                      run_cli, write_manifest)
+import blind_fixtures as blind
 import validate_ability_array_evidence as evidence
 from wire_fixtures import BitWriter, array, field_row, field_schema
 
@@ -257,6 +258,19 @@ def blind_export(export, effect_handle, source_handle, hardcoded_source=False):
 
 
 class MainTests(TempDirTestCase):
+    def test_strict_fourth_append_is_build_specific_across_row_groups(self):
+        export = self.tmp()
+        rows = [r for _, r in blind.delta(4, [(3, blind.item())])]
+        groups = declaration_groups(blind.declarations())
+        for release, status in (("13.11", "measured"), ("13.10", "blind_profile_capacity"),
+                                ("china-13.11", "blind_profile_capacity")):
+            manifest = {"replay_build": blind.PREFIX + release, "net_field_export_groups": groups}
+            write_export(export, rows, json.dumps(manifest), row_group_size=2)
+            code, out, err = run_cli(evidence.main, export, "--compare-typed", "--require-blind-shape")
+            self.assertEqual(code, int(status != "measured"), out + err)
+            self.assertIn(f"'{status}': 1", out)
+            self.assertIn("'ActiveBlinds': 1", out)
+
     def test_shape_gate_retains_the_count_of_readable_parents(self):
         export = blind_export(self.tmp(), 4, 5)
         path = export / "fields.parquet"

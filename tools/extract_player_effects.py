@@ -54,14 +54,14 @@ COUNTERS = ("blind_update", "continuous_start", "continuous_stop",
 _CONTEXT_OF = itemgetter(*CONTEXT)
 
 
-def blind_coverage(parent: dict, children: list[dict]) -> str:
+def blind_coverage(parent: dict, children: list[dict], *, build=None) -> str:
     """Classify one delta without inferring missing records or their targets."""
     if (parent.get("compatible_checksum") != BLIND_CHECKSUM
             or parent.get("handle") != 2 or parent.get("bit_count") is None
             or parent.get("raw_bits") is None):
         return "unknown"
     try:
-        (_, _, expected), issue = arrays.inspect_blind(parent, arrays.ROUTES[arrays.BLINDS])
+        (_, _, expected), issue = arrays.inspect_blind(parent, arrays.ROUTES[arrays.BLINDS], build=build)
     except ValueError:
         return "unknown"
     if len(expected) != len(children):
@@ -91,10 +91,11 @@ class _Observations:
     """Assemble invocation records from rows in wire order, judging each
     ActiveBlinds parent against the children that preceded it."""
 
-    def __init__(self, records, columns, bodies, paths, *, parent_only=False, decoder=None):
+    def __init__(self, records, columns, bodies, paths, *, parent_only=False, decoder=None, build=None):
         self.records = records
         self.tally = Counter()
         self.parent_only = parent_only
+        self.build = build
         self.decoder = decoder
         self.coverage = dict.fromkeys(("verified", "empty_delta", "missing_or_partial", "unknown",
                                        "unsupported_build"), 0)
@@ -112,7 +113,7 @@ class _Observations:
         except WireError:
             self.tally["blind_parent_decode_rejections"] += 1
             return "missing_or_partial" if self._children else "unknown"
-        if issue := blind_manager.shape_issue(frame["size"], frame["writes"], frame["extra_zero"]):
+        if issue := blind_manager.shape_issue(frame["size"], frame["writes"], frame["extra_zero"], build=self.build):
             return issue
         if not frame["writes"]:
             return "empty_delta"
@@ -135,7 +136,7 @@ class _Observations:
             return self._indexed(i, row, context)
         if self._children and self._children[0][0] != i - len(self._children):
             return "missing_or_partial"
-        return blind_coverage(row, [child for _, child in self._children])
+        return blind_coverage(row, [child for _, child in self._children], build=self.build)
 
     def add(self, i, values):
         context = values[:len(CONTEXT)]
@@ -288,7 +289,7 @@ def build(export_dir: Path, *, array=list) -> dict:
         require_selected_keys(batch, mask, CONTEXT[:4], ("object_net_guid",))
         return mask
 
-    found = _Observations(array(), columns, bodies, paths, parent_only=parent_only, decoder=decoder)
+    found = _Observations(array(), columns, bodies, paths, parent_only=parent_only, decoder=decoder, build=build)
     with closing(iter_selected(path, columns, selected, batch_size=16384, as_tuple=True)) as fields:
         for i, values in fields:
             found.add(i, values)

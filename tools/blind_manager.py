@@ -26,9 +26,28 @@ MEMBERS = {
 KEYS = frozenset(MEMBERS[h][0] for h in range(3, 12))
 
 
-def shape_issue(size, changed, extra_zero):
-    """The measured serializer adds a zero only to nonempty arrays with no edits."""
-    if size > 3:
+def _fourth_append(changed, leaves):
+    if leaves is None:
+        # Decoder.array already checked each member and its wire order.
+        if not isinstance(changed, dict) or changed.keys() != {3}:
+            return False
+        slot = changed[3]
+        return slot.keys() == KEYS and bool(slot["CausingActor"]["value"])
+    if changed != 1 or [(j, h) for j, h, *_ in leaves] != [(3, h) for h in range(3, 12)]:
+        return False
+    try:
+        for _, handle, width, data in leaves:
+            _, value = _member(MEMBERS[handle][0], data, width, False)
+            if handle == 11 and not value:
+                return False
+    except WireError:
+        return False
+    return True
+
+
+def shape_issue(size, changed, extra_zero, *, build=None, leaves=None):
+    """Only global 13.11 has a measured fourth slot, as one complete append."""
+    if size > 3 and not (size == 4 and build == PREFIX + "13.11" and _fourth_append(changed, leaves)):
         return "blind_profile_capacity"
     if (size > 0 and not changed) != extra_zero:
         return "blind_profile_extra_zero" if extra_zero else "blind_profile_missing_zero"

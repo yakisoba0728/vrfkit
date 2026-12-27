@@ -14,11 +14,11 @@ class PlayerEffectTests(TempDirTestCase):
     def setUp(self):
         self.root = self.tmp()
 
-    def export(self, fields, players=None, *, legacy=False):
+    def export(self, fields, players=None, *, legacy=False, build=None):
         if players is None:
             players = [{"character_net_guid": 20, "subject": "target",
                         "possessed_character": 412}]
-        write_manifest(self.root, {"players": players})
+        write_manifest(self.root, {"players": players, **({"replay_build": build} if build else {})})
         schema = field_schema(effects.COLUMNS) if legacy else FIELD_SCHEMA
         write_rows(self.root / "fields.parquet", fields, schema)
         pq.write_table(pa.table({"net_guid": [99],
@@ -161,6 +161,15 @@ class PlayerEffectTests(TempDirTestCase):
                                                     "SourceID" if build == blind.OLD else "EffectID"})
             self.assertEqual(doc["totals"]["blind_updates_from_parent"], 2)
             self.assertEqual(doc["totals"]["blind_coverage_counts"]["empty_delta"], 1)
+
+    def test_manifest_build_controls_fourth_append_coverage(self):
+        rows = [r for _, r in blind.delta(4, [(3, blind.item())])]
+        for release, expected in (("13.11", "verified"), ("china-13.11", "blind_profile_capacity")):
+            with self.subTest(release=release):
+                doc = self.export(rows, build=blind.PREFIX + release)
+                self.assertEqual(doc["totals"]["blind_coverage_counts"][expected], 1)
+                self.assertEqual(doc["totals"]["verified_blind_updates"], int(expected == "verified"))
+                self.assertEqual([r["blind_evidence"] for r in doc["records"]], [expected])
 
     def test_unmeasured_blind_layouts_preserve_only_observed_updates(self):
         for build in (blind.OLD, blind.MODERN):

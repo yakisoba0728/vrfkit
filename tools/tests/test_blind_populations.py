@@ -12,10 +12,21 @@ from wire_fixtures import FIELD_SCHEMA
 
 
 class PopulationTests(support.TempDirTestCase):
-    def play(self, rows, *, scope=None):
+    def play(self, rows, *, scope=None, build=f.MODERN):
         declared = Declarations(f.declarations(), {f.GROUP: 15 if scope is not None else None})
-        return stream.read(rows, f.MODERN, {scope: declared}, {scope: {208: ("BlindManagerComponent", 200)}},
+        return stream.read(rows, build, {scope: declared}, {scope: {208: ("BlindManagerComponent", 200)}},
                            {scope: Actors([f.actor()])})
+
+    def test_fourth_append_retains_the_three_preceding_blinds(self):
+        rows = f.delta(3, [(i, f.item(i, 80 + i)) for i in range(3)])
+        rows += f.delta(4, [(3, f.item(3, 83))], index=70, t=90, packet=5)
+        accepted = self.play(rows, build=f.PREFIX + "13.11")
+        self.assertEqual([w["status"] for w in accepted.writes], ["decoded", "decoded"])
+        self.assertEqual(len(accepted.entries), 4)
+        self.assertEqual(list(accepted.writes[-1]["delta"]["writes"]), [3])
+        refused = self.play(rows, build=f.PREFIX + "china-13.11")
+        self.assertEqual([w["status"] for w in refused.writes], ["decoded", "blind_profile_capacity"])
+        self.assertEqual([e["invalidated_at"] for e in refused.entries], [70] * 3)
 
     def test_missing_time_ms_closes_the_input(self):
         out = self.tmp()
