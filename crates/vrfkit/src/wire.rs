@@ -7,6 +7,7 @@
 //! and each checkpoint have independent counters and NetGUID namespaces.
 //! No inferred item names, asset catalogue or audio playback are involved.
 
+pub mod aliases;
 mod declarations;
 /// Additional direct and nested codes available on demand.
 pub mod enums;
