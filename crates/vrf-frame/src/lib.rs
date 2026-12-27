@@ -107,6 +107,22 @@ pub struct FrameTimeRange {
 }
 
 impl FrameTimeRange {
+    /// Inclusive bounds for a single observed frame time.
+    #[must_use]
+    pub const fn at(time_ms: u32) -> Self {
+        Self {
+            min_ms: time_ms,
+            max_ms: time_ms,
+        }
+    }
+
+    /// The common rounded millisecond, if the finite frames agree.
+    /// Check the walk's non-finite count before comparing complete snapshots.
+    #[must_use]
+    pub fn single_ms(self) -> Option<u32> {
+        (self.min_ms == self.max_ms).then_some(self.min_ms)
+    }
+
     /// Extend the bounds across another chunk, irrespective of file order.
     #[must_use]
     pub fn union(self, other: Self) -> Self {
@@ -406,10 +422,7 @@ fn walk<const DETAIL: bool>(
         meta.time_seconds = reader.read_f32()?;
         let time_ms = match frame_time_ms(meta.time_seconds)? {
             Some(ms) => {
-                let time = FrameTimeRange {
-                    min_ms: ms,
-                    max_ms: ms,
-                };
+                let time = FrameTimeRange::at(ms);
                 frame_times = Some(frame_times.map_or(time, |range| range.union(time)));
                 ms
             }
@@ -702,6 +715,15 @@ mod tests {
         assert_eq!(walk.non_finite_times, 3);
         assert_eq!((walk.frames, walk.packets), (5, 5));
         assert_eq!(times, [0, 1_500, 0, 0, 0]);
+    }
+
+    #[test]
+    fn a_single_millisecond_requires_agreement_across_chunks() {
+        for ms in [0, 1, u32::MAX] {
+            let range = FrameTimeRange::at(ms);
+            assert_eq!(range.union(range).single_ms(), Some(ms));
+            assert_eq!(range.union(FrameTimeRange::at(ms ^ 1)).single_ms(), None);
+        }
     }
 
     #[test]

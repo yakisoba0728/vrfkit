@@ -106,8 +106,9 @@ impl CheckpointSummary {
     /// For a snapshot spanning multiple times, use each row's `time_ms`.
     #[must_use]
     pub fn frame_time_ms(&self) -> Option<u32> {
-        let range = self.frame_times?;
-        (self.non_finite_frame_times == 0 && range.min_ms == range.max_ms).then_some(range.min_ms)
+        self.frame_times
+            .filter(|_| self.non_finite_frame_times == 0)?
+            .single_ms()
     }
 }
 
