@@ -181,6 +181,7 @@ pub(super) struct Event {
 #[serde(rename_all = "camelCase")]
 struct Provenance {
     source: &'static str,
+    projection: &'static str,
     build: Option<String>,
     vrfkit_version: &'static str,
     redacted: bool,
@@ -382,6 +383,7 @@ impl Timeline {
         }
         let provenance = Provenance {
             source: "vrfkit",
+            projection: "native",
             redacted: true,
             build: vrf_decode::measured_version(branch).map(|_| branch.clone()),
             vrfkit_version: env!("CARGO_PKG_VERSION"),

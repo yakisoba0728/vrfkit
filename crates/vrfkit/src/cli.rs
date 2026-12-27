@@ -1,5 +1,7 @@
 //! Argument parsing -- hand-rolled, no external dependencies.
 
+#[cfg(feature = "export")]
+use std::io::IsTerminal;
 use std::io::{self, Write};
 
 use crate::error::CliError;
@@ -46,7 +48,8 @@ SUBCOMMANDS:
     "    vrfview   Write a redacted vrfview v1 JSON bundle to stdout
               --sample-hz  Integer 1 to 1000 for movement sampling (default 12)
                            or 0 for all distinct timestamps
-              --gzip       Compress stdout with a reproducible gzip header
+              --gzip       Write reproducible gzip to a file or pipe
+                           (redirect stdout, terminal output is refused)
     export    Write six Parquet tables (fields, movement, actors,
               net_guids, events, partials) + manifest.json into --out,
               which must be new, empty or hold only export output:
@@ -116,7 +119,7 @@ pub fn run(args: &[String]) -> Result<u8, CliError> {
         #[cfg(feature = "export")]
         "export" => export(args).map(|()| 0),
         #[cfg(feature = "export")]
-        "vrfview" => vrfview(args).map(|()| 0),
+        "vrfview" => vrfview(args, io::stdout().is_terminal()).map(|()| 0),
         #[cfg(not(feature = "export"))]
         "export" | "vrfview" => Err(CliError::Usage(format!(
             "{subcommand} is not available: this binary was built without the `export` feature"
@@ -291,7 +294,7 @@ fn export(args: &[String]) -> Result<(), CliError> {
 }
 
 #[cfg(feature = "export")]
-fn vrfview(args: &[String]) -> Result<(), CliError> {
+fn vrfview(args: &[String], terminal: bool) -> Result<(), CliError> {
     const RATE: &str = "--sample-hz requires an integer in 0..=1000";
     let (file, [gzip], [rate]) = parse(args, ["--gzip"], [("--sample-hz", RATE)])?;
     let mut options = crate::vrfview::Options::default();
@@ -301,6 +304,11 @@ fn vrfview(args: &[String]) -> Result<(), CliError> {
             .ok()
             .and_then(|hz| options.with_sample_hz(hz).ok())
             .ok_or_else(|| CliError::Usage(RATE.to_owned()))?;
+    }
+    if gzip && terminal {
+        return Err(CliError::Usage(
+            "refusing --gzip output to a terminal, redirect stdout to a file or pipe".into(),
+        ));
     }
     let (bundle, _) = options.read_path(file).map_err(CliError::from_read)?;
     let mut out = io::BufWriter::new(io::stdout().lock());
@@ -362,6 +370,18 @@ mod tests {
                 other => panic!("{args:?}: {other:?}"),
             }
         }
+    }
+
+    #[cfg(feature = "export")]
+    #[test]
+    fn compressed_terminal_output_is_refused_before_opening_the_replay() {
+        let args = argv(&["vrfview", "missing.vrf", "--gzip"]);
+        assert!(matches!(
+            vrfview(&args, true),
+            Err(CliError::Usage(s)) if s.contains("--gzip") && s.contains("redirect stdout to a file or pipe")
+        ));
+        assert!(matches!(vrfview(&args, false), Err(CliError::Io(_))));
+        assert!(matches!(vrfview(&args[..3], true), Err(CliError::Io(_))));
     }
 
     fn argv(args: &[&str]) -> Vec<String> {

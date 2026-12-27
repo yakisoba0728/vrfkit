@@ -166,6 +166,7 @@ fn equal_times_use_physical_order_and_untrusted_metadata_is_absent() {
     );
     assert_eq!(doc["map"], json!({"name":"Unknown map"}));
     assert!(doc["provenance"]["build"].is_null());
+    assert_eq!(doc["provenance"]["projection"], "native");
     assert!(!doc.to_string().contains("private"));
     r.metadata
         .header
