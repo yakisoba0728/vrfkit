@@ -140,6 +140,40 @@ fn hardcoded_names_and_unseen_values_require_exact_raw_and_typed_agreement() {
 }
 
 #[test]
+fn timeout_state_requires_both_a_measured_build_and_slot() {
+    use crate::groups::BOMB_GAME_STATE as GROUP;
+    const CRC: u32 = 1_899_373_293;
+    const NAME: &str = "MatchTimeoutState";
+    for (release, slot) in [
+        ("13.01", None),
+        ("13.02", Some(73)),
+        ("13.04", Some(74)),
+        ("13.05", Some(74)),
+        ("13.06", None),
+        ("13.11", None),
+        ("china-13.11", None),
+    ] {
+        let branch = format!("++Ares-Core+release-{release}");
+        let decoder = Decoder::for_branch(&branch).unwrap();
+        for handle in [73, 74] {
+            let mut cache = NetGuidCache::new();
+            declare(&mut cache, 1, GROUP, handle, &[(NAME, CRC)]);
+            let mut row = field(GROUP, handle, NAME, CRC, &[2]);
+            row.bit_count = 3;
+            row.object_net_guid = None;
+            for scope in [Scope::Main, Scope::Checkpoint] {
+                let code = decoder.decode(PacketSchema(&cache), &row, scope).unwrap();
+                if Some(handle) == slot {
+                    assert!(matches!(code, Ok(Update::Direct(Code { value: 2, .. }))));
+                } else {
+                    assert_eq!(code, Err(Error::Scope), "{release} {handle} {scope:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn inherited_function_needs_both_its_declarations_and_a_clean_narrow_byte() {
     const BODY: &str = "/Game/GameModes/Bomb/TimedBomb.TimedBomb_C_ClassNetCache";
     const PARAMS: &str = "/Game/GameModes/Bomb/PlantedBomb.PlantedBomb_C:MulticastBeep";

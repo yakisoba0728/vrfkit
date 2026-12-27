@@ -4,6 +4,8 @@
 //! wire routes and never changes field values, including existing integers.
 //! One source field can back several array members or a complete wire call.
 //! A code verifies its own field, without claiming the entire RPC succeeded.
+//! Individual fields can have a narrower scope than the decoder. For example,
+//! MatchTimeoutState is measured at slot 73 on 13.02 and 74 on 13.04-13.05.
 //!
 //! ```no_run
 //! use vrfkit::{ReplayRecords, wire::enums::{Decoder, Scope}};
