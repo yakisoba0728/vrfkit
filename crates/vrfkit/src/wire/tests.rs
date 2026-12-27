@@ -12,7 +12,7 @@ const GUN: &str = "/Game/Equippables/Guns/Synthetic.Synthetic_C";
 const SKIN: [u32; 4] = [2532819111, 2485766016, 2510043805, 2442512846];
 const MULTI: &str = "/Script/ShooterGame.MultiItemSlot";
 
-fn field(path: &str, handle: u32, name: &str, crc: u32, bytes: &[u8]) -> FieldRecord {
+pub(super) fn field(path: &str, handle: u32, name: &str, crc: u32, bytes: &[u8]) -> FieldRecord {
     FieldRecord {
         time_ms: 1,
         packet_id: 2,
@@ -29,7 +29,13 @@ fn field(path: &str, handle: u32, name: &str, crc: u32, bytes: &[u8]) -> FieldRe
     }
 }
 
-fn declare(cache: &mut NetGuidCache, index: u32, path: &str, first: u32, members: &[(&str, u32)]) {
+pub(super) fn declare(
+    cache: &mut NetGuidCache,
+    index: u32,
+    path: &str,
+    first: u32,
+    members: &[(&str, u32)],
+) {
     cache
         .add_export_group(NetFieldExportGroup::new(
             path.into(),

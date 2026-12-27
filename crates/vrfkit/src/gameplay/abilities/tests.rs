@@ -568,3 +568,13 @@ fn a_controlled_pawn_requires_its_own_state_instigator_and_all_three_owners() {
         }
     }
 }
+
+#[test]
+fn generated_enum_checksums_use_complete_live_member_names() {
+    for h in [4, 6] {
+        let (name, crc) = window::signature(h, false).unwrap();
+        let signature = crate::wire::enums::signature(crc).unwrap();
+        assert!(signature.verifies(name));
+        assert!(!signature.verifies(signature.property));
+    }
+}

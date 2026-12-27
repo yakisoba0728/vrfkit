@@ -1,0 +1,324 @@
+use super::*;
+use crate::FieldValue;
+use crate::wire::tests::{declare, field};
+use vrf_schema::NetGuidCache;
+use vrf_testkit::{BitWrite, BitWriter};
+
+const BUILD: &str = "++Ares-Core+release-13.11";
+
+fn decoder() -> Decoder<'static> {
+    Decoder::for_branch(BUILD).unwrap()
+}
+
+#[test]
+fn descriptor_widths_and_negative_controls_cover_every_signature() {
+    let mut ids = std::collections::BTreeSet::new();
+    let mut nested = 0;
+    for &crc in signatures::CHECKSUMS {
+        let spec = signature(crc).unwrap();
+        assert!(ids.insert(crc));
+        nested += usize::from(spec.nested);
+        assert!((1..=8).contains(&spec.width));
+        let codes = (0..=u8::MAX).filter(|&v| spec.observed(v));
+        assert!(codes.clone().count() > 0);
+        for value in codes {
+            assert!(u32::from(value) < 1 << spec.width);
+        }
+        if matches!(crc, 4228208913 | 2267879547) {
+            assert!(!spec.verifies(spec.property));
+            assert!(!spec.verifies(&format!("{}_{}", spec.property, "0".repeat(32))));
+            continue;
+        }
+        assert!(spec.verifies(spec.property));
+        assert!(!spec.verifies(&format!("X{}", spec.property)));
+        for width in 1..=8 {
+            let actual =
+                vrf_schema::enum_checksum(spec.property, spec.cpp_type, spec.parent, width);
+            assert_eq!(actual == Some(crc), width == spec.width);
+        }
+        if spec.parent != 0 {
+            assert_ne!(
+                vrf_schema::enum_checksum(spec.property, spec.cpp_type, 0, spec.width),
+                Some(crc)
+            );
+        }
+    }
+    assert_eq!((ids.len(), nested), (77, 27));
+    assert!(signature(0).is_none());
+    assert!(Decoder::for_branch("13.11").is_none());
+    assert!(Decoder::for_branch("++Ares-Core+release-13.03").is_none());
+}
+
+#[test]
+fn hardcoded_names_and_unseen_values_require_exact_raw_and_typed_agreement() {
+    const GROUP: &str = "/Script/ShooterGame.BombTeamComponent";
+    const CRC: u32 = 965928656;
+    let mut cache = NetGuidCache::new();
+    declare(&mut cache, 1, GROUP, 2, &[("241", CRC)]);
+    let schema = PacketSchema(&cache);
+    let mut row = field(GROUP, 2, "241", CRC, &[254]);
+    let project = |r: &FieldRecord| decoder().decode(schema, r, Scope::Checkpoint).unwrap();
+    let Update::Direct(code) = project(&row).unwrap() else {
+        panic!()
+    };
+    assert_eq!((code.value, code.signature.property), (254, "Team"));
+    assert!(!code.observed());
+    assert!(code.signature.observed(0));
+    assert!(code.signature.verifies("241"));
+    assert!(!code.signature.verifies("215"));
+    assert_eq!(row.value, FieldValue::None);
+    row.value = FieldValue::I64(254);
+    assert!(project(&row).is_ok());
+    let legacy = Decoder::for_branch("++Ares-Core+release-12.10").unwrap();
+    assert_eq!(
+        legacy.decode(schema, &row, Scope::Main),
+        Some(Err(Error::Scope))
+    );
+    row.value = FieldValue::Bool(true);
+    assert_eq!(project(&row), Err(Error::Value));
+    row.value = FieldValue::None;
+    row.bit_count = 7;
+    assert_eq!(project(&row), Err(Error::Value));
+    row.field_name = Some("Team".into());
+    assert_eq!(project(&row), Err(Error::Declaration));
+    row.compatible_checksum = None;
+    assert!(decoder().decode(schema, &row, Scope::Main).is_none());
+}
+
+#[test]
+fn inherited_function_needs_both_its_declarations_and_a_clean_narrow_byte() {
+    const BODY: &str = "/Game/GameModes/Bomb/TimedBomb.TimedBomb_C_ClassNetCache";
+    const PARAMS: &str = "/Game/GameModes/Bomb/PlantedBomb.PlantedBomb_C:MulticastBeep";
+    const CRC: u32 = 1266963872;
+    for mutation in 0..=7 {
+        let mut cache = NetGuidCache::new();
+        declare(
+            &mut cache,
+            1,
+            BODY,
+            1,
+            &[("MulticastBeep", 3522596993 + u32::from(mutation == 1))],
+        );
+        declare(
+            &mut cache,
+            2,
+            PARAMS,
+            u32::from(mutation == 2),
+            &[("BombTickState", CRC)],
+        );
+        let mut row = field(
+            BODY,
+            1,
+            "MulticastBeep.BombTickState",
+            CRC,
+            &[if mutation == 3 { 9 } else { 1 }],
+        );
+        row.bit_count = if mutation == 4 { 4 } else { 3 };
+        if mutation == 5 {
+            row.raw_bits = None;
+        }
+        if mutation == 6 {
+            row.field_name = Some("Another.BombTickState".into());
+        }
+        let scope = if mutation == 7 {
+            Scope::Checkpoint
+        } else {
+            Scope::Main
+        };
+        let result = decoder().decode(PacketSchema(&cache), &row, scope).unwrap();
+        if mutation == 0 {
+            let value = result.unwrap();
+            let code = value.codes().next().unwrap();
+            assert_eq!(code.value, 1);
+            assert!(code.observed());
+        } else {
+            assert!(result.is_err(), "mutation {mutation}");
+        }
+    }
+}
+
+fn array(index: u32, handle: u32, value: &BitWriter) -> BitWriter {
+    let mut w = BitWriter::new();
+    w.int_packed(index + 1)
+        .int_packed(index + 1)
+        .int_packed(handle + 1)
+        .int_packed(value.bit_len())
+        .extend_bits(value)
+        .int_packed(0)
+        .int_packed(0);
+    w
+}
+
+fn child(parent: &str, slot: u32, name: &str, crc: u32, bits: &BitWriter) -> FieldRecord {
+    let (raw, bit_count) = bits.finish();
+    FieldRecord {
+        bit_count,
+        ..field(parent, slot, name, crc, &raw)
+    }
+}
+
+#[test]
+fn combat_report_keeps_all_five_indices_and_rejects_bad_parent_edges() {
+    const GROUP: &str = crate::groups::BOMB_COMBAT_REPORT;
+    for mutation in 0..=4 {
+        let mut cache = NetGuidCache::new();
+        let mut group = vrf_schema::NetFieldExportGroup::new(GROUP.into(), 1, 50);
+        for (h, name, crc) in [
+            (2, "Rounds", 3363157907),
+            (4, "Reports", 385022507),
+            (10, "Interactions", 1722537436),
+            (26, "DealtIteractions", 2666639944),
+            (45, "RegionalDamageInteractions", 1079137736),
+            (46, "Region", 2237993796),
+        ] {
+            assert!(
+                group.set_field(vrf_schema::NetFieldExport {
+                    handle: h,
+                    name: if mutation == 1 && h == 26 {
+                        "DealtInteractions"
+                    } else {
+                        name
+                    }
+                    .into(),
+                    compatible_checksum: crc + u32::from(mutation == 2 && h == 10),
+                })
+            );
+        }
+        cache.add_export_group(group).unwrap();
+        let mut bits = BitWriter::new();
+        bits.bits(5, if mutation == 3 { 7 } else { 8 });
+        for (index, h) in [(4, 46), (3, 45), (2, 26), (1, 10), (0, 4)] {
+            bits = array(index, h, &bits);
+        }
+        if mutation == 4 {
+            bits.bit(false);
+        }
+        let row = child(GROUP, 2, "Rounds", 3363157907, &bits);
+        let result = decoder()
+            .decode(PacketSchema(&cache), &row, Scope::Main)
+            .unwrap();
+        if mutation != 0 {
+            assert!(result.is_err(), "mutation {mutation}");
+            continue;
+        }
+        let Update::Array(items) = result.unwrap() else {
+            panic!()
+        };
+        let [member] = &items[..] else { panic!() };
+        assert_eq!((member.handle, member.code.value), (46, 5));
+        assert!(member.path().iter().map(|p| (p.array_handle, p.index)).eq([
+            (2, 0),
+            (4, 1),
+            (10, 2),
+            (26, 3),
+            (45, 4)
+        ]));
+        let older = Decoder::for_branch("++Ares-Core+release-13.09").unwrap();
+        assert_eq!(
+            older.decode(PacketSchema(&cache), &row, Scope::Main),
+            Some(Err(Error::Declaration))
+        );
+    }
+}
+
+#[test]
+fn sparse_rewards_keep_zero_and_unseen_codes_without_synthesizing_missing_slots() {
+    use crate::groups::OWNER_EXCLUSIVE_PLAYER_INFO as GROUP;
+    let mut cache = NetGuidCache::new();
+    declare(
+        &mut cache,
+        1,
+        GROUP,
+        18,
+        super::super::declarations::REWARDS,
+    );
+    let read = |bits: &BitWriter, scope| {
+        let row = child(GROUP, 18, "TrackedRewards", 976048801, bits);
+        decoder().decode(PacketSchema(&cache), &row, scope).unwrap()
+    };
+    let mut bits = BitWriter::new();
+    bits.int_packed(5)
+        .int_packed(3)
+        .int_packed(32)
+        .int_packed(2)
+        .bits(0, 2)
+        .int_packed(33)
+        .int_packed(3)
+        .bits(7, 3)
+        .int_packed(0)
+        .int_packed(0);
+    let Update::Array(values) = read(&bits, Scope::Main).unwrap() else {
+        panic!()
+    };
+    assert_eq!(values.len(), 2);
+    for (i, v) in values.iter().enumerate() {
+        assert_eq!(
+            v.path(),
+            &[Element {
+                array_handle: 18,
+                index: 2
+            }]
+        );
+        assert_eq!(v.handle, 31 + i as u32);
+        assert_eq!(v.code.value, [0, 7][i]);
+        assert_eq!(v.code.observed(), i == 0);
+    }
+    let empty = Ok(Update::Array(Vec::new()));
+    let mut clear = BitWriter::new();
+    clear.int_packed(0).int_packed(0);
+    assert_eq!(read(&clear, Scope::Checkpoint), empty);
+    let mut no_edits = BitWriter::new();
+    no_edits.int_packed(5).int_packed(0);
+    assert!(read(&no_edits, Scope::Main).is_err());
+    no_edits.int_packed(0);
+    assert_eq!(read(&no_edits, Scope::Main), empty);
+    assert_eq!(read(&no_edits, Scope::Checkpoint), Err(Error::Framing));
+    let mut large = BitWriter::new();
+    large.int_packed(vrf_decode::MAX_ELEMENTS + 1).int_packed(0);
+    assert_eq!(read(&large, Scope::Main), Err(Error::Limit));
+    for (next, index) in [(33, 0), (34, 0), (0, 1), (0, 3)] {
+        let mut bad = BitWriter::new();
+        bad.int_packed(2)
+            .int_packed(1)
+            .int_packed(33)
+            .int_packed(3)
+            .bits(1, 3)
+            .int_packed(next);
+        if next > 0 {
+            bad.int_packed(3).bits(1, 3).int_packed(0);
+        }
+        if index > 0 {
+            bad.int_packed(index).int_packed(0);
+        }
+        bad.int_packed(0);
+        assert!(read(&bad, Scope::Main).is_err());
+    }
+}
+
+#[test]
+fn prototype_voice_receiver_and_early_priority_checksum_are_independent_checks() {
+    const OWNER: &str = "/Game/Characters/_Prototypes/SherryPrototypes/Paprika/AudPaprikaVOComponent.AudPaprikaVOComponent_C_ClassNetCache";
+    const PARAMS: &str =
+        "/Game/Audio/VOComponent/BaseVOComponent.BaseVOComponent_C:TriggerVOLineToTeam";
+    let mut cache = NetGuidCache::new();
+    declare(
+        &mut cache,
+        1,
+        OWNER,
+        2,
+        &[("TriggerVOLineToTeam", 2373596187)],
+    );
+    declare(&mut cache, 2, PARAMS, 1, &[("Priority", 2146801015)]);
+    let mut row = field(OWNER, 2, "TriggerVOLineToTeam.Priority", 2146801015, &[3]);
+    row.bit_count = 3;
+    let old = Decoder::for_branch("++Ares-Core+release-12.07").unwrap();
+    assert_eq!(
+        old.decode(PacketSchema(&cache), &row, Scope::Main),
+        Some(Err(Error::Scope))
+    );
+    let update = decoder()
+        .decode(PacketSchema(&cache), &row, Scope::Main)
+        .unwrap()
+        .unwrap();
+    assert_eq!(update.codes().next().unwrap().value, 3);
+}

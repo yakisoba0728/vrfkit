@@ -8,6 +8,8 @@
 //! No inferred item names, asset catalogue or audio playback are involved.
 
 mod declarations;
+/// Additional direct and nested codes available on demand.
+pub mod enums;
 #[cfg(test)]
 mod tests;
 

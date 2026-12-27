@@ -17,7 +17,7 @@ pub(super) mod gameplay;
 pub mod health;
 pub(super) mod notifications;
 mod rounds;
-mod voice;
+pub(super) mod voice;
 mod zoom;
 
 pub(crate) const INPUT_RPC: &str = "ClientReplayReceiveInputEventProcessingCapture";
@@ -133,11 +133,7 @@ impl Plan {
                 version,
                 "13.01" | "13.02" | "13.04" | "13.05"
             ),
-            rewards: match version {
-                "11.06" | "11.07" | "11.08" | "11.09" | "11.10" | "11.11" | "12.00" | "12.01"
-                | "12.02" | "12.03" => 21,
-                _ => 18,
-            },
+            rewards: reward_slot(version),
             skin: match version {
                 "11.09" | "11.10" | "11.11" => 32,
                 "11.06" | "11.07" | "11.08" | "12.00" | "12.01" | "12.02" | "12.03" | "12.04"
@@ -166,6 +162,14 @@ impl Plan {
             cleanup: !matches!(version, "12.10" | "12.11"),
             voice: voice::Layout::new(version),
         })
+    }
+}
+
+pub(super) fn reward_slot(version: &str) -> u32 {
+    match version {
+        "11.06" | "11.07" | "11.08" | "11.09" | "11.10" | "11.11" | "12.00" | "12.01" | "12.02"
+        | "12.03" => 21,
+        _ => 18,
     }
 }
 
@@ -276,7 +280,7 @@ fn payload(row: &FieldRecord) -> Result<(&[u8], u32), Error> {
 
 /// One fully occupied, zero-padded code of the declared width. A typed
 /// projection of this field, if present, must match the original value.
-fn code(row: &FieldRecord, width: u32) -> Result<u8, Error> {
+pub(super) fn code(row: &FieldRecord, width: u32) -> Result<u8, Error> {
     match row.raw_bits.as_deref() {
         Some([value])
             if row.bit_count == width
@@ -289,7 +293,7 @@ fn code(row: &FieldRecord, width: u32) -> Result<u8, Error> {
     }
 }
 
-fn gun(path: &str) -> bool {
+pub(super) fn gun(path: &str) -> bool {
     path.starts_with("/Game/Equippables/Guns/") && path.ends_with("_C") && !path.contains(':')
 }
 
