@@ -16,13 +16,15 @@
 //! [`effects`] follows explicit gameplay-effect updates and
 //! deletions. [`health`] traces section updates and their independent sources.
 //! [`abilities`] follows sparse cast statistics and checks reported target
-//! increments against independently bound heals. [`targets`] links reusable
+//! increments against independently bound heals. [`classes`] maps exact
+//! class paths to catalog labels. [`targets`] links reusable
 //! target IDs to actor lifetimes and checkpoints. All observations remain
 //! provisional until the read ends successfully. File order need not be
 //! timestamp order.
 
 pub mod abilities;
 mod actors;
+pub mod classes;
 pub mod connections;
 mod counters;
 pub mod economy;
