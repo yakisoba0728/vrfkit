@@ -545,4 +545,16 @@ fn export_accepts_the_file_and_options_in_any_order() {
         run.stderr
     );
     vrfkit(&["export", "--out", path_arg(&out_e), "--", path_arg(&dashed)]).expect_code(0);
+
+    let relative = std::process::Command::new(env!("CARGO_BIN_EXE_vrfkit"))
+        .current_dir(&dir)
+        .args(["export", "--out", "f", "--checkpoints", "--", "-replay.vrf"])
+        .output()
+        .unwrap();
+    assert!(
+        relative.status.success(),
+        "{}",
+        String::from_utf8_lossy(&relative.stderr)
+    );
+    assert_eq!(parquet_tables(&dir.join("f")), expected);
 }
