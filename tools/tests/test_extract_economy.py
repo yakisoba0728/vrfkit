@@ -773,6 +773,29 @@ class PurchaseTests(EconomyFixture):
                           p["is_current_session_purchase"]), (None, None, None, None))
         self.assertEqual(document["counts"]["purchases without a buyer"], 1)
         self.assertEqual(document["counts"]["purchases without a resolvable item"], 1)
+        self.assertEqual(p["evidence"], "incomplete")
+
+    def test_armor_items_are_named_separately_from_priced_weapons(self):
+        actors = {a: path for a, path in enumerate(economy.ARMOR_BY_PATH, 500)}
+        rows = [row for actor in actors for row in self.purchase(1500, actor)]
+        doc = self.purchases(rows, actors=actors)
+        self.assertEqual({p["equippable_name"] for p in doc["purchases"]},
+                         {"Plasma Armor", "Light Armor", "Heavy Armor"})
+        self.assertEqual({p["equippable_category"] for p in doc["purchases"]}, {"armor"})
+        self.assertTrue(set(actors.values()).isdisjoint(economy.EQUIPPABLE_BY_PATH))
+
+    def test_ability_components_without_buyers_do_not_count_as_identified_transactions(self):
+        ability = "/Game/Characters/Wushu/S0/Ability_Q/Ability_Wushu_Q_CycloneBoost.Ability_Wushu_Q_CycloneBoost_C"
+        actors = {500: ability, 501: ability, 502: ability.lower()}
+        rows = self.purchase(1100, 500, buyer=None, item=612)
+        rows.extend(self.purchase(1100, 501, buyer=None, item=611))
+        rows.extend(self.purchase(1100, 502, buyer=None, item=614))
+        doc = self.purchases(rows, actors=actors)
+        self.assertEqual(doc["summary"]["components_by_evidence"], {"unattributed_ability": 1, "incomplete": 2})
+        self.assertEqual(doc["counts"]["buyer and item identified"], 0)
+        a, b, c = doc["purchases"]
+        self.assertEqual((a["ability_slot"], a["ability_name"], a["buyer_subject"]), ("Ability1", "Updraft", None))
+        self.assertEqual((b["evidence"], c["ability_slot"]), ("incomplete", None))
 
     def test_a_buyer_the_manifest_does_not_list_is_counted(self):
         stranger = {"ps": 77, "pawn": 300}

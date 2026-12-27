@@ -29,16 +29,16 @@ from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.compute as pc
-import pyarrow.parquet as pq
 
 from atomic_io import is_file, run_json_cli, sha256_file
 from domain_report import source_files
 from export_scan import is_u32
+import player_info
 from player_identity import PLAYER_STATE_GROUPS
 from team_state import GAME
-from wire_bits import (InputError, column_records, column_rows, event_table, indexed_member, load_net_guids,
-                       optional_scalar, owner_reference, read_selected, remember_component, require_projection,
-                       require_selected_keys, require_text_columns, selected_batches, text_mask, valid_window)
+from wire_bits import (InputError, column_rows, event_table, indexed_member, iter_selected, load_net_guids,
+                       optional_scalar, owner_reference, read_selected, remember_component, require_selected_keys,
+                       text_mask, valid_window)
 
 
 _REQUIRED = ("fields.parquet", "net_guids.parquet", "events.parquet")
@@ -193,7 +193,7 @@ def _event_times(path):
 
 
 def _observation_fields(path):
-    scalar = pa.array([*_COMPONENTS, *_ACTOR_CLASSES, SHOT_EFFECT_ID, WEAPON_RPC])
+    scalar = pa.array([*_COMPONENTS, *_ACTOR_CLASSES, SHOT_EFFECT_ID, WEAPON_RPC, player_info.FIELD])
     arrays = (r"^(?:RoundInfos\[.*\]\.(?:StartOfRoundMoney|EndOfRoundMoney)"
               r"|TeamEconomy\[.*\]\.(?:LoadoutValue|AverageLoadoutValue))$")
 
@@ -201,22 +201,17 @@ def _observation_fields(path):
         return pc.or_kleene(pc.is_in(names, value_set=scalar),
                             pc.match_substring_regex(names, arrays))
 
-    def mask(batch):
-        return text_mask(batch, "field_name", observed)
-
-    # Older projections lack some or all raw and nonnumeric columns.
     keys = ("time_ms", "packet_id", "actor_net_guid")
-    columns = [*keys, "object_net_guid", "group_path", "field_name", "value_i64", "value_f64"]
-    extras = dict.fromkeys(("bit_count", "raw_bits", "value_bool", "value_str"))
-    with pq.ParquetFile(path, pre_buffer=False) as source:
-        columns.extend(k for k in extras if k in source.schema_arrow.names)
-        require_projection(source, columns)
-        require_text_columns(source.schema_arrow, "group_path", "field_name")
-        missing = extras.keys() - set(columns)
-        for _, batch, selected in selected_batches(source, columns, mask):
-            require_selected_keys(batch, selected, keys, ("object_net_guid",))
-            records = column_records(batch.filter(selected))
-            yield from (extras | row for row in records) if missing else records
+    required = [*keys, "object_net_guid", "group_path", "field_name", "value_i64", "value_f64"]
+    optional = ("bit_count", "raw_bits", "value_bool", "value_str", *player_info.EXTRAS)
+
+    def mask(batch):
+        selected = text_mask(batch, "field_name", observed)
+        require_selected_keys(batch, selected, keys, ("object_net_guid",))
+        return selected
+
+    yield from iter_selected(path, [*required, *optional], mask, require_columns=required, fill_missing=optional,
+                             text_columns=("group_path", "field_name"))
 
 
 def _near(sorted_times: list[int], time_ms: int, window_ms: int) -> int:
@@ -270,6 +265,8 @@ class _Streams:
         self.money = defaultdict(list)
         self.defuse_progress = defaultdict(list)
         self.balances = defaultdict(list)
+        self.balance_rows = {}
+        self.links = []
         self.team_samples = defaultdict(list)
         self.purchase_updates = defaultdict(list)
         self.owner_info_controllers = defaultdict(list)
@@ -327,7 +324,11 @@ def _scalar(row, name, slot):
 def _read_streams(export_dir: Path, path_of: dict) -> _Streams:
     streams = _Streams()
     owners = {}
-    for ordinal, row in enumerate(_observation_fields(export_dir / "fields.parquet")):
+    for ordinal, row in _observation_fields(export_dir / "fields.parquet"):
+        if row["field_name"] == player_info.FIELD:
+            if row["group_path"] in PLAYER_STATE_GROUPS:
+                streams.links.append((ordinal, row))
+            continue
         actor, obj = row["actor_net_guid"], row["object_net_guid"]
         route = _route(row["group_path"] or "", row["field_name"])
         if route is None:
@@ -380,6 +381,7 @@ def _read_streams(export_dir: Path, path_of: dict) -> _Streams:
             streams.weapon_rpc_times[actor].append(time_ms)
         else:
             streams.balances[(actor, slot, name)].append(sample)
+            streams.balance_rows.setdefault((actor, slot, time_ms, packet_id), (ordinal, row))
     streams.shot_times.sort()
     for times in streams.weapon_rpc_times.values():
         times.sort()
@@ -591,8 +593,8 @@ def _defuse_progress(samples_by_bomb: dict, ambiguous: Counter) -> list:
     return transitions
 
 
-def _round_balances(streams: _Streams, ambiguous: Counter) -> tuple[list, int]:
-    """RoundInfos money, joined to the player state owned by the same controller."""
+def _round_balances(streams: _Streams, ambiguous: Counter, bindings) -> tuple[list, int]:
+    """Keep the direct player and controller observations independently auditable."""
     info_timelines = {info: _timeline(samples, ambiguous, "owner_info")
                       for info, samples in streams.owner_info_controllers.items()}
     player_timelines = {player: _timeline(samples, ambiguous, "player_owner")
@@ -607,15 +609,23 @@ def _round_balances(streams: _Streams, ambiguous: Counter) -> tuple[list, int]:
                 player for player, timeline in player_timelines.items()
                 if controller not in (None, 0) and _value_at(timeline, time_ms, packet_id) == controller
             ]
-            player = players[0] if len(players) == 1 else None
+            owners = [info for info, timeline in info_timelines.items()
+                      if controller and _value_at(timeline, time_ms, packet_id) == controller]
+            state = players[0] if len(players) == len(owners) == 1 else None
+            matches = bindings.prior(*streams.balance_rows[info_guid, slot, time_ms, packet_id])
+            link = player_info.reconcile(state, [matches])
             join_source = "unavailable"
-            if player is not None:
-                state = ("Swiftplay_EoRCredits_PlayerState"
-                         if streams.state_groups[player] == PLAYER_STATE_GROUPS[1] else "BombPlayerState")
-                join_source = f"OwnerExclusivePlayerInfo.Owner@time -> {state}.Owner@time"
+            if link.direct and link.player:
+                join_source = "PlayerState.PlayerInfo@prior"
+            elif link.player:
+                kind = ("Swiftplay_EoRCredits_PlayerState"
+                        if streams.state_groups[link.player] == PLAYER_STATE_GROUPS[1] else "BombPlayerState")
+                join_source = f"OwnerExclusivePlayerInfo.Owner@time -> {kind}.Owner@time"
             balances.append({
                 "time_ms": time_ms, "packet_id": packet_id, "owner_exclusive_info_guid": info_guid,
-                "owner_controller_guid": controller, "player_state_guid": player, "player_join_source": join_source,
+                "owner_controller_guid": controller, "player_state_guid": link.player, "player_join_source": join_source,
+                "player_link": link.source, "controller_player_state_guid": link.controller,
+                "direct_player_state_guid": link.direct, "player_info_row_ordinals": link.ordinals,
                 "round_info_slot": slot, "value_kind": value_kind, "money": value,
             })
     starts = [row for row in balances if row["value_kind"] == "StartOfRoundMoney"]
@@ -779,7 +789,8 @@ def build(export_dir: Path) -> dict:
     ]
     reload_increases = _magazine_increases(reload_intervals, increases)
     progress_transitions = _defuse_progress(streams.defuse_progress, ambiguous)
-    round_balances, suppressed = _round_balances(streams, ambiguous)
+    bindings = player_info.Bindings.read(export_dir, streams.links)
+    round_balances, suppressed = _round_balances(streams, ambiguous, bindings)
     team_loadouts = _team_loadouts(streams.team_samples, ambiguous)
     money_decreases, switch_window_decreases = _money_decreases(
         streams.money, outer_of, switch_windows, ambiguous)

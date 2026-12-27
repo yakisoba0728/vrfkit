@@ -11,6 +11,12 @@ Keys: the 'Package.Class_C' path, the package alone and the
 (no case folding).
 """
 
+# Armor is named by its wire class, outside the priced weapon lookup.
+PLASMA_ARMOR = "/Game/Gear/PlasmaArmor/PlasmaArmorItem.PlasmaArmorItem_C"
+HEAVY_ARMOR = "/Game/Gear/HeavyArmorItem.HeavyArmorItem_C"
+LIGHT_ARMOR = "/Game/Gear/LightArmorItem.LightArmorItem_C"
+ARMOR_BY_PATH = {PLASMA_ARMOR: "Plasma Armor", HEAVY_ARMOR: "Heavy Armor", LIGHT_ARMOR: "Light Armor"}
+
 # fmt: off
 
 EQUIPPABLE_DEFINITIONS = [
