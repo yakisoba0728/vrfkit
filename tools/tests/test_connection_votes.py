@@ -1,6 +1,7 @@
 """Synthetic time, order and witness tests for connection_votes.Timeline."""
 from __future__ import annotations
 
+from copy import deepcopy
 import unittest
 
 import support  # noqa: F401  (puts tools/ on sys.path)
@@ -15,6 +16,13 @@ KEYS = ("actor_net_guid", "controller_net_guid", "owner_row_ordinal",
 
 def slot(player, afk=False, status=1):
     return (player, afk, status)
+
+
+def owned_timeline(slots):
+    line = Timeline()
+    line.owner(10, 0, A, 100)
+    line.array(10, 1, A, slots)
+    return line
 
 
 class TestTimeline(unittest.TestCase):
@@ -50,9 +58,7 @@ class TestTimeline(unittest.TestCase):
         self.assertEqual(line.at(20)[X][0]["owner_row_ordinal"], 0)
 
     def test_time_ties_use_highest_ordinal_on_each_stream(self):
-        line = Timeline()
-        line.owner(10, 0, A, 100)
-        line.array(10, 1, A, (slot(X, False, 1),))
+        line = owned_timeline((slot(X, False, 1),))
         line.owner(10, 2, A, 200)
         line.array(10, 3, A, (slot(Y, True, 4),))
         vote = line.at(10)[Y][0]
@@ -76,9 +82,7 @@ class TestTimeline(unittest.TestCase):
             self.assertEqual(early_vote[key], late_vote[key])
 
     def test_null_clears_and_restores(self):
-        line = Timeline()
-        line.owner(10, 0, A, 100)
-        line.array(10, 1, A, (slot(X), slot(Y, True, 3)))
+        line = owned_timeline((slot(X), slot(Y, True, 3)))
         self.assertEqual(set(line.at(10)), {X, Y})
         line.owner(20, 2, A, 0)
         self.assertEqual(line.at(20), {})
@@ -124,9 +128,7 @@ class TestTimeline(unittest.TestCase):
         self.assertEqual([v["status"] for v in votes], [1, 2, 3])
 
     def test_pairs_matches_at_across_times_and_is_fresh(self):
-        line = Timeline()
-        line.owner(10, 0, A, 100)
-        line.array(10, 1, A, (slot(X, False, 1), slot(Y, True, 4)))
+        line = owned_timeline((slot(X, False, 1), slot(Y, True, 4)))
         line.owner(10, 2, B, 200)
         line.array(10, 3, B, (slot(X, True, 2),))
         line.owner(20, 4, A, 0)
@@ -145,19 +147,15 @@ class TestTimeline(unittest.TestCase):
         self.assertEqual(line.pairs(10)[X], {(False, 1), (True, 2)})
 
     def test_controller_null_on_one_actor_keeps_other(self):
-        line = Timeline()
-        line.owner(10, 0, A, 100)
-        line.array(10, 1, A, (slot(X),))
+        line = owned_timeline((slot(X),))
         line.owner(10, 2, B, 200)
         line.array(10, 3, B, (slot(X),))
         line.owner(20, 4, A, 0)
         self.assertEqual([v["actor_net_guid"] for v in line.at(20)[X]], [B])
 
     def test_input_output_mutation_and_privacy(self):
-        line = Timeline()
         slots = [[X, False, 1]]
-        line.owner(10, 0, A, 100)
-        line.array(10, 1, A, slots)
+        line = owned_timeline(slots)
         slots[0][0] = Y
         slots.append([Z, True, 2])
         first = line.at(10)
@@ -172,9 +170,7 @@ class TestTimeline(unittest.TestCase):
         self.assertFalse(hasattr(line, "accounts"))
 
     def test_at_arbitrary_earlier_later_queries_repeat(self):
-        line = Timeline()
-        line.owner(10, 0, A, 100)
-        line.array(10, 1, A, (slot(X),))
+        line = owned_timeline((slot(X),))
         line.owner(30, 2, A, 300)
         line.array(30, 3, A, (slot(Y),))
         self.assertEqual(line.at(5), {})
@@ -187,9 +183,7 @@ class TestTimeline(unittest.TestCase):
         self.assertIsNot(line.at(20)[X][0], line.at(20)[X][0])
 
     def test_rejections_are_atomic(self):
-        line = Timeline()
-        line.owner(10, 0, A, 100)
-        line.array(10, 1, A, (slot(X),))
+        line = owned_timeline((slot(X),))
         bad_calls = [
             lambda: line.owner(True, 2, A, 100),
             lambda: line.owner(-1, 2, A, 100),
@@ -221,10 +215,14 @@ class TestTimeline(unittest.TestCase):
             lambda: line.pairs(True),
             lambda: line.pairs("10"),
         ]
-        for call in bad_calls:
-            with self.assertRaises(WireError) as raised:
-                call()
-            self.assertLess(len(str(raised.exception)), 32)
+        before = deepcopy(line.at(10))
+        for index, call in enumerate(bad_calls):
+            with self.subTest(index=index):
+                with self.assertRaises(WireError) as raised:
+                    call()
+                self.assertLess(len(str(raised.exception)), 32)
+                self.assertEqual(line.at(10), before)
+                self.assertEqual(line.times(), (10,))
         self.assertEqual(line.times(), (10,))
         self.assertEqual(set(line.at(10)), {X})
         self.assertEqual(line.at(10)[X][0]["owner_row_ordinal"], 0)
