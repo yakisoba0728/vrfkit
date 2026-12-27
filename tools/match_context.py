@@ -18,6 +18,7 @@ import extract_rounds
 import life_stream
 import tactical_signals as wire
 import team_state
+from ultimate_points import group_payloads
 from wire_bits import FIELDS, PendingTuples, WireError, event_rows, require_field_clock, text_mask
 
 COUNTS = ("played_rounds", "awarded_unplayed", "objective_events", "switch_events", "ultimate_events",
@@ -168,6 +169,7 @@ class Match:
         if Counter(self.objectives.keys()) != expected:
             raise WireError("objective_round")
         self.counts["objective_events"] = len(self.objectives)
+        group_payloads(events, self.ultimates)
         self.counts["ultimate_events"] = len(self.ultimates)
 
     def _read_fields(self, rows, lives, routes):

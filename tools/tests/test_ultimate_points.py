@@ -1,0 +1,129 @@
+"""Counter unions, saved-frame cutoffs and independent flag evidence."""
+from __future__ import annotations
+
+import unittest
+
+import support  # noqa: F401  (puts tools/ on sys.path)
+from ultimate_points import ACQUIRED, ACTIVE, HELD, History, claims, steps
+
+
+def write(name, value, ms, i, actor=30, **extra):
+    item = dict(field_name=name, value=value, time_ms=ms, physical_row_ordinal=i, packet_id=ms,
+                actor_net_guid=actor, status="decoded")
+    item.update(extra)
+    return item
+
+
+def pair(held, acquired, ms=100, i=1, actor=30):
+    return [write(HELD, held, ms, i, actor), write(ACQUIRED, acquired, ms, i+1, actor)]
+
+
+class BalanceTests(unittest.TestCase):
+    def test_net_zero_grant_and_removal_preserve_both_omissions(self):
+        items = [*pair(4, 4), write(ACQUIRED, 12, 200, 3), write(HELD, 0, 300, 4), *pair(1, 13, 400, 5)]
+        rows = list(steps(items))
+        self.assertEqual([(r["held_delta"], r["grant"], r["removed"]) for r in rows],
+                         [(4, 4, 0), (0, 8, 8), (-4, 0, 4), (1, 1, 0)])
+        self.assertEqual([(r["held_present"], r["acquired_present"]) for r in rows],
+                         [(True, True), (False, True), (True, False), (True, True)])
+        self.assertEqual([r["zero_origin"] for r in rows], [True, False, False, False])
+        self.assertEqual([r["half_grant"] for r in rows], [False, True, False, False])
+        self.assertEqual([r["previous_row_ordinal"] for r in rows], [None, 2, 3, 4])
+        self.assertEqual(sum(r["grant"] - r["removed"] for r in rows), rows[-1]["held"])
+
+    def test_missing_or_invalid_baseline_resumes_only_after_a_complete_pair(self):
+        for first in ([write(ACQUIRED, 4, 100, 1)], [write(HELD, 0, 100, 1)], pair(2, 4),
+                      [write(HELD, None, 100, 1, status="bad")]):
+            with self.subTest(first=first):
+                a, b, c, d = steps([*first, write(HELD, 0, 200, 3), *pair(1, 7, 300, 4),
+                                    write(HELD, 0, 400, 6)])
+                self.assertEqual(a["status"], "invalid_operand" if first[0]["status"] == "bad" else "unseen_first_pair")
+                self.assertEqual(b["status"], "unseen_first_pair")
+                self.assertEqual(c["status"], "decoded")
+                self.assertFalse(c["zero_origin"])
+                self.assertIsNone(c["grant"])
+                self.assertEqual(d["removed"], 1)
+
+    def test_negative_grant_or_residual_keeps_the_signed_value_and_invalidates_carry(self):
+        for change, grant, removed in ((pair(0, 3, 200, 3), -1, 3), ([write(HELD, 3, 200, 4)], 0, -1)):
+            with self.subTest(change=change):
+                seed = [*pair(4, 4), write(HELD, 2, 150, 3)] if grant == 0 else pair(4, 4)
+                *_, error, tail = steps([*seed, *change, write(HELD, 1, 300, 5)])
+                self.assertEqual((error["status"], error["grant"], error["removed"]),
+                                 ("negative_residual", grant, removed))
+                self.assertIsNone(tail["grant"])
+                self.assertIsNone(tail["acquired"])
+
+    def test_collisions_physical_gaps_and_regressions_are_not_balance_steps(self):
+        a, b = pair(4, 4)
+        for rows, reason in (([a, b, b], "timestamp_collision"), ([b, a], "nonadjacent_pair"),
+                             ([a, dict(b, physical_row_ordinal=3)], "nonadjacent_pair"),
+                             ([a, dict(b, packet_id=9)], "nonadjacent_pair"),
+                             ([a, b, write(HELD, 2, 99, 3)], "counter_order"),
+                             ([a, b, write(HELD, 2, 101, 2)], "counter_order"),
+                             ([a, b, write(HELD, 2, 101, 3, packet_id=99)], "counter_order"),
+                             (pair(10, 10), "point_range"), (pair(0, 0), "point_range"),
+                             ([a, b, write(HELD, 5, 102, 3)], "point_range")):
+            with self.subTest(rows=rows):
+                row = list(steps(rows))[-1]
+                self.assertEqual(row["status"], reason)
+                self.assertIsNone(row["grant"])
+
+    def test_interleaved_owners_cannot_supply_each_others_missing_counter(self):
+        rows = list(steps([*pair(2, 2), *pair(3, 3, i=3, actor=90), write(HELD, 0, 120, 5),
+                           write(ACQUIRED, 6, 120, 6, 90)]))
+        self.assertEqual([(r["held"], r["acquired"]) for r in rows], [(2, 2), (3, 3), (0, 2), (3, 6)])
+
+
+class EvidenceTests(unittest.TestCase):
+    def test_next_millisecond_is_diagnostic_and_can_overshoot(self):
+        before, after = write(HELD, 2, 1999, 4), write(HELD, 4, 2001, 5)
+        saved = write(HELD, 4, 2000, 10)
+        history = History([before, after], [])
+        self.assertEqual(history.compare(saved), {
+            "result": "cp_next_one", "through_row_ordinal": 4, "through_equal": False,
+            "next_one_row_ordinal": 5, "next_one_equal": True, "overshoot": False})
+        self.assertTrue(history.compare(dict(saved, value=2))["overshoot"])
+        self.assertEqual(history.compare(dict(saved, time_ms=2001))["result"], "cp_exact")
+        for edit in (dict(time_ms=2002), dict(actor_net_guid=90), dict(object_net_guid=4),
+                     dict(status="invalid_operand")):
+            self.assertEqual(History([before, dict(after, **edit)], []).compare(saved)["result"], "cp_gap")
+
+    def test_ambiguous_or_disordered_flags_cannot_confirm_events_or_saved_values(self):
+        a = write(ACTIVE, True, 100, 10)
+        for edit in (dict(packet_id=99), dict(physical_row_ordinal=10), dict(time_ms=99), dict(time_ms=100)):
+            with self.subTest(edit=edit):
+                b = dict(write(ACTIVE, True, 105, 11), **edit)
+                h = History([a, b], [])
+                self.assertFalse(h.corroborate(30, 101)["corroborated"])
+                self.assertFalse(h.compare(a)["through_equal"])
+                self.assertEqual(list(h.spans([])), [])
+
+    def test_true_spans_keep_repeated_uses_and_unmatched_open_or_interrupted_flags(self):
+        flags = [write(ACTIVE, True, 100, 1), write(ACTIVE, True, 120, 2), write(ACTIVE, False, 150, 3),
+                 write(ACTIVE, True, 300, 4), write(ACTIVE, None, 310, 5, status="bad"),
+                 write(ACTIVE, True, 500, 6), write(ACTIVE, False, 510, 7),
+                 write(ACTIVE, True, 600, 8)]
+        history = History(flags, [])
+        events = [dict(status="decoded", player_state_net_guid=30, time_ms=t, event_row_ordinal=i)
+                  for i, t in enumerate((49, 50, 150, 151, 309, 310, 5010))]
+        events.append(dict(status="rejected"))
+        a, b, c, d = history.spans(events)
+        self.assertEqual((a["start_ms"], a["end_ms"], a["event_row_ordinals"]), (100, 150, [1, 2]))
+        self.assertEqual((b["end_ms"], b["interrupted"], b["event_row_ordinals"]), (None, True, [4]))
+        self.assertEqual(c["event_row_ordinals"], [])
+        self.assertEqual((d["end_ms"], d["interrupted"], d["event_row_ordinals"]), (None, False, [6]))
+
+    def test_flag_and_debit_windows_remain_distinct_and_never_consume_each_other(self):
+        rows = [*pair(4, 4), write(HELD, 0, 200, 3), write(ACTIVE, True, 300, 4)]
+        history = History(rows, steps(rows))
+        early = history.corroborate(30, 150)
+        self.assertFalse(early["corroborated"])
+        self.assertEqual(early["held_decrease_row_ordinals"], [3])
+        self.assertEqual(history.corroborate(30, 149, delay=500)["held_decrease_row_ordinals"], [])
+        self.assertTrue(history.corroborate(30, 150, delay=500)["corroborated"])
+        self.assertEqual(history.corroborate(30, 250)["true_row_ordinals"], [4])
+        self.assertIsNone(history.corroborate(30, 300)["prior_flag"])
+        self.assertTrue(history.corroborate(30, 301)["prior_flag"])
+        self.assertFalse(history.corroborate(90, 301)["corroborated"])
+        self.assertEqual(claims([dict(status="decoded", evidence=early)] * 3 + [dict(status="bad")]), 2)

@@ -9,8 +9,9 @@ from wire_bits import WireError
 
 WINDOW_MS = 100
 METRICS = ("live_ultimate_true_runs", "live_ultimate_rises", "live_ultimate_matches")
-ROUND_METRICS = (*METRICS, "live_ultimate_events")
+ROUND_METRICS = (*METRICS, "live_ultimate_events", "live_distinct_ultimate_payloads")
 COUNTS = (*ROUND_METRICS, "ultimate_true_runs", "ultimate_initial_true", "ultimate_repeats",
+          "distinct_ultimate_payloads", "repeated_ultimate_payloads",
           "ultimate_outside_live", "ultimate_unknown_body", "ultimate_missing_event",
           "ambiguous_ultimate_starts", "unpaired_ultimate_events")
 
@@ -58,9 +59,12 @@ class Ultimates:
         for observed in match.ultimates:
             event = dict(observed, candidate_start_rows=[], start_row_ordinal=None, event_minus_write_ms=None)
             self.events.append(event)
+            first = event["payload_index"] == 0
+            counts["distinct_ultimate_payloads" if first else "repeated_ultimate_payloads"] += 1
             n = place(event)
             if event["in_live_window"]:
                 self.rounds[n]["live_ultimate_events"] += 1
+                self.rounds[n]["live_distinct_ultimate_payloads"] += first
                 by_body[n, event["word0"]].append(event)
         candidates = self._candidates(match, place, by_body, counts)
         self._pair(candidates, counts)
