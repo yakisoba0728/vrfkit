@@ -272,12 +272,17 @@ macro_rules! column {
     };
 }
 
-/// Each schema's `Arc` twin, which `ArrowWriter` takes: one line a pairing, so
-/// a mismatched pair (all return `Arc<Schema>`) is visible.
+// Checkpoint schema pairs also name the payload schema to prefix with identity.
 macro_rules! schema_refs {
-    ($($ref_fn:ident => $schema_fn:ident),+ $(,)?) => {
+    ($($ref_fn:ident => $schema_fn:ident $(($base:ident))?),+ $(,)?) => {
         $(
-            /// Built once, then shared: each call is a refcount.
+            $(
+                /// Snapshot columns prefixed by `checkpoint_index` and `checkpoint_id`.
+                pub fn $schema_fn() -> Schema {
+                    checkpoint_schema($base())
+                }
+            )?
+            /// Shared, lazily initialized Arrow schema.
             pub fn $ref_fn() -> Arc<Schema> {
                 static SCHEMA: OnceLock<Arc<Schema>> = OnceLock::new();
                 Arc::clone(SCHEMA.get_or_init(|| Arc::new($schema_fn())))
@@ -287,13 +292,13 @@ macro_rules! schema_refs {
 }
 
 schema_refs! {
-    checkpoint_fields_schema_ref => checkpoint_fields_schema,
-    checkpoint_actors_schema_ref => checkpoint_actors_schema,
-    checkpoint_net_guids_schema_ref => checkpoint_net_guids_schema,
-    checkpoint_blocks_schema_ref => checkpoint_blocks_schema,
-    checkpoint_guid_entries_schema_ref => checkpoint_guid_entries_schema,
-    checkpoint_export_groups_schema_ref => checkpoint_export_groups_schema,
-    checkpoint_export_fields_schema_ref => checkpoint_export_fields_schema,
+    checkpoint_fields_schema_ref => checkpoint_fields_schema(fields_schema),
+    checkpoint_actors_schema_ref => checkpoint_actors_schema(actors_schema),
+    checkpoint_net_guids_schema_ref => checkpoint_net_guids_schema(net_guids_schema),
+    checkpoint_blocks_schema_ref => checkpoint_blocks_schema(blocks_schema),
+    checkpoint_guid_entries_schema_ref => checkpoint_guid_entries_schema(guid_entries_schema),
+    checkpoint_export_groups_schema_ref => checkpoint_export_groups_schema(export_groups_schema),
+    checkpoint_export_fields_schema_ref => checkpoint_export_fields_schema(export_fields_schema),
     fields_schema_ref => fields_schema,
     movement_schema_ref => movement_schema,
     actors_schema_ref => actors_schema,
@@ -315,34 +320,6 @@ columns! {
 /// `base` with the two checkpoint identity columns in front of its own.
 fn checkpoint_schema(base: Schema) -> Schema {
     Schema::new([identity_schema().fields().to_vec(), base.fields().to_vec()].concat())
-}
-
-pub fn checkpoint_fields_schema() -> Schema {
-    checkpoint_schema(fields_schema())
-}
-
-pub fn checkpoint_actors_schema() -> Schema {
-    checkpoint_schema(actors_schema())
-}
-
-pub fn checkpoint_net_guids_schema() -> Schema {
-    checkpoint_schema(net_guids_schema())
-}
-
-pub fn checkpoint_blocks_schema() -> Schema {
-    checkpoint_schema(blocks_schema())
-}
-
-pub fn checkpoint_guid_entries_schema() -> Schema {
-    checkpoint_schema(guid_entries_schema())
-}
-
-pub fn checkpoint_export_groups_schema() -> Schema {
-    checkpoint_schema(export_groups_schema())
-}
-
-pub fn checkpoint_export_fields_schema() -> Schema {
-    checkpoint_schema(export_fields_schema())
 }
 
 columns! {
@@ -584,6 +561,33 @@ mod tests {
     use super::*;
     use arrow_array::types::Int64Type;
     use arrow_array::{Array, Int64Array};
+
+    #[test]
+    fn checkpoint_schemas_only_prepend_the_identity_columns() {
+        let identity = [
+            Field::new("checkpoint_index", DataType::UInt32, false),
+            Field::new("checkpoint_id", DataType::Utf8, false),
+        ];
+        for (checkpoint, base) in [
+            (checkpoint_fields_schema_ref(), fields_schema()),
+            (checkpoint_actors_schema_ref(), actors_schema()),
+            (checkpoint_net_guids_schema_ref(), net_guids_schema()),
+            (checkpoint_blocks_schema_ref(), blocks_schema()),
+            (checkpoint_guid_entries_schema_ref(), guid_entries_schema()),
+            (
+                checkpoint_export_groups_schema_ref(),
+                export_groups_schema(),
+            ),
+            (
+                checkpoint_export_fields_schema_ref(),
+                export_fields_schema(),
+            ),
+        ] {
+            assert_eq!(checkpoint.field(0), &identity[0]);
+            assert_eq!(checkpoint.field(1), &identity[1]);
+            assert_eq!(&checkpoint.fields()[2..], base.fields().as_ref());
+        }
+    }
 
     #[test]
     fn nullable_booleans_keep_every_physical_bit_in_a_byte() {
