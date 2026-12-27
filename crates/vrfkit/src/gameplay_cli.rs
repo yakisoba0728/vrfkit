@@ -31,8 +31,8 @@ pub(crate) fn run(file: &str, json: bool) -> Result<(), ReplayError> {
         writeln!(out, "Players            {}", game.roster.players().count())?;
         writeln!(
             out,
-            "Teams observed     {}",
-            game.roster.players().filter(|p| p.team().is_some()).count()
+            "Players with team  {}",
+            game.roster.players_with_team().count()
         )?;
         writeln!(out, "Played rounds      {}", rounds.played.len())?;
         writeln!(out, "Unplayed awards    {}", rounds.awarded.len())?;

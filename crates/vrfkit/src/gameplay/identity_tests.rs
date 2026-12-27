@@ -860,6 +860,15 @@ mod roster {
         assert_eq!(player.team(), Some(Team::Red));
         assert_eq!(roster.state(74).unwrap().team(), Some(Team::Blue));
         assert_eq!(roster.state(76).unwrap().team(), None);
+        assert_eq!(roster.players().count(), 4);
+        assert_eq!(roster.players_with_team().count(), 3);
+        assert_eq!(
+            roster
+                .players_with_team()
+                .filter(|&(_, t)| t == Team::Red)
+                .count(),
+            2
+        );
         assert!(std::sync::Arc::ptr_eq(
             &player.team_reports,
             &roster.state(70).unwrap().team_reports
@@ -887,6 +896,7 @@ mod roster {
         assert_eq!(p.team(), None);
         assert_eq!(p.reports_for(Team::Red), 2);
         assert_eq!(p.reports_for(Team::Blue), 1);
+        assert_eq!(roster.players_with_team().count(), 0);
     }
 
     #[test]

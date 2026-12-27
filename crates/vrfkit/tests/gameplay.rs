@@ -1669,7 +1669,7 @@ fn gameplay_cli_publishes_only_completed_reports_and_omits_native_identifiers() 
     let text = vrfkit(&["gameplay", path_arg(&input)]);
     assert_eq!(text.code, Some(0));
     assert_eq!(line_value(&text.stdout, "Played rounds"), "1");
-    assert_eq!(line_value(&text.stdout, "Teams observed"), "0");
+    assert_eq!(line_value(&text.stdout, "Players with team"), "0");
     assert_eq!(line_value(&text.stdout, "Spike intervals"), "0");
     assert_eq!(std::fs::read(&input).unwrap(), bytes);
     for data in [

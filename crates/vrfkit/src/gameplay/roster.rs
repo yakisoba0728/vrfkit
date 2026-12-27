@@ -77,6 +77,13 @@ impl Roster {
         self.states().filter(|p| p.subject.is_some())
     }
 
+    /// Players with an agreed team, in the same order as [`Self::players`].
+    /// Repeated reports count once per PlayerState. Conflicts stay unassigned.
+    pub fn players_with_team(&self) -> impl Iterator<Item = (&Player, super::Team)> {
+        self.players()
+            .filter_map(|p| p.team().map(|team| (p, team)))
+    }
+
     /// Also includes PlayerStates that wrote a body without a subject.
     pub fn states(&self) -> impl Iterator<Item = &Player> {
         self.states.values()
