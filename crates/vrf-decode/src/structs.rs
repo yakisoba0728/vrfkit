@@ -31,8 +31,8 @@
 //!   `RoundNumber`, `StartOfRoundMoney`, `StartOfRoundLoadoutValue`,
 //!   `EndOfRoundMoney`, `EndOfRoundLoadoutValue` (all Int32).
 //! - TeamEconomy (`BombGameState` through 13.01; 53..=55 in the 12.01-12.05
-//!   samples, 56..=58 from 12.06): `241`, the ReplicationId declared as a
-//!   hardcoded FName index (IntPacked), and `LoadoutValue`,
+//!   samples, 56..=58 from 12.06): `241`, the Team component NetGUID
+//!   exported as `ReplicationId`, and `LoadoutValue`,
 //!   `AverageLoadoutValue` (Int32). From 13.02 the property lives in
 //!   separately replicated BaseTeamState actors.
 

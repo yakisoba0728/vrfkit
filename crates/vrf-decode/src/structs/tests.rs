@@ -249,8 +249,8 @@ fn a_zero_bit_blob_is_an_error_for_every_decoder() {
 
 // -- TeamEconomy and RoundInfos -------------------------------------------
 
-/// `02d4d478` at t=7ms (the initial spawn, with replication IDs), t=62ms and
-/// t=92033ms; per element: replication ID, loadout value, average loadout.
+/// `02d4d478` at t=7ms (initial team references), t=62ms and
+/// t=92033ms; per element: team reference, loadout value, average loadout.
 #[test]
 fn team_economy_rows_decode_to_the_pinned_values() {
     let spawn = "0402722021047440000000007640000000000004722025047440000000007640000000000000";
@@ -631,7 +631,7 @@ fn round_infos_member_that_underreads_its_window_is_an_error() {
     }
 }
 
-/// TeamEconomy declares its replication ID as hardcoded FName `241` and
+/// TeamEconomy declares its team pointer as hardcoded FName `241` and
 /// reports a leftover under `ReplicationId`, the name that reaches the
 /// manifest's struct-blob error. Handles as 12.05 declares them (53).
 #[test]

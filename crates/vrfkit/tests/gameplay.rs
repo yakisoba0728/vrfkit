@@ -1038,6 +1038,9 @@ fn team_economy_round_infos_and_kills_read_their_own_members() {
     assert_eq!(found.items[0].loadout_value, Some(4_000));
     assert_eq!(found.items[0].average_loadout_value, Some(800));
     assert_eq!(found.items[0].replication_id, None);
+    assert_eq!(found.items[0].team_component_net_guid(), None);
+    assert_eq!(found.items[1].replication_id, Some(7));
+    assert_eq!(found.items[1].team_component_net_guid(), None);
     // Zero on the wire is a value; an unsent member is not.
     assert_eq!(found.items[1].loadout_value, Some(0));
     assert_eq!(found.items[1].average_loadout_value, None);

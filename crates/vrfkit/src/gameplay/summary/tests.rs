@@ -1051,3 +1051,32 @@ fn eliminated_team_may_be_the_winner_and_requires_both_declarations_and_the_game
         );
     }
 }
+
+#[test]
+fn legacy_team_pointer_uses_the_registered_game_outer_and_keeps_the_old_label() {
+    use vrf_schema::{NetGuidCache, NetworkGuid};
+    let rows = [field(
+        "TeamEconomy[1].ReplicationId",
+        45,
+        FieldValue::I64(64),
+    )];
+    let event = crate::gameplay::team_economy_events(&rows)
+        .items
+        .pop()
+        .unwrap();
+    assert_eq!(event.replication_id, Some(64));
+    assert_eq!(event.team_component_net_guid(), Some(64));
+    let mut cache = NetGuidCache::new();
+    assert_eq!(event.team(crate::PacketSchema(&cache)), None);
+    for (name, outer, expected) in [
+        ("BlueTeam", 22, Some(Team::Blue)),
+        ("RedTeam", 22, Some(Team::Red)),
+        ("RedTeam", 20, None),
+        ("Red", 22, None),
+    ] {
+        cache
+            .set_net_guid_path(64, name, Some(NetworkGuid(outer)))
+            .unwrap();
+        assert_eq!(event.team(crate::PacketSchema(&cache)), expected);
+    }
+}

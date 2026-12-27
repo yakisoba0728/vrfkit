@@ -623,9 +623,30 @@ pub struct TeamEconomyEvent {
     /// The other members are often absent from a delta: only what changed is
     /// sent.
     pub index: Option<i64>,
+    /// The Team component reference, under the historical Parquet name.
     pub replication_id: Option<i64>,
     pub loadout_value: Option<i64>,
     pub average_loadout_value: Option<i64>,
+}
+
+impl TeamEconomyEvent {
+    /// A nonzero dynamic reference. Sparse updates can omit the pointer.
+    #[must_use]
+    pub fn team_component_net_guid(&self) -> Option<u32> {
+        u32::try_from(self.replication_id?)
+            .ok()
+            .filter(|id| *id != 0 && id & 1 == 0)
+    }
+
+    /// Resolve the transmitted reference in this batch's registry.
+    #[must_use]
+    pub fn team(&self, schema: crate::PacketSchema<'_>) -> Option<super::Team> {
+        super::Team::from_component(
+            schema,
+            self.source.actor_net_guid,
+            self.team_component_net_guid()?,
+        )
+    }
 }
 
 /// The `TeamEconomy` elements in `fields`.

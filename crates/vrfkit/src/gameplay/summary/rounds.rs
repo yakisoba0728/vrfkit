@@ -41,6 +41,26 @@ impl Team {
         }
     }
 
+    /// Resolve a dynamic component from an eliminated-team list or a legacy
+    /// TeamEconomy entry. Pass the game-state actor and its packet's registry.
+    #[must_use]
+    pub fn from_component(
+        schema: crate::PacketSchema<'_>,
+        game_state: u32,
+        component: u32,
+    ) -> Option<Self> {
+        let (name, outer) = schema.guid(component)?;
+        if game_state == 0
+            || component == 0
+            || component == game_state
+            || component & 1 != 0
+            || outer != Some(game_state)
+        {
+            return None;
+        }
+        Self::from_label(name.strip_suffix("Team")?)
+    }
+
     /// The exact TeamName / WinningTeam spelling.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
