@@ -29,6 +29,15 @@ def compatible_checksum(name: str, cpp_type: str, static_index: int = 0,
     return zlib.crc32(struct.pack("<I", static_index), crc)
 
 
+def compatible_enum_checksum(name: str, cpp_type: str, width: int, parent: int = 0) -> int:
+    """Reproduce measured index-zero enum declarations with an explicit bit width."""
+    if type(width) is not int or not 1 <= width <= 8:
+        raise ValueError("expected a measured enum width from 1 to 8 bits")
+    if type(parent) is not int or not 0 <= parent < 1 << 32:
+        raise ValueError("expected an unsigned 32-bit parent checksum")
+    return zlib.crc32(struct.pack("<Q", width), compatible_checksum(name, cpp_type, parent=parent))
+
+
 def chain_checksum(links) -> int:
     """The checksum at the end of `(name, cpp_type)` links, outermost first:
     the parent seed of the last link's members."""
@@ -122,7 +131,7 @@ class FieldTypeSpec:
 
 
 NOT_REPRODUCED = "not reproduced under any known seed (nested member, static array element or spelling outside the candidates)"
-ENUM_CAPABLE = "enum-capable type not reproduced as uint8 (C++ enum spellings do not reproduce)"
+ENUM_CAPABLE = "enum-capable type not reproduced as uint8 (specific enum spelling and bit width unknown)"
 OBJECT_UNREPRODUCED = "object class not among the candidates, or a nested member"
 
 #: One entry per `FieldType` variant in `decode.rs`. A variant that is not

@@ -56,7 +56,8 @@ from checksum_model import (ALTERNATIVE_TYPES as ALTERNATIVE_TYPES, CLASS_NET_CA
                             PARENT_CHAINS as PARENT_CHAINS, QUANTIZE_SPELLINGS as QUANTIZE_SPELLINGS,
                             SERIALIZED_INT_SPELLINGS as SERIALIZED_INT_SPELLINGS, Seeds, SiblingSeeds,
                             UNTYPED_VARIANTS, VERDICTS, canonical_type, chain_checksum as chain_checksum,
-                            class_candidates, compatible_checksum as compatible_checksum, deviation as deviation,
+                            class_candidates, compatible_checksum as compatible_checksum,
+                            compatible_enum_checksum as compatible_enum_checksum, deviation as deviation,
                             hashable_name, implied_parent as implied_parent, object_spellings, parse_field_type,
                             spec_for, spelling_universe)
 from overlay_mirror import CHECKSUM_RS, DECODE_SRC, OVERLAY_RS, REPO, SCOPED_RS, TABLE_RS

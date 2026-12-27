@@ -9,6 +9,7 @@ import pyarrow.compute as pc
 
 from ability_bindings import Rounds
 from atomic_io import is_file, load_manifest
+from checksum_model import compatible_enum_checksum
 from combat_reports import array_children
 from continuous_values import name, small
 from export_scan import is_u32, release_builds
@@ -26,6 +27,7 @@ ROOTS = (*TERMINAL, ARRAY)
 RESULTS = {0: "elimination", 1: "defuse", 2: "detonate", 3: "time_expired", 5: "surrendered"}
 TEAMS = {"Blue": 1, "Red": 2}
 LATE_INLINE = release_builds("12.09 12.10 12.11")
+COMPLETION = ("CompletionState", compatible_enum_checksum("CompletionState", "EMatchCompletionState", 4, 1977073318))
 MEMBERS = {
     0: (ARRAY, 1690573007), 1: ("WinningTeam", 1483079871), 2: ("WinningTeamRole", 1956960439),
     3: ("RoundResult", 933158172), 4: ("EliminatedTeams", 2026293610), 5: ("EliminatedTeams", 2200299280),
@@ -179,9 +181,8 @@ def decode(decoder, rows, start=0, *, scope=None):
 
 def _completion_state(decoder, row):
     h = 51 if decoder.build in INLINE or decoder.build == TRANSITION else 52
-    member = "CompletionState", 1086860633
-    if (row["handle"] != h or (row["field_name"], row["compatible_checksum"]) != member
-            or decoder.declared.get(row["group_path"], {}).get(h) != member):
+    if (row["handle"] != h or (row["field_name"], row["compatible_checksum"]) != COMPLETION
+            or decoder.declared.get(row["group_path"], {}).get(h) != COMPLETION):
         raise WireError("completion_declaration")
     check_typed_column(row, "value_i64", "completion_columns")
     return small(row, 4, "value_i64")

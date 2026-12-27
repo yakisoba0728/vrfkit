@@ -128,6 +128,28 @@ REPLAY_VECTORS = (
 
 
 class FormulaTests(unittest.TestCase):
+    def test_explicit_width_bound_enums_match_the_independent_tchar_reader(self):
+        for name, cpp, bits, parent, expected in (
+                ("Role", "TEnumAsByte<ENetRole>", 3, 0, 1710918439),
+                ("CurrentState", "EVoteState", 3, 0, 299573704),
+                ("RequestState", "EAresGunRequestState", 2, 858683953, 2305320373),
+                ("MatchTimeoutState", "EAresMatchTimeoutState", 3, 4262375574, 1899373293),
+                ("CompletionState", "EMatchCompletionState", 4, 1977073318, 1086860633),
+                ("RoundResult", "EAresRoundOutcome", 4, 2344899009, 933158172),
+                ("WinningTeamRole", "EAresTeamRole", 3, 2344899009, 1956960439),
+                ("TeamRole", "EAresTeamRole", 3, 317912611, 2303278884)):
+            with self.subTest(name=name):
+                base = ue_checksum(name, cpp, parent=parent)
+                self.assertEqual(ue_mem_crc32_u32(0, ue_mem_crc32_u32(bits, base)), expected)
+                self.assertEqual(cct.compatible_enum_checksum(name, cpp, bits, parent), expected)
+                self.assertNotEqual(cct.compatible_enum_checksum(name, cpp, bits + 1, parent), expected)
+                self.assertNotEqual(cct.compatible_enum_checksum(name, cpp, bits, parent + 1), expected)
+
+    def test_enum_requires_an_exact_width_and_parent(self):
+        for bits, parent in ((0, 0), (9, 0), (True, 0), (2., 0), (3, False), (3, -1), (3, 1 << 32)):
+            with self.assertRaises(ValueError):
+                cct.compatible_enum_checksum("Role", "TEnumAsByte<ENetRole>", bits, parent)
+
     def test_the_two_implementations_agree(self):
         """zlib over UTF-32LE against the per-TCHAR FCrc loop, 2,000 inputs."""
         rng = random.Random(20260928)
