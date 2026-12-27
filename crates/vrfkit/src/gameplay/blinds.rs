@@ -163,6 +163,7 @@ struct Population {
     counts: RouteCounts,
     components: BTreeMap<u32, Component>,
     history: History,
+    refreshes: Vec<usize>,
 }
 
 const PATH: &str = "/Script/ShooterGame.BlindManagerComponent";
@@ -201,12 +202,21 @@ impl Population {
                     {
                         return Err(Error::Source);
                     }
-                    self.components.entry(id).or_default().apply(
+                    let update = self.history.updates.len();
+                    if let Some(config) = self.components.entry(id).or_default().apply(
                         &mut self.history,
                         position,
                         delta,
                         checkpoint,
-                    )?;
+                    )? {
+                        if self.stream.branch.as_deref() != Some("++Ares-Core+release-13.11")
+                            || batch.schema.guid(config).map(|g| g.0)
+                                != Some("BlindConfig_Guide_E_Flash_C")
+                        {
+                            return Err(Error::Baseline);
+                        }
+                        self.refreshes.push(update);
+                    }
                 }
                 _ => {}
             }
@@ -264,6 +274,29 @@ impl Population {
                 .get(entry.values.causing_actor_net_guid)
                 .filter(|a| a.active(entry.first.source))
                 .and_then(|a| classes::lookup(&a.class));
+        }
+        for i in self.refreshes {
+            let update = &self.history.updates[i];
+            let entry = &self.history.lifetimes[update.slots[0].lifetime];
+            let Some(prior) = entry.inherited_from else {
+                return Err(Error::Baseline);
+            };
+            let class = entry
+                .causing_class
+                .filter(|c| c.category == classes::Category::Effect);
+            if class.is_none()
+                || class != self.history.lifetimes[prior].causing_class
+                || class.and_then(|c| c.ability)
+                    != Some(classes::Ability {
+                        agent: classes::Agent::Guide,
+                        slot: classes::Slot::Ability2,
+                    })
+            {
+                return Err(Error::Baseline);
+            }
+            if update.reported_longest != Some(entry.values.initial_duration) {
+                return Err(Error::Duration);
+            }
         }
         Ok(self.history)
     }

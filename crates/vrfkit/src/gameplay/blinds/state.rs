@@ -31,8 +31,7 @@ impl Values {
                 } == later)
     }
 
-    // Three measured replacements inherited the server ID members at
-    // exactly the first 128 Hz movement tick at or past the old duration.
+    // Different causers hand off on the first tick at or past expiry.
     fn handoff(self, next: Self, w: BlindWrite) -> bool {
         let elapsed =
             f64::from(next.start_net_movement_time) - f64::from(self.start_net_movement_time);
@@ -49,6 +48,20 @@ impl Values {
             && self.causing_actor_net_guid != next.causing_actor_net_guid
             && elapsed * 128. == (f64::from(self.initial_duration) * 128.).ceil()
     }
+
+    // Guide can replace a single blind on the last tick before expiry.
+    fn guide_refresh(self, next: Self, w: BlindWrite) -> bool {
+        let elapsed =
+            f64::from(next.start_net_movement_time) - f64::from(self.start_net_movement_time);
+        let ticks = f64::from(self.initial_duration) * 128.;
+        w.handles().eq([3, 4, 8, 9])
+            && self.causing_actor_net_guid != 0
+            && self.effect_id != next.effect_id
+            && next.initial_duration > self.initial_duration
+            && elapsed > 0.
+            && elapsed * 128. == ticks.floor()
+            && ticks.fract() != 0.
+    }
 }
 
 #[derive(Default)]
@@ -58,13 +71,15 @@ pub(super) struct Component {
 }
 
 impl Component {
+    // A refresh returns the inherited config for a live registry check.
     pub fn apply(
         &mut self,
         history: &mut History,
         position: Position,
         delta: &ActiveBlinds,
         checkpoint: bool,
-    ) -> Result<(), Error> {
+    ) -> Result<Option<u32>, Error> {
+        let mut refresh = None;
         let previous = self.previous.map(|i| &history.updates[i]);
         if let Some(update) = previous {
             let old = update.position.source;
@@ -118,6 +133,10 @@ impl Component {
                     [slot] if delta.capacity == 1 && slot.values.handoff(values, patch) => {
                         Some(slot.lifetime)
                     }
+                    [slot] if delta.capacity == 1 && slot.values.guide_refresh(values, patch) => {
+                        refresh = Some(values.blind_config_net_guid);
+                        Some(slot.lifetime)
+                    }
                     _ => return Err(Error::Baseline),
                 };
                 let i = history.lifetimes.len();
@@ -155,6 +174,6 @@ impl Component {
             slots,
             reported_longest: None,
         });
-        Ok(())
+        Ok(refresh)
     }
 }

@@ -10,19 +10,30 @@ use vrf_testkit::{BitWrite, BitWriter};
 
 const BRANCH: &str = "++Ares-Core+release-12.04";
 
-fn slot(w: &mut BitWriter, index: u32, id: u32, causer: u32) {
+fn slot(w: &mut BitWriter, index: u32, id: u32, causer: u32, early: bool) {
     w.int_packed(index + 1)
         .int_packed(4)
         .int_packed(32)
         .u32(id)
-        .int_packed(5)
-        .int_packed(9)
-        .bit(true)
-        .int_packed(0)
-        .int_packed(6)
-        .int_packed(64)
-        .bits(u64::from(id + 100), 64)
-        .int_packed(7)
+        .int_packed(5);
+    let effect = u64::from(id + 100);
+    if early {
+        w.int_packed(9)
+            .bit(true)
+            .int_packed(0)
+            .int_packed(6)
+            .int_packed(64)
+            .bits(effect, 64);
+    } else {
+        w.int_packed(64)
+            .bits(effect, 64)
+            .int_packed(6)
+            .int_packed(297)
+            .bit(false)
+            .fstring("DedicatedServerWorldSourceID")
+            .i32(0);
+    }
+    w.int_packed(7)
         .int_packed(1)
         .bit(false)
         .int_packed(8)
@@ -47,7 +58,7 @@ fn array(items: &[(u32, u32)]) -> (Vec<u8>, u32) {
     let mut w = BitWriter::new();
     w.int_packed(items.len() as u32);
     for (i, &(id, cause)) in items.iter().enumerate() {
-        slot(&mut w, i as u32, id, cause);
+        slot(&mut w, i as u32, id, cause, true);
     }
     w.int_packed(0).finish()
 }
@@ -187,6 +198,18 @@ fn fields(causer: u32) -> [FieldRecord; 2] {
 fn consume(
     rows: &[FieldRecord],
     checkpoint: bool,
+    send: impl FnMut(ReplayRecords<'_>) -> Result<(), Error>,
+) -> Result<wire::Counts, Error> {
+    let actor = classes::Agent::Breach.classes().next().unwrap().path;
+    consume_as(rows, checkpoint, BRANCH, actor, "BlindConfig", send)
+}
+
+fn consume_as(
+    rows: &[FieldRecord],
+    checkpoint: bool,
+    branch: &str,
+    actor: &str,
+    config: &str,
     mut send: impl FnMut(ReplayRecords<'_>) -> Result<(), Error>,
 ) -> Result<wire::Counts, Error> {
     let mut cache = NetGuidCache::new();
@@ -195,7 +218,7 @@ fn consume(
         (13, LONGEST, 3_668_710_569),
     ];
     declarations.extend(
-        crate::groups::blind_members(true)
+        crate::groups::blind_members(branch == BRANCH)
             .into_iter()
             .enumerate()
             .map(|(i, (s, c))| (i as u32 + 3, s, c)),
@@ -204,13 +227,12 @@ fn consume(
     cache
         .set_net_guid_path(6, "BlindManagerComponent", Some(NetworkGuid(4)))
         .unwrap();
-    cache.set_net_guid_path(129, "BlindConfig", None).unwrap();
+    cache.set_net_guid_path(129, config, None).unwrap();
     let routes = options().wire_routes;
-    let mut capture = Capture::new(BRANCH, routes);
+    let mut capture = Capture::new(branch, routes);
     if checkpoint {
         capture.set_checkpoint();
     }
-    capture.block(&cache, rows);
     let mut actors = vec![ActorRecord {
         event: "open",
         actor_net_guid: 4,
@@ -223,19 +245,117 @@ fn consume(
             event: "open",
             actor_net_guid: 8,
             channel_index: 9,
-            class_path: Some(classes::Agent::Breach.classes().next().unwrap().path.into()),
+            class_path: Some(actor.into()),
             ..Default::default()
         });
     }
-    send(ReplayRecords {
-        schema: PacketSchema(&cache),
-        actors: &actors,
-        fields: rows,
-        wire_routes: routes,
-        wire_values: Some(&capture.rows),
-        ..batch(&[], &[])
-    })?;
+    for packet in rows.chunk_by(|a, b| a.packet_id == b.packet_id) {
+        capture.clear_packet();
+        capture.block(&cache, packet);
+        send(ReplayRecords {
+            schema: PacketSchema(&cache),
+            actors: &actors,
+            fields: packet,
+            wire_routes: routes,
+            wire_values: Some(&capture.rows),
+            ..batch(&[], &[])
+        })?;
+        actors.clear();
+    }
     Ok(capture.counts)
+}
+
+#[test]
+fn guide_refresh_needs_both_ids_the_previous_tick_config_class_and_duration() {
+    let run = |bad: &str| -> Result<History, Error> {
+        let branch = if bad == "branch" {
+            "++Ares-Core+release-13.10"
+        } else {
+            "++Ares-Core+release-13.11"
+        };
+        let actor = classes::Agent::Guide
+            .classes()
+            .find(|c| {
+                c.ability.unwrap().slot == classes::Slot::Ability2
+                    && (c.category == classes::Category::Effect) != (bad == "actor")
+            })
+            .unwrap()
+            .path;
+        let config = if bad == "config" {
+            "Other"
+        } else {
+            "BlindConfig_Guide_E_Flash_C"
+        };
+        let [mut first, _] = fields(8);
+        let mut w = BitWriter::new();
+        w.int_packed(1);
+        slot(&mut w, 0, 9, if bad == "clear" { 0 } else { 8 }, false);
+        let (raw, n) = w.int_packed(0).finish();
+        first.bit_count = n;
+        first.raw_bits = Some(raw.into());
+        let [mut next, mut longest] = fields(8);
+        for row in [&mut next, &mut longest] {
+            row.packet_id = 1;
+            row.time_ms = 1104;
+        }
+        let tick = match bad {
+            "early" => 139.,
+            "late" => 141.,
+            _ => 140.,
+        };
+        let duration: f32 = if bad == "shorter" { 1. } else { 1.5 };
+        let mut w = BitWriter::new();
+        w.int_packed(1)
+            .int_packed(1)
+            .int_packed(4)
+            .int_packed(32)
+            .u32(if bad == "id" { 9 } else { 10 })
+            .int_packed(5)
+            .int_packed(64)
+            .bits(if bad == "effect" { 109 } else { 110 }, 64)
+            .int_packed(9)
+            .int_packed(32)
+            .f32(duration)
+            .int_packed(10)
+            .int_packed(32)
+            .f32(4. + tick / 128.);
+        if bad == "explicit" {
+            w.int_packed(12).int_packed(8).int_packed(8);
+        }
+        let (raw, n) = w.int_packed(0).int_packed(0).finish();
+        next.bit_count = n;
+        next.raw_bits = Some(raw.into());
+        longest.raw_bits = Some(duration.to_le_bytes().to_vec().into());
+        longest.value = FieldValue::F64(duration.into());
+        let rows = [first, next, longest];
+        let mut p = Population::default();
+        p.stream.branch = Some(branch.into());
+        let end = if bad == "no duration" { 2 } else { 3 };
+        let counts = consume_as(&rows[..end], false, branch, actor, config, |b| {
+            p.records(b, false)
+        })?;
+        p.finish(Some(&counts))
+    };
+    let h = run("").unwrap();
+    let [a, b] = h.lifetimes() else { panic!() };
+    assert_eq!(a.end, Some(b.first));
+    assert_eq!(b.inherited_from, Some(0));
+    assert_eq!(b.values.initial_duration, 1.5);
+    assert_eq!(
+        (
+            b.values.causing_actor_net_guid,
+            b.values.blind_config_net_guid
+        ),
+        (8, 129)
+    );
+    assert_eq!(h.updates()[1].reported_longest, Some(1.5));
+    for bad in [
+        "branch", "actor", "config", "clear", "early", "late", "shorter", "id", "effect",
+        "explicit",
+    ] {
+        assert_eq!(run(bad), Err(Error::Baseline), "{bad}");
+    }
+    assert_eq!(run("no duration"), Err(Error::Duration));
 }
 
 fn main_history(rows: &[FieldRecord]) -> Result<History, Error> {
