@@ -109,6 +109,10 @@ impl ExportSink<'_> {
             if !self.admits(route) {
                 return;
             }
+            if route == MeasuredArrayRoute::VisibleCharacterOverrides && parent_handle != 2 {
+                self.stats.array_leaf_refusals += 1;
+                return;
+            }
             if let Some(spec) = single_object_array_spec(route) {
                 self.emit_single_object_array(decoder, parent_handle, raw, bit_count, spec);
                 return;

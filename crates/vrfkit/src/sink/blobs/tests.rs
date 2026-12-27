@@ -176,7 +176,7 @@ fn export_array(
     let parent_handle = match identity.1 {
         "FocusProjectiles" => 45,
         "Actors" => 1,
-        "AuthPlayspaces" => 2,
+        "AuthPlayspaces" | "VisibleCharacterOverrides" => 2,
         "AttachChildren" => 4,
         "AttachmentDataAssets" => 19,
         _ => 0,
@@ -2980,6 +2980,45 @@ fn property_routes_refuse_the_whole_array_for_one_unmeasured_leaf() {
             assert_eq!(stats.array_leaf_decode_errors, 1, "{at} {declared:?}");
             assert_eq!(stats.array_leaf_refusals, 1, "{at} {declared:?}");
         }
+    }
+}
+
+#[test]
+fn legacy_visibility_preserves_sparse_indices_clears_and_empty_updates() {
+    let (identity, member) = VISIBLE;
+    for branch in [
+        "++Ares-Core+release-11.09",
+        "++Ares-Core+release-12.06",
+        "++Ares-Core+release-12.09",
+    ] {
+        let bits = elements(2, &[(1, member.0, packed(700))]);
+        let (wrong, stats) = export_array_at(1, identity, &[member], &bits, Some(branch));
+        assert_eq!(wrong.fields.len(), 1);
+        assert_eq!(stats.array_leaf_refusals, 1);
+        let (records, stats) = export_array(identity, &[member], &bits, Some(branch));
+        assert_eq!(stats.route_children_visible_character_overrides, 1);
+        assert_eq!(records.fields.len(), 2);
+        assert_eq!(
+            records.fields[0].field_name.as_deref(),
+            Some("VisibleCharacterOverrides[1].VisibleCharacterOverrides")
+        );
+        assert_eq!(records.fields[0].value_i64(), Some(700));
+        assert_eq!(
+            records.fields[1].raw_bits.as_deref(),
+            Some(pack(&bits).as_slice())
+        );
+        let (records, stats) = export_array(identity, &[], &elements(0, &[]), Some(branch));
+        assert_eq!(records.fields.len(), 1);
+        assert_eq!(stats.visible_character_overrides_empty_trailers, 0);
+        assert!(stats.array.is_clean());
+    }
+    let mut bits = elements(2, &[]);
+    bits.extend(packed(0));
+    for expected in [1, 0] {
+        let (_, stats) = export_array(identity, &[], &bits, Some("++Ares-Core+release-12.06"));
+        assert_eq!(stats.visible_character_overrides_empty_trailers, expected);
+        assert_eq!(stats.array.is_clean(), expected == 1);
+        *bits.last_mut().unwrap() = true;
     }
 }
 

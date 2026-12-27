@@ -2374,6 +2374,7 @@ mod tests {
             ("++Ares-Core+release-12.09", 3),
             ("++Ares-Core+release-12.10", 0),
             ("++Ares-Core+release-13.05", 3),
+            ("++Ares-Core+release-13.08", 3),
         ] {
             let (records, stats) = projectile_path_rpc(&array, branch);
             assert_eq!(stats.route_children_projectile_path, want_children as u64);

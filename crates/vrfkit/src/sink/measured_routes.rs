@@ -224,8 +224,8 @@ impl ArrayRoutePlan {
             "++Ares-Core+release-11.07" | "++Ares-Core+release-11.08" => {
                 (Legacy, CHARACTERS.with(&[Path, Visible]))
             }
-            "++Ares-Core+release-11.09" => (Legacy, SELECTED.with(&[Path])),
-            "++Ares-Core+release-11.10"
+            "++Ares-Core+release-11.09"
+            | "++Ares-Core+release-11.10"
             | "++Ares-Core+release-11.11"
             | "++Ares-Core+release-12.00"
             | "++Ares-Core+release-12.01"
@@ -233,10 +233,11 @@ impl ArrayRoutePlan {
             | "++Ares-Core+release-12.03" => (Legacy, SELECTED.with(&[Path, Visible])),
             "++Ares-Core+release-12.04"
             | "++Ares-Core+release-12.05"
-            | "++Ares-Core+release-12.08" => (Legacy, OWNER.with(&[Path, Visible])),
-            "++Ares-Core+release-12.06" => (Legacy, OWNER),
-            "++Ares-Core+release-12.07" => (Legacy, OWNER.with(&[Visible])),
-            "++Ares-Core+release-12.09" => (Legacy, OWNER.with(&[Path])),
+            | "++Ares-Core+release-12.08"
+            | "++Ares-Core+release-12.09" => (Legacy, OWNER.with(&[Path, Visible])),
+            "++Ares-Core+release-12.06" | "++Ares-Core+release-12.07" => {
+                (Legacy, OWNER.with(&[Visible]))
+            }
             "++Ares-Core+release-12.10"
             | "++Ares-Core+release-12.11"
             | "++Ares-Core+release-13.00" => (Legacy, FIXTURES),
@@ -245,8 +246,8 @@ impl ArrayRoutePlan {
             | "++Ares-Core+release-13.04"
             | "++Ares-Core+release-13.05"
             | "++Ares-Core+release-13.06"
+            | "++Ares-Core+release-13.08"
             | "++Ares-Core+release-13.09" => (Legacy, FULL),
-            "++Ares-Core+release-13.08" => (Legacy, BLINDS.with(&[Visible])),
             "++Ares-Core+release-13.10"
             | "++Ares-Core+release-13.11"
             | "++Ares-Core+release-china-13.11" => (Release1310, FULL),
@@ -437,20 +438,6 @@ mod tests {
         ServerActiveEffects,
         PlayspaceAuthPlayspaces,
     ];
-    /// 13.08: every structured route but the path, which its one sample never
-    /// declares.
-    const B1308: &[Route] = &[
-        PlayerInfo,
-        TrackedRewards,
-        SelectedV2,
-        KillData,
-        ServerActiveEffects,
-        RequestedIgnoreActors,
-        ActiveBlinds,
-        FocusProjectiles,
-        ActorListActors,
-        PlayspaceAuthPlayspaces,
-    ];
 
     /// Every supported branch and the routes it admits, in the order of
     /// `vrf_transform::ALL_VERSIONS`. A change to the gate is a change to this
@@ -480,7 +467,7 @@ mod tests {
         ("++Ares-Core+release-13.04", ALL),
         ("++Ares-Core+release-13.05", ALL),
         ("++Ares-Core+release-13.06", ALL),
-        ("++Ares-Core+release-13.08", B1308),
+        ("++Ares-Core+release-13.08", ALL),
         ("++Ares-Core+release-13.09", ALL),
         ("++Ares-Core+release-13.10", ALL),
         ("++Ares-Core+release-13.11", ALL),
@@ -562,7 +549,7 @@ mod tests {
         ("++Ares-Core+release-11.06", true, true, true, true, true),
         ("++Ares-Core+release-11.07", true, true, true, true, true),
         ("++Ares-Core+release-11.08", true, true, true, true, true),
-        ("++Ares-Core+release-11.09", false, true, true, true, true),
+        ("++Ares-Core+release-11.09", true, true, true, true, true),
         ("++Ares-Core+release-11.10", true, true, true, true, true),
         ("++Ares-Core+release-11.11", true, true, true, true, true),
         ("++Ares-Core+release-12.00", true, true, true, true, true),
@@ -571,10 +558,10 @@ mod tests {
         ("++Ares-Core+release-12.03", true, true, true, true, true),
         ("++Ares-Core+release-12.04", true, true, true, true, true),
         ("++Ares-Core+release-12.05", true, true, true, true, true),
-        ("++Ares-Core+release-12.06", false, true, true, true, true),
+        ("++Ares-Core+release-12.06", true, true, true, true, true),
         ("++Ares-Core+release-12.07", true, true, true, true, true),
         ("++Ares-Core+release-12.08", true, true, true, true, true),
-        ("++Ares-Core+release-12.09", false, true, true, true, true),
+        ("++Ares-Core+release-12.09", true, true, true, true, true),
         (
             "++Ares-Core+release-12.10",
             false,
