@@ -19,6 +19,7 @@ use vrf_bitio::BitReader;
 use vrf_schema::NetGuidCache;
 
 use crate::FieldRecord;
+pub use declarations::armor::ArmorUpdate;
 pub use declarations::gameplay::GameplayEffectSource;
 pub(crate) use declarations::gameplay::{
     ABILITIES_AND_BUFFS_COMPONENT, CHAINED_CNC_H1_FIELD_NAME, UNPARSED_REP_LAYOUT_TAIL_FIELD_NAME,
@@ -26,7 +27,7 @@ pub(crate) use declarations::gameplay::{
 pub use declarations::health;
 use declarations::notifications::{self, BEEP_RPC, HALO_RPC};
 pub(crate) use declarations::{INPUT_RPC, MELEE_RPC, STOP_RPC, input_rows, matches_payload};
-use declarations::{Plan, asset, gameplay, hits, parameter, property, rift};
+use declarations::{Plan, armor, asset, gameplay, hits, parameter, property, rift};
 
 use vrf_decode::continuous_effects::SnapshotScope;
 pub use vrf_decode::continuous_effects::{
@@ -125,6 +126,9 @@ routes! {
     DebuffRevealedCharacters,
     DebuffRevealedActors,
     LastRevealSource,
+    ArmorClearOwner,
+    ArmorSetOwner,
+    ArmorSetLife,
 }
 
 impl Route {
@@ -276,6 +280,9 @@ pub enum Value {
     /// One complete damage, heal, decay or section call. The source
     /// range includes the original parameters and any expanded children.
     Health(health::Call),
+    /// One call on an attached armor section. Kept independent of the
+    /// player's damage, healing and section broadcasts.
+    Armor(ArmorUpdate),
     /// One present LifeChangeEvents array from a temporary-death or downed
     /// notification. An accompanying damage call can repeat these changes.
     LifeNotification(Vec<health::Change>),
@@ -340,6 +347,7 @@ impl Value {
             }
             Self::LastRevealSource(_) | Self::Hit(_) => (1, 1),
             Self::Health(call) => (1, usize::from(call.parameter_count)),
+            Self::Armor(call) => (1, call.parameters()),
             Self::LifeNotification(changes) => (changes.len(), 4),
             Self::MeleeImpact(call) => (1, 1 + usize::from(call.was_backstab.is_some())),
             Self::EffectStop(stop) => (
@@ -543,6 +551,7 @@ pub(crate) enum Call<'a> {
     Melee(BitReader<'a>),
     TripWire(BitReader<'a>),
     Rift(BitReader<'a>),
+    Armor(&'static armor::Spec, BitReader<'a>),
     Notification(&'static notifications::Spec, BitReader<'a>),
 }
 
@@ -579,6 +588,11 @@ impl Capture {
         payload: &BitReader<'a>,
     ) -> Option<Call<'a>> {
         let routes = self.counts.routes;
+        if let Some(spec) = armor::spec(group, handle) {
+            return routes
+                .contains(spec.route)
+                .then(|| Call::Armor(spec, payload.clone()));
+        }
         let name = name.unwrap_or_default();
         if let Some(route) =
             health::identify(name).or_else(|| self.plan?.health.reserved(group, handle))
@@ -753,6 +767,10 @@ impl Capture {
             Call::TripWire(bits) => (
                 Route::TripWire,
                 plan.and_then(|p| p.hits.trip_wire(cache, rows, parameters, bits)),
+            ),
+            Call::Armor(spec, bits) => (
+                spec.route,
+                plan.and_then(|p| spec.decode(p, cache, rows, parameters, bits)),
             ),
             Call::Rift(bits) => (
                 Route::RiftStartTimer,

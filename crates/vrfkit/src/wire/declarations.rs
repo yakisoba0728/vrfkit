@@ -13,6 +13,7 @@ use vrf_decode::replicated::{self as decode, ModifierLayout};
 use vrf_schema::{NetFieldExportGroup, NetGuidCache};
 
 mod active;
+pub(super) mod armor;
 pub(super) mod gameplay;
 pub mod health;
 pub(super) mod hits;
@@ -291,16 +292,20 @@ pub(crate) fn matches_payload(mut body: BitReader<'_>, raw: &[u8], bits: u32) ->
     })
 }
 
-// The full call has consecutive handles starting at zero and a single terminator.
-fn matches_call(mut payload: BitReader<'_>, rows: &[FieldRecord]) -> bool {
+fn matches_call(payload: BitReader<'_>, rows: &[FieldRecord]) -> bool {
+    matches_from(payload, rows, 0)
+}
+
+// Some calls omit the leading default-valued arguments.
+fn matches_from(mut payload: BitReader<'_>, rows: &[FieldRecord], first: u32) -> bool {
     if payload.read_bit() != Ok(false) {
         return false;
     }
-    for (h, row) in rows.iter().enumerate() {
+    for (h, row) in (first..).zip(rows) {
         let Some(raw) = row.raw_bits.as_deref() else {
             return false;
         };
-        if payload.read_minimal_int_packed() != Ok(Some(h as u32 + 1))
+        if payload.read_minimal_int_packed() != Ok(Some(h + 1))
             || payload.read_minimal_int_packed() != Ok(Some(row.bit_count))
             || !payload
                 .sub_reader(row.bit_count.into())
