@@ -4,17 +4,20 @@ Use the main stream of one export. 'health/' contains the independently
 decoded source calls and owner evidence. 'updates' indexes the original
 cast windows without copying account-bearing bytes. A rejected input
 disables healing comparisons and makes the command exit nonzero.
+With --with-checkpoints, compare saved casts to the last main update
+through the checkpoint frame. Saved differences never create new casts.
 """
 from __future__ import annotations
 
 from collections import Counter
 
 from ability_bindings import Rounds
+import ability_checkpoints
 from ability_healing import Healing, HEALING
 from ability_stream import Stream
 from ability_views import CHECK_COUNTS, Casts, Checks, first_heal
-from atomic_io import ndjson_files, ndjson_reader, report_tool, sha256_file as sha
-from domain_report import Report, source_files
+from atomic_io import load_manifest, ndjson_files, ndjson_reader, report_tool, sha256_file as sha
+from domain_report import CHECKPOINTS, Report, source_files
 import combat_stream
 import extract_health as health
 import health_calls
@@ -43,11 +46,12 @@ def _read_heals(root, reader):
 
 
 class Outcomes(Report):
-    def __init__(self, files, roster):
-        super().__init__(files, COUNTS)
+    def __init__(self, files, roster, saved=False):
+        super().__init__(files, (*COUNTS, "cast_snapshots", *ability_checkpoints.COUNTS) if saved else COUNTS)
         self.stream = Stream(roster)
         self.bindings, self.results = Counter(), Counter()
         self.checks = Checks()
+        self.snapshots = ability_checkpoints.Snapshots() if saved else None
 
     def _phase(self, rounds):
         if any(r["status"] != "decoded" for r in self.stream.phase_rows):
@@ -67,6 +71,8 @@ class Outcomes(Report):
         casts = Casts(self.stream)
         for rows in self.stream.updates():
             item, frames = casts.read(rows)
+            if self.snapshots:
+                self.snapshots.observe(item, casts.history)
             self.counts["cast_rows"] += len(rows)
             self.counts["controlled_updates"] += item.get("possession") is not None
             self.counts["extra_zero_arrays"] += sum(node["extra_zero"] for node in item["shapes"] or ())
@@ -96,7 +102,7 @@ class Outcomes(Report):
             self.counts["equal_effect_times"] += equal is True
         change["first_heal"] = onset
 
-    def run(self, export, stage):
+    def run(self, export, stage, manifest=None):
         rounds = Rounds(event_rows(export))
         for event in rounds.starts:
             self.emit("rounds", event)
@@ -124,20 +130,25 @@ class Outcomes(Report):
             self.counts["matched_heals"] += matched
             self.counts["unmatched_bound_heals"] += bound and not matched
             self.emit("heals", heal)
+        if self.snapshots:
+            for record in self.snapshots.records(export, manifest, self.counts):
+                self.emit("cast_snapshots", record)
 
 
-def write(export, stage):
-    roster = combat_stream.roster(export)
-    with ndjson_files(stage, OUTPUTS) as files:
-        report = Outcomes(files, roster)
-        report.run(export, stage)
-    return report.receipt(stage, SOURCES, roster.build, reported_observed_pair=report.checks.phase_pairs,
+def write(export, stage, saved=False):
+    manifest = load_manifest(export)
+    roster = combat_stream.roster(export, manifest)
+    with ndjson_files(stage, (*OUTPUTS, "cast_snapshots") if saved else OUTPUTS) as files:
+        report = Outcomes(files, roster, saved)
+        report.run(export, stage, manifest)
+    return report.receipt(stage, SOURCES, roster.build, with_checkpoints=saved,
+                          reported_observed_pair=report.checks.phase_pairs,
                           heal_bindings=report.bindings,
                           heal_results=report.results, health_receipt_sha256=sha(stage / "health" / "receipt.json"))
 
 
 extract, main = report_tool(
-    __doc__, "ability", INPUTS, write, prefix=".ability-outcomes-",
+    __doc__, "ability", INPUTS, write, prefix=".ability-outcomes-", checkpoints=CHECKPOINTS,
     summaries=("counts", "rejection_reasons", "heal_bindings", "heal_results"))
 
 

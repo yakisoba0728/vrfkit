@@ -103,6 +103,13 @@ class History:
     def reject(self, row):
         self.active.pop((row["actor_net_guid"], row["object_net_guid"]), None)
 
+    def snapshot(self, actor, obj):
+        """Freeze the current ordered slots. Later patches copy each modified node."""
+        state = self.active.get((actor, obj))
+        if state is not None:
+            return tuple(state[1].values())
+        return None
+
     def apply(self, row, tree):
         key = row["actor_net_guid"], row["object_net_guid"]
         at = row["time_ms"], row["packet_id"], tree.ordinal

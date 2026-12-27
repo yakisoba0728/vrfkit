@@ -126,10 +126,10 @@ def _typed(row, key):
     check_typed_column(row, key, "report_columns")
 
 
-def main_children(rows, reason):
-    """Check every physical index and key before resolving a report or cast owner."""
+def array_children(rows, reason, *, scope=None):
+    """Check scope, physical indices and keys before resolving a report or cast owner."""
     last, parent = rows[-1]
-    if not field_scope(parent, None):
+    if not field_scope(parent, scope):
         raise WireError(reason)
     for offset, (i, row) in enumerate(reversed(rows)):
         if i != last - offset or not same_array_source(row, parent):
@@ -228,7 +228,7 @@ class Decoder:
         if (parent["group_path"] != GROUP or parent["handle"] != 2 or 2 not in self.slots
                 or (parent["field_name"], parent["compatible_checksum"]) != PARENT):
             raise WireError("report_parent")
-        children = main_children(rows, "report_coordinates")
+        children = array_children(rows, "report_coordinates")
         actor, obj = parent["actor_net_guid"], parent["object_net_guid"]
         who = self.actors.on_channel(parent)
         if not who or who["class_path"] != OWNER or actor & 1 or not obj or obj & 1 or obj == actor:

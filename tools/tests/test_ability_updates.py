@@ -127,6 +127,27 @@ def parent(rows, raw, width=None):
 
 
 class CastArrayTests(unittest.TestCase):
+    def test_1302_short_prefix_is_checkpoint_only_and_members_still_need_a_declaration(self):
+        build = "++Ares-Core+release-13.02"
+        env = roster(build, declaration(build, 12))
+        rows = [dict(r, checkpoint_index=3, checkpoint_id="same") for r in fixture(effects=False)]
+        decoder = casts.Decoder(env, checkpoint_index=3, slots=25)
+        self.assertEqual(decoder.decode(list(enumerate(rows))).size, 1)
+        with self.assertRaisesRegex(WireError, "cast_layout"):
+            decode(fixture(effects=False), env)
+        for scope, slots in ((2, 25), (3, 24), (None, 25), (3, None)):
+            with self.subTest(scope=scope, slots=slots), self.assertRaises(WireError):
+                casts.Decoder(env, checkpoint_index=scope, slots=slots).decode(list(enumerate(rows)))
+        full = [dict(r, checkpoint_index=3, checkpoint_id="same") for r in fixture()]
+        with self.assertRaisesRegex(WireError, "cast_member"):
+            decoder.decode(list(enumerate(full)))
+        rows[0]["checkpoint_id"] = "changed"
+        with self.assertRaisesRegex(WireError, "cast_position"):
+            decoder.decode(list(enumerate(rows)))
+        del env.declared[GROUP][7]
+        self.assertFalse(casts.Decoder(env, checkpoint_index=3, slots=25).valid)
+        self.assertFalse(casts.Decoder(roster(build, declaration(build, 17)), checkpoint_index=3, slots=25).valid)
+
     def test_four_levels_and_child_ordinals(self):
         rows = fixture(where=2)
         root = decode(rows)
