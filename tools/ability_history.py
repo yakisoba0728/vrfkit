@@ -189,6 +189,7 @@ def changes(frame):
 
     for j, node, k, prior, ambiguous in _pairs(previous, current, key):
         if (prior and prior[16].value == node[16].value and prior[17].value == node[17].value
+                and (18 in prior) == (18 in node)
                 and _targets(prior) == _targets(node)):
             continue
         earlier = prior.get(18, {}) if prior else {}
@@ -198,4 +199,6 @@ def changes(frame):
         table, name = node[15].value
         yield {"cast_index": frame.index, "effect_index": j, "previous_effect_index": k,
                "statistic": node[14].value, "string_table": table, "localized_stat": name,
-               "time": node[17].value, "targets": targets, **_delta(prior, node, 16, ambiguous)}
+               "time": node[17].value, "targets_present": 18 in node,
+               "previous_targets_present": 18 in prior if prior else None, "targets": targets,
+               **_delta(prior, node, 16, ambiguous)}

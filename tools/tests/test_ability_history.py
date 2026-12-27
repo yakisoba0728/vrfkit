@@ -184,6 +184,24 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual(new.values["effects"][0]["affected_targets"], [])
         self.assertEqual(old.values["effects"][0]["affected_targets"][0]["player_state_net_guid"], 82)
 
+    def test_target_presence_changes_even_if_time_amount_and_target_values_are_equal(self):
+        history = History()
+        step(history, {0: cast(10, effects={0: effect(20)})})
+        patch = {13: array({0: {18: array({})}})}
+        second, = step(history, {0: patch}, at=60)
+        repeated, = step(history, {0: patch}, at=70)
+        reset, = step(history, {0: cast(80, effects={0: effect(90)})}, at=100)
+        self.assertEqual(list(changes(repeated)), [])
+        for frame, before in [(second, False), (reset, True)]:
+            change, = changes(frame)
+            self.assertEqual((change["previous_targets_present"], change["targets_present"]), (before, not before))
+            self.assertEqual((change["targets"], change["difference"]), ([], 0.))
+        replacement = cast(110, rnd=3)
+        del replacement[9]
+        fresh, = step(history, {0: replacement}, at=130)
+        self.assertFalse(set(fresh.current) & {9, 13, 18})
+        self.assertIsNone(fresh.previous)
+
     def test_partial_initializer_uses_prior_effects_at_each_position(self):
         for omit in (3, 4, 5, 6, 7, 8, 12):
             h = History()

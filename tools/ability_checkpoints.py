@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from bisect import bisect_right
 from collections import Counter, defaultdict
+from itertools import zip_longest
 from operator import itemgetter
 
 import pyarrow as pa
@@ -20,6 +21,8 @@ from wire_bits import CP_FIELDS, WireError, iter_selected, text_mask
 
 COUNTS = ("saved_full_layout", "saved_prefix_13_01", "saved_prefix_13_02", "saved_empty_roots",
           "saved_casts", "saved_ranked_casts", "saved_identity_conflict", "saved_round_conflict",
+          "saved_rank_conflict", "saved_capacity_conflict", "saved_ordinal_round_differs", "saved_round_unconfirmed",
+          "positions_missing_main", "positions_missing_saved",
           "saved_exact", "saved_empty_presence", "saved_location_change", "saved_destroyed_change",
           "saved_other_change", "saved_missing_predecessor", "saved_rejected")
 IDENTITY = itemgetter(3, 5, 4, 7, 8)
@@ -74,18 +77,30 @@ def _populations(export, manifest):
         yield decoders[window[-1][1]["checkpoint_index"]], window
 
 
-def _slot(saved, prior, scope):
+def _slot(saved, prior, scope, first_rounds):
+    if saved is None or prior is None:
+        return {"position": (saved or prior).position,
+                "comparison": "missing_main" if prior is None else "missing_saved",
+                "identity_agrees": None, "rank_agrees": None, "main_cast_index": None}
     after, before = content(saved.current), content(prior.current)
-    identity = IDENTITY(after) == IDENTITY(before) and saved.rank == prior.rank
-    result = {"position": saved.position, "rank_from_end": saved.rank,
-              "identity_row_ordinal": saved.current[3].value["identity_row_ordinal"],
-              "identity_agrees": identity, "round_agrees": after[5] == scope - 1,
-              "main_cast_index": prior.index if identity else None,
+    resolved = bool(after[3] and before[3])
+    identity = resolved and IDENTITY(after) == IDENTITY(before)
+    rank = saved.rank == prior.rank
+    event, phase = first_rounds.get(prior.index, (None, None))
+    verified = event is not None and event == phase
+    result = {"position": saved.position, "rank_from_end": saved.rank, "main_rank_from_end": prior.rank,
+              "identity_row_ordinal": (saved.current[3].value or {}).get("identity_row_ordinal"),
+              "comparison": "different_cast" if resolved else "unresolved_player",
+              "identity_agrees": identity, "rank_agrees": rank, "ordinal_round_agrees": after[5] == scope - 1,
+              "saved_round": after[5], "main_round": before[5], "event_round": event, "phase_round": phase,
+              "round_agrees": after[5] == before[5] == event if verified else None,
+              "main_cast_index": prior.index if identity and rank else None,
               "changed_handles": None, "empty_presence_only": None}
     if not identity:
         return result
     changed = sorted(h for h in after.keys() | before.keys() if before.get(h) != after.get(h))
     result["changed_handles"] = changed
+    result["comparison"] = "changed" if changed else "equal"
     result["empty_presence_only"] = bool(changed) and (
         content(saved.current, omit_empty=True) == content(prior.current, omit_empty=True))
     if 9 in changed:
@@ -97,9 +112,11 @@ def _slot(saved, prior, scope):
 
 
 class Snapshots:
-    def __init__(self):
+    def __init__(self, rounds=None, timeline=None):
         self.series = defaultdict(list)
         self.regressions = set()
+        self.rounds, self.timeline = rounds, timeline
+        self.first_rounds = {}
 
     def observe(self, item, history):
         key = KEY(item)
@@ -109,6 +126,13 @@ class Snapshots:
             self.regressions.add(key)
         # A rejected update blocks comparison to a stale predecessor.
         frames = history.snapshot(*key) if item["status"] == "decoded" else None
+        if frames and self.rounds and self.timeline:
+            new = [f.index for f in frames if f.previous is None]
+            if new:
+                event = self.rounds.at(time)
+                start = item.get("first_row_ordinal", item["last_row_ordinal"])
+                phase = self.timeline.at(start, time, item["packet_id"])
+                self.first_rounds.update(dict.fromkeys(new, (event and event["round"], phase and phase["round"])))
         series.append((time, item["last_row_ordinal"], frames))
 
     def compare(self, parent, tree):
@@ -124,10 +148,9 @@ class Snapshots:
         time, ordinal, prior = series[position-1]
         if prior is None:
             raise WireError("cast_snapshot_rejected_predecessor")
-        if len(saved) != len(prior):
-            raise WireError("cast_snapshot_capacity")
-        slots = [_slot(a, b, scope) for a, b in zip(saved, prior, strict=True)]
+        slots = [_slot(a, b, scope, self.first_rounds) for a, b in zip_longest(saved, prior)]
         return {"main_time_ms": time, "main_parent_row_ordinal": ordinal,
+                "main_capacity": len(prior), "saved_capacity": len(saved), "capacity_agrees": len(saved) == len(prior),
                 "later_main_update": position < len(series), "slots": slots}
 
     def records(self, export, manifest, counts):
@@ -148,16 +171,27 @@ class Snapshots:
                 if multiplicity[SAVED_KEY(parent)] != 1:
                     raise WireError("cast_snapshot_duplicate")
                 rec.update(self.compare(parent, tree))
-                counts["saved_empty_roots"] += not rec["slots"]
+                counts["saved_empty_roots"] += not rec["saved_capacity"]
+                counts["saved_casts"] += rec["saved_capacity"]
+                if not rec["capacity_agrees"]:
+                    counts["saved_capacity_conflict"] += 1
+                    rec["status"] = "cast_snapshot_capacity"
                 for slot in rec["slots"]:
-                    counts["saved_casts"] += 1
+                    if slot["identity_agrees"] is None:
+                        counts["positions_" + slot["comparison"]] += 1
+                        continue
                     counts["saved_ranked_casts"] += slot["rank_from_end"] > 0
-                    counts["saved_round_conflict"] += not slot["round_agrees"]
+                    counts["saved_rank_conflict"] += slot["identity_agrees"] and not slot["rank_agrees"]
+                    counts["saved_ordinal_round_differs"] += not slot["ordinal_round_agrees"]
+                    counts["saved_round_unconfirmed"] += slot["round_agrees"] is None
+                    counts["saved_round_conflict"] += slot["round_agrees"] is False
                     if not slot["identity_agrees"]:
                         counts["saved_identity_conflict"] += 1
-                        rec["status"] = "cast_snapshot_identity"
-                    elif not slot["round_agrees"]:
-                        rec["status"] = "cast_snapshot_round"
+                        if rec["capacity_agrees"]:
+                            rec["status"] = "cast_snapshot_identity"
+                    elif slot["round_agrees"] is False:
+                        if rec["status"] == "decoded":
+                            rec["status"] = "cast_snapshot_round"
                     elif not slot["changed_handles"]:
                         counts["saved_exact"] += 1
                     elif slot["empty_presence_only"]:

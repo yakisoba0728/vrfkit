@@ -51,7 +51,7 @@ class Outcomes(Report):
         self.stream = Stream(roster)
         self.bindings, self.results = Counter(), Counter()
         self.checks = Checks()
-        self.snapshots = ability_checkpoints.Snapshots() if saved else None
+        self.saved, self.snapshots = saved, None
 
     def _phase(self, rounds):
         if any(r["status"] != "decoded" for r in self.stream.phase_rows):
@@ -109,6 +109,8 @@ class Outcomes(Report):
         pending = health.pending_calls(self.stream.roster, PENDING_LIMIT)
         self.stream.publish(export, self.emit, pending)
         timeline, game = self._phase(rounds)
+        if self.saved:
+            self.snapshots = ability_checkpoints.Snapshots(rounds, timeline)
         changes = self._casts(timeline, game)
         root = stage / "health"
         receipt = health._extract(export, root, pending)
