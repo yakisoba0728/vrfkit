@@ -147,6 +147,33 @@ fn short_reads_and_interruptions_do_not_lose_bytes() {
 }
 
 #[test]
+fn an_impossible_read_count_is_an_io_error_before_callbacks() {
+    struct Overreported;
+    impl Read for Overreported {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            Ok(buffer.len() + 1)
+        }
+    }
+
+    for limit in [usize::MAX, 8192, 1, 0] {
+        let error = ReplayReader
+            .read_bounded(
+                &mut Overreported,
+                limit,
+                ReadOptions::default(),
+                |_| -> Result<(), Infallible> {
+                    panic!("a malformed reader must fail before metadata")
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            ReadError::Replay(ReplayError::Io(e)) if e.kind() == io::ErrorKind::InvalidData
+        ));
+    }
+}
+
+#[test]
 fn an_excess_byte_refuses_input_before_callbacks_and_stops_reading() {
     let mut data = main_input();
     let small_limit = data.len() - 1;

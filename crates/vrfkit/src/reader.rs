@@ -422,7 +422,8 @@ impl ReplayReader {
     /// callbacks run until a nonempty read request returns `Ok(0)` (EOF) and
     /// the input fits within `max_input_bytes`. Short reads are accepted and
     /// [`io::ErrorKind::Interrupted`] is retried. Other I/O errors retain their
-    /// original value through [`ReadError::Replay`].
+    /// original value through [`ReadError::Replay`]. An impossible byte count
+    /// from a custom reader is an [`io::ErrorKind::InvalidData`] error.
     ///
     /// At the exact limit, a one-byte read distinguishes EOF from excess input.
     /// Excess input returns [`ReadError::InputLimit`] before any callback, after
@@ -457,7 +458,14 @@ impl ReplayReader {
             let request = remaining.min(buffer.len()).max(1);
             let count = match input.read(&mut buffer[..request]) {
                 Ok(0) => break,
-                Ok(count) => count,
+                Ok(count) if count <= request => count,
+                Ok(_) => {
+                    return Err(CliError::Io(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "input reported more bytes than requested",
+                    ))
+                    .into());
+                }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(error) => return Err(CliError::Io(error).into()),
             };
