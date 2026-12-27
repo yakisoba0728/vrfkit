@@ -39,13 +39,9 @@ from bundle_payloads import (  # noqa: E402
     COMBAT_REPORT_GROUP, combat_report_leaf_name, declared_names,
 )
 
-#: The C# reference parser's export of replay 02d4d478.
-REFERENCE_DIR = r"%LOCALAPPDATA%\vrfkit\csharp-reference\02d4d478-1dfb-4412-9a77-29ca29105a9d"
-#: Its CombatReportComponent lines (the whole events.ndjson works too). The C#
-#: build must decode Rounds; one that keeps it a raw payload has no values.
-DEFAULT_REFERENCE = REFERENCE_DIR + r"\combat_report.ndjson"
-#: vrfkit's export of the same replay.
-DEFAULT_OURS = "out/nested/fields.parquet"
+REFERENCE_DIR = Path("out") / "csharp-reference"
+DEFAULT_REFERENCE = str(REFERENCE_DIR / "combat_report.ndjson")
+DEFAULT_OURS = str(Path("out") / "nested" / "fields.parquet")
 
 # The leaves that drive K/D/A, ADR, HS%, multikills and wallbangs.
 INTERESTING = {

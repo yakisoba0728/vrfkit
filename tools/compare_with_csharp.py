@@ -296,7 +296,7 @@ def vrfkit_rpc_names(vk_parquet_path: Path) -> Counter:
     function is the field_name before the first '.' ("Func.Param", "Func._hN",
     or a zero-parameter RPC's bare "Func"). The group check keeps array leaves
     such as "Rounds[3].Score" out. A ClassNetCache custom-delta property
-    (`ActiveGameplayEffects` on 02d4d478) counts among the functions, as the
+    (`ActiveGameplayEffects`) counts among the functions, as the
     bundle publishes it.
     """
     return _Fields(vk_parquet_path).rpcs
