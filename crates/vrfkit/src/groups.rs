@@ -12,6 +12,20 @@ pub(crate) const JANUS_CONTROLLER: &str =
     "/Game/Characters/_Core/BaseJanusController.BaseJanusController_C";
 pub(crate) const REPLAY_CONTROLLER: &str =
     "/Game/Characters/_Core/BaseReplayController.BaseReplayController_C";
+
+pub(crate) fn replay_controller(version: &str) -> &'static str {
+    if version.starts_with("11.")
+        || matches!(
+            version,
+            "12.00" | "12.01" | "12.02" | "12.03" | "12.04" | "12.05" | "12.06"
+        )
+    {
+        JANUS_CONTROLLER
+    } else {
+        REPLAY_CONTROLLER
+    }
+}
+
 pub(crate) const BOMB_STATE_CNC: &str =
     "/Game/GameModes/Bomb/BombGameState.BombGameState_C_ClassNetCache";
 pub(crate) const SWIFT_STATE_CNC: &str = "/Game/GameModes/_Development/Swiftplay_EndOfRoundCredits/Swiftplay_EoRCredits_GameState.Swiftplay_EoRCredits_GameState_C_ClassNetCache";

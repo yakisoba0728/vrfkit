@@ -26,6 +26,8 @@ pub(crate) use declarations::gameplay::{
     ABILITIES_AND_BUFFS_COMPONENT, CHAINED_CNC_H1_FIELD_NAME, UNPARSED_REP_LAYOUT_TAIL_FIELD_NAME,
 };
 pub use declarations::health;
+#[cfg(test)]
+pub(crate) use declarations::location::tests::example_location;
 pub use declarations::location::{FiringParameters, LocationPlay};
 use declarations::notifications::{self, BEEP_RPC, HALO_RPC};
 pub(crate) use declarations::{INPUT_RPC, MELEE_RPC, STOP_RPC, input_rows, matches_payload};

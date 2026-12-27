@@ -2,6 +2,7 @@ use super::*;
 use crate::{
     FieldValue,
     gameplay::tests::group,
+    groups::{JANUS_CONTROLLER, REPLAY_CONTROLLER},
     wire::{Call, Capture, Routes, tests::field},
 };
 use vrf_schema::NetworkGuid;
@@ -119,6 +120,13 @@ fn float(v: f32) -> BitWriter {
 }
 
 fn invoke(play: bool, bad: &str) -> Result<Value, Error> {
+    example_location(play, bad).1.value
+}
+
+pub(crate) fn example_location(
+    play: bool,
+    bad: &str,
+) -> (Vec<FieldRecord>, crate::wire::Observation) {
     let (route, slot, function, path) = if play {
         (Route::LocationPlay, 0, PLAY.0, PLAY_GROUP)
     } else {
@@ -238,7 +246,7 @@ fn invoke(play: bool, bad: &str) -> Result<Value, Error> {
             rows.iter().map(|r| u64::from(r.bit_count)).sum::<u64>()
         );
     }
-    obs.value
+    (rows, obs)
 }
 
 #[test]

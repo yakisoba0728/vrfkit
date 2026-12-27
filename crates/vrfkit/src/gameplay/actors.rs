@@ -37,6 +37,16 @@ impl Actor {
         self.opened.by(at) && self.before_close(at.packet_id, at.time_ms)
     }
 
+    /// The currently open channel, including observations in a closing packet.
+    pub fn current(&self, at: RecordProvenance) -> bool {
+        self.packet <= at.packet_id
+            && self.time <= at.time_ms
+            && self
+                .dormant
+                .is_none_or(|end| at.packet_id <= end.packet && at.time_ms <= end.time)
+            && self.before_close(at.packet_id, at.time_ms)
+    }
+
     // A close in the same packet can follow the observation.
     fn before_close(&self, packet: u32, time: u32) -> bool {
         self.closed
@@ -116,14 +126,8 @@ impl Actors {
 
     pub fn class_at(&self, row: &FieldRecord) -> Option<&str> {
         let actor = self.get(row.actor_net_guid)?;
-        (actor.packet <= row.packet_id
-            && actor.time <= row.time_ms
-            && actor.channel == row.channel_index
-            && actor
-                .dormant
-                .is_none_or(|at| row.packet_id <= at.packet && row.time_ms <= at.time)
-            && actor.before_close(row.packet_id, row.time_ms))
-        .then_some(&actor.class)
+        (actor.channel == row.channel_index && actor.current(RecordProvenance::of(row)))
+            .then_some(&actor.class)
     }
 
     /// Check again on completion for a later contradictory open or close.

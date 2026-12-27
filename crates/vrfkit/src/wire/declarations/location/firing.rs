@@ -62,8 +62,11 @@ fn names<'a, T>(
     pairs: &[Tagged<T>],
 ) -> Result<Names<'a>, Error> {
     let mut names = Names::new();
+    if pairs.is_empty() {
+        return Ok(names);
+    }
+    let group = cache.get_group_by_path(TAGS).ok_or(Error::Declaration)?;
     for p in pairs {
-        let group = cache.get_group_by_path(TAGS).ok_or(Error::Declaration)?;
         let tag = if slot == 14 && p.tag_index == 65_535 && group.get_field(p.tag_index).is_none() {
             NOISE
         } else {

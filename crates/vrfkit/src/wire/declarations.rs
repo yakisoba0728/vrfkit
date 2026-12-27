@@ -119,7 +119,7 @@ pub(super) struct Plan {
     rewards: u32,
     skin: u32,
     characters: bool,
-    janus: bool,
+    controller: &'static str,
     tunings: bool,
     bomb_tick: bool,
     contents: bool,
@@ -159,11 +159,7 @@ impl Plan {
                 _ => 25,
             },
             characters,
-            janus: version.starts_with("11.")
-                || matches!(
-                    version,
-                    "12.00" | "12.01" | "12.02" | "12.03" | "12.04" | "12.05" | "12.06"
-                ),
+            controller: crate::groups::replay_controller(version),
             bomb_tick: version != "13.09",
             tunings: matches!(
                 version,

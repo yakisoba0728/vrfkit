@@ -3,17 +3,14 @@
 
 mod firing;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use super::{
     Error, FieldRecord, NetFieldExportGroup, NetGuidCache, Plan, Route, STOP_CLOCK, STOP_ID,
     STOP_LOCAL, STOP_SOURCE, STOP_TRANSIENT, Signature, Value, argument, call_group, declares,
     game_class, matches_arguments, require, source_component,
 };
-use crate::{
-    groups::{JANUS_CONTROLLER, REPLAY_CONTROLLER},
-    wire::{EffectError, EffectId, LocationValues},
-};
+use crate::wire::{EffectError, EffectId, LocationValues};
 pub use firing::FiringParameters;
 use vrf_bitio::BitReader;
 use vrf_decode::{EffectArrayKind, decode_effect_blob_json};
@@ -130,12 +127,7 @@ impl Plan {
         let group = call_group(cache, parameters, CNC, slot, function, params)?;
         let first = rows.first().ok_or(EffectError::Framing)?;
         require(
-            class
-                == Some(if self.janus {
-                    JANUS_CONTROLLER
-                } else {
-                    REPLAY_CONTROLLER
-                })
+            class == Some(self.controller)
                 && first.actor_net_guid & 1 == 0
                 && source_component(cache, first, CNC, |name| name == "ReplayEffect"),
         )?;

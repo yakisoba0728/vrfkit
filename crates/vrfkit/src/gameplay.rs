@@ -20,6 +20,7 @@
 //! class paths to catalog labels. [`arenas`] checks Sequoia cover attachments.
 //! [`weapons`] follows Deadeye's ability weapon bindings. [`blinds`]
 //! tracks overlapping blind effects across slot changes and checkpoints.
+//! [`firing`] checks shot references and every projectile direction.
 //! [`targets`] links target IDs to actor lifetimes and checkpoints. Observations remain
 //! provisional until the read ends successfully. File order need not be
 //! timestamp order.
@@ -43,6 +44,7 @@ pub mod connections;
 mod counters;
 pub mod economy;
 pub mod effects;
+pub mod firing;
 pub mod health;
 mod identity;
 mod inputs;
