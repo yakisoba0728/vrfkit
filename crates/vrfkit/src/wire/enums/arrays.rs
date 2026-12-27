@@ -7,22 +7,32 @@ use smallvec::SmallVec;
 use vrf_bitio::BitReader;
 use vrf_schema::NetFieldExportGroup;
 
-pub(super) fn root(crc: u32) -> Option<&'static str> {
-    Some(match crc {
-        3363157907 => "Rounds",
-        1349268968 => "AllPlayersObfuscatedPlayerInformation",
-        1493759848 => "KillData",
-        976048801 => "TrackedRewards",
-        1374206702 => "ReplicatedAbilityTunings",
-        576266545 => "AbilityCastsThisRound",
-        3301618856 => "ServerActiveEffects",
-        1690573007 => "RoundResults",
-        303536822 => "NodeArray",
-        3644336026 => "ModulesCleanedUpByServer",
-        785905880 => "AssistsList",
-        3860219720 => "TeamComponents",
-        _ => return None,
-    })
+macro_rules! roots {
+    ($($crc:literal => $name:literal,)+) => {
+        pub(super) const ROOTS: &[(u32, &str)] = &[$(($crc, $name),)+];
+
+        pub(super) fn root(crc: u32) -> Option<&'static str> {
+            match crc {
+                $($crc => Some($name),)+
+                _ => None,
+            }
+        }
+    };
+}
+
+roots! {
+    3363157907 => "Rounds",
+    1349268968 => "AllPlayersObfuscatedPlayerInformation",
+    1493759848 => "KillData",
+    976048801 => "TrackedRewards",
+    1374206702 => "ReplicatedAbilityTunings",
+    576266545 => "AbilityCastsThisRound",
+    3301618856 => "ServerActiveEffects",
+    1690573007 => "RoundResults",
+    303536822 => "NodeArray",
+    3644336026 => "ModulesCleanedUpByServer",
+    785905880 => "AssistsList",
+    3860219720 => "TeamComponents",
 }
 
 pub(super) fn decode(

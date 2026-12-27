@@ -38,13 +38,20 @@ impl Signature {
             == Some(self.compatible_checksum)
     }
 
-    pub(super) fn accepts(self, name: &str) -> bool {
+    pub(super) fn rendered(self) -> &'static str {
         match self.compatible_checksum {
-            1710918439 => name == "215",
-            4109980037 => name == "216",
-            965928656 => name == "241",
-            _ if self.generated => self.verifies(name),
-            _ => self.property == name,
+            1710918439 => "215",
+            4109980037 => "216",
+            965928656 => "241",
+            _ => self.property,
+        }
+    }
+
+    pub(super) fn accepts(self, name: &str) -> bool {
+        if self.generated {
+            self.verifies(name)
+        } else {
+            self.rendered() == name
         }
     }
 
@@ -85,7 +92,6 @@ macro_rules! signatures {
             }
         };)+
 
-        #[cfg(test)]
         pub(super) const CHECKSUMS: &[u32] = &[$($crc,)+];
     };
 }

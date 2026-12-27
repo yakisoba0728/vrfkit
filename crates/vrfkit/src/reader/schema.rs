@@ -75,11 +75,21 @@ impl<'a> PacketSchema<'a> {
     /// `None`. This does not validate other arguments or the complete call.
     #[must_use]
     pub fn declaration(self, row: &FieldRecord) -> Option<FieldDeclaration<'a>> {
+        self.named_declaration(row, Some(row.compatible_checksum?))
+    }
+
+    pub(crate) fn named_declaration(
+        self,
+        row: &FieldRecord,
+        checksum: Option<u32>,
+    ) -> Option<FieldDeclaration<'a>> {
         let group = self.group(&row.group_path)?;
         let field = group.get_field(row.handle)?;
         let name = row.field_name.as_deref()?;
-        let crc = row.compatible_checksum?;
-        if field.name == name && field.compatible_checksum == crc {
+        let matches = |f: &NetFieldExport, n: &str| {
+            f.name == n && checksum.is_none_or(|crc| f.compatible_checksum == crc)
+        };
+        if matches(field, name) {
             return Some(FieldDeclaration::new(group, field));
         }
         if !group.path.ends_with(vrf_schema::CLASS_NET_CACHE_SUFFIX) {
@@ -93,9 +103,7 @@ impl<'a> PacketSchema<'a> {
             &mut String::new(),
             |_, g| g,
         )?;
-        let mut hits = params
-            .populated_fields()
-            .filter(|p| p.name == parameter && p.compatible_checksum == crc);
+        let mut hits = params.populated_fields().filter(|p| matches(p, parameter));
         let found = hits.next()?;
         hits.next()
             .is_none()

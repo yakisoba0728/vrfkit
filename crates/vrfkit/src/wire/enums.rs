@@ -23,6 +23,7 @@
 
 mod arrays;
 mod context;
+mod coverage;
 mod signatures;
 #[cfg(test)]
 mod tests;
@@ -31,6 +32,7 @@ use crate::{FieldRecord, PacketSchema, ReplayRecords};
 use smallvec::SmallVec;
 use vrf_decode::structs::RoundResultLayout;
 
+pub use coverage::Coverage;
 pub use signatures::{Signature, signature};
 pub use vrf_decode::continuous_effects::SnapshotScope as Scope;
 
@@ -75,7 +77,8 @@ impl Member {
 }
 
 /// Complete enum projection for one field. An empty array result means
-/// the update had no explicit enum members. Other fields remain in the row.
+/// the update had no explicit enum members. Non-enum scalar siblings are
+/// opaque. Success does not validate their contents.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Update {
@@ -98,6 +101,8 @@ impl Update {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
+    #[error("no recognized checksum for the expected enum or array")]
+    Unmatched,
     #[error("unmeasured enum owner, slot or stream")]
     Scope,
     #[error("missing or inconsistent live enum declaration")]
@@ -152,7 +157,8 @@ impl<'a> Decoder<'a> {
         Some(self.project(schema, row, scope, spec))
     }
 
-    /// Packet-local row offsets in physical order, including refusals.
+    /// Rows with recognized checksums in physical order, including refusals.
+    /// Use [`Self::candidates`] to audit missing or changed checksums.
     pub fn observations(
         self,
         packet: ReplayRecords<'_>,

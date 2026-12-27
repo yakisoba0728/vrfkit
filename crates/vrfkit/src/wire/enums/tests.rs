@@ -486,3 +486,103 @@ fn prototype_voice_receiver_and_early_priority_checksum_are_independent_checks()
         .unwrap();
     assert_eq!(update.codes().next().unwrap().value, 3);
 }
+
+#[test]
+fn coverage_separates_unknown_checksums_from_refusals_and_unrelated_slots() {
+    use crate::groups::{BOMB_GAME_STATE, OWNER_EXCLUSIVE_PLAYER_INFO as REWARDS};
+    const TEAM: &str = "/Script/ShooterGame.BombTeamComponent";
+    const BODY: &str = "/Game/GameModes/Bomb/TimedBomb.TimedBomb_C_ClassNetCache";
+    const PARAM: &str = "/Game/GameModes/Bomb/PlantedBomb.PlantedBomb_C:MulticastBeep";
+    let mut cache = NetGuidCache::new();
+    declare(&mut cache, 1, TEAM, 2, &[("241", 965928656), ("241", 5)]);
+    declare(&mut cache, 2, REWARDS, 18, &[("TrackedRewards", 7)]);
+    declare(&mut cache, 3, BODY, 1, &[("MulticastBeep", 3522596993)]);
+    declare(&mut cache, 4, PARAM, 0, &[("BombTickState", 10)]);
+    declare(
+        &mut cache,
+        5,
+        BOMB_GAME_STATE,
+        74,
+        &[("MatchTimeoutState", 1)],
+    );
+    let team = field(TEAM, 2, "241", 965928656, &[1]);
+    let missing = FieldRecord {
+        compatible_checksum: None,
+        ..team.clone()
+    };
+    let rows = [
+        team.clone(),
+        missing,
+        field(TEAM, 2, "241", 1, &[1]),
+        field(TEAM, 3, "241", 5, &[1]),
+        field(REWARDS, 18, "TrackedRewards", 7, &[0, 0]),
+        field(BODY, 1, "MulticastBeep.BombTickState", 10, &[1]),
+        FieldRecord {
+            bit_count: 7,
+            ..team
+        },
+        field(BOMB_GAME_STATE, 74, "MatchTimeoutState", 1, &[1]),
+    ];
+    let packet = ReplayRecords {
+        fields: &rows,
+        schema: PacketSchema(&cache),
+        ..crate::gameplay::tests::batch(&[], &[])
+    };
+    let recognized = decoder().observations(packet, Scope::Main);
+    assert!(recognized.map(|(i, _)| i).eq([0, 6]));
+    let misses = decoder()
+        .candidates(packet, Scope::Main)
+        .filter_map(|(i, result)| (result == Err(Error::Unmatched)).then_some(i));
+    assert!(misses.eq([1, 2, 4, 5]));
+    for (scope, unmatched) in [(Scope::Main, 4), (Scope::Checkpoint, 3)] {
+        assert_eq!(
+            decoder().coverage(packet, scope),
+            Coverage {
+                accepted: 1,
+                refused: 1,
+                unmatched
+            }
+        );
+    }
+    assert_eq!(rows[1].compatible_checksum, None);
+}
+
+#[test]
+fn valid_enum_does_not_validate_an_opaque_sibling() {
+    use crate::groups::OWNER_EXCLUSIVE_PLAYER_INFO as GROUP;
+    let mut cache = NetGuidCache::new();
+    declare(
+        &mut cache,
+        1,
+        GROUP,
+        18,
+        super::super::declarations::REWARDS,
+    );
+    let mut bits = BitWriter::new();
+    bits.int_packed(1)
+        .int_packed(1)
+        .int_packed(31)
+        .int_packed(1)
+        .bit(true) // Too short for a reward count.
+        .int_packed(32)
+        .int_packed(2)
+        .bits(1, 2)
+        .int_packed(0)
+        .int_packed(0);
+    let row = child(GROUP, 18, "TrackedRewards", 976048801, &bits);
+    let update = decoder()
+        .decode(PacketSchema(&cache), &row, Scope::Main)
+        .unwrap()
+        .unwrap();
+    assert!(update.codes().map(|c| c.value).eq([1]));
+    let mut capture = crate::wire::Capture::new(BUILD, crate::wire::Routes::ALL);
+    capture.block(&cache, std::slice::from_ref(&row));
+    assert_eq!(capture.rows.len(), 1);
+    assert_eq!(
+        capture.rows[0].value,
+        Err(crate::wire::Error::Array(
+            vrf_decode::replicated::Error::Layout
+        ))
+    );
+    assert_eq!(row.raw_bits.as_deref(), Some(bits.finish().0.as_slice()));
+}
