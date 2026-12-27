@@ -8,7 +8,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from support import DEEP_JSON, ExportTestCase, denied_stat, replace_column_value, run_cli
-from wire_fixtures import FIELD_SCHEMA, field_row, packed
+from wire_fixtures import FIELD_SCHEMA, field_row, packed, write_guid_paths, write_player_fields
 import extract_player_profiles as profiles
 
 PS = profiles.PLAYER_STATE
@@ -41,22 +41,15 @@ class ProfileFixture(ExportTestCase):
                 for p in (A, B)]
 
     def write(self, rows, *, game_specific=None, net_guids=None, actors=None):
-        pq.write_table(pa.Table.from_pylist(sorted(rows, key=lambda r: (r["time_ms"], r["packet_id"])),
-                                            schema=FIELD_SCHEMA), self.export / "fields.parquet")
-        names = {7001: "/Game/Force/ForceModule_Tag_Heavy_C", 7002: "/Game/Force/DeathForceModule_C"} \
-            if net_guids is None else net_guids
-        pq.write_table(pa.table({"net_guid": pa.array(list(names), pa.uint32()),
-                                 "path": list(names.values())}), self.export / "net_guids.parquet")
-        actors = {8001: "/Game/Weapons/Vandal.Vandal_C"} if actors is None else actors
-        pq.write_table(pa.table({"actor_net_guid": pa.array(list(actors), pa.uint32()),
-                                 "class_path": list(actors.values())}), self.export / "actors.parquet")
-        data = [json.dumps({"serializedVersion": 1}), json.dumps({"playerLoadouts": [LOADOUT]})] \
-            if game_specific is None else game_specific
-        manifest = {"replay_build": "++Ares-Core+release-test", "game_specific_data": data,
-                    "players": [{"actor_net_guid": p["ps"], "subject": p["subject"],
-                                 "character_net_guid": p["pawn"], "character_net_guids": [p["pawn"]]}
-                                for p in (A, B)]}
-        (self.export / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        if game_specific is None:
+            game_specific = [json.dumps({"serializedVersion": 1}), json.dumps({"playerLoadouts": [LOADOUT]})]
+        write_player_fields(self.export, (A, B), rows, game_specific_data=game_specific)
+        if net_guids is None:
+            net_guids = {7001: "/Game/Force/ForceModule_Tag_Heavy_C", 7002: "/Game/Force/DeathForceModule_C"}
+        if actors is None:
+            actors = {8001: "/Game/Weapons/Vandal.Vandal_C"}
+        write_guid_paths(self.export, names=net_guids)
+        write_guid_paths(self.export, actors=actors)
         return self.export
 
     def build(self, rows, **kw):
@@ -189,15 +182,17 @@ class PlayerStateTests(ProfileFixture):
                                   counts["loadouts"]), (1, 0))
                 self.assertEqual([p["loadout"] for p in document["players"]], [None, None])
 
+    def assert_partial_loadouts(self, document):
+        counts = document["counts"]
+        self.assertEqual((counts["game_specific_data entries that did not parse"], counts["loadouts"]), (1, 1))
+        self.assertIsNotNone(self.player(document, "subject-a")["loadout"])
+
     def test_wrong_player_loadouts_shapes_count_the_entry_not_a_loadout(self):
         for value in ({"subject": "subject-a"}, "subject-a", 5):
             with self.subTest(value=value):
                 document = self.build([], game_specific=[
                     json.dumps({"playerLoadouts": value}), json.dumps({"playerLoadouts": [LOADOUT]})])
-                counts = document["counts"]
-                self.assertEqual((counts["game_specific_data entries that did not parse"],
-                                  counts["loadouts"]), (1, 1))
-                self.assertIsNotNone(self.player(document, "subject-a")["loadout"])
+                self.assert_partial_loadouts(document)
 
     def test_duplicate_nonfinite_and_deep_json_entries_are_counted_and_skipped(self):
         loadout = json.dumps(LOADOUT)
@@ -216,10 +211,7 @@ class PlayerStateTests(ProfileFixture):
         for name, bad in bad_entries.items():
             with self.subTest(name):
                 document = self.build([], game_specific=[bad, json.dumps({"playerLoadouts": [LOADOUT]})])
-                counts = document["counts"]
-                self.assertEqual((counts["game_specific_data entries that did not parse"],
-                                  counts["loadouts"]), (1, 1))
-                self.assertIsNotNone(self.player(document, "subject-a")["loadout"])
+                self.assert_partial_loadouts(document)
 
     def test_non_loadout_metadata_and_duplicate_subjects_keep_their_semantics(self):
         second = json.loads(json.dumps(LOADOUT))
