@@ -96,6 +96,9 @@ impl CliError {
             Self::Io(e) => {
                 return Self::Io(io::Error::new(e.kind(), "replay or output unavailable"));
             }
+            Self::Container(vrf_container::ContainerError::OodleDecompression(_)) => {
+                "Oodle decompression error: invalid compressed replay data"
+            }
             Self::Container(_) => "invalid replay container",
             Self::Frame(_) => "invalid replay frame",
             Self::UnsupportedBranch { .. } => "unsupported replay build",
