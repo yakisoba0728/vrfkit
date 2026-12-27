@@ -3,6 +3,7 @@
 use super::{
     Players, count,
     model::{Change, Loadout, Timeline},
+    vitals::Vitals,
 };
 use crate::{
     ActorRecord, FieldRecord, PacketSchema,
@@ -100,7 +101,10 @@ struct Entry {
 }
 
 #[derive(Default)]
-pub(super) struct Gear(Vec<Entry>);
+pub(super) struct Gear {
+    entries: Vec<Entry>,
+    pub vitals: Vitals,
+}
 
 #[derive(Default)]
 struct Inventory {
@@ -143,6 +147,7 @@ impl Inventory {
 
 impl Gear {
     pub fn observe(&mut self, schema: PacketSchema<'_>, row: &FieldRecord, ordinal: u64) {
+        self.vitals.pool(schema, row, ordinal);
         let (key, name, crc) = match (row.group_path.as_ref(), row.handle) {
             (ARES_INVENTORY, 2) => (Key::Binding(0), "ItemSlots", 3_092_365_079),
             (ARES_INVENTORY, 3) => (Key::Binding(1), "ItemSlots", 15_587_442),
@@ -186,7 +191,7 @@ impl Gear {
         let value = field_guid(row).ok().filter(|&id| {
             valid && id & 1 == 0 && id != object && id != body && row.value_i64() == Some(id.into())
         });
-        self.0.push(Entry {
+        self.entries.push(Entry {
             t: row.time_ms,
             ordinal,
             body,
@@ -196,8 +201,8 @@ impl Gear {
     }
 
     pub fn finish(mut self, players: &Players, classes: &Classes, out: &mut Timeline) {
-        self.0.sort_by_key(|w| w.t);
-        let mut entries = self.0.into_iter().peekable();
+        self.entries.sort_by_key(|w| w.t);
+        let mut entries = self.entries.into_iter().peekable();
         let mut inventory = BTreeMap::<u32, Inventory>::new();
         for i in 0..out.rounds.len() {
             let Some(live) = out.rounds[i].live else {
@@ -205,10 +210,13 @@ impl Gear {
             };
             while let Some(w) = entries.next_if(|w| w.t <= live) {
                 if let Some(p) = players.body(w.body) {
-                    inventory
-                        .entry(w.body)
-                        .or_default()
-                        .apply(w, p, classes, out);
+                    inventory.entry(w.body).or_default().apply(
+                        w,
+                        p,
+                        classes,
+                        &mut self.vitals,
+                        out,
+                    );
                 }
             }
             let round = &mut out.rounds[i];
@@ -231,9 +239,10 @@ impl Gear {
                 inventory
                     .entry(w.body)
                     .or_default()
-                    .apply(w, p, classes, out);
+                    .apply(w, p, classes, &mut self.vitals, out);
             }
         }
+        self.vitals.finish(players, classes, out);
     }
 }
 
@@ -242,8 +251,14 @@ impl Inventory {
         *self.contents.get(&self.bindings[2]?)?
     }
 
-    fn apply(&mut self, w: Entry, p: u32, classes: &Classes, out: &mut Timeline) {
-        let before = self.armor();
+    fn apply(
+        &mut self,
+        w: Entry,
+        p: u32,
+        classes: &Classes,
+        vitals: &mut Vitals,
+        out: &mut Timeline,
+    ) {
         if w.value.is_none() {
             count(&mut out.diagnostics, "invalidInventory", 1);
         }
@@ -264,23 +279,26 @@ impl Inventory {
             }
             Key::Binding(i) => {
                 self.observed_binding = true;
-                self.bindings[i] = w.value.filter(|&v| v != 0);
+                let slot = w.value.filter(|&v| v != 0);
+                if self.bindings[i] == slot && slot.is_some() {
+                    return;
+                }
+                self.bindings[i] = slot;
+                if i != 2 {
+                    return;
+                }
             }
             Key::Contents(id) => {
-                self.touched = Some(w.t);
+                if w.value.is_some() {
+                    self.touched = Some(w.t);
+                }
                 self.contents.insert(id, w.value);
+                if self.bindings[2] != Some(id) {
+                    return;
+                }
             }
         }
-        let after = self.armor();
-        if before != after {
-            let label = after.and_then(|item| classes.armor(item, w.t));
-            if after.is_some_and(|item| item != 0) && label.is_none() {
-                count(&mut out.diagnostics, "unlabelledArmor", 1);
-            }
-            // Equipping a new item does not establish its remaining life.
-            out.state(w.t, w.ordinal, p, Change::ArmorType(label));
-            out.state(w.t, w.ordinal, p, Change::Armor(None));
-        }
+        vitals.slot(w.t, w.ordinal, w.body, self.armor());
     }
 }
 
@@ -327,6 +345,7 @@ mod tests {
                 },
                 1,
                 &classes,
+                &mut Vitals::default(),
                 &mut out,
             );
         }
@@ -350,6 +369,7 @@ mod tests {
         ] {
             let mut bag = Inventory::default();
             let mut out = Timeline::default();
+            let mut vitals = Vitals::default();
             let mut apply = |ordinal, key, value, out: &mut Timeline| {
                 bag.apply(
                     Entry {
@@ -361,6 +381,7 @@ mod tests {
                     },
                     1,
                     &classes,
+                    &mut vitals,
                     out,
                 );
             };
@@ -369,8 +390,15 @@ mod tests {
             out.state(7, 3, 1, Change::Armor(Some(50.)));
             apply(4, key, value, &mut out);
             apply(5, Key::Contents(18), Some(26), &mut out);
+            let players = Players {
+                bodies: BTreeMap::from([(2, 1)]),
+                ..Default::default()
+            };
+            vitals.finish(&players, &classes, &mut out);
+            out.states.sort_by_key(|s| s.ordinal);
             assert!(matches!(out.states[3].change, Change::ArmorType(None)));
-            assert!(matches!(out.states[4].change, Change::Armor(None)));
+            let expected = (matches!(key, Key::Contents(_)) && value == Some(0)).then_some(0.);
+            assert!(matches!(out.states[4].change, Change::Armor(v) if v == expected));
             assert_eq!(
                 out.diagnostics.contains_key("invalidInventory"),
                 value.is_none()

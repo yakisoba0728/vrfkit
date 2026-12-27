@@ -25,6 +25,26 @@ pub(super) struct Action {
     actor: u32,
 }
 
+pub(super) fn actor_number(
+    schema: PacketSchema<'_>,
+    row: &FieldRecord,
+    name: &str,
+    crc: u32,
+) -> Option<f64> {
+    let v = f64::from_le_bytes(row.raw_bits.as_deref()?.try_into().ok()?);
+    (v.is_finite()
+        && v >= 0.
+        && row.actor_net_guid != 0
+        && row.actor_net_guid & 1 == 0
+        && row.bit_count == 64
+        && row.object_net_guid.is_none()
+        && row.value_f64().map(f64::to_bits) == Some(v.to_bits())
+        && row.field_name.as_deref() == Some(name)
+        && row.compatible_checksum == Some(crc)
+        && schema.field(&row.group_path, row.handle) == Some((name, crc)))
+    .then_some(v)
+}
+
 impl Timeline {
     pub fn observe(
         &mut self,
@@ -45,21 +65,7 @@ impl Timeline {
                 } else {
                     ("DefuseProgress", "progress")
                 };
-                let seconds = row
-                    .raw_bits
-                    .as_deref()
-                    .and_then(|v| v.try_into().ok())
-                    .map(f64::from_le_bytes);
-                if let Some(s) = seconds.filter(|v| {
-                    v.is_finite()
-                        && *v >= 0.
-                        && row.actor_net_guid != 0
-                        && row.bit_count == 64
-                        && row.object_net_guid.is_none()
-                        && row.value_f64().map(f64::to_bits) == Some(v.to_bits())
-                        && row.field_name.as_deref() == Some(name)
-                        && schema.field(path, row.handle) == Some((name, crc))
-                }) {
+                if let Some(s) = actor_number(schema, row, name, crc) {
                     self.events.push(Event {
                         kind,
                         t,

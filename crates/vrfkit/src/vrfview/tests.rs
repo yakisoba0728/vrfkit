@@ -8,7 +8,7 @@ use crate::{
     },
     groups::ARES_INVENTORY,
 };
-use model::Round;
+use model::{Change, Round};
 use serde_json::{json, to_value};
 use vrf_schema::{NetGuidCache, NetworkGuid};
 
@@ -294,6 +294,7 @@ fn buy_end_requires_three_distinct_bindings_and_three_observed_items() {
         })
     }
     gear.finish(&p, &classes, &mut out);
+    out.states.sort_by_key(|s| (s.t, s.ordinal));
     for i in [0, 2, 3, 4] {
         assert!(out.rounds[i].loadouts.is_empty());
     }
@@ -312,7 +313,7 @@ fn buy_end_requires_three_distinct_bindings_and_three_observed_items() {
         to_value(&out.states).unwrap(),
         json!([
             {"t":2,"p":1,"armorType":"Heavy"},{"t":2,"p":1,"armor":null},
-            {"t":7,"p":1,"armorType":null},{"t":7,"p":1,"armor":null},
+            {"t":7,"p":1,"armorType":null},{"t":7,"p":1,"armor":0.0},
             {"t":7,"p":1,"weapon":"Classic"},{"t":8,"p":1,"weapon":null}
         ])
     );

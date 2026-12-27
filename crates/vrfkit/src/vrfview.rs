@@ -21,6 +21,7 @@ mod motion;
 #[cfg(test)]
 mod tests;
 mod timeline;
+mod vitals;
 
 use crate::{
     ReadError, ReadOptions, ReplayEvent, ReplayReader, ReplayRecords, ReplaySummary,
@@ -28,11 +29,11 @@ use crate::{
         self, BodyClaim, MatchBuilder, Roster, Team, abilities, blinds, economy, firing, lives,
         scores, ultimates,
     },
-    wire::{Value, health::Update},
+    wire::Route,
 };
 use gear::{Classes, Gear};
 pub use model::Bundle;
-use model::{Change, Event, Player, Timeline};
+use model::{Event, Player, Timeline};
 use motion::Movement;
 use std::{collections::BTreeMap, path::Path};
 
@@ -136,7 +137,12 @@ fn read_options() -> ReadOptions {
         .with_additional_wire_routes(blinds::Builder::WIRE_ROUTES)
         .with_additional_wire_routes(firing::Builder::WIRE_ROUTES)
         .with_additional_wire_routes(lives::Builder::WIRE_ROUTES)
-        .with_additional_wire_routes(&[crate::wire::Route::RoundResults])
+        .with_additional_wire_routes(&[
+            Route::RoundResults,
+            Route::ArmorClearOwner,
+            Route::ArmorSetOwner,
+            Route::ArmorSetLife,
+        ])
 }
 
 #[derive(Default)]
@@ -233,19 +239,10 @@ struct Source {
     movement: Movement,
     classes: Classes,
     gear: Gear,
-    life: Vec<Balance>,
     actions: Vec<timeline::Action>,
     timeline: Timeline,
     last_time: u32,
     fields: u64,
-}
-
-struct Balance {
-    t: u32,
-    ordinal: u64,
-    body: u32,
-    armor: Option<u32>,
-    value: f32,
 }
 
 impl Source {
@@ -293,32 +290,7 @@ impl Source {
             self.timeline
                 .observe(batch.schema, row, ordinal, &mut self.actions);
         }
-        for w in batch.wire_values.unwrap_or_default() {
-            let Ok(Value::Health(call)) = &w.value else {
-                continue;
-            };
-            let row = &batch.fields[w.fields.start];
-            let changes: &[_] = match &call.update {
-                Update::Damage(d) => d.life_changes.as_deref().unwrap_or_default(),
-                Update::Heal(h) => std::slice::from_ref(&h.change),
-                Update::OverhealDecay(h) => std::slice::from_ref(&h.change),
-                Update::SectionLifeChange(h) => &h.changes,
-            };
-            for ch in changes {
-                let armor = match batch.schema.guid(ch.component_net_guid) {
-                    Some(("HealthDamageSection", Some(id))) if id == row.actor_net_guid => None,
-                    Some(("AttachedDamageSection", Some(id))) => Some(id),
-                    _ => continue,
-                };
-                self.life.push(Balance {
-                    t: row.time_ms,
-                    body: row.actor_net_guid,
-                    armor,
-                    value: ch.life_result,
-                    ordinal: self.fields + w.fields.start as u64,
-                });
-            }
-        }
+        self.gear.vitals.observe(batch, self.fields);
         self.fields += batch.fields.len() as u64;
     }
 
@@ -369,19 +341,6 @@ impl Source {
         out.firing(&players, &self.firing.finish(r)?);
         out.objective(&players, &game.custody, self.actions);
         self.gear.finish(&players, &self.classes, &mut out);
-        for b in self.life {
-            let Some(p) = players.body(b.body) else {
-                continue;
-            };
-            let change = match b.armor {
-                None => Change::Hp(b.value.into()),
-                Some(id) if self.classes.armor(id, b.t).is_some() => {
-                    Change::Armor(Some(b.value.into()))
-                }
-                _ => continue,
-            };
-            out.state(b.t, b.ordinal, p, change);
-        }
         Ok(out.finish(players.rows, tracks, r, hz))
     }
 }

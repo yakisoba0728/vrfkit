@@ -102,6 +102,8 @@ pub(super) struct Round {
 #[serde(rename_all = "camelCase")]
 pub(super) enum Change {
     Hp(f64),
+    Overheal(f64),
+    RegenPool(f64),
     Armor(Option<f64>),
     ArmorType(Option<&'static str>),
     Credits(i32),
@@ -234,6 +236,8 @@ impl Timeline {
         for state in &self.states {
             let key = match state.change {
                 Change::Hp(_) => "hp",
+                Change::Overheal(_) => "overheal",
+                Change::RegenPool(_) => "regenPool",
                 Change::Armor(Some(_)) => "armor",
                 Change::ArmorType(Some(_)) => "armorType",
                 Change::Weapon(Some(_)) => "weapon",
@@ -328,7 +332,8 @@ impl Timeline {
                 "teams" if n < players.len() as u64 => "partial",
                 "loadouts" if n < players.len() as u64 * self.rounds.len() as u64 => "partial",
                 "rounds" if self.rounds.iter().any(|r| r.live.is_none()) => "partial",
-                "planting" | "defusing" | "drop" | "armor" | "armorType" | "weapon" => "partial",
+                "planting" | "defusing" | "drop" | "armor" | "armorType" | "weapon"
+                | "regenPool" => "partial",
                 _ => "present",
             };
             layers.insert(key, status);
