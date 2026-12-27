@@ -25,12 +25,12 @@ ENDING = {8: ("MulticastTimeoutEnding", 943640310)}
 NO = "/Game/Voting/Surrender/SurrenderNoOption.SurrenderNoOption_C"
 
 
-def decoder(group, *, outer=60):
+def decoder(group, *, outer=60, build=team.NEW):
     schema = {group: CODES, YES[group]: COUNTS, NO: COUNTS, team.BOMB: CLOCKS, CACHE: ENDING,
               team.TEAM: {2: ("241", 965928656)}}
     registry = {**team.REG, 62: (YES[group].split(".")[-1][:-2], outer), 64: ("SurrenderNoOption", outer)}
     actor = dict(event="open", class_path=group, actor_net_guid=60, channel_index=30, time_ms=20, packet_id=2)
-    return team.Decoder(team.NEW, schema, registry, Actors([*team.actors(), actor]))
+    return team.Decoder(build, schema, registry, Actors([*team.actors(), actor]))
 
 
 def row(group, handle, cell, time_ms):
@@ -75,11 +75,18 @@ def timed(caller=20):
             row(team.BOMB, 74, team.role(0), 168)]
 
 
-def summary(rows, group=SURRENDER, *, recipient="Blue", at=100, ordinal=12, outer=60):
+def coordinate(time, ordinal):
+    return dict(time_ms=time, packet_id=time, physical_row_ordinal=ordinal)
+
+
+def summary(rows, group=SURRENDER, *, recipient="Blue", at=100, ordinal=12, outer=60, build=team.P+"13.05"):
     outcome = "tied_without_winner" if group == DRAW else "surrender_awards"
-    awards = [dict(score_award=True, time_ms=at, physical_row_ordinal=ordinal, winning_team=recipient)]
+    results = [dict(coordinate(at, ordinal), score_award=True, winning_team=recipient)]
+    if group == DRAW:
+        results = [dict(coordinate(50, 0), score_award=False)]
     records = enumerate(sorted(rows, key=lambda r: r["time_ms"]))
-    return votes.compare(decoder(group, outer=outer), records, {"evidence": outcome}, awards)
+    return votes.compare(decoder(group, outer=outer, build=build), records,
+                         {"evidence": outcome, "state": coordinate(140, 50)}, results)
 
 
 class MatchVoteTests(unittest.TestCase):
@@ -124,12 +131,39 @@ class MatchVoteTests(unittest.TestCase):
             self.assertFalse(result["histories"][0]["valid_roster"])
             self.assertIsNone(result["completion_vote"])
 
-    def test_a_vote_decided_after_a_tied_completion_is_unrelated(self):
+    def test_draw_decision_must_fall_strictly_between_the_last_result_and_completion(self):
         rows = ballot(DRAW, mixed=True)
-        for stamp, linked in ((99, False), (100, True), (101, True)):
-            outcome = {"evidence": "tied_without_winner", "state": {"time_ms": stamp}}
-            observed = votes.compare(decoder(DRAW), enumerate(rows), outcome, [])
-            self.assertEqual(bool(observed["completion_vote"]), linked)
+        for last, state, linked in ((coordinate(99, 5), coordinate(101, 8), True),
+                                    (coordinate(100, 5), coordinate(100, 7), True),
+                                    (coordinate(100, 7), coordinate(100, 9), False),
+                                    (coordinate(90, 1), coordinate(100, 5), False),
+                                    (coordinate(90, 1), coordinate(99, 8), False),
+                                    (dict(coordinate(99, 5), packet_id=101), coordinate(110, 8), False),
+                                    (coordinate(95, 4), dict(coordinate(100, 8), packet_id=99), False)):
+            outcome = {"evidence": "tied_without_winner", "state": state}
+            observed = votes.compare(decoder(DRAW), enumerate(rows), outcome, [dict(last, score_award=False)])
+            with self.subTest(last=last, state=state):
+                self.assertEqual(bool(observed["completion_vote"]), linked)
+        results = [dict(coordinate(ms, i), winning_team=t, score_award=False)
+                   for ms, i, t in ((101, 9, "Red"), (110, 10, "Blue"))]
+        for rounds in (results, []):
+            outcome = {"evidence": "tied_without_winner", "state": coordinate(120, 12)}
+            result = votes.compare(decoder(DRAW), enumerate(rows), outcome, rounds)
+            self.assertIsNone(result["completion_vote"])
+            self.assertEqual(len(result["histories"]), 1)
+
+    def test_interleaved_draws_use_the_deciding_write_and_require_a_unique_success(self):
+        [passed] = summary(ballot(DRAW, mixed=True), DRAW)["histories"]
+        outcome = {"evidence": "tied_without_winner", "state": coordinate(130, 40)}
+        results = [dict(coordinate(50, 0), score_award=False)]
+        failed = dict(passed, actor_net_guid=120, terminal_state=4, decision=None, states=[coordinate(98, 5)])
+        for ballots in ([failed, passed], [passed, failed]):
+            self.assertEqual(votes._corroboration(ballots, outcome, results)["actor_net_guid"], 60)
+            failed["states"] = [coordinate(105, 10)]
+            self.assertIsNone(votes._corroboration(ballots, outcome, results))
+            failed["states"] = [coordinate(98, 5)]
+        second = dict(passed, actor_net_guid=120, decision=coordinate(104, 10))
+        self.assertIsNone(votes._corroboration([passed, second], outcome, results))
 
     def test_only_a_terminal_surrender_can_corroborate_a_same_tick_opposing_award(self):
         for ordinal, before in ((2, False), (12, True)):
@@ -145,12 +179,18 @@ class MatchVoteTests(unittest.TestCase):
         self.assertIsNone(summary(ballot(), recipient="Red")["completion_vote"])
 
     def test_a_zero_or_missing_threshold_never_becomes_an_observed_hit(self):
-        for needed, yes in ((0, 1), (None, 5), (2, None)):
+        for needed, yes in ((0, 1), (None, 1), (None, 5), (2, None)):
             result = summary(ballot(needed=needed, yes=yes))
             [v] = result["histories"]
             self.assertEqual(v["votes_needed"], needed)
             self.assertEqual(v["affirmative"], yes)
             self.assertIsNone(v["threshold_met"])
+            self.assertIsNone(result["completion_vote"])
+            self.assertEqual(bool(result["surrender_award_vote"]), yes == 1)
+        for threshold, matched in ((2, True), (3, False)):
+            result = summary(ballot(needed=threshold))
+            self.assertEqual(bool(result["completion_vote"]), matched)
+            self.assertEqual(bool(result["surrender_award_vote"]), matched)
         self.assertEqual(summary(ballot()[:4])["without_state"], 1)
         incomplete = summary(ballot()[:5])
         self.assertIsNone(incomplete["completion_vote"])
@@ -199,6 +239,11 @@ class MatchVoteTests(unittest.TestCase):
         result = summary(rows + clock, TIMEOUT)
         [link] = result["timeouts"]
         self.assertEqual(link["vote_actor_net_guid"], 60)
+        self.assertTrue(link["measured_build"])
+        [unmeasured] = summary(rows + clock, TIMEOUT, build=team.NEW)["timeouts"]
+        self.assertTrue(unmeasured["complete"])
+        self.assertFalse(unmeasured["measured_build"])
+        self.assertIsNone(unmeasured["vote_actor_net_guid"])
         self.assertTrue(link["complete"])
         self.assertTrue(result["timer_pauses"][0]["value"])
         self.assertEqual(result["histories"][0]["periods"][0]["seconds"], 25.)

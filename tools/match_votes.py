@@ -34,6 +34,7 @@ ENDING, PAUSED = "MulticastTimeoutEnding", "bIsMatchTimerPaused"
 TIMEOUT = {CALLER: (56, 333159265), EXPIRY: (62, 4071635693),
            STATE: (73, compatible_enum_checksum(STATE, "EAresMatchTimeoutState", 3, 4262375574))}
 CLOCKS = (*TIMEOUT, ENDING, PAUSED)
+TIMEOUT_BUILDS = {team_state.PREFIX + version for version in ("13.02", "13.04", "13.05")}
 
 
 def _field(reader, row, handle, checksum, *, call=False):
@@ -197,7 +198,8 @@ def _complete(events):
             and values[6:] == [0, -1.0, 0])
 
 
-def _timeouts(rows, votes):
+def _timeouts(rows, votes, build):
+    measured = build in TIMEOUT_BUILDS
     windows, pending = [], []
     for row in rows:
         if row["field"] == CALLER and row["value"] and pending:
@@ -215,9 +217,31 @@ def _timeouts(rows, votes):
         candidates = [v for v in votes if v["kind"] == "timeout" and v["threshold_met"] and v["valid_roster"]
                       and v["tallies_within_roster"]
                       and v["requester"] == first["value"] and v["decision"]
-                      and v["decision"]["time_ms"] == first["time_ms"]] if complete else []
+                      and v["decision"]["time_ms"] == first["time_ms"]] if complete and measured else []
         match = candidates[0]["actor_net_guid"] if len(candidates) == 1 else None
-        yield {"events": events, "complete": complete, "vote_actor_net_guid": match}
+        yield {"events": events, "complete": complete, "measured_build": measured, "vote_actor_net_guid": match}
+
+
+def _before(a, b):
+    return (a["time_ms"] <= b["time_ms"] and a["packet_id"] <= b["packet_id"]
+            and a["physical_row_ordinal"] < b["physical_row_ordinal"])
+
+
+def _final_draw(votes, results, state):
+    """The deciding vote must follow the last tied result and precede completion."""
+    if not state or not results or results[-1]["score_award"]:
+        return []
+    draws = []
+    for vote in votes:
+        if vote["kind"] != "draw":
+            continue
+        at = vote["decision"] or vote["states"][-1]
+        if _before(results[-1], at) and _before(at, state):
+            draws.append((at, vote))
+    hits = [v for _, v in draws if v["terminal_state"] == 3 and v["threshold_met"] and v["valid_roster"]]
+    if len(hits) != 1 or any(v is not hits[0] and not _before(at, hits[0]["decision"]) for at, v in draws):
+        return []
+    return hits
 
 
 def _corroboration(votes, summary, results):
@@ -230,10 +254,7 @@ def _corroboration(votes, summary, results):
                 and v["team"] != first["winning_team"] and v["affirmative"] and v["threshold_met"] is not False
                 and v["decision"]["time_ms"] == first["time_ms"]]
     elif evidence == "tied_without_winner":
-        draws = [v for v in votes if v["kind"] == "draw"]
-        hits = [v for v in draws if v["terminal_state"] == 3 and v["threshold_met"] and v["valid_roster"]]
-        if hits and hits[-1] is not draws[-1]:
-            return None
+        hits = _final_draw(votes, results, summary.get("state"))
     else:
         return None
     if len(hits) != 1:
@@ -293,6 +314,8 @@ def compare(decoder, rows, summary, results):
     active.sort(key=lambda v: v["states"][0]["physical_row_ordinal"])
     for vote in active:
         _finish(vote, teams)
+    match = _corroboration(active, summary, results)
     return {"histories": active, "without_state": len(histories) - len(active),
-            "completion_vote": _corroboration(active, summary, results),
-            "timeouts": list(_timeouts(timers, active)), "timer_pauses": pauses}
+            "surrender_award_vote": match if match and match["kind"] == "surrender" else None,
+            "completion_vote": match if match and match["threshold_met"] is True else None,
+            "timeouts": list(_timeouts(timers, active, decoder.build)), "timer_pauses": pauses}
