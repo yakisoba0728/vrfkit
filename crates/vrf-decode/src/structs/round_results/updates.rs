@@ -13,7 +13,7 @@ pub struct RoundResultLayout {
 }
 
 /// A complete entry at its transmitted round index.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct RoundResultUpdate {
     pub result: RoundResult,
@@ -143,7 +143,7 @@ impl RoundResultLayout {
             return Err(Error::Layout);
         }
         result.round_result =
-            Some(AresRoundOutcome::read(&mut field, "RoundResult").map_err(|_| Error::Value)?);
+            Some(AresRoundOutcome::from_code(field.read_bits(4)? as u8).ok_or(Error::Value)?);
         let eliminated_teams = if r.clone().read_u8()? == 0 {
             None
         } else if self.lists {
@@ -168,7 +168,7 @@ fn role(r: &mut BitReader<'_>, handle: u8) -> Result<AresTeamRole, Error> {
     if field.bits_remaining() != 3 {
         return Err(Error::Layout);
     }
-    AresTeamRole::read(&mut field, "TeamRole").map_err(|_| Error::Value)
+    AresTeamRole::from_code(field.read_bits(3)? as u8).ok_or(Error::Value)
 }
 
 fn team_name(r: &mut BitReader<'_>, handle: u8) -> Result<String, Error> {

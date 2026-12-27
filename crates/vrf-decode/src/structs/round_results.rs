@@ -41,15 +41,22 @@ macro_rules! wire_enum {
                 }
             }
 
-            fn read(sub: &mut BitReader<'_>, name: &str) -> Result<Self> {
-                match read_narrow_byte(sub, name, CONTEXT)? {
-                    $($value => Ok(Self::$variant),)+
-                    value => Err(StructBlobError::UnknownEnumValue {
-                        enum_name: stringify!($name),
-                        value,
-                        context: CONTEXT,
-                    }),
+            /// Decode a declared numeric code, including defined sentinels.
+            #[must_use]
+            pub const fn from_code(value: u8) -> Option<Self> {
+                match value {
+                    $($value => Some(Self::$variant),)+
+                    _ => None,
                 }
+            }
+
+            fn read(sub: &mut BitReader<'_>, name: &str, context: &'static str) -> Result<Self> {
+                let value = read_narrow_byte(sub, name, context)?;
+                Self::from_code(value).ok_or(StructBlobError::UnknownEnumValue {
+                    enum_name: stringify!($name),
+                    value,
+                    context,
+                })
             }
         }
     };
@@ -95,7 +102,7 @@ pub struct TeamRoundResult {
 }
 
 /// A single round result entry; a `None` member was not sent in this update.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RoundResult {
     /// Zero-based round number.
     pub round_number: u32,
@@ -131,8 +138,12 @@ pub fn decode_round_results(
                 "WinningTeam" => {
                     row.winning_team = Some(read_fname::<StructBlobError>(sub, 1024, true)?)
                 }
-                "WinningTeamRole" => row.winning_team_role = Some(AresTeamRole::read(sub, name)?),
-                "RoundResult" => row.round_result = Some(AresRoundOutcome::read(sub, name)?),
+                "WinningTeamRole" => {
+                    row.winning_team_role = Some(AresTeamRole::read(sub, name, CONTEXT)?)
+                }
+                "RoundResult" => {
+                    row.round_result = Some(AresRoundOutcome::read(sub, name, CONTEXT)?)
+                }
                 "WinningTeamMode" => {
                     row.winning_team_mode = Some(read_narrow_byte(sub, name, CONTEXT)?);
                 }
@@ -143,8 +154,6 @@ pub fn decode_round_results(
                 "EliminatedTeams" => sub.skip_remaining(),
                 _ => return Ok(None),
             }
-            // `read_fname` is self-delimiting, `read_narrow_byte` takes the
-            // whole window.
             Ok(Some(name))
         },
     )
@@ -172,7 +181,7 @@ fn decode_team_results(
                     team.team_name = Some(read_fname::<StructBlobError>(sub, 1024, true)?)
                 }
                 "TeamNumber" => team.team_number = Some(sub.read_i32()?),
-                "TeamRole" => team.team_role = Some(AresTeamRole::read(sub, name)?),
+                "TeamRole" => team.team_role = Some(AresTeamRole::read(sub, name, TEAM_CONTEXT)?),
                 "TeamOutcome" => {
                     team.team_outcome = Some(read_narrow_byte(sub, name, TEAM_CONTEXT)?);
                 }

@@ -556,3 +556,76 @@ fn distinct_handles_cannot_silently_replace_the_same_typed_slot() {
         })
     );
 }
+
+#[test]
+fn nested_role_errors_identify_the_team_member() {
+    let decode = |value, width| {
+        let role = one_field(88, BitWriter::new().bits(value, width));
+        let teams = array(1, [(0, role)]);
+        let bits = array(1, [(0, one_field(85, &teams))]);
+        check(&bits, if value == 1 && width == 3 { 0 } else { 16 }, |r| {
+            decode_round_results(r, &bomb_game_state_1309())
+        })
+    };
+    assert_eq!(
+        decode(1, 3).unwrap()[0].team_results.as_deref(),
+        Some(
+            [TeamRoundResult {
+                team_role: Some(AresTeamRole::Attacker),
+                ..Default::default()
+            }]
+            .as_slice()
+        )
+    );
+    assert_eq!(
+        decode(6, 3),
+        Err(E::UnknownEnumValue {
+            enum_name: "AresTeamRole",
+            value: 6,
+            context: "TeamResults"
+        })
+    );
+    for bits in [0, 9] {
+        assert_eq!(
+            decode(1, bits),
+            Err(E::InvalidEnumWidth {
+                name: "TeamRole".into(),
+                bits: bits.into(),
+                context: "TeamResults"
+            })
+        );
+    }
+}
+
+#[test]
+fn numeric_round_codes_include_declared_sentinels() {
+    use AresRoundOutcome::*;
+    let roles = [
+        AresTeamRole::None,
+        AresTeamRole::Attacker,
+        AresTeamRole::Defender,
+        AresTeamRole::FreeForAll,
+        AresTeamRole::Any,
+        AresTeamRole::RoleCount,
+    ];
+    let results = [
+        Elimination,
+        Defuse,
+        Detonate,
+        TimeExpired,
+        Cheat,
+        Surrendered,
+        RoundOutcomeCount,
+        Invalid,
+    ];
+    for code in 0..=u8::MAX {
+        assert_eq!(
+            AresTeamRole::from_code(code),
+            roles.get(code as usize).copied()
+        );
+        assert_eq!(
+            AresRoundOutcome::from_code(code),
+            results.get(code as usize).copied()
+        );
+    }
+}
