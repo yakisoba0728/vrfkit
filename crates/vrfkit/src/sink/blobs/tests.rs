@@ -2091,30 +2091,20 @@ fn selected_v2_words_a_to_d_are_int32_at_exactly_32_bits() {
         (11, "C", 3_044_510_647),
         (12, "D", 2_977_855_716),
     ] {
-        let (records, stats) = export_array(
-            SELECTED,
-            &[(handle, name, checksum)],
-            &one_leaf(handle, &word),
-            Some(MEASURED_BUILD),
-        );
-        assert_eq!(records.fields[0].value_i64(), Some(-5), "{name}");
+        let (row, stats) = projected_leaf(SELECTED, (handle, name, checksum), &word);
+        assert_eq!(row.value, FieldValue::I64(-5), "{name}");
         assert_eq!(stats.array_leaf_decode_errors, 0, "{name}");
-        // Another width, name or checksum stays raw.
         for (wrong_name, wrong_checksum, payload) in [
             (name, checksum, unpack(&[1, 0])),
             ("Other", checksum, word.clone()),
             (name, checksum + 1, word.clone()),
         ] {
-            let (records, _) = export_array(
-                SELECTED,
-                &[(handle, wrong_name, wrong_checksum)],
-                &one_leaf(handle, &payload),
-                Some(MEASURED_BUILD),
-            );
+            let member = (handle, wrong_name, wrong_checksum);
+            let (row, _) = projected_leaf(SELECTED, member, &payload);
             assert_eq!(
-                records.fields[0].value_i64(),
-                None,
-                "{wrong_name}/{wrong_checksum}/{} bits",
+                row.value,
+                FieldValue::None,
+                "{member:?} {} bits",
                 payload.len()
             );
         }
@@ -2123,49 +2113,21 @@ fn selected_v2_words_a_to_d_are_int32_at_exactly_32_bits() {
 
 #[test]
 fn combat_report_hud_config_is_an_object_net_guid() {
-    let group = "/Game/GameModes/Bomb/Bomb_CombatReportComponent.Bomb_CombatReportComponent_C";
-    let mut hud = Vec::new();
-    hud.int_packed(700);
-    let reports = one_leaf(6, &hud);
-    let bits = one_leaf(4, &reports);
-    let (records, stats) = export_array(
-        (group, "Rounds", 0),
-        &[(4, "Reports", 385_022_507), (6, "HUDConfig", 0)],
-        &bits,
-        None,
-    );
-    let hud_row = records
-        .fields
-        .iter()
-        .find(|row| row.field_name.as_deref() == Some("Rounds[0].Reports[0].HUDConfig"))
-        .expect("the HUDConfig child");
-    assert_eq!(hud_row.value_i64(), Some(700));
-    assert_eq!(stats.array_leaf_decode_errors, 0);
-    // Another group keeps the same name untyped.
-    let (records, _) = export_array(
-        (
-            "/Game/GameModes/Bomb/Other_CombatReportComponent.Other_CombatReportComponent_C",
-            "Rounds",
-            0,
-        ),
-        &[(4, "Reports", 385_022_507), (6, "HUDConfig", 0)],
-        &bits,
-        None,
-    );
-    let hud_row = records
-        .fields
-        .iter()
-        .find(|row| row.field_name.as_deref() == Some("Rounds[0].Reports[0].HUDConfig"))
-        .expect("the HUDConfig child");
-    assert_eq!(hud_row.value_i64(), None);
+    let bits = one_leaf(4, &one_leaf(6, &packed(700)));
+    let members = [(4, "Reports", 385_022_507), (6, "HUDConfig", 0)];
+    for (group, expected) in [(COMBAT, Some(700)), (OTHER_COMBAT, None)] {
+        let (records, stats) = export_array((group, "Rounds", 0), &members, &bits, None);
+        let hud = child(&records, "Rounds[0].Reports[0].HUDConfig");
+        assert_eq!(hud.value_i64(), expected);
+        assert_eq!(stats.array_leaf_decode_errors, 0);
+    }
 }
 
-/// A CombatReport class with no overlay entries: every leaf is typed by
-/// the fallback or not at all.
+const COMBAT: &str = "/Game/GameModes/Bomb/Bomb_CombatReportComponent.Bomb_CombatReportComponent_C";
+// No overlay: fallback rules alone determine the leaf type.
 const OTHER_COMBAT: &str =
     "/Game/GameModes/Bomb/Other_CombatReportComponent.Other_CombatReportComponent_C";
 
-/// The value of the row named `name`, after checking it was emitted.
 fn child<'a>(records: &'a RecordBuffers, name: &str) -> &'a FieldRecord {
     records
         .fields
@@ -2205,45 +2167,26 @@ fn combat_report_13_10_hits_at_a_legacy_damage_handle_is_not_a_float() {
 
 #[test]
 fn combat_report_fallback_needs_the_declared_legacy_name() {
-    let word = unpack(&7i32.to_le_bytes());
-    // Legacy handle 3 is RoundNum; another name there is another member.
-    let (records, stats) = export_array(
-        (OTHER_COMBAT, "Rounds", 0),
-        &[(3, "SomethingElse", 0)],
-        &one_leaf(3, &word),
-        Some(MEASURED_BUILD),
-    );
-    let row = child(&records, "Rounds[0].SomethingElse");
-    assert_eq!(values(row), (None, None, None, None));
-    assert_eq!(stats.array_leaf_decode_errors, 0);
-
-    // The legacy name types on either layout.
-    for branch in [MEASURED_BUILD, "++Ares-Core+release-13.10"] {
-        let (records, _) = export_array(
-            (OTHER_COMBAT, "Rounds", 0),
-            &[(3, "RoundNum", 0)],
-            &one_leaf(3, &word),
-            Some(branch),
-        );
-        assert_eq!(child(&records, "Rounds[0].RoundNum").value_i64(), Some(7));
-    }
-
-    // With no declared name, only the legacy layout vouches for the handle.
-    for (branch, expected) in [
-        (MEASURED_BUILD, Some(7)),
-        ("++Ares-Core+release-13.10", None),
+    let bits = one_leaf(3, &unpack(&7i32.to_le_bytes()));
+    let modern = "++Ares-Core+release-13.10";
+    for (branch, name, expected) in [
+        (MEASURED_BUILD, Some("SomethingElse"), None),
+        (MEASURED_BUILD, Some("RoundNum"), Some(7)),
+        (modern, Some("RoundNum"), Some(7)),
+        (MEASURED_BUILD, None, Some(7)),
+        (modern, None, None),
     ] {
-        let (records, _) = export_array(
+        let member = name.map(|n| (3, n, 0));
+        let (records, stats) = export_array(
             (OTHER_COMBAT, "Rounds", 0),
-            &[],
-            &one_leaf(3, &word),
+            member.as_slice(),
+            &bits,
             Some(branch),
         );
-        assert_eq!(
-            child(&records, "Rounds[0]._h3").value_i64(),
-            expected,
-            "{branch}"
-        );
+        let path = format!("Rounds[0].{}", name.unwrap_or("_h3"));
+        let row = child(&records, &path);
+        assert_eq!(values(row), (expected, None, None, None), "{branch} {path}");
+        assert_eq!(stats.array_leaf_decode_errors, 0);
     }
 }
 
@@ -2252,11 +2195,7 @@ fn combat_report_fallback_leaves_a_raw_overlay_entry_alone() {
     // The Bomb class keeps this container name Raw in the overlay; legacy
     // handle 45 is the Region byte.
     let (records, stats) = export_array(
-        (
-            "/Game/GameModes/Bomb/Bomb_CombatReportComponent.Bomb_CombatReportComponent_C",
-            "Rounds",
-            0,
-        ),
+        (COMBAT, "Rounds", 0),
         &[(45, "RegionalDamageInteractions", 1_079_137_736)],
         &one_leaf(45, &unpack(&[2u8])),
         Some(MEASURED_BUILD),
@@ -2270,9 +2209,8 @@ fn combat_report_fallback_leaves_a_raw_overlay_entry_alone() {
 /// whose payload width is cut off at the nested window boundary.
 #[test]
 fn malformed_nested_arrays_keep_only_the_raw_parent() {
-    let combat = "/Game/GameModes/Bomb/Bomb_CombatReportComponent.Bomb_CombatReportComponent_C";
     for (group, name, nested, leaf) in [
-        (combat, "Rounds", 4, 5),
+        (COMBAT, "Rounds", 4, 5),
         (ABILITY_GROUP, "AbilityCastsThisRound", 13, 14),
     ] {
         let mut inner = one_leaf(leaf, &unpack(&7u32.to_le_bytes()));
@@ -2284,16 +2222,10 @@ fn malformed_nested_arrays_keep_only_the_raw_parent() {
             (13, "Effects_16_X", 4_212_215_710),
             (14, "Statistic_2_X", 1_046_360_960),
         ];
-        let (rows, stats) = export_array((group, name, 0), &slots, &outer, None);
+        let stats = retained((group, name, 0), &slots, &outer, None);
         assert_eq!(stats.array.errors, 1, "{name}");
         assert_eq!(stats.array.fields_emitted, 1, "attempted leaf");
         assert_eq!(stats.fields_emitted, 1, "only the parent of {name}");
-        assert_eq!(rows.fields.len(), 1);
-        assert_eq!(rows.fields[0].field_name.as_deref(), Some(name));
-        assert_eq!(
-            rows.fields[0].raw_bits.as_deref(),
-            Some(pack(&outer).as_slice())
-        );
     }
 }
 
@@ -2336,11 +2268,6 @@ fn property_routes_type_every_element_at_the_measured_widths() {
                 "{at}"
             );
         }
-        assert_eq!(
-            records.fields.last().unwrap().raw_bits.as_deref(),
-            Some(pack(&bits).as_slice()),
-            "{at}"
-        );
         assert_eq!(stats.array_leaf_decode_errors, 0, "{at}");
         assert!(stats.array.is_clean(), "{at}");
         let counted = [
@@ -2359,33 +2286,25 @@ fn property_routes_type_every_element_at_the_measured_widths() {
 
 #[test]
 fn property_routes_refuse_the_whole_array_for_one_unmeasured_leaf() {
-    // 2,097,152 is a four-byte (32-bit) reference: no route measured one.
     let four_bytes = packed(2_097_152);
     assert_eq!(four_bytes.len(), 32);
     for (identity, member) in [VISIBLE, AUTH_USING, SPAWNED] {
         let good = (0, member.0, packed(700));
-        let at = identity.1;
-        // A width no rule lists, after one that decodes.
+        let build = Some(MEASURED_BUILD);
         let bits = elements(4, &[good.clone(), (1, member.0, four_bytes.clone())]);
-        let (records, stats) = export_array(identity, &[member], &bits, Some(MEASURED_BUILD));
-        assert_eq!(records.fields.len(), 1, "{at}");
-        assert_eq!(stats.array_leaf_decode_errors, 1, "{at}");
-        assert_eq!(stats.array_leaf_refusals, 1, "{at}");
-        // A handle the rules do not list.
+        let stats = retained(identity, &[member], &bits, build);
+        assert_eq!(stats.array_leaf_decode_errors, 1, "{identity:?}");
+        assert_eq!(stats.array_leaf_refusals, 1, "{identity:?}");
         let bits = elements(4, &[good.clone(), (1, 19, packed(700))]);
-        let (records, stats) = export_array(identity, &[member], &bits, Some(MEASURED_BUILD));
-        assert_eq!(records.fields.len(), 1, "{at}");
-        assert!(stats.array.errors > 0, "{at}");
-        // The declaration at the leaf handle differs in name or checksum.
-        let bits = elements(4, &[good.clone()]);
+        assert!(retained(identity, &[member], &bits, build).array.errors > 0);
+        let bits = elements(4, &[good]);
         for declared in [
             (member.0, "Other", member.2),
             (member.0, member.1, member.2 + 1),
         ] {
-            let (records, stats) = export_array(identity, &[declared], &bits, Some(MEASURED_BUILD));
-            assert_eq!(records.fields.len(), 1, "{at} {declared:?}");
-            assert_eq!(stats.array_leaf_decode_errors, 1, "{at} {declared:?}");
-            assert_eq!(stats.array_leaf_refusals, 1, "{at} {declared:?}");
+            let stats = retained(identity, &[declared], &bits, build);
+            assert_eq!(stats.array_leaf_decode_errors, 1, "{declared:?}");
+            assert_eq!(stats.array_leaf_refusals, 1, "{declared:?}");
         }
     }
 }
@@ -2410,12 +2329,7 @@ fn legacy_visibility_preserves_sparse_indices_clears_and_empty_updates() {
             Some("VisibleCharacterOverrides[1].VisibleCharacterOverrides")
         );
         assert_eq!(records.fields[0].value_i64(), Some(700));
-        assert_eq!(
-            records.fields[1].raw_bits.as_deref(),
-            Some(pack(&bits).as_slice())
-        );
-        let (records, stats) = export_array(identity, &[], &elements(0, &[]), Some(branch));
-        assert_eq!(records.fields.len(), 1);
+        let stats = retained(identity, &[], &elements(0, &[]), Some(branch));
         assert_eq!(stats.visible_character_overrides_empty_trailers, 0);
         assert!(stats.array.is_clean());
     }
@@ -2431,26 +2345,16 @@ fn legacy_visibility_preserves_sparse_indices_clears_and_empty_updates() {
 
 #[test]
 fn only_visible_overrides_spares_the_empty_delta_trailer() {
-    // Capacity two, the index terminator, one extra zero byte.
-    let mut shape = packed(2);
-    shape.extend(packed(0));
+    let mut shape = elements(2, &[]);
     shape.extend(packed(0));
     assert_eq!(shape.len(), 24);
     let (identity, member) = VISIBLE;
-    let (records, stats) = export_array(identity, &[member], &shape, Some(MEASURED_BUILD));
-    assert_eq!(records.fields.len(), 1);
-    assert_eq!(
-        records.fields[0].raw_bits.as_deref(),
-        Some(pack(&shape).as_slice()),
-        "the parent keeps the spared byte"
-    );
+    let stats = retained(identity, &[member], &shape, Some(MEASURED_BUILD));
     assert_eq!(stats.visible_character_overrides_empty_trailers, 1);
     assert_eq!(stats.active_blinds_empty_trailers, 0);
     assert_eq!(stats.route_children_visible_character_overrides, 0);
     assert!(stats.array.is_clean());
-    // A nonzero byte is refused and spared nowhere.
-    let mut nonzero = packed(2);
-    nonzero.extend(packed(0));
+    let mut nonzero = elements(2, &[]);
     nonzero.extend(packed(1));
     let (_, stats) = export_array(identity, &[member], &nonzero, Some(MEASURED_BUILD));
     assert_eq!(stats.visible_character_overrides_empty_trailers, 0);
@@ -2493,63 +2397,34 @@ fn new_routes_type_only_the_verified_leaf_windows() {
 
 #[test]
 fn requested_ignore_actor_requires_exact_child_identity_and_non_raw_resolution() {
-    let ignore = MeasuredArrayRoute::RequestedIgnoreActors;
+    let route = MeasuredArrayRoute::RequestedIgnoreActors;
+    let (h, name, crc) = IGNORED;
     assert_eq!(
-        typed(ignore, 5, "RequestedIgnoreActors", 3_344_674_359, None),
+        typed(route, h, name, crc, None),
         Some(Leaf::Field(FieldType::ObjectNetGuid))
     );
-    for (handle, name, checksum, resolved) in [
-        (
-            5,
-            "RequestedIgnoreActors",
-            3_344_674_359,
-            Some(FieldType::Raw),
-        ),
-        (
-            5,
-            "RequestedIgnoreActors",
-            3_344_674_359,
-            Some(FieldType::Skip),
-        ),
-        (
-            5,
-            "RequestedIgnoreActors",
-            3_344_674_359,
-            Some(FieldType::Int32),
-        ),
-        (5, "Other", 3_344_674_359, None),
-        (5, "RequestedIgnoreActors", 0, None),
-        (4, "RequestedIgnoreActors", 3_344_674_359, None),
-    ] {
-        assert_eq!(typed(ignore, handle, name, checksum, resolved), None);
+    for blocked in [FieldType::Raw, FieldType::Skip, FieldType::Int32] {
+        assert_eq!(typed(route, h, name, crc, Some(blocked)), None);
+    }
+    for (handle, label, checksum) in [(h, "Other", crc), (h, name, 0), (4, name, crc)] {
+        assert_eq!(typed(route, handle, label, checksum, None), None);
     }
 }
 
 #[test]
 fn requested_ignore_actor_bad_packed_child_keeps_raw_rows_and_counts_error() {
-    // 0xff is an unterminated IntPacked value: its continuation bit is
-    // set, but the exact leaf window ends before another packed byte.
-    let bits = one_leaf(5, &[true; 8]);
-    let (records, stats) = export_array(IGNORE, &[IGNORED], &bits, Some(MEASURED_BUILD));
-    assert_eq!(records.fields.len(), 2);
-    let child = &records.fields[0];
-    assert_eq!(child.raw_bits.as_deref(), Some([0xff].as_slice()));
-    assert_eq!(values(child), (None, None, None, None));
-    let parent = &records.fields[1];
-    assert_eq!(parent.raw_bits.as_deref(), Some(pack(&bits).as_slice()));
+    let (row, stats) = projected_leaf(IGNORE, IGNORED, &[true; 8]);
+    assert_eq!(row.raw_bits.as_deref(), Some([0xff].as_slice()));
+    assert_eq!(row.value, FieldValue::None);
     assert_eq!(stats.array_leaf_decode_errors, 1);
 }
 
-/// `FloatValues` (9) and `ObjectValues` (17) are effect arrays: the effect
-/// decoder's JSON, only under the declared name and checksum, and a blob
-/// it refuses counts as a leaf error.
 #[test]
 fn measured_effect_value_arrays_render_as_effect_json() {
     let float = unpack(&[
         2, 2, 0x10, 0x20, 0x39, 4, 0x12, 0x40, 0, 0, 0x80, 0x3f, 0, 0,
     ]);
     let object = unpack(&[2, 2, 0x20, 0x20, 0x37, 4, 0x22, 0x20, 0x1d, 0x30, 0, 0]);
-    let identity = EFFECTS;
     for (handle, name, checksum, payload, want, errors) in [
         (
             9,
@@ -2570,12 +2445,8 @@ fn measured_effect_value_arrays_render_as_effect_json() {
         (9, "FloatValues", 0, &float, None, 0),
         (17, "ObjectValues", 865_691_585, &float, None, 1),
     ] {
-        let bits = one_leaf(handle, payload);
-        let leaves = [(handle, name, checksum)];
-        let (records, stats) = export_array(identity, &leaves, &bits, Some(MEASURED_BUILD));
-        let child = &records.fields[0];
-        assert_eq!(child.value_str(), want, "{name} {checksum}");
-        assert_eq!(child.raw_bits.as_deref(), Some(pack(payload).as_slice()));
+        let (row, stats) = projected_leaf(EFFECTS, (handle, name, checksum), payload);
+        assert_eq!(row.value_str(), want, "{name} {checksum}");
         assert_eq!(stats.array_leaf_decode_errors, errors, "{name} {checksum}");
     }
 }
@@ -2737,10 +2608,6 @@ fn server_effects_follow_names_across_swapped_handles_and_preserve_payloads() {
                 assert_eq!(values(row), want, "handle {handle}");
                 assert_eq!(row.raw_bits.as_deref(), Some(pack(raw).as_slice()));
             }
-            assert_eq!(
-                records.fields[4].raw_bits.as_deref(),
-                Some(pack(&bits).as_slice())
-            );
             assert_eq!(stats.route_children_server_active_effects, 4);
             assert_eq!(stats.array_leaf_refusals, 0);
             assert_eq!(stats.array_leaf_decode_errors, 0);
@@ -2750,15 +2617,10 @@ fn server_effects_follow_names_across_swapped_handles_and_preserve_payloads() {
 
 #[test]
 fn measured_effect_vectors_are_typed_without_a_top_level_overlay() {
-    let payload: Vec<bool> = [1.25f64, -0.0, -2.5]
-        .iter()
-        .flat_map(|value| (0..64).map(move |bit| value.to_bits() & (1 << bit) != 0))
-        .collect();
+    let payload = vector_bits([1.25, -0.0, -2.5]);
     for (handle, name) in [(30, "Translation"), (31, "Scale3D")] {
-        let bits = one_leaf(handle, &payload);
-        let (records, _) = export_array(EFFECTS, &[(handle, name, 0)], &bits, Some(MEASURED_BUILD));
-        assert_eq!(records.fields.len(), 2);
-        assert_eq!(records.fields[0].value_str(), Some("(1.25,-0,-2.5)"));
+        let (row, _) = projected_leaf(EFFECTS, (handle, name, 0), &payload);
+        assert_eq!(row.value_str(), Some("(1.25,-0,-2.5)"));
     }
     let effects = MeasuredArrayRoute::ServerActiveEffects;
     let member = Some("DifferentMember");
@@ -2774,19 +2636,12 @@ fn array_routes_require_the_component_or_slot_class() {
     let mut unexpected = Vec::new();
     for (class, name) in [
         ("/Script/ShooterGame.MultiItemSlot", "MultiContents"),
-        (
-            "/Game/GameModes/Bomb/Bomb_CombatReportComponent.Bomb_CombatReportComponent_C",
-            "Rounds",
-        ),
+        (COMBAT, "Rounds"),
         (ABILITY_GROUP, "AbilityCastsThisRound"),
     ] {
         for suffix in ["", "_ClassNetCache", ":SomeFunction", "Extra"] {
             let group = format!("{class}{suffix}");
             let (records, stats) = export_array((&group, name, 0), &[], &bits, None);
-            let parent = records.fields.last().unwrap();
-            assert_eq!(parent.field_name.as_deref(), Some(name));
-            assert_eq!(parent.raw_bits.as_deref(), Some(pack(&bits).as_slice()));
-            assert_eq!(parent.bit_count as usize, bits.len());
             if suffix.is_empty() {
                 assert_eq!(records.fields.len(), 2, "{group}");
             } else if records.fields.len() != 1 || stats.array.fields_emitted != 0 {
@@ -2804,32 +2659,14 @@ fn multi_contents_duplicate_wire_index_keeps_only_raw_parent() {
         3,
         &[(0, 2, packed(128)), (1, 2, packed(9)), (0, 2, packed(10))],
     );
-    let (records, stats) = export_array(identity, &[], &duplicate, None);
-    assert_eq!(records.fields.len(), 1);
-    assert_eq!(
-        records.fields[0].field_name.as_deref(),
-        Some("MultiContents")
-    );
-    assert_eq!(
-        records.fields[0].raw_bits.as_deref(),
-        Some(pack(&duplicate).as_slice())
-    );
-    assert_eq!(stats.multi_contents_items_emitted, 0);
-    assert_eq!(stats.array.fields_emitted, 3, "attempted leaves");
-    assert_eq!(stats.array_leaf_decode_errors, 1);
-
-    // A truncated terminator after the repeat is a framing refusal.
     let cut = &duplicate[..duplicate.len() - 1];
-    let (records, stats) = export_array(identity, &[], cut, None);
-    assert_eq!(records.fields.len(), 1);
-    assert_eq!(
-        records.fields[0].raw_bits.as_deref(),
-        Some(pack(cut).as_slice())
-    );
-    assert_eq!(stats.array.fields_emitted, 3);
-    assert_eq!(stats.array.errors, 1);
-    assert_eq!(stats.array_leaf_decode_errors, 0);
-
+    for (bits, framing) in [(duplicate.as_slice(), false), (cut, true)] {
+        let stats = retained(identity, &[], bits, None);
+        assert_eq!(stats.multi_contents_items_emitted, 0);
+        assert_eq!(stats.array.fields_emitted, 3, "attempted leaves");
+        assert_eq!(stats.array.errors, u64::from(framing));
+        assert_eq!(stats.array_leaf_decode_errors, u64::from(!framing));
+    }
     let reordered = elements(
         3,
         &[(2, 2, packed(128)), (0, 2, packed(9)), (1, 2, packed(10))],
@@ -2927,7 +2764,7 @@ fn schema_checks_precede_descent_even_for_an_empty_nested_array() {
             let mut slots = vec![(6, "HUDConfig", 0)];
             slots.extend(declaration);
             let bits = one_leaf(4, inner);
-            let (records, stats) = export_array(
+            let stats = retained(
                 (OTHER_COMBAT, "Rounds", 0),
                 &slots,
                 &bits,
@@ -2935,11 +2772,6 @@ fn schema_checks_precede_descent_even_for_an_empty_nested_array() {
             );
             assert_eq!(stats.array_leaf_refusals, 1, "{declaration:?}");
             assert_eq!(stats.array_leaf_decode_errors, 1);
-            assert_eq!(records.fields.len(), 1);
-            assert_eq!(
-                records.fields[0].raw_bits.as_deref(),
-                Some(pack(&bits).as_slice())
-            );
         }
     }
     let (records, stats) = export_array(
@@ -2954,7 +2786,6 @@ fn schema_checks_precede_descent_even_for_an_empty_nested_array() {
 
 #[test]
 fn combat_participants_require_their_live_declaration_and_interaction_depth() {
-    let group = "/Game/GameModes/Bomb/Bomb_CombatReportComponent.Bomb_CombatReportComponent_C";
     let mut subject = Vec::new();
     subject.fstring("synthetic");
     let mut team = Vec::new();
@@ -2978,13 +2809,11 @@ fn combat_participants_require_their_live_declaration_and_interaction_depth() {
         }
         let (records, stats) = export_array_at(
             2,
-            (group, "Rounds", 3_363_157_907),
+            (COMBAT, "Rounds", 3_363_157_907),
             &members,
             bits,
             Some(MEASURED_BUILD),
         );
-        let parent = records.fields.last().unwrap();
-        assert_eq!(parent.raw_bits.as_deref(), Some(pack(bits).as_slice()));
         if mutation == 0 {
             assert_eq!(records.fields.len(), 3);
             assert_eq!(records.fields[0].value_str(), Some("synthetic"));
