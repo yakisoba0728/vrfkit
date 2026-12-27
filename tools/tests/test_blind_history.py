@@ -45,6 +45,18 @@ class BlindHistoryTests(unittest.TestCase):
         self.assertEqual(z["items"][0]["origins"]["SourceID"], 60)
         self.assertEqual(z["items"][0]["origins"]["BlindId"], 92)
         self.assertEqual(z["items"][0]["values"]["CausingActor"], 0)
+        self.assertEqual(b["causer_clear"], {"time_ms": 1830, "packet_id": 1830, "parent_row_ordinal": 92})
+        for cutoff in (1829, 1830, 1831):
+            for causer in (426, 0):
+                with self.subTest(cutoff=cutoff, causer=causer):
+                    snapshot = dict(b, time_ms=cutoff, values=dict(b["values"], CausingActor=causer))
+                    match = comparison(snapshot, h.entries)
+                    if causer and cutoff >= 1830:
+                        self.assertIsNone(match)
+                    else:
+                        self.assertEqual(match, {"entry_index": 1, "causer_cleared": causer == 0})
+        update(h, 110, 1900, 1, [], extra=True)
+        self.assertEqual(b["causer_clear"]["parent_row_ordinal"], 92)
         self.assertEqual(update(h, 120, 2340, 0, [])["departures"], [1])
         self.assertEqual(b["end"]["time_ms"], 2340)
 

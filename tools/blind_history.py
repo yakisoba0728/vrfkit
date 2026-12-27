@@ -26,6 +26,9 @@ def comparison(snapshot, entries):
                 or event["invalidated_at"] is not None or time < event["time_ms"]
                 or (event["end"] is not None and time >= event["end"]["time_ms"])):
             continue
+        clear = event.get("causer_clear")
+        if clear and time >= clear["time_ms"] and snapshot["values"]["CausingActor"]:
+            continue
         changed = _changed(event["values"], snapshot["values"])
         if not changed or (changed == {"CausingActor"} and snapshot["values"]["CausingActor"] == 0):
             matches.append({"entry_index": event["entry_index"], "causer_cleared": bool(changed)})
@@ -128,8 +131,11 @@ class History:
                                      "entry_index": item["entry_index"], "values": item["values"].copy(),
                                      "inherited": {k: j for k, j in item["origins"].items() if j != i},
                                      "first_parent_ordinal": i, "first_index": item["index"],
-                                     "moves": 0, "end": None, "invalidated_at": None})
+                                     "moves": 0, "end": None, "invalidated_at": None, "causer_clear": None})
             record = self.entries[item["entry_index"]]
+            if (record["values"]["CausingActor"] and not item["values"]["CausingActor"]
+                    and record["causer_clear"] is None):
+                record["causer_clear"] = {"time_ms": now[0], "packet_id": now[1], "parent_row_ordinal": i}
             record["moves"] += item["kind"] == "moved"
             record.update(last_parent_ordinal=i, last_index=item["index"])
 
