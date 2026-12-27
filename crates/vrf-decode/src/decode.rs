@@ -12,7 +12,7 @@ use vrf_bitio::BitReader;
 use crate::ftext::{
     FTextTree, STRING_TABLE_HISTORY, decode_ftext_tree_from, validate_text_history,
 };
-use crate::types::Geometry;
+use crate::types::{FVector, Geometry};
 
 /// Every primitive type the overlay can decode. Parametric variants carry
 /// their configuration inline, so the overlay table needs no side data.
@@ -181,6 +181,12 @@ impl FieldOutput for DecodedValue {
     }
 }
 
+impl From<FVector> for DecodedValue {
+    fn from(value: FVector) -> Self {
+        Self::formatted(value)
+    }
+}
+
 impl FieldOutput for () {
     const RETAIN: bool = false;
     fn scalar(_: DecodedValue) {}
@@ -237,7 +243,7 @@ fn dispatch_decode<T: FieldOutput>(ft: FieldType, r: &mut BitReader<'_>) -> Resu
             Str(scalar::read_byte_array_hex(r, max_bytes, T::RETAIN)?)
         }
         FieldType::VectorFloat => return Ok(T::formatted(geometry::read_float_vector(r)?)),
-        FieldType::VectorDouble => return Ok(T::formatted(geometry::read_double_vector(r)?)),
+        FieldType::VectorDouble => return Ok(T::formatted(FVector::read_doubles(r)?)),
         FieldType::VectorNetQuantize { scale } => {
             return Ok(T::formatted(geometry::read_vector_net_quantize(r, scale)?));
         }

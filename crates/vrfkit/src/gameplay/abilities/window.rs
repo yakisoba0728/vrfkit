@@ -250,21 +250,7 @@ fn reference(row: &FieldRecord) -> Result<u32> {
 }
 
 fn vector(row: &FieldRecord) -> Result<FVector> {
-    let mut r = BitReader::new(raw(row)?);
-    let mut axis = || {
-        r.read_f64()
-            .ok()
-            .filter(|v| v.is_finite())
-            .ok_or(Error::Window)
-    };
-    let v = FVector {
-        x: axis()?,
-        y: axis()?,
-        z: axis()?,
-    };
-    (row.bit_count == 192 && r.at_end() && row.value_str() == Some(v.to_string().as_str()))
-        .then_some(v)
-        .ok_or(Error::Window)
+    crate::gameplay::checked_location(row).ok_or(Error::Window)
 }
 
 fn label(row: &FieldRecord) -> Result<Label> {

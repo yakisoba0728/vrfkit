@@ -86,9 +86,9 @@ fn float(mut r: BitReader<'_>) -> Result<f32> {
 }
 
 fn vector(mut r: BitReader<'_>) -> Result<[f64; 3]> {
-    let xyz = [r.read_f64()?, r.read_f64()?, r.read_f64()?];
-    (r.at_end() && xyz.into_iter().all(f64::is_finite))
-        .then_some(xyz)
+    let vector = crate::FVector::read_doubles(&mut r)?;
+    (r.at_end() && vector.is_finite())
+        .then_some(vector.to_array())
         .ok_or(Error::Value)
 }
 

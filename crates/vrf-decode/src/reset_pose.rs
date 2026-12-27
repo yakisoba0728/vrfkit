@@ -58,18 +58,8 @@ fn triple(window: (&[u8], u32)) -> Result<[f64; 3], Error> {
     if bits != 192 || raw.len() != 24 {
         return Err(Error::Window);
     }
-    let mut xyz = [0.0; 3];
-    for (index, value) in xyz.iter_mut().enumerate() {
-        let start = index * 8;
-        let mut bytes = [0u8; 8];
-        bytes.copy_from_slice(&raw[start..start + 8]);
-        let parsed = f64::from_le_bytes(bytes);
-        if !parsed.is_finite() {
-            return Err(Error::Value);
-        }
-        *value = parsed;
-    }
-    Ok(xyz)
+    let v = crate::FVector::read_doubles(&mut BitReader::new(raw))?;
+    v.is_finite().then_some(v.to_array()).ok_or(Error::Value)
 }
 
 fn yaw_degrees(z: f64) -> f64 {

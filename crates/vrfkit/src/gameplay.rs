@@ -104,6 +104,11 @@ fn read_history<B: Default, H, E>(
     Ok((history, replay))
 }
 
+fn checked_location(field: &FieldRecord) -> Option<vrf_decode::FVector> {
+    let v = vrf_decode::FVector::from_finite_doubles(field.raw_bits.as_deref()?, field.bit_count)?;
+    (field.value_str()? == v.to_string()).then_some(v)
+}
+
 const PHASE_FIELD: &str = "MulticastSetPhase.NewPhase";
 const PHASE_GROUP: &str = "/Game/GameModes/Bomb/BombGameState.BombGameState_C_ClassNetCache";
 const PHASE_SWIFT_PLAY_GROUP: &str = "/Game/GameModes/_Development/Swiftplay_EndOfRoundCredits/\

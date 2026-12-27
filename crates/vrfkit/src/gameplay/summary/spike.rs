@@ -102,14 +102,7 @@ fn site(field: &FieldRecord) -> Option<PlantSite> {
 }
 
 fn location(field: &FieldRecord) -> Option<[f64; 3]> {
-    let raw: &[u8; 24] = field.raw_bits.as_deref()?.try_into().ok()?;
-    let component = |i| f64::from_le_bytes(std::array::from_fn(|j| raw[i + j]));
-    let (x, y, z) = (component(0), component(8), component(16));
-    let point = vrf_decode::FVector { x, y, z };
-    (field.bit_count == 192
-        && [x, y, z].into_iter().all(f64::is_finite)
-        && field.value_str()? == point.to_string())
-    .then_some([x, y, z])
+    crate::gameplay::checked_location(field).map(vrf_decode::FVector::to_array)
 }
 
 impl Builder {

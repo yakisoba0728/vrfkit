@@ -65,11 +65,7 @@ impl EffectValue for FVector {
 
     fn read(reader: &mut BitReader<'_>, payload_bits: u32) -> Result<Self> {
         expect_width("EffectDataVector value", 192, payload_bits)?;
-        Ok(FVector {
-            x: reader.read_f64()?,
-            y: reader.read_f64()?,
-            z: reader.read_f64()?,
-        })
+        Ok(FVector::read_doubles(reader)?)
     }
 }
 
