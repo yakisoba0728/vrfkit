@@ -246,11 +246,7 @@ fn export_array_at(
         sink.enable_measured_array_routes(branch);
     }
     let raw = pack(bits);
-    sink.on_field(
-        parent_handle,
-        bits.len() as u32,
-        BitReader::with_bit_len(&raw, bits.len() as u64).unwrap(),
-    );
+    sink.test_field(parent_handle, &raw, bits.len() as u32);
     let parent = rig.records.fields.last().expect("raw parent");
     // Some negative cases overwrite the parent with an overlapping declaration.
     let (_, name, crc) = leaves
@@ -867,29 +863,44 @@ fn tracked_rewards_bad_typed_width_keeps_raw_leaf_and_counts_error() {
     assert_eq!(stats.array_leaf_decode_errors, 1);
 }
 
-#[test]
-fn stats_only_children_preserve_counts_without_interning_their_paths() {
-    let run = |retain| {
-        let mut rig = array_rig(0, REWARDS, &[(30, "InstancesOfReward", 2_922_243_316)]);
+fn compare_array_modes(
+    identity: Parent<'_>,
+    members: &[Member<'_>],
+    branch: Option<&str>,
+    payloads: &[&[bool]],
+    after: impl Fn(&mut ExportSink<'_>),
+) -> (Rig, Rig) {
+    let [rows, counts] = [true, false].map(|retain| {
+        let mut rig = array_rig(0, identity, members);
         let mut sink = rig.sink();
         sink.set_retain_rows(retain);
-        sink.set_current_group_path(Arc::from(OWNER));
-        sink.enable_measured_array_routes(MEASURED_BUILD);
-        for width in [32, 8] {
-            let bits = one_leaf(30, &vec![false; width]);
-            let raw = pack(&bits);
-            let reader = BitReader::with_bit_len(&raw, bits.len() as u64).unwrap();
-            sink.on_field(0, bits.len() as u32, reader);
+        sink.set_current_group_path(identity.0.into());
+        if let Some(build) = branch {
+            sink.enable_measured_array_routes(build);
         }
-        sink.emit_struct_sub_field(|s| s.push_str("A[0].Count"), Some(7), None);
+        for payload in payloads {
+            sink.test_field(0, &pack(payload), payload.len() as u32);
+        }
+        after(&mut sink);
         rig
-    };
-    let (rows, stats) = (run(true), run(false));
-    assert_eq!(rows.stats.counters(), stats.stats.counters());
+    });
+    assert_eq!(rows.stats.counters(), counts.stats.counters());
+    assert_eq!(counts.records.fields.capacity(), 0);
+    (rows, counts)
+}
+
+#[test]
+fn stats_only_children_preserve_counts_without_interning_their_paths() {
+    let (rows, stats) = compare_array_modes(
+        REWARDS,
+        &[(30, "InstancesOfReward", 2_922_243_316)],
+        Some(MEASURED_BUILD),
+        &[&one_leaf(30, &[false; 32]), &one_leaf(30, &[false; 8])],
+        |sink| sink.emit_struct_sub_field(|s| s.push_str("A[0].Count"), Some(7), None),
+    );
     assert_eq!(rows.records.fields.len(), 5);
     assert_eq!(stats.stats.array_leaf_decode_errors, 1);
     assert_eq!(stats.stats.route_children_tracked_rewards, 2);
-    assert_eq!(stats.records.fields.capacity(), 0);
     assert_eq!(stats.state.names.len(), 1, "only the declared parent");
     assert_eq!(rows.state.names.len(), 3);
 }
@@ -917,19 +928,8 @@ fn stats_only_preserves_typed_string_and_vector_leaf_failures() {
         (effects, (30, "Translation", 0), &valid_vector[..8], 1),
     ] {
         let bits = one_leaf(leaf.0, payload);
-        let run = |retain| {
-            let mut rig = array_rig(0, identity, &[leaf]);
-            let mut sink = rig.sink();
-            sink.set_retain_rows(retain);
-            sink.set_current_group_path(Arc::from(identity.0));
-            sink.enable_measured_array_routes(MEASURED_BUILD);
-            let raw = pack(&bits);
-            let reader = BitReader::with_bit_len(&raw, bits.len() as u64).unwrap();
-            sink.on_field(0, bits.len() as u32, reader);
-            rig
-        };
-        let (rows, stats) = (run(true), run(false));
-        assert_eq!(rows.stats.counters(), stats.stats.counters());
+        let (rows, stats) =
+            compare_array_modes(identity, &[leaf], Some(MEASURED_BUILD), &[&bits], |_| {});
         assert_eq!(
             (rows.stats.fields_emitted, rows.stats.array.fields_emitted),
             (2, 1)
@@ -2484,19 +2484,7 @@ fn refused_effect_leaves_stay_raw_and_count_separately_from_unmeasured_handles()
         (35, vec![false; 8]),
     ];
     let bits = one_element(&fields);
-    let run = |retain| {
-        let mut rig = array_rig(0, identity, &members);
-        let mut sink = rig.sink();
-        sink.set_retain_rows(retain);
-        sink.set_current_group_path(Arc::from(identity.0));
-        sink.enable_measured_array_routes(MEASURED_BUILD);
-        let raw = pack(&bits);
-        let reader = BitReader::with_bit_len(&raw, bits.len() as u64).unwrap();
-        sink.on_field(0, bits.len() as u32, reader);
-        rig
-    };
-    let rows = run(true);
-    assert_eq!(rows.stats.counters(), run(false).stats.counters());
+    let (rows, _) = compare_array_modes(identity, &members, Some(MEASURED_BUILD), &[&bits], |_| {});
     assert_eq!(rows.stats.route_children_server_active_effects, 6);
     assert_eq!(rows.stats.array_leaf_refusals, 4);
     assert_eq!(rows.stats.array_leaf_decode_errors, 1);
@@ -2692,22 +2680,8 @@ fn multi_contents_requires_its_array_terminator_and_keeps_sparse_index() {
     for value in [3, 2, 3, 16, 5150, 0, 0] {
         sparse.int_packed(value);
     }
-    let run = |retain| {
-        let mut rig = array_rig(0, identity, &[]);
-        let mut sink = rig.sink();
-        sink.set_retain_rows(retain);
-        sink.set_current_group_path(Arc::from(identity.0));
-        // A bad walk must not suppress a later well-framed delta.
-        for bits in [&missing, &sparse] {
-            let raw = pack(bits);
-            let reader = BitReader::with_bit_len(&raw, bits.len() as u64).unwrap();
-            sink.on_field(0, bits.len() as u32, reader);
-        }
-        rig
-    };
-    let (rows, checked) = (run(true), run(false));
+    let (rows, checked) = compare_array_modes(identity, &[], None, &[&missing, &sparse], |_| {});
     assert!(checked.records.fields.is_empty());
-    assert_eq!(checked.stats.counters(), rows.stats.counters());
     let fields = rows.records.fields;
     assert_eq!(fields.len(), 3);
     assert_eq!(fields[0].field_name.as_deref(), Some("MultiContents"));
