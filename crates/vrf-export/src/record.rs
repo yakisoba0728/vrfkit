@@ -297,7 +297,7 @@ pub struct ActorRecord {
     pub class_path: Option<Arc<str>>,
     /// Archetype path; `None` for static actors or when unknown.
     pub archetype_path: Option<Arc<str>>,
-    /// Spawn location (only for dynamic actor opens).
+    /// Dynamic open location. A triple with any non-finite f32 is omitted.
     pub spawn_x: Option<f32>,
     /// Spawn location, Y.
     pub spawn_y: Option<f32>,
@@ -309,8 +309,8 @@ pub struct ActorRecord {
     pub spawn_yaw: Option<f32>,
     /// Spawn rotation, roll.
     pub spawn_roll: Option<f32>,
-    /// Spawn velocity in world units per second (only for dynamic actor
-    /// opens; zero when the wire sent none, as the engine reads it).
+    /// Dynamic open velocity in world units per second. Defaults to zero
+    /// when absent. A triple with any non-finite f32 is omitted.
     pub spawn_vx: Option<f32>,
     /// Spawn velocity, Y.
     pub spawn_vy: Option<f32>,

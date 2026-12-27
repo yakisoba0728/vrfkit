@@ -537,9 +537,12 @@ impl ExportSink<'_> {
     }
 }
 
-/// Three optional spawn components from one optional vector: all or none.
-fn transpose(v: Option<[f32; 3]>) -> [Option<f32>; 3] {
-    v.map_or([None; 3], |v| v.map(Some))
+/// Keep the actor open even if a spawn vector cannot fit its f32 columns.
+fn spawn_columns(v: Option<[f32; 3]>) -> [Option<f32>; 3] {
+    match v {
+        Some(v) if v.into_iter().all(f32::is_finite) => v.map(Some),
+        _ => [None; 3],
+    }
 }
 
 /// One walked CNC RPC's body: a reader over its `payload_bits` bits.
@@ -622,10 +625,10 @@ impl ReplicationSink for ExportSink<'_> {
         let (class_path, archetype_path) = self.actor_paths(Some(state.archetype_net_guid));
 
         let xyz = |v: Option<FVector>| v.map(|v| [v.x, v.y, v.z].map(|c| c as f32));
-        let [spawn_x, spawn_y, spawn_z] = transpose(xyz(state.spawn_location));
-        let [spawn_vx, spawn_vy, spawn_vz] = transpose(xyz(state.spawn_velocity));
+        let [spawn_x, spawn_y, spawn_z] = spawn_columns(xyz(state.spawn_location));
+        let [spawn_vx, spawn_vy, spawn_vz] = spawn_columns(xyz(state.spawn_velocity));
         let rotation = state.spawn_rotation.map(|r| [r.pitch, r.yaw, r.roll]);
-        let [spawn_pitch, spawn_yaw, spawn_roll] = transpose(rotation);
+        let [spawn_pitch, spawn_yaw, spawn_roll] = spawn_columns(rotation);
 
         self.records.actors.push(ActorRecord {
             time_ms: self.time_ms,
@@ -2825,6 +2828,38 @@ mod tests {
             ]
         );
         assert_eq!(rows[1..], [[[None; 3]; 3]; 2]);
+    }
+
+    #[test]
+    fn invalid_spawn_vectors_are_omitted_as_a_unit_without_losing_the_actor() {
+        let mut rig = Rig::default();
+        let mut sink = rig.sink();
+        sink.on_actor_open(&ActorChannelState {
+            spawn_location: Some(FVector {
+                x: 1.0,
+                y: f64::NAN,
+                z: 3.0,
+            }),
+            spawn_velocity: Some(FVector {
+                x: f64::MAX,
+                y: 2.0,
+                z: 3.0,
+            }),
+            spawn_rotation: Some(vrf_net::types::FRotator {
+                pitch: 4.0,
+                yaw: 5.0,
+                roll: 6.0,
+            }),
+            ..channel_open(3, 42, 8)
+        });
+        let actor = &sink.records.actors[0];
+        assert_eq!((actor.event, actor.actor_net_guid), ("open", 42));
+        assert_eq!([actor.spawn_x, actor.spawn_y, actor.spawn_z], [None; 3]);
+        assert_eq!([actor.spawn_vx, actor.spawn_vy, actor.spawn_vz], [None; 3]);
+        assert_eq!(
+            [actor.spawn_pitch, actor.spawn_yaw, actor.spawn_roll],
+            [Some(4.0), Some(5.0), Some(6.0)]
+        );
     }
 
     /// A static actor's close row, like its open row, gets no class_path from
