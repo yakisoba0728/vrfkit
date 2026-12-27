@@ -6,3 +6,4 @@ pub(crate) const OWNER_EXCLUSIVE_PLAYER_INFO: &str = "/Script/ShooterGame.OwnerE
 pub(crate) const BOMB_COMBAT_REPORT: &str =
     "/Game/GameModes/Bomb/Bomb_CombatReportComponent.Bomb_CombatReportComponent_C";
 pub(crate) const ARES_INVENTORY: &str = "/Script/ShooterGame.AresInventory";
+pub(crate) const GRENADIER: &str = "/Game/Characters/Grenadier/Grenadier_PC.Grenadier_PC_C";

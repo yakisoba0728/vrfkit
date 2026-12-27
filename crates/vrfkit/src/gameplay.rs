@@ -11,6 +11,7 @@
 //! lifecycle evidence. [`InputTimeline`] associates controller inputs with
 //! preceding field writes. [`connections`] tracks independently owned AFK and
 //! status votes. [`economy`] collects credit histories and purchases.
+//! [`scores`] compares each score and combat counter write with earlier hits.
 //! [`effects`] follows explicit gameplay-effect updates and
 //! deletions. [`health`] traces section updates and their independent sources.
 //! [`abilities`] follows sparse cast statistics and checks reported target
@@ -22,6 +23,7 @@
 pub mod abilities;
 mod actors;
 pub mod connections;
+mod counters;
 pub mod economy;
 pub mod effects;
 pub mod health;
@@ -29,6 +31,7 @@ mod identity;
 mod inputs;
 mod records;
 mod roster;
+pub mod scores;
 mod summary;
 pub mod targets;
 #[cfg(test)]

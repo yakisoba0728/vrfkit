@@ -15,7 +15,9 @@ use super::{
     source_component,
 };
 use cursor::Cursor;
-pub(crate) use cursor::{float as field_float, reference as field_guid};
+pub(crate) use cursor::{
+    boolean as field_bool, float as field_float, int32 as field_int, reference as field_guid,
+};
 
 use std::sync::Arc;
 use vrf_bitio::BitReader;

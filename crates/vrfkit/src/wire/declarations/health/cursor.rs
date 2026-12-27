@@ -96,9 +96,7 @@ impl<'a, 'p> Cursor<'a, 'p> {
     }
 
     pub fn integer(&mut self, slot: u32, sig: Signature) -> Result<i32, Error> {
-        let row = self.take(slot, sig)?;
-        let value = i32::from_le_bytes(word(row)?);
-        integer(row, value)
+        int32(self.take(slot, sig)?)
     }
 
     pub fn reference(&mut self, slot: u32, sig: Signature) -> Result<u32, Error> {
@@ -250,6 +248,10 @@ pub(crate) fn float(row: &FieldRecord) -> Result<f32, Error> {
     .ok_or(Error::Code)
 }
 
+pub(crate) fn int32(row: &FieldRecord) -> Result<i32, Error> {
+    integer(row, i32::from_le_bytes(word(row)?))
+}
+
 fn integer<T: Into<i64> + Copy>(row: &FieldRecord, value: T) -> Result<T, Error> {
     (row.value.is_none() || row.value_i64() == Some(value.into()))
         .then_some(value)
@@ -266,7 +268,7 @@ pub(crate) fn reference(row: &FieldRecord) -> Result<u32, Error> {
     integer(row, value)
 }
 
-fn boolean(row: &FieldRecord) -> Result<bool, Error> {
+pub(crate) fn boolean(row: &FieldRecord) -> Result<bool, Error> {
     let ([v @ 0..=1], 1) = payload(row)? else {
         return Err(Error::Code);
     };
