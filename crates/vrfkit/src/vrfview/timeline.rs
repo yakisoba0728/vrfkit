@@ -10,7 +10,7 @@ use crate::{
     FieldRecord, PacketSchema,
     gameplay::{
         AresRoundOutcome, DeathLedger, PlantSite, RoundTable, SpikeCustody, SpikeHolder, Team,
-        abilities, economy, scores, ultimates,
+        abilities, blinds, economy, scores, ultimates,
     },
     groups::{BOMB_STATE_CNC, SWIFT_STATE_CNC},
     wire::health::field_guid,
@@ -327,6 +327,37 @@ impl Timeline {
                     }
                 }
             }
+        }
+    }
+
+    pub fn blinds(&mut self, players: &Players, history: &blinds::History) {
+        if history.updates().is_empty() {
+            count(&mut self.diagnostics, "missingBlindUpdates", 1);
+        }
+        for e in history.lifetimes() {
+            let Some(target) = players.body(e.first.source.actor_net_guid) else {
+                count(&mut self.diagnostics, "unassignedBlind", 1);
+                continue;
+            };
+            let agent = e
+                .causing_class
+                .and_then(|c| c.ability)
+                .map(|a| a.agent.codename());
+            if agent.is_none() {
+                count(&mut self.diagnostics, "unknownBlindClass", 1);
+            }
+            if e.end.is_none() {
+                count(&mut self.diagnostics, "openBlind", 1);
+            }
+            self.events.push(Event {
+                ordinal: e.first.field_row_ordinal,
+                t: e.first.source.time_ms,
+                kind: "blind",
+                target: Some(target),
+                end: e.end.map(|p| p.source.time_ms),
+                effect_agent: agent,
+                ..Default::default()
+            });
         }
     }
 

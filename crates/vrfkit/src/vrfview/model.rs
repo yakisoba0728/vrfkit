@@ -128,6 +128,8 @@ pub(super) struct Event {
     pub p: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target: Option<u32>,
+    #[serde(rename = "effectAgent", skip_serializing_if = "Option::is_none")]
+    pub effect_agent: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub end: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -264,9 +266,14 @@ impl Timeline {
         ] {
             let n = *counts.entry(key).or_default();
             let status = match key {
-                "blind" | "shot" | "smoke" | "ground" | "wall" | "trap" | "patch" | "cells" => {
-                    "unavailable"
+                "blind" if self.diagnostics.contains_key("missingBlindUpdates") => "unavailable",
+                "blind"
+                    if self.diagnostics.contains_key("openBlind")
+                        || self.diagnostics.contains_key("unknownBlindClass") =>
+                {
+                    "partial"
                 }
+                "shot" | "smoke" | "ground" | "wall" | "trap" | "patch" | "cells" => "unavailable",
                 "teams" | "loadouts" if n == 0 => "unavailable",
                 "ability" if self.diagnostics.contains_key("missingCastClock") => "unavailable",
                 _ if n == 0 => "empty",

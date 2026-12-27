@@ -321,3 +321,26 @@ fn buy_end_requires_three_distinct_bindings_and_three_observed_items() {
         ])
     );
 }
+
+#[test]
+fn blind_uses_the_affected_body_and_class_without_inferring_a_caster_or_end() {
+    let h = blinds::tests::open_history();
+    let mut out = Timeline::default();
+    out.blinds(&Players::default(), &h);
+    assert!(out.events.is_empty());
+    assert_eq!(out.diagnostics["unassignedBlind"], 1);
+    let players = Players {
+        bodies: BTreeMap::from([(4, 2), (8, 1)]),
+        ..Default::default()
+    };
+    let mut out = Timeline::default();
+    out.blinds(&players, &h);
+    assert_eq!(out.diagnostics["openBlind"], 1);
+    assert_eq!(
+        to_value(&out.events).unwrap(),
+        json!([{"kind":"blind","t":10,"target":2,"effectAgent":"Breach"}])
+    );
+    let bundle = out.finish(vec![], vec![], &summary(), 12);
+    assert_eq!(bundle.counts()["blind"], 1);
+    assert_eq!(bundle.layers()["blind"], "partial");
+}

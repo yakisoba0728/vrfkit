@@ -24,7 +24,7 @@ mod timeline;
 use crate::{
     ReadError, ReadOptions, ReplayEvent, ReplayReader, ReplayRecords, ReplaySummary,
     gameplay::{
-        self, BodyClaim, MatchBuilder, Roster, Team, abilities, economy, scores, ultimates,
+        self, BodyClaim, MatchBuilder, Roster, Team, abilities, blinds, economy, scores, ultimates,
     },
     wire::{Value, health::Update},
 };
@@ -55,6 +55,8 @@ pub enum Error {
     Match(#[from] gameplay::MatchError),
     #[error(transparent)]
     Abilities(#[from] abilities::Error),
+    #[error(transparent)]
+    Blinds(#[from] blinds::Error),
     #[error(transparent)]
     Credits(#[from] economy::Error),
     #[error(transparent)]
@@ -125,6 +127,7 @@ fn read_options() -> ReadOptions {
     ReadOptions::default()
         .with_wire_routes(abilities::Builder::WIRE_ROUTES)
         .with_additional_wire_routes(scores::Builder::WIRE_ROUTES)
+        .with_additional_wire_routes(blinds::Builder::WIRE_ROUTES)
         .with_additional_wire_routes(&[crate::wire::Route::RoundResults])
 }
 
@@ -204,6 +207,7 @@ struct Source {
     scores: scores::Builder,
     ultimates: ultimates::Builder,
     abilities: abilities::Builder,
+    blinds: blinds::Builder,
     movement: Movement,
     classes: Classes,
     gear: Gear,
@@ -229,6 +233,7 @@ impl Source {
         self.scores.observe(event)?;
         self.ultimates.observe(event)?;
         self.abilities.observe(event)?;
+        self.blinds.observe(event)?;
         match event {
             ReplayEvent::ContainerEvent(chunk) => {
                 self.last_time = self.last_time.max(chunk.time1);
@@ -320,6 +325,7 @@ impl Source {
         } else {
             out.casts(&players, &self.abilities.finish(r)?);
         }
+        out.blinds(&players, &self.blinds.finish(r)?);
         out.objective(&players, &game.custody, self.actions);
         self.gear.finish(&players, &self.classes, &mut out);
         for b in self.life {
