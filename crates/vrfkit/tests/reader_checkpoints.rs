@@ -641,3 +641,84 @@ fn late_checkpoint_failure_invalidates_earlier_snapshot_completion() {
     assert!(matches!(result, Err(ReadError::Replay(_))));
     assert_eq!(completed, 1, "earlier completion is only provisional");
 }
+
+#[test]
+fn comparison_rejects_an_incomplete_callback_sequence() {
+    use vrfkit::{CheckpointComparator, ComparisonError};
+    let packet = unresolved_packet();
+    let data = input_with_checkpoint(&snapshot("Snapshot", &frame(2.0, &[], 0, &[&packet])));
+    let mut index = CheckpointComparator::default();
+    let result = ReplayReader.read_with_options(&data, options(), |event| {
+        if matches!(
+            &event,
+            ReplayEvent::Checkpoint(CheckpointEvent::Records { .. })
+        ) {
+            return Ok(());
+        }
+        index.observe(&event)
+    });
+    assert!(matches!(
+        result,
+        Err(ReadError::Consumer(ComparisonError::Incomplete))
+    ));
+    let mut index = CheckpointComparator::default();
+    let summary = ReplayReader
+        .read_with_options(&data, options(), |event| {
+            if matches!(&event, ReplayEvent::Checkpoint(CheckpointEvent::Summary(_))) {
+                return Ok(());
+            }
+            index.observe(&event)
+        })
+        .unwrap();
+    assert_eq!(index.finish(&summary), Err(ComparisonError::Incomplete));
+}
+
+#[test]
+fn frame_time_is_independent_of_headers_and_includes_packetless_frames() {
+    use vrfkit::{CheckpointComparator, ComparisonError};
+    let mut data = replay_preamble();
+    for seconds in [vec![1.001], vec![3.0, 1.5], vec![]] {
+        let frames: Vec<_> = seconds
+            .into_iter()
+            .flat_map(|s| frame(s, &[], 0, &[]))
+            .collect();
+        data.extend(chunk(2, &checkpoint(0, &checkpoint_tables(&frames), 0)));
+    }
+    let mut index = CheckpointComparator::default();
+    let mut times = Vec::new();
+    let replay = ReplayReader
+        .read_with_options(&data, options(), |event| {
+            if let ReplayEvent::Checkpoint(CheckpointEvent::Summary(s)) = &event {
+                assert_eq!(s.metadata.time1, 1000);
+                times.push((
+                    s.frame_time_ms(),
+                    s.frame_times.map(|t| (t.min_ms, t.max_ms)),
+                ));
+            }
+            index.observe(&event)
+        })
+        .unwrap();
+    assert_eq!(
+        times,
+        [
+            (Some(1001), Some((1001, 1001))),
+            (None, Some((1500, 3000))),
+            (None, None)
+        ]
+    );
+    assert_eq!(replay.frame_times, None);
+    assert_eq!(index.finish(&replay).unwrap().len(), 3);
+    let mut skipped = CheckpointComparator::default();
+    let replay = ReplayReader
+        .read(&data, |event| skipped.observe(&event))
+        .unwrap();
+    assert_eq!(skipped.finish(&replay), Err(ComparisonError::Incomplete));
+
+    let frames = frame(f32::NAN, &[], 0, &[]);
+    data.extend(chunk(2, &checkpoint(0, &checkpoint_tables(&frames), 0)));
+    let mut index = CheckpointComparator::default();
+    assert!(matches!(
+        ReplayReader.read_with_options(&data, options(), |event| index.observe(&event)),
+        Err(ReadError::Consumer(ComparisonError::NonFiniteTime))
+    ));
+}

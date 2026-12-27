@@ -55,7 +55,10 @@ mod sink;
 mod terminal;
 pub mod wire;
 
-pub use checkpoints::{CheckpointEvent, CheckpointMetadata, CheckpointSummary, CheckpointTotals};
+pub use checkpoints::{
+    CheckpointComparator, CheckpointComparison, CheckpointEvent, CheckpointMetadata,
+    CheckpointSummary, CheckpointTotals, ComparisonError,
+};
 pub use error::CliError as ReplayError;
 pub use oracle::Verdict as ValidationVerdict;
 pub use reader::{
@@ -70,7 +73,7 @@ pub use vrf_export::{
     MovementRecord, MovementSource, NetGuidRecord, PartialRecord,
     UNRESOLVED_CLASS_NET_CACHE_PAYLOAD_FIELD_NAME,
 };
-pub use vrf_frame::FrameSkips;
+pub use vrf_frame::{FrameSkips, FrameTimeRange};
 pub use vrf_movement::MovementWire;
 pub use vrf_net::stats::{FramingResiduals, NetStats};
 pub use vrf_schema::{CheckpointTables, SchemaError, SchemaLimits};

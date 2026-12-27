@@ -98,8 +98,26 @@ impl FrameSkips {
     }
 }
 
-/// What one [`walk_demo_frames`] call walked; `#[non_exhaustive]` like
-/// [`FrameSkips`].
+/// Inclusive bounds of the finite frame times, even for packetless frames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct FrameTimeRange {
+    pub min_ms: u32,
+    pub max_ms: u32,
+}
+
+impl FrameTimeRange {
+    /// Extend the bounds across another chunk, irrespective of file order.
+    #[must_use]
+    pub fn union(self, other: Self) -> Self {
+        Self {
+            min_ms: self.min_ms.min(other.min_ms),
+            max_ms: self.max_ms.max(other.max_ms),
+        }
+    }
+}
+
+/// Totals from one [`walk_demo_frames`] call.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct FrameWalk {
@@ -108,6 +126,8 @@ pub struct FrameWalk {
     /// DemoFrames walked; not derivable from `packets`, since a frame carries
     /// any number of packets.
     pub frames: u32,
+    /// `None` when no frame had a finite time.
+    pub frame_times: Option<FrameTimeRange>,
     /// Section bytes stepped over without being decoded.
     pub skipped: FrameSkips,
     /// Frames whose `timeSeconds` was NaN or infinite. Their packets carry
@@ -368,6 +388,7 @@ fn walk<const DETAIL: bool>(
     let mut frame_count: u32 = 0;
     let mut skipped = FrameSkips::default();
     let mut non_finite_times: u32 = 0;
+    let mut frame_times: Option<FrameTimeRange> = None;
     let mut meta = FrameMeta::default();
 
     while !reader.at_end() {
@@ -383,10 +404,20 @@ fn walk<const DETAIL: bool>(
             reader.skip_bits(32)?;
         }
         meta.time_seconds = reader.read_f32()?;
-        let time_ms = frame_time_ms(meta.time_seconds)?.unwrap_or_else(|| {
-            non_finite_times += 1;
-            0
-        });
+        let time_ms = match frame_time_ms(meta.time_seconds)? {
+            Some(ms) => {
+                let time = FrameTimeRange {
+                    min_ms: ms,
+                    max_ms: ms,
+                };
+                frame_times = Some(frame_times.map_or(time, |range| range.union(time)));
+                ms
+            }
+            None => {
+                non_finite_times += 1;
+                0
+            }
+        };
         meta.time_ms = time_ms;
 
         skipped.absorb(read_frame_sections::<DETAIL>(
@@ -423,6 +454,7 @@ fn walk<const DETAIL: bool>(
     Ok(FrameWalk {
         packets: packet_index,
         frames: frame_count,
+        frame_times,
         skipped,
         non_finite_times,
     })
@@ -670,6 +702,23 @@ mod tests {
         assert_eq!(walk.non_finite_times, 3);
         assert_eq!((walk.frames, walk.packets), (5, 5));
         assert_eq!(times, [0, 1_500, 0, 0, 0]);
+    }
+
+    #[test]
+    fn finite_range_includes_empty_frames_and_ignores_synthetic_zero_times() {
+        let mut data = Vec::new();
+        let mut cache = NetGuidCache::new();
+        for (secs, expected) in [
+            (f32::INFINITY, None),
+            (2.0, Some((2000, 2000))),
+            (1.5, Some((1500, 2000))),
+            (3.0, Some((1500, 3000))),
+            (f32::NAN, Some((1500, 3000))),
+        ] {
+            data.extend(build_frame(0, secs, &[0, 0], &[], &[], &[]));
+            let walk = walk_demo_frames(&data, 0, &mut cache, |_, _| unreachable!()).unwrap();
+            assert_eq!(walk.frame_times.map(|t| (t.min_ms, t.max_ms)), expected);
+        }
     }
 
     /// The named cases of the conversion in [`walk_demo_frames`].

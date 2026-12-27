@@ -278,6 +278,8 @@ pub struct ReplaySummary {
     pub metadata: Preamble,
     pub packets: u32,
     pub frames: u32,
+    /// Bounds of all finite main-stream frame times, including packetless frames.
+    pub frame_times: Option<crate::FrameTimeRange>,
     pub replay_data_chunks: u64,
     /// Checkpoint chunks encountered while checkpoint callbacks were disabled.
     /// Zero alone does not imply snapshots were present or validated.
@@ -708,6 +710,7 @@ fn read_main_stream(
     let summary = ReplaySummary {
         packets: pass.packets,
         frames: pass.frames,
+        frame_times: pass.frame_times,
         replay_data_chunks,
         skipped_checkpoint_chunks,
         checkpoints,
