@@ -334,8 +334,8 @@ impl Builder {
             match (&self.stream.branch, event) {
                 (None, ReplayEvent::Metadata(m)) => {
                     let branch = &m.header.replay_version.branch;
-                    if let Some(version) = vrf_decode::measured_version(branch) {
-                        self.layout = source::Layout::new(version);
+                    if let Some(layout) = source::Layout::new(branch) {
+                        self.layout = layout;
                         self.stream.branch = Some(branch.clone());
                         self.history.coverage.wire.routes = Routes::only(Self::WIRE_ROUTES);
                         Ok(())

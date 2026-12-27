@@ -427,7 +427,7 @@ fn score_requires_a_prior_owned_pointer_live_declaration_and_matching_overlay() 
                 fields.swap(0, 1);
             }
             let mut b = Builder {
-                layout: source::Layout::new(branch),
+                layout: source::Layout::new(&format!("++Ares-Core+release-{branch}")).unwrap(),
                 ..Default::default()
             };
             let result = b.records(ReplayRecords {

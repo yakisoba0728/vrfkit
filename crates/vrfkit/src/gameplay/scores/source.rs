@@ -32,9 +32,10 @@ pub(super) struct Layout {
 }
 
 impl Layout {
-    pub fn new(version: &str) -> Self {
+    pub fn new(branch: &str) -> Option<Self> {
+        let version = vrf_decode::measured_version(branch)?;
         let spawn = spawn_slot(version);
-        Self {
+        Some(Self {
             spawn,
             pointer: if spawn == 198 { 37 } else { 34 },
             team: if matches!(version, "12.10" | "12.11") {
@@ -42,12 +43,8 @@ impl Layout {
             } else {
                 2
             },
-            reset: if matches!(version, "11.06" | "11.07" | "11.08" | "11.09") {
-                31
-            } else {
-                33
-            },
-        }
+            reset: vrf_decode::reset_pose::Layout::for_branch(branch)?.function_handle(),
+        })
     }
 
     fn property(&self, f: &FieldRecord, name: &str) -> Option<(u32, &'static str, u32)> {
