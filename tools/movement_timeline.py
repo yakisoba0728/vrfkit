@@ -10,7 +10,7 @@ import pyarrow.parquet as pq
 
 from inventory_slots import BUILDS, LEGACY
 from movement_controls import PREFIX
-from movement_evidence import sorted_index
+from movement_evidence import movement_batches, sorted_index
 from wire_bits import WireError, check_typed_column, read_parquet, same_coordinates, uint32_column, valid_window
 
 MODE = "ReplicatedMovementMode"
@@ -78,9 +78,7 @@ def _read_columns(path, names):
         out = {}
         # Mirror Arrow's read-only views and its writable copies for nullable columns.
         writable = set()
-        start = 0
-        for batch in source.iter_batches(batch_size=_BATCH_ROWS, columns=list(names), use_threads=False):
-            end = start + batch.num_rows
+        for start, end, batch in movement_batches(source, names, _BATCH_ROWS, WireError("movement_timeline_length")):
             for key, values in _arrays(batch, names).items():
                 if values.flags.writeable:
                     writable.add(key)
@@ -94,9 +92,6 @@ def _read_columns(path, names):
                         wider[:start] = out[key][:start]
                         out[key] = wider
                 out[key][start:end] = values
-            start = end
-        if start != size:
-            raise WireError("movement_timeline_length")
         for key in out.keys() - writable:
             out[key].flags.writeable = False
         return out

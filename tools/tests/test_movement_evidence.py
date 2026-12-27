@@ -9,6 +9,8 @@ import pyarrow.parquet as pq
 
 from support import TempDirTestCase, dictionary_columns
 from movement_evidence import Actors, Movement, checkpoint_registries
+import movement_timeline as timeline
+from wire_bits import InputError, WireError
 
 
 class MovementCoordinateTypes(unittest.TestCase):
@@ -70,6 +72,9 @@ def moment(packet):
 
 
 class PointQueries(TempDirTestCase):
+    NATIVE = pa.schema([pa.field(k, pa.uint32(), False) for k in Movement.INTS] +
+                       [pa.field(k, pa.float32(), False) for k in Movement.FLOATS])
+
     def write(self, rows):
         root = self.tmp()
         table = pa.Table.from_pylist([
@@ -80,15 +85,13 @@ class PointQueries(TempDirTestCase):
 
     def test_native_writer_schema_spanning_batches_preserves_u32_clocks_and_ambiguous_ties(self):
         root = self.tmp()
-        schema = pa.schema([pa.field(k, pa.uint32(), False) for k in Movement.INTS] +
-                           [pa.field(k, pa.float32(), False) for k in Movement.FLOATS])
         limit = 2**32 - 1
         for packet in (8, 7):
             rows = [(limit, 2, 6, 7), (6, packet, 11, 4), (limit, 8, 12, 8),
                     (6, 8, 12, 5), (limit, 12, 17, 9), (6, 12, 17, 6)]
             table = pa.Table.from_pylist([dict.fromkeys(Movement.FLOATS, i + .125)
                                           | dict(zip(Movement.INTS, row, strict=True))
-                                          for i, row in enumerate(rows)], schema=schema)
+                                          for i, row in enumerate(rows)], schema=self.NATIVE)
             pq.write_table(table, root / "movement.parquet", row_group_size=2)
             with self.subTest(last_packet=packet), mock.patch.object(Movement, "BATCH_SIZE", 3):
                 index = Movement.read(root)
@@ -98,6 +101,21 @@ class PointQueries(TempDirTestCase):
                 row = {"packet_id": 10, "time_ms": 15}
                 self.assertEqual([x["yaw"] for x in index.bracket(limit, row)], [2.125, 4.125])
                 self.assertEqual(index.bracket(6, row) is None, packet == 8)
+
+    def test_partial_or_excess_batches_cannot_return_a_track_or_sparse_bracket(self):
+        root = self.tmp()
+        path = root / "movement.parquet"
+        table = pa.Table.from_pydict(dict.fromkeys(self.NATIVE.names, [1, 2, 3]), schema=self.NATIVE)
+        pq.write_table(table, path)
+        first, last = table.to_batches(max_chunksize=2)
+        for batches in ([first], [first, last, last]):
+            with (self.subTest(count=len(batches)), mock.patch.object(timeline, "_BATCH_ROWS", 2),
+                  mock.patch.object(pq.ParquetFile, "iter_batches", return_value=batches)):
+                for queries in (None, [(1, 1)]):
+                    with self.assertRaisesRegex(InputError, "row count"):
+                        Movement.read(root, queries=queries)
+                with self.assertRaisesRegex(WireError, "timeline_length"):
+                    timeline._read_columns(path, timeline.XYZ)
 
     def test_full_reader_rejects_signed_and_oversized_coordinates_before_cast(self):
         for bad in (-1, 2**32):

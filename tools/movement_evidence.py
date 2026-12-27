@@ -217,6 +217,21 @@ def _point_positions(characters, times, targets):
     return np.flatnonzero(keep)
 
 
+def movement_batches(source, columns, batch_size, mismatch):
+    """Keep physical ordinals within the declared track even on sparse scans."""
+    size = source.metadata.num_rows
+    start = 0
+    for batch in source.iter_batches(batch_size=batch_size, columns=list(columns), use_threads=False):
+        end = start + len(batch)
+        if end > size:
+            raise mismatch
+        if end > start:
+            yield start, end, batch
+        start = end
+    if start != size:
+        raise mismatch
+
+
 class Movement:
     """Read the character's adjacent packets, preserving physical ordinals.
 
@@ -263,6 +278,7 @@ class Movement:
         """
         path = export / "movement.parquet"
         columns = list(cls.INTS + cls.FLOATS)
+        mismatch = InputError("movement row count differs from Parquet metadata")
         if queries is None:
             with projected_file(path, columns) as source:
                 schema, size = source.schema_arrow, source.metadata.num_rows
@@ -273,24 +289,18 @@ class Movement:
                            for k, kind in types.items()):
                     return cls(source.read(columns=columns, use_threads=False))
                 data = {k: np.empty(size, dtype=kind) for k, kind in types.items()}
-                offset = 0
-                for batch in source.iter_batches(batch_size=cls.BATCH_SIZE, columns=columns, use_threads=False):
+                for start, end, batch in movement_batches(source, columns, cls.BATCH_SIZE, mismatch):
                     for name, array in data.items():
-                        array[offset:offset + len(batch)] = batch[name].to_numpy()
-                    offset += len(batch)
-                if offset != size:
-                    raise InputError("movement row count differs from Parquet metadata")
+                        array[start:end] = batch[name].to_numpy()
                 return cls(pa.table(data))
         points = {}
         for actor, time in queries:
             points.setdefault(actor, set()).add(time)
         targets = {a: np.array(sorted(ts), dtype=np.int64) for a, ts in points.items()}
         batches, ordinals = [], []
-        offset = last_packet = last_time = 0
+        last_packet = last_time = 0
         with projected_file(path, columns) as source:
-            for batch in source.iter_batches(batch_size=cls.BATCH_SIZE, columns=columns, use_threads=False):
-                if not len(batch):
-                    continue
+            for offset, _, batch in movement_batches(source, columns, cls.BATCH_SIZE, mismatch):
                 actors, packets, times, _ = (movement_key(batch, k).to_numpy() for k in cls.INTS)
                 if (packets[0] < last_packet or times[0] < last_time
                         or np.any(packets[1:] < packets[:-1]) or np.any(times[1:] < times[:-1])):
@@ -300,7 +310,6 @@ class Movement:
                 if positions.size or not batches:
                     batches.append(batch.take(positions))
                     ordinals.append(offset + positions)
-                offset += len(batch)
             if not batches:
                 return cls(source.read(columns=columns, use_threads=False))
         result = cls(pa.Table.from_batches(batches))
