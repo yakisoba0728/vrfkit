@@ -29,6 +29,7 @@ TAG = re.compile(r"v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
                  r"(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?"
                  r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?", re.ASCII)
 CONTENTS = {"vrfkit.exe", "LICENSE", "NOTICE.md", "build-info.json"}
+COMMANDS = {"inspect", "validate", "gameplay", "diag", "export"}
 
 
 def validate_identity(tag: str, commit: str) -> bool:
@@ -125,8 +126,9 @@ def verify_package(directory: Path, tag: str, commit: str, *, smoke: bool = Fals
             run = subprocess.run([str(executable), "--help"], cwd=temporary,
                                  capture_output=True, text=True, encoding="utf-8",
                                  errors="replace", timeout=30)
-            if run.returncode != 0 or any(f"vrfkit {command}" not in run.stdout
-                                          for command in ("inspect", "validate", "diag", "export")):
+            advertised = {words[1] for line in run.stdout.splitlines()
+                          if len(words := line.split(maxsplit=2)) >= 2 and words[0] == "vrfkit"}
+            if run.returncode != 0 or not COMMANDS <= advertised:
                 raise ValueError("extracted executable failed its --help smoke test")
     return archive
 

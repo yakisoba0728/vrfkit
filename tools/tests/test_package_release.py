@@ -118,7 +118,8 @@ class ReleaseIdentityTests(unittest.TestCase):
 class ReleasePackageTests(TempDirTestCase):
     TAG = "v1.2.3-rc.1"
     COMMIT = "a" * 40
-    HELP = "\n".join("vrfkit " + command for command in ("inspect", "validate", "diag", "export"))
+    HELP = "\r\n".join("    vrfkit\t" + command + "  <file.vrf>"
+                       for command in ("inspect", "validate", "gameplay", "diag", "export"))
 
     def setUp(self):
         self.root = self.tmp()
@@ -309,6 +310,17 @@ class ReleasePackageTests(TempDirTestCase):
                        subprocess.CompletedProcess([], 0, "vrfkit inspect", "")):
             with self.subTest(result=result), patch.object(release.subprocess, "run", return_value=result):
                 with self.assertRaisesRegex(ValueError, "smoke"):
+                    self.verify(self.TAG, self.COMMIT, smoke=True)
+
+    def test_smoke_requires_every_usage_pair_as_complete_leading_tokens(self):
+        self.create()
+        for command in ("inspect", "validate", "gameplay", "diag", "export"):
+            for replacement in ("", f"vrfkit {command}er", f"See vrfkit {command}", f"altvrfkit {command}"):
+                lines = [replacement if line.split()[1] == command else line for line in self.HELP.splitlines()]
+                run = subprocess.CompletedProcess([], 0, "\n".join(lines), self.HELP)
+                with self.subTest(command=command, replacement=replacement), \
+                        patch.object(release.subprocess, "run", return_value=run), \
+                        self.assertRaisesRegex(ValueError, "smoke"):
                     self.verify(self.TAG, self.COMMIT, smoke=True)
 
     def test_smoke_timeout_is_not_success(self):
