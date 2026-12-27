@@ -71,10 +71,13 @@ def grouped(rows):
     return effects.split_calls(rows, HEADS)
 
 
-def omitted_site(row):
-    """A bare site RPC retains the nine-bit parameter envelope."""
+def empty_parameters(row):
+    """A parameterized call with every argument omitted retains its nine-bit envelope."""
     return (valid_window(row["raw_bits"], row["bit_count"], 9) and row["raw_bits"] == bytes(2)
             and all(row[key] is None for key in ("value_i64", "value_f64", "value_str", "value_bool")))
+
+
+omitted_site = empty_parameters
 
 
 def _site(row):

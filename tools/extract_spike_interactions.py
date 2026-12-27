@@ -11,6 +11,8 @@ continues that lifetime. A completion's final progress and section can follow
 its state in the same packet. A cancellation's reset belongs to no attempt.
 Ordered stop/start calls can reveal a restart without a state transition.
 Durations and progress describe the hold without inferring a player's intent.
+--with-beeps adds the observed tick codes and their two neighboring timer
+writes. The numeric bands are a diagnostic, never a substitute for a code.
 
 Credit a non-player planter via its preceding actor Instigator. A proxy
 defuse also requires a unique matching start RPC and the Wingman class.
@@ -38,7 +40,8 @@ from spike_calls import (BEGIN as PLANT_START, BOT, CANCEL as PLANT_CANCEL, DEFU
                          DONE as DEFUSED, EXPLODE, HALF as DEFUSE_CHECKPOINT, PLANT as PLANTED, PLANTER_KILLED,
                          START as DEFUSE_START, STOP as DEFUSE_STOP)
 from wire_bits import (PROPERTY_COLUMNS as _COLUMNS, InputError, check_typed_column, counted_vector,
-                       empty_payload, iter_selected, optional_scalar, require_field_keys, string_codes, valid_window)
+                       empty_payload, iter_selected, optional_scalar, require_field_keys, string_codes,
+                       text_mask, valid_window)
 
 SCHEMA_VERSION = 1
 EVENTS_SUFFIX = "Comp_BombEvents_C_ClassNetCache"
@@ -141,6 +144,14 @@ def _mask(batch):
     return pc.or_(bomb, instigator)
 
 
+def _with_beeps(batch):
+    names = text_mask(batch, "field_name", pc.starts_with, spike_clock.BEEP)
+    handle = batch.column("handle")
+    beep = pc.and_(text_mask(batch, "group_path", pc.equal, spike_clock.CACHE), pc.equal(handle, 1))
+    clock = pc.and_(text_mask(batch, "group_path", pc.equal, spike_clock.BOMB), pc.equal(handle, 15))
+    return pc.or_kleene(_mask(batch), pc.or_kleene(names, pc.or_kleene(beep, clock)))
+
+
 def _scalar(row, kind, counts, prefix):
     """The row's value: typed, else read from its raw bits (counted), else None."""
     value, raw = optional_scalar(row, kind, allow_double=True)
@@ -186,13 +197,14 @@ def _close_defuse(attempt, bomb, time_ms, packet, outcome):
                    section_at_end=bomb["section"], time_remaining_at_end=bomb["remaining"])
 
 
-def _scan(export: Path, counts: Counter, events, pending) -> tuple:
+def _scan(export: Path, counts: Counter, events, pending, beeps=None) -> tuple:
     """`(calls, effects, bombs, defuses, planted_at_site, instigators)` of fields.parquet."""
     calls, open_calls, effects = [], {}, []
     bombs, defuses, planted_at_site = {}, [], {}
     instigators = defaultdict(list)  # actor -> [(position, row)]
     last_packet = -1
-    rows = iter_selected(export / "fields.parquet", _COLUMNS, _mask, require_columns=True,
+    columns = [*_COLUMNS, "channel_index", "handle", "compatible_checksum"] if beeps else _COLUMNS
+    rows = iter_selected(export / "fields.parquet", columns, _with_beeps if beeps else _mask, require_columns=True,
                          text_columns=("group_path", "field_name"), collect=(pending,))
     for time_ms, frame in groupby(rows, key=lambda item: item[1]["time_ms"]):
         first_call, writes = len(calls), []
@@ -202,7 +214,11 @@ def _scan(export: Path, counts: Counter, events, pending) -> tuple:
             if packet < last_packet:
                 counts["rows out of packet order"] += 1
             last_packet = max(last_packet, packet)
-            if name == "Instigator":
+            if beeps and (group == spike_clock.CACHE or (name or "").startswith(spike_clock.BEEP)):
+                beeps.observe(ordinal, row)
+            elif beeps and group == spike_clock.BOMB and row["handle"] == 15 and name != spike_clock.TIMER:
+                raise InputError("incorrect timed bomb clock label")
+            elif name == "Instigator":
                 instigators[row["actor_net_guid"]].append(((time_ms, packet, ordinal), row))
             elif group.endswith(EVENTS_SUFFIX):
                 _rpc_row(row, ordinal, calls, open_calls, counts)
@@ -215,6 +231,8 @@ def _scan(export: Path, counts: Counter, events, pending) -> tuple:
                 index = lifetime_index(events.get(guid, ()), (time_ms, packet, ordinal))
                 row["lifetime"] = guid, index
                 row["value"] = _scalar(row, BOMB_FIELDS[name], counts, "TimedBomb")
+                if beeps and name == spike_clock.TIMER:
+                    beeps.clock(ordinal, row)
                 writes.append((ordinal, row))
         if first_call < len(calls):
             _restart(calls[first_call:], writes, events, bombs, defuses, counts)
@@ -295,7 +313,7 @@ def _place(record: dict, starts: list, round_numbers: list, counts: Counter) -> 
     record["round_number"] = round_numbers[index] if index >= 0 else None
 
 
-def build(export: Path) -> dict:
+def build(export: Path, *, with_beeps=False) -> dict:
     manifest = load_manifest(export)
     counts = Counter(dict.fromkeys(COUNT_KEYS, 0))
     pending = pending_bodies()
@@ -305,7 +323,8 @@ def build(export: Path) -> dict:
     spawns = {(guid, index): position[0] for guid, history in events.items()
               for index, (position, event, path) in enumerate(history, 1)
               if event == "open" and path and path.endswith(TIMED_BOMB_SUFFIX)}
-    calls, effects, bombs, defuses, planted_at_site, instigators = _scan(export, counts, events, pending)
+    beeps = spike_clock.Beeps.read(export, manifest) if with_beeps else None
+    calls, effects, bombs, defuses, planted_at_site, instigators = _scan(export, counts, events, pending, beeps)
     bodies = load_player_bodies(export, manifest, pending=pending).subjects
     subjects = sorted({p["subject"] for p in manifest.get("players", ()) if p.get("subject")})
     _close_open_defuses(bombs, events, counts)
@@ -337,7 +356,7 @@ def build(export: Path) -> dict:
             "plant_attempts": plants, "defuse_attempts": defuses,
             "players": _players(subjects, plants, defuses), "rounds": _rounds(plants, defuses),
             "summary": _summary(plants, defuses),
-            "counts": closed_counts(counts, COUNT_KEYS)}
+            "counts": closed_counts(counts, COUNT_KEYS), **(beeps.finish() if beeps else {})}
 
 
 def _order(record):
@@ -814,6 +833,8 @@ def summarize(document: dict, out: Path):
     s = document["summary"]
     yield f"{s['plant_attempts']} plant attempt(s), {s['defuse_attempts']} defuse attempt(s)"
     yield from count_lines(document["counts"])
+    if "beep_counts" in document:
+        yield f"  bomb beeps: {document['beep_counts']}"
     yield f"  plant outcomes: {s['plant_outcomes']}"
     yield f"  defuse outcomes: {s['defuse_outcomes']}"
     yield f"  plants by site: {s['plants_by_site']}"
@@ -824,7 +845,8 @@ def summarize(document: dict, out: Path):
 
 
 def main(argv=None) -> int:
-    return run_json_cli(__doc__, build, summarize, argv, sources=[Path(__file__)])
+    return run_json_cli(__doc__, build, summarize, argv, sources=[Path(__file__)],
+                        switches={"with_beeps": "add transmitted tick states and clock evidence"})
 
 
 if __name__ == "__main__":
