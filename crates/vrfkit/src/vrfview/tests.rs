@@ -558,6 +558,7 @@ fn refused_layers_are_partial_even_without_a_single_emitted_event() {
         ("damage", "unresolvedVictim"),
         ("damage", "damageWithoutPlayer"),
         ("revive", "unknownRevive"),
+        ("revive", "unknownReviver"),
     ] {
         for (accepted, refused, expected) in [
             (false, false, "empty"),
@@ -583,6 +584,56 @@ fn refused_layers_are_partial_even_without_a_single_emitted_event() {
             );
         }
     }
+}
+
+#[test]
+fn coverage_distinguishes_unavailable_empty_and_incomplete_sources() {
+    let mut out = Timeline::default();
+    for target in [Some(1), None] {
+        out.events.push(Event {
+            kind: "kill",
+            target,
+            ..Default::default()
+        });
+    }
+    out.state(1, 0, 1, Change::Armor(None));
+    out.state(2, 1, 1, Change::Armor(Some(0.)));
+    count(&mut out.diagnostics, "ambiguousPawns", 1);
+    count(&mut out.diagnostics, "unknownReset", 1);
+    let b = out.finish(vec![], vec![], &summary(), 12);
+    let (counts, layers) = (b.counts(), b.layers());
+    assert!(layers.keys().eq(counts.keys()));
+    for key in [
+        "summon",
+        "actorMotion",
+        "mapClicks",
+        "mapCursor",
+        "smoke",
+        "temporary",
+        "overheal",
+        "regenPool",
+        "equippedSlot",
+        "magazineAmmo",
+        "reserveAmmo",
+        "reloading",
+        "hp",
+    ] {
+        assert_eq!(counts[key], 0);
+        assert_eq!(layers[key], "unavailable");
+    }
+    assert_eq!(counts["armor"], 1);
+    assert_eq!(counts["identifiedDeaths"], 1);
+    assert_eq!(counts["kill"], 2);
+    for key in [
+        "players",
+        "respawnPoses",
+        "movement",
+        "identifiedDeaths",
+        "kill",
+    ] {
+        assert_eq!(layers[key], "partial");
+    }
+    assert_eq!(layers["revive"], "empty");
 }
 
 #[test]

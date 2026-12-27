@@ -73,7 +73,7 @@ impl Movement {
                 continue;
             }
             if !pose.translation.into_iter().all(spatial) {
-                count(diag, "invalidPose", 1);
+                count(diag, "invalidReset", 1);
                 continue;
             }
             by_player.entry(p).or_default().push(Sample {
@@ -176,6 +176,12 @@ pub(super) struct Track {
 impl Track {
     pub fn len(&self) -> u64 {
         self.samples.len() as u64
+    }
+    pub fn respawn_poses(&self) -> u64 {
+        self.samples
+            .iter()
+            .filter(|s| matches!(s.pose, Pose::AtReset(_)))
+            .count() as u64
     }
     pub fn first(&self) -> u32 {
         self.samples[0].t
@@ -324,6 +330,7 @@ mod tests {
         let tracks = Movement(moves).tracks(&players, 1, &[], &calls, &mut d);
         let [track] = tracks.as_slice() else { panic!() };
         assert_eq!(track.cuts, [10, 20]);
+        assert_eq!(track.respawn_poses(), 2);
         assert_eq!(track.samples[1].pose.values()[0], exact);
         assert_eq!(track.samples[2].pose.values(), [2.; 5]);
         assert_eq!(track.samples[2].body, 2);

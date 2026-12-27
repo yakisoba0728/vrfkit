@@ -216,12 +216,20 @@ impl Timeline {
             ),
             ("movement", tracks.iter().map(Track::len).sum()),
             (
+                "respawnPoses",
+                tracks.iter().map(Track::respawn_poses).sum(),
+            ),
+            ("identifiedDeaths", 0),
+            (
                 "loadouts",
                 self.rounds.iter().map(|r| r.loadouts.len() as u64).sum(),
             ),
         ]);
         for e in &self.events {
             count(&mut counts, e.kind, 1);
+            if e.kind == "kill" && e.target.is_some() {
+                count(&mut counts, "identifiedDeaths", 1);
+            }
         }
         for state in &self.states {
             let key = match state.change {
@@ -236,12 +244,43 @@ impl Timeline {
             };
             count(&mut counts, key, 1);
         }
+        const SNAPSHOTS: &[&str] = &[
+            "hp",
+            "temporary",
+            "overheal",
+            "armor",
+            "armorType",
+            "regenPool",
+            "credits",
+            "weapon",
+            "equippedSlot",
+            "magazineAmmo",
+            "reserveAmmo",
+            "reloading",
+            "ult",
+            "assists",
+        ];
+        const UNSUPPORTED: &[&str] = &[
+            "summon",
+            "mapCursor",
+            "mapClicks",
+            "actorMotion",
+            "smoke",
+            "ground",
+            "wall",
+            "trap",
+            "patch",
+            "cells",
+        ];
         let mut layers = BTreeMap::new();
+        let has = |key| self.diagnostics.get(key).is_some_and(|&n| n != 0);
+        let reset_loss = has("unknownReset") || has("resetWithoutTrack") || has("invalidReset");
         for key in [
             "players",
             "rounds",
             "teams",
             "movement",
+            "respawnPoses",
             "loadouts",
             "kill",
             "damage",
@@ -260,47 +299,32 @@ impl Timeline {
             "ability",
             "ultimate",
             "blind",
-            "smoke",
-            "ground",
-            "wall",
-            "trap",
-            "patch",
-            "cells",
-            "hp",
-            "armor",
-            "armorType",
-            "credits",
-            "weapon",
-            "ult",
-            "assists",
-        ] {
+        ]
+        .into_iter()
+        .chain(SNAPSHOTS.iter().copied())
+        {
             let n = *counts.entry(key).or_default();
             let status = match key {
-                "blind" if self.diagnostics.contains_key("missingBlindUpdates") => "unavailable",
+                "players" if has("ambiguousPawns") => "partial",
+                "blind" if has("missingBlindUpdates") => "unavailable",
                 "blind"
-                    if self.diagnostics.contains_key("openBlind")
-                        || self.diagnostics.contains_key("unassignedBlind")
-                        || self.diagnostics.contains_key("unknownBlindClass") =>
+                    if has("openBlind") || has("unassignedBlind") || has("unknownBlindClass") =>
                 {
                     "partial"
                 }
-                "shot" if self.diagnostics.contains_key("missingLocationPlays") => "unavailable",
-                "shot" if self.diagnostics.contains_key("unresolvedShooter") => "partial",
-                "smoke" | "ground" | "wall" | "trap" | "patch" | "cells" => "unavailable",
+                "shot" if has("missingLocationPlays") => "unavailable",
+                "shot" if has("unresolvedShooter") => "partial",
                 "teams" | "loadouts" if n == 0 => "unavailable",
-                "ability" if self.diagnostics.contains_key("missingCastClock") => "unavailable",
-                "ability" if self.diagnostics.contains_key("unplacedCast") => "partial",
-                "carry" if self.diagnostics.contains_key("unresolvedCarrier") => "partial",
-                "kill" if self.diagnostics.contains_key("unmatchedKillDamage") => "partial",
-                "damage"
-                    if self.diagnostics.contains_key("unresolvedVictim")
-                        || self.diagnostics.contains_key("damageWithoutPlayer") =>
-                {
-                    "partial"
-                }
-                "revive" if self.diagnostics.contains_key("unknownRevive") => "partial",
+                "ability" if has("missingCastClock") => "unavailable",
+                "ability" if has("unplacedCast") => "partial",
+                "carry" if has("unresolvedCarrier") => "partial",
+                "kill" if has("unmatchedKillDamage") || counts["identifiedDeaths"] < n => "partial",
+                "damage" if has("unresolvedVictim") || has("damageWithoutPlayer") => "partial",
+                "revive" if has("unknownRevive") || has("unknownReviver") => "partial",
+                "respawnPoses" | "movement" if reset_loss => "partial",
+                _ if n == 0 && SNAPSHOTS.contains(&key) => "unavailable",
                 _ if n == 0 => "empty",
-                "movement" if tracks.len() != players.len() => "partial",
+                "movement" if has("invalidPose") || tracks.len() != players.len() => "partial",
                 "teams" if n < players.len() as u64 => "partial",
                 "loadouts" if n < players.len() as u64 * self.rounds.len() as u64 => "partial",
                 "rounds" if self.rounds.iter().any(|r| r.live.is_none()) => "partial",
@@ -308,6 +332,11 @@ impl Timeline {
                 _ => "present",
             };
             layers.insert(key, status);
+        }
+        layers.insert("identifiedDeaths", layers["kill"]);
+        for &key in UNSUPPORTED {
+            counts.insert(key, 0);
+            layers.insert(key, "unavailable");
         }
         let branch = &r.metadata.header.replay_version.branch;
         let mut manifest = Counters::from([
