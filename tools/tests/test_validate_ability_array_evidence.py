@@ -3,6 +3,7 @@
 from collections import Counter
 import json
 from pathlib import Path
+import struct
 import tempfile
 import unittest
 from unittest import mock
@@ -21,7 +22,40 @@ def path_point(fields=((1, 32), (2, 192), (3, 192))):
             "raw_bits": raw, "bit_count": count}
 
 
+def prediction(times, indices=None):
+    location = struct.pack("<3d", -2, 4.25, 13)
+    slots = range(len(times)) if indices is None else indices
+    raw, width = array((i, [(1, 32, struct.pack("<f", t)), (2, 192, location), (3, 192, bytes(24))])
+                       for i, t in zip(slots, times, strict=True))
+    return {"group_path": evidence.PATH[0], "field_name": evidence.PATH[1],
+            "compatible_checksum": evidence.PATH[2], "raw_bits": raw, "bit_count": width}
+
+
 class AbilityArrayEvidenceTests(unittest.TestCase):
+    def test_path_times_are_relative_and_repeated_locations_and_zero_velocity_are_valid(self):
+        path = evidence.projectile_path(prediction([0, 0.125, 1]))
+        self.assertEqual([p.elapsed_seconds for p in path], [0, 0.125, 1])
+        self.assertTrue(all(p.location == (-2, 4.25, 13) and p.velocity == (0, 0, 0) for p in path))
+        self.assertEqual(evidence.projectile_path(prediction([0])), path[:1])
+
+    def test_invalid_path_route_cannot_be_read_as_a_prediction(self):
+        row = prediction([0])
+        for key, value in (("group_path", "Other"), ("field_name", "Other"),
+                           ("compatible_checksum", float(evidence.PATH[2])), ("compatible_checksum", 0)):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "route"):
+                evidence.projectile_path({**row, key: value})
+
+    def test_both_readers_reject_sparse_unordered_or_nonmonotonic_predictions(self):
+        for row in (prediction([]), prediction([0], [1]), prediction([0, 1], [1, 0]),
+                    prediction([0.125]), prediction([0, 0]), prediction([0, -1]),
+                    prediction([0, 2, 1]), prediction([0, float("inf")]), prediction([float("nan")]),
+                    {**prediction([0]), **path_point(((2, 192), (1, 32), (3, 192)))}):
+            with self.subTest(width=row["bit_count"]):
+                with self.assertRaises(ValueError):
+                    evidence.projectile_path(row)
+                with self.assertRaises(ValueError):
+                    evidence.inspect(row, evidence.ROUTES[evidence.PATH])
+
     def test_high_bit_is_signed_only_for_effect_id(self):
         for handle, raw, expected in ((3, b"\xff" * 4, 2**32 - 1),
                                       (4, b"\xff" * 8, -1),

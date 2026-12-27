@@ -5,8 +5,9 @@ The input directories contain fields.parquet. Every matching parent is checked
 for explicit array/element terminators, exact bit consumption, known member
 handles, and the member widths the descriptors declare (pinned in ROUTES).
 Blind member handles are read from each export's manifest by name and checksum
-(11.06 orders EffectID and SourceID differently). Exit 1 on any failure, else 2
-when no export holds a row of either route.
+(older builds swap EffectID and SourceID). Predicted paths require ordered
+complete points with strictly increasing times from zero. Exit 1 on any
+failure, else 2 when no export holds a row of either route.
 """
 
 from __future__ import annotations
@@ -15,6 +16,7 @@ import argparse
 from collections import Counter
 import math
 from pathlib import Path
+from typing import NamedTuple
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -101,11 +103,37 @@ def member_value(handle: int, data: bytes, width: int, path_point: bool):
     return result
 
 
-def inspect(row: dict, spec: dict) -> tuple[int, Counter, dict]:
+class PathPoint(NamedTuple):
+    elapsed_seconds: float
+    location: tuple[float, float, float]
+    velocity: tuple[float, float, float]
+
+
+def _prediction(size, children):
+    if not size or len(children) != size * 3:
+        raise ValueError(f"{len(children)} members for {size} path points")
+    points = []
+    leaves = iter(children.items())
+    for index in range(size):
+        values = []
+        for name, _, _ in ROUTES[PATH].values():
+            key, leaf = next(leaves)
+            if key != f"{PATH[1]}[{index}].{name}":
+                raise ValueError("path points or members out of order")
+            values.append(leaf[-1])
+        point = PathPoint(*values)
+        if (not points and point.elapsed_seconds != 0
+                or points and point.elapsed_seconds <= points[-1].elapsed_seconds):
+            raise ValueError("path elapsed time must increase strictly from zero")
+        points.append(point)
+    return tuple(points)
+
+
+def _decode(row, spec):
     raw, count = row["raw_bits"], row["bit_count"]
     if not valid_window(raw, count):
         raise ValueError("invalid raw_bits or bit_count")
-    (_, seen, leaves), trailer = array_window(raw, count, spec, canonical=True)
+    (size, seen, leaves), trailer = array_window(raw, count, spec, canonical=True)
     path_point = row["field_name"].startswith("MulticastSetPath.")
     if trailer and (path_point or seen):
         raise ValueError("only an empty ActiveBlinds delta admits a zero trailer")
@@ -118,9 +146,24 @@ def inspect(row: dict, spec: dict) -> tuple[int, Counter, dict]:
         column, value = member_value(CANONICAL[path_point, name], data, width, path_point)
         children[child_name] = (handle, width, data, column, value)
         observations[(handle, width)] += 1
-    if path_point and len(children) != seen * 3:
-        raise ValueError(f"{len(children)} members for {seen} elements")
-    return seen, observations, children
+    points = _prediction(size, children) if path_point else ()
+    return (seen, observations, children), points
+
+
+def inspect(row: dict, spec: dict) -> tuple[int, Counter, dict]:
+    return _decode(row, spec)[0]
+
+
+def projectile_path(row: dict) -> tuple[PathPoint, ...]:
+    """Read the prediction in one MulticastSetPath parent, in wire order.
+
+    For an export, check declared_specs first. Points are relative to the
+    path start and do not establish observed positions, bounces or impacts.
+    """
+    if (row.get("group_path") != PATH[0] or row.get("field_name") != PATH[1]
+            or type(row.get("compatible_checksum")) is not int or row["compatible_checksum"] != PATH[2]):
+        raise ValueError("wrong projectile path route")
+    return _decode(row, ROUTES[PATH])[1]
 
 
 def _blind_spec(members: dict) -> dict:
