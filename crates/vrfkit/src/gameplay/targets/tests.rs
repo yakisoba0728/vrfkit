@@ -7,11 +7,7 @@ use crate::{
     ReplayRecords,
 };
 use vrf_schema::{NetGuidCache, NetworkGuid};
-use vrf_testkit::{
-    chunk,
-    replay::{checkpoint, checkpoint_tables},
-    replay_preamble,
-};
+use vrf_testkit::replay_preamble;
 
 const BRANCH: &str = "++Ares-Core+release-13.05";
 const POINT_KIND: Kind = Kind::Points {
@@ -351,26 +347,8 @@ fn a_component_cannot_also_identify_an_actor_in_the_population() {
     }
 }
 
-// Obtain the independent summary from a real empty snapshot callback, then
-// replace only the row counts and final registry for a synthetic packet.
 fn snapshot(f: &Fixture, index: u32) -> CheckpointSummary {
-    let mut data = replay_preamble();
-    data.extend(chunk(2, &checkpoint(0, &checkpoint_tables(&[]), 0)));
-    let mut result = None;
-    ReplayReader
-        .read_with_options(
-            &data,
-            ReadOptions::default().with_checkpoints(true),
-            |event| {
-                if let ReplayEvent::Checkpoint(CheckpointEvent::Summary(summary)) = event {
-                    result = Some(summary.clone());
-                }
-                Ok::<(), ()>(())
-            },
-        )
-        .unwrap();
-    let mut summary = result.unwrap();
-    summary.metadata.identity.checkpoint_index = index;
+    let mut summary = crate::gameplay::tests::empty_snapshot(index);
     summary.net_guids.clone_from(&f.summary.net_guids);
     summary.actor_rows = f.summary.actor_rows;
     summary.field_rows = f.summary.field_rows;

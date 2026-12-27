@@ -92,3 +92,31 @@ pub(super) fn subject(guid: u32, digit: &str) -> FieldRecord {
         ..declaration(1, guid, 0)
     }
 }
+
+pub(super) fn empty_snapshot(index: u32) -> crate::CheckpointSummary {
+    use crate::{CheckpointEvent, ReadOptions, ReplayEvent, ReplayReader};
+    use vrf_testkit::{
+        chunk,
+        replay::{checkpoint, checkpoint_tables},
+        replay_preamble,
+    };
+
+    let mut data = replay_preamble();
+    data.extend(chunk(2, &checkpoint(0, &checkpoint_tables(&[]), 0)));
+    let mut result = None;
+    ReplayReader
+        .read_with_options(
+            &data,
+            ReadOptions::default().with_checkpoints(true),
+            |event| {
+                if let ReplayEvent::Checkpoint(CheckpointEvent::Summary(summary)) = event {
+                    result = Some(summary.clone());
+                }
+                Ok::<(), ()>(())
+            },
+        )
+        .unwrap();
+    let mut summary = result.unwrap();
+    summary.metadata.identity.checkpoint_index = index;
+    summary
+}

@@ -32,7 +32,7 @@ mod window;
 
 pub use healing::{Binding, Comparison, Counter, Heal, Prefix, Proof, Reason};
 pub use loadout::Slot;
-pub use snapshot::{SavedFrame, SavedUpdate, Snapshot, read_checkpoint};
+pub use snapshot::{SavedFrame, SavedUpdate, Snapshot, SnapshotBuilder, read_checkpoint};
 pub use sources::Possession;
 pub use vrf_decode::FVector;
 

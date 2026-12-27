@@ -1,20 +1,27 @@
 use super::*;
 
 fn saved(f: &Fixture) -> Result<Snapshot> {
-    let mut reader = snapshot::Reader::new(&f.summary.metadata.header.replay_version.branch, 3)?;
+    let mut reader = SnapshotBuilder::new(&f.summary.metadata.header.replay_version.branch, 3)?;
+    let mut summary = crate::gameplay::tests::empty_snapshot(3);
+    summary.actor_rows = f.actors.len() as u64;
+    summary.field_rows = f.fields.len() as u64;
+    summary.packets = 2;
     let split = f.fields.partition_point(|r| r.packet_id == 0);
     for (actors, fields) in [
         (f.actors.as_slice(), &f.fields[..split]),
         (&[][..], &f.fields[split..]),
     ] {
-        reader.records(ReplayRecords {
-            schema: PacketSchema(&f.cache),
-            fields,
-            actors,
-            ..batch(&[], &[])
-        })?;
+        reader.observe(
+            &summary.metadata,
+            ReplayRecords {
+                schema: PacketSchema(&f.cache),
+                fields,
+                actors,
+                ..batch(&[], &[])
+            },
+        )?;
     }
-    reader.finish(f.actors.len() as u64, f.fields.len() as u64)
+    reader.finish(&summary)
 }
 
 fn snapshot_fixture() -> Fixture {
@@ -131,4 +138,30 @@ fn one_snapshot_declaration_prefix_is_not_a_live_branch_exception() {
     assert_eq!(s.frames().len(), 1);
     assert!(s.frames()[0].source.is_some());
     assert_eq!(f.collect(), Err(Error::Declaration));
+}
+
+#[test]
+fn streaming_snapshot_checks_index_id_counts_and_prior_failure() {
+    let branch = "++Ares-Core+release-13.02";
+    let mut summary = crate::gameplay::tests::empty_snapshot(3);
+    let builder = || SnapshotBuilder::new(branch, 3).unwrap();
+    assert!(builder().finish(&summary).unwrap().frames().is_empty());
+    let mut mixed = builder();
+    let mut other = summary.metadata.clone();
+    other.identity.checkpoint_index += 1;
+    assert_eq!(
+        mixed.observe(&other, batch(&[], &[])),
+        Err(Error::Incomplete)
+    );
+    assert_eq!(
+        mixed.observe(&summary.metadata, batch(&[], &[])),
+        Err(Error::Incomplete)
+    );
+    assert_eq!(mixed.finish(&summary), Err(Error::Incomplete));
+    let mut changed = builder();
+    changed.observe(&summary.metadata, batch(&[], &[])).unwrap();
+    summary.metadata.identity.checkpoint_id = "other".into();
+    assert_eq!(changed.finish(&summary), Err(Error::Incomplete));
+    summary.field_rows += 1;
+    assert_eq!(builder().finish(&summary), Err(Error::Incomplete));
 }
