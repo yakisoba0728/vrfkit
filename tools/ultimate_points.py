@@ -136,13 +136,17 @@ class History:
                 "overshoot": exact and not plus_one}
 
     def corroborate(self, actor, ms, *, delay=50):
+        """A false write at the boundary supersedes a prior true flag."""
         key = actor, ACTIVE
         series = self.series.get(key, ()) if key not in self.unordered else ()
         before = _last(series, ms-1)
-        active = before["value"] if self._usable(before) else None
+        through = _last(series, ms)
+        active = through["value"] if self._usable(through) else None
         starts = [ROW(r) for r in _within(series, ms, ms+delay) if self._usable(r) and r["value"]]
         decreases = [r["first_row_ordinal"] for r in _within(self.decreases.get(actor, ()), ms, ms+50)]
-        return {"prior_flag": active, "prior_flag_row_ordinal": before and ROW(before),
+        return {"prior_flag": before["value"] if self._usable(before) else None,
+                "prior_flag_row_ordinal": before and ROW(before),
+                "flag_at_start": active, "flag_at_start_row_ordinal": through and ROW(through),
                 "true_row_ordinals": starts, "held_decrease_row_ordinals": decreases,
                 "corroborated": active is True or bool(starts)}
 

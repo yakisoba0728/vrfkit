@@ -114,6 +114,22 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(c["event_row_ordinals"], [])
         self.assertEqual((d["end_ms"], d["interrupted"], d["event_row_ordinals"]), (None, False, [6]))
 
+    def test_control_boundary_keeps_the_prior_flag_but_applies_a_same_time_reset(self):
+        rows = [write(ACTIVE, True, 100, 1), write(ACTIVE, False, 200, 2), write(ACTIVE, True, 701, 3)]
+        history = History(rows, [])
+        match = history.corroborate(30, 200, delay=500)
+        self.assertTrue(match["prior_flag"])
+        self.assertEqual(match["prior_flag_row_ordinal"], 1)
+        self.assertFalse(match["flag_at_start"])
+        self.assertEqual(match["flag_at_start_row_ordinal"], 2)
+        self.assertFalse(match["corroborated"])
+        self.assertTrue(history.corroborate(30, 199)["corroborated"])
+        self.assertTrue(history.corroborate(30, 201, delay=500)["corroborated"])
+        for extra in (write(ACTIVE, True, 200, 4), write(ACTIVE, None, 200, 4, status="bad")):
+            result = History([*rows[:2], extra], []).corroborate(30, 200)
+            self.assertIsNone(result["flag_at_start"])
+            self.assertFalse(result["corroborated"])
+
     def test_flag_and_debit_windows_remain_distinct_and_never_consume_each_other(self):
         rows = [*pair(4, 4), write(HELD, 0, 200, 3), write(ACTIVE, True, 300, 4)]
         history = History(rows, steps(rows))
