@@ -6,7 +6,7 @@ use vrf_bitio::BitReader;
 use super::{EffectBlobError, EffectHandles, Result};
 use crate::framing::{read_array_count, read_element_index, read_field_header};
 
-/// Maximum element count: observed up to ~15 (shotgun pellets).
+/// Allocation limit for the generic effect reader.
 pub(super) const MAX_ARRAY_COUNT: u32 = 256;
 
 /// Build a reader over an exact bit window.
@@ -21,10 +21,7 @@ pub(super) fn new_blob_reader(raw: &[u8], bit_count: u32) -> Result<BitReader<'_
     Ok(BitReader::with_bit_len(raw, u64::from(bit_count))?)
 }
 
-/// When exactly 8 bits remain after the zero terminator, one more IntPacked
-/// follows. Discarding its value and any error would let any appended byte
-/// pass as a terminator, so here it must be zero and a read failure
-/// propagates.
+/// A spare terminator octet must be zero.
 pub(super) fn consume_trailing_terminator(reader: &mut BitReader<'_>) -> Result<()> {
     if reader.bits_remaining() != 8 {
         return Ok(());
@@ -49,11 +46,7 @@ pub(super) fn expect_width(context: &'static str, expected: u32, found: u32) -> 
     }
 }
 
-/// Check that a field's type consumed exactly the width its header declared.
-/// Past it, the decode has eaten into the next field. Short of it, declared
-/// payload went unread: the `IntPacked` tag and object GUID are
-/// self-delimiting and the writer measures `payload_bits` from what it wrote,
-/// so a short read means the window is not the one this decoder thinks it is.
+/// The declared width includes exactly one self-delimiting value.
 pub(super) fn settle_field(
     reader: &mut BitReader<'_>,
     start_pos: u64,
@@ -76,30 +69,47 @@ pub(super) fn settle_field(
     Ok(())
 }
 
-/// Derive an array's element handle pair by walking its framing: structure
-/// only, no payload or handle interpreted, so it needs no knowledge of the
-/// function. `None` when no element is populated (nothing to derive or decode).
-///
-/// It assumes nothing about how Unreal numbers handles, so it also checks that
-/// element handles start at the array's own handle plus one.
+/// Derive the common adjacent handle pair from a complete array window.
+/// Returns `None` when no element is populated. The caller checks the
+/// parent declaration and the type of each payload.
 ///
 /// # Errors
-/// Rejects any array whose elements do not each carry exactly two fields at
-/// adjacent handles with one agreed lower handle, which is what makes the pair
-/// derivable at all.
+/// Rejects incomplete framing, repeated or descending indices, trailing
+/// data and elements without the same pair of adjacent handles.
 pub fn scan_element_handles(raw: &[u8], bit_count: u32) -> Result<Option<EffectHandles>> {
-    scan_reader(new_blob_reader(raw, bit_count)?)
+    scan_reader::<true>(new_blob_reader(raw, bit_count)?)
 }
 
-pub(super) fn scan_reader(mut reader: BitReader<'_>) -> Result<Option<EffectHandles>> {
+pub(super) fn check_index(index: u32, next: u32) -> Result<()> {
+    if index < next {
+        return Err(EffectBlobError::NonAscendingIndex {
+            index,
+            previous: next - 1,
+        });
+    }
+    Ok(())
+}
+
+// JSON checks order and termination in the typed walk to preserve its
+// existing error precedence. The standalone scanner has no second pass.
+pub(super) fn scan_reader<const COMPLETE: bool>(
+    mut reader: BitReader<'_>,
+) -> Result<Option<EffectHandles>> {
     let count = read_array_count(&mut reader, MAX_ARRAY_COUNT)?;
     let mut base: Option<u32> = None;
+    let mut next = 0;
+    let mut terminated = count == 0;
 
     while !reader.at_end() {
-        let Some(_index) = read_element_index(&mut reader, count)? else {
+        let Some(index) = read_element_index(&mut reader, count)? else {
             consume_trailing_terminator(&mut reader)?;
+            terminated = true;
             break;
         };
+        if COMPLETE {
+            check_index(index, next)?;
+            next = index + 1;
+        }
 
         let mut seen = [0u32; 2];
         for (found, slot) in seen.iter_mut().enumerate() {
@@ -135,5 +145,15 @@ pub(super) fn scan_reader(mut reader: BitReader<'_>) -> Result<Option<EffectHand
         }
     }
 
+    if COMPLETE && !terminated {
+        return Err(EffectBlobError::MissingTerminator {
+            context: "effect array",
+        });
+    }
+    if COMPLETE && !reader.at_end() {
+        return Err(EffectBlobError::ResidualBits {
+            remaining: reader.bits_remaining(),
+        });
+    }
     Ok(base.map(EffectHandles::from_base))
 }

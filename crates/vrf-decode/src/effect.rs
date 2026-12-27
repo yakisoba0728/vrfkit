@@ -1,48 +1,15 @@
-//! Decoder for the shot-effect RepLayoutDynamicArray blobs: the RPC
-//! parameters `FloatValues` (`EffectDataFloat`: ammo, projectile count, random
-//! seed, tracer option, burst, yaw switch), `ObjectValues` (`EffectDataObject`:
-//! firing player state, firing state, equippable) and `VectorValues`
-//! (`EffectDataVector`: one attack direction per projectile).
+//! Sparse FloatValues, ObjectValues and VectorValues arrays used by effect
+//! RPCs and ServerActiveEffects. Element indices and member handles are
+//! one-based packed integers on the wire. Zero closes each list. Payload
+//! widths count bits, including unaligned windows.
 //!
-//! # Where this runs
+//! The lower member is a pass-local gameplay tag. The higher one is an
+//! f32, an object reference or three f64s. The handle pair varies with
+//! the declaring function. Use [`scan_element_handles`] for an unknown
+//! pair, or decode with the handles verified from the local declaration.
 //!
-//! vrfkit calls [`decode_effect_blob_json`] for an RPC parameter with one of
-//! those names the overlay left untyped (`sink/rpc.rs`) and for
-//! `ServerActiveEffects`' `FloatValues` / `ObjectValues` members
-//! (`sink/blobs.rs`), and puts the JSON into `value_str` **in addition to**
-//! `raw_bits`. Like the type overlay it is additive: a failure leaves
-//! `value_str` null, keeps the bits and counts. `tools/to_valplay_bundle.py`
-//! reads its shot inputs from the raw bits, which the JSON leaves untouched.
-//!
-//! Unlike that Python port, which can return partial elements on malformed
-//! input, this decoder rejects the whole array (underfilled member windows,
-//! missing or nonzero terminators, repeated or descending indices, residual
-//! bits).
-//!
-//! # Wire layout (corpus-validated)
-//!
-//! ```text
-//! [IntPacked: element_count]
-//! repeat {
-//!     [IntPacked: encoded_index]       // 0 = terminator, else index = encoded - 1
-//!     repeat {                         // per element, until handle 0
-//!         [IntPacked: encoded_handle]  // 0 = end, else handle = encoded - 1
-//!         [IntPacked: payload_bits]
-//!         [bits: payload]
-//!     }
-//! }
-//! ```
-//!
-//! An element is a gameplay-tag index (IntPacked) and a value: an f32, an
-//! IntPacked net GUID or three f64s, under a handle pair that depends on the
-//! function ([`EffectHandles`](crate::effect::EffectHandles)). Tag indices are replay-specific
-//! (`NetworkGameplayTagNodeIndex`); the wiring layer resolves them to names
-//! like `FiringState.AmmoRemaining`.
-//!
-//! Submodules: `framing` (the blob checks and
-//! [`scan_element_handles`](crate::effect::scan_element_handles), which derives
-//! the handle pair), `elements` (the element type and its decoders) and `json`
-//! (the export's rendering).
+//! [`decode_effect_blob_json`] preserves sparse indices. A failed JSON
+//! projection leaves the replay's raw field available.
 
 mod elements;
 mod framing;
@@ -118,16 +85,7 @@ pub enum EffectBlobError {
 
 pub type Result<T> = core::result::Result<T, EffectBlobError>;
 
-/// The pair of RepLayout field handles an `FEffectData*` element uses: one for
-/// the gameplay tag, one for the value.
-///
-/// Not a constant: Unreal numbers a dynamic array's element handles from the
-/// array's own handle in the parent layout, so the same struct arrives under a
-/// different pair in every function (tag bases 3 to 15 across ten functions).
-/// One fixed pair decodes the others to all-`None`, or worse:
-/// `MulticastUpdateContinuousEffect`'s float value sits at handle 7, the shot
-/// RPC's tag slot, and read as a tag index. [`scan_element_handles`] derives
-/// the pair from the blob instead.
+/// Adjacent tag and value handles within a single array declaration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EffectHandles {
     /// Handle of the `FGameplayTag` member. Always the lower of the two.
@@ -137,8 +95,7 @@ pub struct EffectHandles {
 }
 
 impl EffectHandles {
-    /// The pair whose tag member is at `base`; saturates rather than leave a
-    /// debug-build overflow panic on the export path.
+    /// Pair with tag handle `base`. The upper handle saturates at `u32::MAX`.
     #[must_use]
     pub const fn from_base(base: u32) -> Self {
         Self {
@@ -167,9 +124,7 @@ pub enum EffectArrayKind {
 }
 
 impl EffectArrayKind {
-    /// Map an RPC parameter's declared name to its element type, `None` for
-    /// any other name. By name, not handle: the handle is the parameter's
-    /// index within its function and differs across the ten functions.
+    /// Identify by parameter name. Indices vary across functions.
     #[must_use]
     pub fn from_param_name(name: &str) -> Option<Self> {
         match name {

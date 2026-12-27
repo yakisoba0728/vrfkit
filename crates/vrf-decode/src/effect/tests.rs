@@ -487,3 +487,51 @@ fn framing_failures_reach_the_caller_as_their_own_variant() {
         assert_eq!(format!("{err:?}"), expected);
     }
 }
+
+#[test]
+fn a_standalone_handle_scan_checks_the_whole_array_window() {
+    use vrf_testkit::{BitWrite, BitWriter};
+    let mut w = BitWriter::new();
+    w.int_packed(2);
+    for index in [2, 1] {
+        w.int_packed(index)
+            .int_packed(8)
+            .int_packed(8)
+            .int_packed(42)
+            .int_packed(9)
+            .int_packed(32)
+            .f32(1.)
+            .int_packed(0);
+        let (raw, n) = w.finish();
+        let err = scan_element_handles(&raw, n).unwrap_err();
+        if index == 2 {
+            assert!(matches!(err, EffectBlobError::MissingTerminator { .. }));
+            let (raw, n) = w.clone().int_packed(0).bit(false).finish();
+            assert!(matches!(
+                scan_element_handles(&raw, n),
+                Err(EffectBlobError::ResidualBits { remaining: 1 })
+            ));
+        } else {
+            assert!(matches!(err, EffectBlobError::NonAscendingIndex { .. }));
+        }
+    }
+}
+
+#[test]
+fn direct_readers_refuse_overwritten_tag_and_value_members() {
+    use vrf_testkit::{BitWrite, BitWriter};
+    for handle in [7, 8] {
+        let mut w = BitWriter::new();
+        w.int_packed(1).int_packed(1);
+        for v in [4, 7] {
+            w.int_packed(handle + 1).int_packed(8).int_packed(v);
+        }
+        let (raw, _) = w.int_packed(0).int_packed(0).finish();
+        let mut r = BitReader::new(&raw);
+        assert!(matches!(
+            decode_effect_objects_at(&mut r, EffectHandles::from_base(7)),
+            Err(EffectBlobError::NonAdjacentHandles { first, second })
+                if (first, second) == (handle, handle)
+        ));
+    }
+}
