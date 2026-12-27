@@ -7,7 +7,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from support import DEEP_JSON, TempDirTestCase, edit_rows, read_parquet, retained_parquet_readers, run_cli, write_rows
-from wire_fixtures import FIELD_SCHEMA, BitWriter, pack_bits
+from wire_fixtures import BitWriter, field_schema, pack_bits
 import extract_round_rewards as rr
 
 OEPI, MONEY, STATE = rr.OEPI, rr.MONEY_GROUP, rr.PLAYER_STATE_GROUPS[0]
@@ -93,7 +93,7 @@ def won_round(t0=1000, *, money_after=3800, before=800, values=None):
 class ExtractRoundRewardsTests(TempDirTestCase):
     COLUMNS = ("time_ms", "packet_id", "actor_net_guid", "group_path", "field_name", "handle",
                "bit_count", "raw_bits", "value_i64", "value_bool")
-    SCHEMA = pa.schema([FIELD_SCHEMA.field(name) for name in COLUMNS])
+    SCHEMA = field_schema(COLUMNS)
 
     def setUp(self):
         self.export = self.tmp()

@@ -14,7 +14,7 @@ import pyarrow.parquet as pq
 from support import (TOOLS, TempDirTestCase, dangling_file, denied_listing, denied_stat,
                      read_parquet, refused_symlink, run_cli, write_manifest, write_rows as write_parquet)
 from atomic_io import strict_json_loads
-from wire_fixtures import FIELD_SCHEMA, pack_bits
+from wire_fixtures import field_schema, pack_bits
 from validate_type_evidence import (
     InputError, check_specifications, decode_exact, exported_matches, exported_value,
     is_own_report, load_specifications, main, spec_rows, validate, values_match)
@@ -26,10 +26,10 @@ def fstring_fields(text: str):
     return [(len(data), 32)] + [(byte, 8) for byte in data]
 
 
-EVIDENCE_SCHEMA = pa.schema([FIELD_SCHEMA.field(name) for name in (
+EVIDENCE_SCHEMA = field_schema((
     "group_path", "field_name", "handle", "compatible_checksum", "bit_count",
     "raw_bits", "value_str", "value_i64", "value_f64", "value_bool",
-)])
+))
 
 
 def row(group, field, raw, bits, **columns):

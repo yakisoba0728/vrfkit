@@ -7,7 +7,7 @@ import pyarrow.parquet as pq
 from support import TempDirTestCase, read_parquet, run_cli
 import blind_fixtures as blind
 import extract_player_effects as effects
-from wire_fixtures import FIELD_SCHEMA, array
+from wire_fixtures import FIELD_SCHEMA, array, field_schema
 
 
 class PlayerEffectTests(TempDirTestCase):
@@ -20,8 +20,7 @@ class PlayerEffectTests(TempDirTestCase):
                         "possessed_character": 412}]
         (self.root / "manifest.json").write_text(json.dumps({"players": players}),
                                                  encoding="utf-8")
-        schema = (pa.schema([FIELD_SCHEMA.field(name) for name in effects.COLUMNS])
-                  if legacy else FIELD_SCHEMA)
+        schema = field_schema(effects.COLUMNS) if legacy else FIELD_SCHEMA
         pq.write_table(pa.Table.from_pylist(fields, schema=schema), self.root / "fields.parquet")
         pq.write_table(pa.table({"net_guid": [99],
                                 "path": ["FXC_Wraith_Q_NearsightMissile_Nearsight_C"]}),

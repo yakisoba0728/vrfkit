@@ -1,17 +1,12 @@
-"""Guards for the per-build entry survival report.
-
-Each test builds the declarations for one class -- declared, field-missing,
-not observed, moved -- and asserts the category as well as the exit code: a
-vanished group exits 0 too, so an exit code alone would pass with the move
-detection deleted.
-"""
+"""Check entry survival by category as well as status. A vanished group can exit zero."""
 import json
 import re
 import unittest
 from pathlib import Path
 from unittest import mock
 
-from support import TempDirTestCase, dictionary_columns, read_parquet, run_cli
+from support import (TempDirTestCase, declaration_fields, dictionary_columns, read_parquet,
+                     run_cli, write_manifest, write_rows)
 import check_entry_survival as guard
 
 REFS = ["Owner", "Instigator", "AttachParent", "Controller"]
@@ -43,6 +38,11 @@ def replay(build, decl):
 
 def many(build, count, decl):
     return [replay(build, decl) for _ in range(count)]
+
+
+def stable_armed_replays():
+    declaration = {STATE: [("bArmed", 11, 3)]}
+    return many("13.01", 20, declaration) + many("13.02", 20, declaration)
 
 
 def judge(replays, cat):
@@ -77,8 +77,7 @@ class ClassificationTests(unittest.TestCase):
 
     def test_declared_in_both_builds_survives(self):
         cat = catalog(table(STATE, "bArmed"))
-        reps = (many("13.01", 20, {STATE: [("bArmed", 11, 3)]})
-                + many("13.02", 20, {STATE: [("bArmed", 11, 3)]}))
+        reps = stable_armed_replays()
         tally, judgement = judge(reps, cat)
         self.assertEqual(judgement.findings, [])
         self.assertEqual(judgement.per_build["++Ares-Core+release-13.02"]["survived"], 1)
@@ -161,10 +160,7 @@ class ClassificationTests(unittest.TestCase):
                          [("13.02", f"table|{OLD}|Owner", "vanished", True)])
 
     def test_a_class_differing_in_a_whole_word_is_not_a_successor(self):
-        """13.01 introduced `Ability_Gumshoe_E_Camera` beside the vanished
-        `Ability_Gumshoe_E_TripWire`: one token apart, but a different word,
-        and a different ability. Only a short token (a slot, an index) may
-        differ."""
+        """A move may change a slot token. Camera and TripWire denote different abilities."""
         old = "/Game/Characters/Spy/S0/Ability_E/Ability_Spy_E_Wire.Ability_Spy_E_Wire_C"
         other = "/Game/Characters/Spy/S0/Ability_E/Ability_Spy_E_Camera.Ability_Spy_E_Camera_C"
         others = {f"/Game/Other{i}.Other{i}_C": [("Owner", 99, 11)] for i in range(4)}
@@ -254,8 +250,7 @@ class SamplingTests(unittest.TestCase):
         self.assertEqual(code, 2, out + err)
         self.assertIn("judgeable builds (>= 10 replays, after the first): 0", out)
         self.assertIn("nothing to judge", err)
-        reps = (many("13.01", 20, {STATE: [("bArmed", 11, 3)]})
-                + many("13.02", 20, {STATE: [("bArmed", 11, 3)]}))
+        reps = stable_armed_replays()
         code, out, err = run(reps, cat)
         self.assertEqual(code, 0, err)
         self.assertIn("judgeable builds (>= 10 replays, after the first): 1", out)
@@ -291,8 +286,7 @@ class ExpectedListTests(TempDirTestCase):
 
     def test_a_listed_item_matching_nothing_is_stale(self):
         cat = catalog(table(STATE, "bArmed"))
-        reps = (many("13.01", 20, {STATE: [("bArmed", 11, 3)]})
-                + many("13.02", 20, {STATE: [("bArmed", 11, 3)]}))
+        reps = stable_armed_replays()
         code, _, err = run(reps, cat, expected=[dict(self.ITEM)])
         self.assertEqual(code, 1)
         self.assertIn("STALE", err)
@@ -300,9 +294,7 @@ class ExpectedListTests(TempDirTestCase):
     def test_an_item_that_cannot_be_judged_is_not_applicable_not_stale(self):
         """Absent build, or fewer replays than `MIN_CONTEXT`: nothing could match."""
         cat = catalog(table(STATE, "bArmed"))
-        reps = (many("13.01", 20, {STATE: [("bArmed", 11, 3)]})
-                + many("13.02", 20, {STATE: [("bArmed", 11, 3)]})
-                + many("13.03", 3, {STATE: [("Other", 12, 4)]}))
+        reps = stable_armed_replays() + many("13.03", 3, {STATE: [("Other", 12, 4)]})
         for build in ("14.00", "13.03", "13.01"):  # absent, too small, no reference window
             with self.subTest(build=build):
                 code, out, err = run(reps, cat, expected=[dict(self.ITEM, build=build)])
@@ -370,8 +362,7 @@ class ReportTests(unittest.TestCase):
         """A clean run still prints every counter: a line that appears only
         when non-zero cannot tell "nothing wrong" from "never ran"."""
         cat = catalog(table(STATE, "bArmed"))
-        reps = (many("13.01", 20, {STATE: [("bArmed", 11, 3)]})
-                + many("13.02", 20, {STATE: [("bArmed", 11, 3)]}))
+        reps = stable_armed_replays()
         code, out, _ = run(reps, cat)
         self.assertEqual(code, 0)
         transitions = out.split("against the reference window", 1)[1]
@@ -418,8 +409,7 @@ class ReportTests(unittest.TestCase):
 
     def test_pass_and_fail_do_not_look_alike(self):
         cat = catalog(table(STATE, "bArmed"))
-        good = (many("13.01", 20, {STATE: [("bArmed", 11, 3)]})
-                + many("13.02", 20, {STATE: [("bArmed", 11, 3)]}))
+        good = stable_armed_replays()
         bad = (many("13.01", 20, {STATE: [("bArmed", 11, 3)]})
                + many("13.02", 20, {STATE: [("Other", 12, 4)]}))
         _, good_out, good_err = run(good, cat)
@@ -586,35 +576,25 @@ class ParseTests(unittest.TestCase):
 
 
 def write_export(directory: Path, build: str, main: dict, checkpoint=None):
-    """A minimal export: `manifest.json`, and optionally the two checkpoint
-    declaration tables. `checkpoint`: (groups rows, fields rows)."""
     directory.mkdir(parents=True)
-    manifest = {"replay_build": f"++Ares-Core+release-{build}",
-                "net_field_export_groups": [
-                    {"path": g, "path_name_index": i,
-                     "fields": [{"handle": h, "name": n, "compatible_checksum": c}
-                                for n, c, h in fs]}
-                    for i, (g, fs) in enumerate(main.items())]}
-    (directory / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    declarations = [
+        {"path": path, "path_name_index": i,
+         "fields": declaration_fields((h, n, c) for n, c, h in fields)}
+        for i, (path, fields) in enumerate(main.items())
+    ]
+    write_manifest(directory, {"replay_build": f"++Ares-Core+release-{build}",
+                               "net_field_export_groups": declarations})
     if checkpoint is not None:
         import pyarrow as pa
-        import pyarrow.parquet as pq
 
-        groups, fields = checkpoint
-        pq.write_table(pa.table({
-            "checkpoint_index": pa.array([r[0] for r in groups], pa.uint32()),
-            "ordinal": pa.array([r[1] for r in groups], pa.uint32()),
-            "path_name_index": pa.array([r[2] for r in groups], pa.uint32()),
-            "group_path": pa.array([r[3] for r in groups], pa.string()),
-        }), directory / "checkpoint_export_groups.parquet")
-        pq.write_table(pa.table({
-            "checkpoint_index": pa.array([r[0] for r in fields], pa.uint32()),
-            "group_ordinal": pa.array([r[1] for r in fields], pa.uint32()),
-            "path_name_index": pa.array([r[2] for r in fields], pa.uint32()),
-            "handle": pa.array([r[3] for r in fields], pa.uint32()),
-            "compatible_checksum": pa.array([r[4] for r in fields], pa.uint32()),
-            "rendered_name": pa.array([r[5] for r in fields], pa.string()),
-        }), directory / "checkpoint_export_fields.parquet")
+        for table, rows, columns, label in (
+            ("groups", checkpoint[0], ("checkpoint_index", "ordinal", "path_name_index"), "group_path"),
+            ("fields", checkpoint[1], ("checkpoint_index", "group_ordinal", "path_name_index",
+                                        "handle", "compatible_checksum"), "rendered_name"),
+        ):
+            schema = pa.schema([(name, pa.uint32()) for name in columns] + [(label, pa.string())])
+            records = [dict(zip(schema.names, row, strict=True)) for row in rows]
+            write_rows(directory / f"checkpoint_export_{table}.parquet", records, schema)
 
 
 class RegionTests(TempDirTestCase):
@@ -933,8 +913,7 @@ class LoadTests(TempDirTestCase):
 
     def test_a_checkpoint_field_joining_no_or_no_one_group_fails_the_run(self):
         cat = catalog(table(STATE, "bArmed"))
-        reps = (many("13.01", 20, {STATE: [("bArmed", 11, 3)]})
-                + many("13.02", 20, {STATE: [("bArmed", 11, 3)]}))
+        reps = stable_armed_replays()
         for counter in ("orphan_checkpoint_fields", "path_index_mismatches",
                         "repeated_checkpoint_groups"):
             with self.subTest(counter=counter):
@@ -1002,9 +981,7 @@ class LoadTests(TempDirTestCase):
         self.assertNotIn("same version", err)
 
     def test_main_reads_the_real_tables_and_the_committed_expected_list(self):
-        """End to end: every committed item names a finding this input
-        reproduces through the real tables, so each reads `expected`; with an
-        empty list the run fails."""
+        """Replay each committed finding with its exception enabled and removed."""
         self.enterContext(repo_catalog())
         tmp = self.tmp()
         root = tmp / "exports"
@@ -1066,9 +1043,7 @@ class LoadTests(TempDirTestCase):
         the list honours HasStopped only while the item is there."""
         self.enterContext(repo_catalog())
         items = json.loads(guard.EXPECTED_JSON.read_text(encoding="utf-8"))["expected"]
-        # Not a size pin: `write_committed_findings` must reproduce every
-        # committed item, so an item added to the list fails here naming what
-        # to add there, rather than reading STALE in the end-to-end test.
+        # Synthetic coverage must track every committed exception.
         self.assertEqual(sorted(i["entry"].rsplit("|", 1)[1] for i in items),
                          ["HasStopped", "TeamEconomy"])
         tmp = self.tmp()
@@ -1087,9 +1062,7 @@ class LoadTests(TempDirTestCase):
                 self.assertRegex(out, rf"FAIL\s.*\b{name}\b")
 
 
-#: Cypher's cage-trap projectile before and after the 13.01 move, with the
-#: fields, handles and checksums declaration corpus r3 has for them: the old
-#: group adds HasStopped, the successor never declares it.
+# The 13.01 cage projectile successor omits HasStopped.
 CAGE_OLD = ("/Game/Characters/Gumshoe/S0/Ability_4/Projectile_Gumshoe_4_CageTrap."
             "Projectile_Gumshoe_4_CageTrap_C")
 CAGE_NEW = ("/Game/Characters/Gumshoe/S0/Ability_Q/Projectile_Gumshoe_Q_CageTrap."
@@ -1100,10 +1073,7 @@ HAS_STOPPED = ("HasStopped", 3667634484, 15)
 
 
 def write_committed_findings(root: Path):
-    """Exports that reproduce both committed findings through the real
-    tables, 12 replays a build: the cage projectile declared with HasStopped
-    in 12.08 and moved without it in 13.01; `TeamEconomy` declared in 13.01
-    and replaced by `TeamStates` in 13.02."""
+    """Reproduce the projectile move and TeamEconomy replacement across three builds."""
     bomb = "/Game/GameModes/Bomb/BombGameState.BombGameState_C"
     for i in range(12):
         write_export(root / f"c{i}", "12.08", {CAGE_OLD: CAGE_FIELDS + [HAS_STOPPED]})

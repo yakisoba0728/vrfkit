@@ -173,6 +173,14 @@ def write_empty_tables(root) -> None:
         pq.write_table(pa.Table.from_pylist([], schema=schema), root / f"{name}.parquet")
 
 
+def field_schema(columns, *, required=()):
+    """Project field types in fixture order with explicit non-null columns."""
+    columns, required = tuple(columns), set(required)
+    if missing := required.difference(columns):
+        raise ValueError(f"missing required field columns {missing}")
+    return pa.schema([FIELD_SCHEMA.field(name).with_nullable(name not in required) for name in columns])
+
+
 def field_row(defaults=(), **kw) -> dict:
     """A fields.parquet row: every column null unless `defaults` or `kw` sets it."""
     row = {**dict.fromkeys(FIELD_SCHEMA.names), **dict(defaults), **kw}
