@@ -567,7 +567,8 @@ fn viewer_joins_a_later_roster_once_and_keeps_the_final_correction() {
     assert!(cli.stderr.is_empty());
     assert!(!cli.stdout.contains(&subject));
     assert!(!cli.stdout.contains(path_arg(&path)));
-    assert_eq!(cli.stdout.trim_end().as_bytes(), &json);
+    json.push(b'\n');
+    assert_eq!(cli.stdout.as_bytes(), json);
     let missing = with_roster(replay(&[]), CHARACTER + 2, &subject);
     assert!(matches!(
         Options::default().read(&missing),
@@ -594,16 +595,75 @@ fn viewer_gzip_is_reproducible_anonymous_and_checks_the_trailer_and_flush() {
         .unwrap();
     assert!(cli.status.success() && cli.stderr.is_empty());
     assert_eq!(cli.stdout, compressed);
-    let mut member = flate2::read::GzDecoder::new(compressed.as_slice());
-    let header = member.header().unwrap();
-    assert_eq!(header.mtime(), 0);
-    assert_eq!(header.operating_system(), 255);
-    assert_eq!(header.filename(), None);
-    assert_eq!(header.comment(), None);
-    let mut plain = String::new();
-    member.read_to_string(&mut plain).unwrap();
+    fn single_member(input: &[u8]) -> io::Result<String> {
+        let mut member = flate2::bufread::GzDecoder::new(input);
+        let header = member.header().unwrap();
+        assert_eq!(header.mtime(), 0);
+        assert_eq!(header.operating_system(), 255);
+        assert_eq!(header.filename(), None);
+        assert_eq!(header.comment(), None);
+        assert_eq!(header.extra(), None);
+        let mut plain = String::new();
+        member.read_to_string(&mut plain)?;
+        if !member.into_inner().is_empty() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(plain)
+    }
+    let plain = single_member(&compressed).unwrap();
+    let mut expected = Vec::new();
+    bundle.write_json(&mut expected).unwrap();
+    expected.push(b'\n');
+    assert_eq!(plain.as_bytes(), expected);
     assert_eq!(plain, vrfkit(&["vrfview", path_arg(&path)]).stdout);
     assert!(!plain.contains(&subject));
+    let document: serde_json::Value = serde_json::from_str(&plain).unwrap();
+    assert_eq!(document["format"], "vrfview");
+    assert_eq!(document["version"], 1);
+    assert_eq!(
+        document["tracks"],
+        serde_json::json!([
+            {"p":1,"samples":[1250,2.0,-2.0,3.0,90.0,45.0]}
+        ])
+    );
+    let counts = &document["provenance"]["counts"];
+    assert_eq!(counts["movement"], 1);
+    assert_eq!(counts["respawnPoses"], 0);
+    for tail in [compressed.as_slice(), b"tail"] {
+        let extra = [compressed.as_slice(), tail].concat();
+        assert_eq!(
+            single_member(&extra).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+    let mut corrupt = compressed.clone();
+    *corrupt.last_mut().unwrap() ^= 1;
+    assert!(single_member(&corrupt).is_err());
+
+    struct ShortWriter(Vec<u8>, usize);
+    impl Write for ShortWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if self.0.len() >= self.1 {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            let n = bytes.len().min(3).min(self.1 - self.0.len());
+            self.0.extend_from_slice(&bytes[..n]);
+            Ok(n)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut short = ShortWriter(Vec::new(), usize::MAX);
+    bundle.write_gzip(&mut short).unwrap();
+    assert_eq!(short.0, compressed);
+    let mut broken = ShortWriter(Vec::new(), compressed.len() / 2);
+    assert_eq!(
+        bundle.write_gzip(&mut broken).unwrap_err().kind(),
+        io::ErrorKind::BrokenPipe
+    );
+    assert_eq!(broken.0, compressed[..compressed.len() / 2]);
 
     struct FailingWriter(usize);
     impl Write for FailingWriter {

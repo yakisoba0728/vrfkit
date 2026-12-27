@@ -312,19 +312,42 @@ fn gated_help_and_gzip_options_obey_compiled_availability() {
     for sub in ["vrfview", "export"] {
         let run = vrfkit(&[sub, "--help"]);
         assert_eq!(run.code, Some(if cfg!(feature = "export") { 0 } else { 1 }));
-        if !cfg!(feature = "export") {
+        if cfg!(feature = "export") {
+            assert!(run.stderr.is_empty());
+            let usage = run
+                .stdout
+                .lines()
+                .map(str::trim)
+                .find(|line| line.starts_with(&format!("vrfkit {sub} ")))
+                .unwrap();
+            assert!(usage.contains("<file.vrf>"));
+            if sub == "vrfview" {
+                assert!(usage.contains("--sample-hz <rate>") && usage.contains("--gzip"));
+            } else {
+                assert!(usage.contains("--out <dir>"));
+            }
+        } else {
             assert!(run.stdout.is_empty());
             assert!(run.stderr.contains("without the `export` feature"));
         }
     }
-    for options in [
-        ["--sample-hz", "--gzip"],
-        ["--gzip", "--gzip"],
-        ["--gzip", "--gzip=1"],
+    for (options, cause) in [
+        (["--sample-hz", "--gzip"], "--sample-hz requires an integer"),
+        (["--gzip", "--gzip"], "duplicate option: --gzip"),
+        (
+            ["--gzip", "--gzip=1"],
+            "unknown vrfview option or surplus argument: --gzip=1",
+        ),
     ] {
         let run = vrfkit(&["vrfview", "missing.vrf", options[0], options[1]]);
         assert_eq!(run.code, Some(1));
         assert!(run.stdout.is_empty());
         assert!(!run.stderr.contains("missing.vrf"));
+        let expected = if cfg!(feature = "export") {
+            cause
+        } else {
+            "without the `export` feature"
+        };
+        assert!(run.stderr.contains(expected), "{}", run.stderr);
     }
 }
