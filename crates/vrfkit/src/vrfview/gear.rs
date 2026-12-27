@@ -16,6 +16,7 @@ use crate::{
 };
 use std::collections::BTreeMap;
 
+mod firearms;
 mod lives;
 
 const ARMOR: usize = 11;
@@ -69,13 +70,14 @@ enum Key {
     Binding(usize),
     Contents(u32),
     Equipped { legacy: bool },
+    Firearm(firearms::Field),
 }
 
 #[derive(Debug, Clone, Copy)]
 struct Entry {
     t: u32,
     ordinal: u64,
-    body: u32,
+    actor: u32,
     key: Key,
     value: Option<u32>,
 }
@@ -124,12 +126,22 @@ impl Inventory {
 }
 
 impl Gear {
-    pub fn observe(&mut self, schema: PacketSchema<'_>, row: &FieldRecord, ordinal: u64) {
+    pub fn observe(
+        &mut self,
+        schema: PacketSchema<'_>,
+        row: &FieldRecord,
+        ordinal: u64,
+        classes: &Classes,
+    ) {
+        if let Some(entry) = firearms::read(schema, row, ordinal, classes) {
+            self.entries.push(entry);
+            return;
+        }
         if let Ok(Some(spawn)) = crate::gameplay::spawned_character_observation(row) {
             self.entries.push(Entry {
                 t: row.time_ms,
                 ordinal,
-                body: spawn.character.net_guid,
+                actor: spawn.character.net_guid,
                 key: Key::Spawn,
                 value: Some(spawn.player_state_net_guid),
             });
@@ -186,7 +198,7 @@ impl Gear {
         self.entries.push(Entry {
             t: row.time_ms,
             ordinal,
-            body,
+            actor: body,
             key,
             value,
         });
@@ -241,10 +253,12 @@ struct Bags {
     inventory: BTreeMap<u32, Inventory>,
     active: BTreeMap<u32, u32>,
     assigned: BTreeMap<u32, u32>,
+    firearms: firearms::Firearms,
 }
 
 impl Bags {
     fn forget(&mut self, body: u32, w: Entry, vitals: &mut Vitals) {
+        self.firearms.forget(body);
         if let Some(bag) = self.inventory.get_mut(&body) {
             bag.touched = None;
             bag.contents.clear();
@@ -260,10 +274,14 @@ impl Bags {
         vitals: &mut Vitals,
         out: &mut Timeline,
     ) {
-        let Some(p) = players.body(w.body) else {
+        if let Key::Firearm(field) = w.key {
+            self.firearms.update(w, field, players, classes, out);
+            return;
+        }
+        let Some(p) = players.body(w.actor) else {
             return;
         };
-        let body = w.body;
+        let body = w.actor;
         if matches!(w.key, Key::Reset) {
             self.forget(body, w, vitals);
             if self.active.get(&p) == Some(&body) {
@@ -291,6 +309,9 @@ impl Bags {
         }
         let bag = self.inventory.entry(body).or_default();
         bag.apply(w, p, classes, vitals, out);
+        if matches!(w.key, Key::Equipped { legacy: false }) {
+            self.firearms.equip(w, p, classes, out);
+        }
         if !matches!(w.key, Key::Binding(ARMOR))
             && !matches!(w.key, Key::Contents(slot) if Some(slot)==bag.bindings[ARMOR])
         {
@@ -319,7 +340,7 @@ impl Inventory {
     fn held_slot(&self, w: Entry, item: u32, classes: &Classes) -> Option<u8> {
         let class = classes::lookup(classes.path(item, w.t, None)?)?;
         if class.category != Category::Ability
-            || classes.get(w.body, w.t) != Some(Asset::Body(class.ability?.agent))
+            || classes.get(w.actor, w.t) != Some(Asset::Body(class.ability?.agent))
         {
             return None;
         }
@@ -346,7 +367,7 @@ impl Inventory {
             count(&mut out.diagnostics, "invalidInventory", 1);
         }
         match w.key {
-            Key::Spawn | Key::Reset => return,
+            Key::Spawn | Key::Reset | Key::Firearm(_) => return,
             Key::Equipped { legacy } => {
                 if legacy && self.modern {
                     return;
@@ -363,6 +384,8 @@ impl Inventory {
                         Change::Weapon(weapon)
                     };
                     out.state(w.t, w.ordinal, p, change);
+                } else {
+                    out.state(w.t, w.ordinal, p, Change::Weapon(None));
                 }
                 return;
             }
@@ -387,7 +410,7 @@ impl Inventory {
                 }
             }
         }
-        vitals.slot(w.t, w.ordinal, w.body, self.armor());
+        vitals.slot(w.t, w.ordinal, w.actor, self.armor());
     }
 }
 
@@ -395,7 +418,7 @@ impl Inventory {
 mod tests {
     use super::*;
 
-    fn actor(actor_net_guid: u32, path: &str) -> ActorRecord {
+    pub(super) fn actor(actor_net_guid: u32, path: &str) -> ActorRecord {
         ActorRecord {
             actor_net_guid,
             event: "open",
@@ -447,7 +470,7 @@ mod tests {
                 Entry {
                     t: 10,
                     ordinal,
-                    body: 2,
+                    actor: 2,
                     key: Key::Equipped { legacy },
                     value: Some(value),
                 },
@@ -489,7 +512,7 @@ mod tests {
                     Entry {
                         t: 5,
                         ordinal,
-                        body,
+                        actor: body,
                         key,
                         value,
                     },
@@ -570,7 +593,7 @@ mod tests {
                     Entry {
                         t: 7,
                         ordinal,
-                        body: 2,
+                        actor: 2,
                         key,
                         value,
                     },

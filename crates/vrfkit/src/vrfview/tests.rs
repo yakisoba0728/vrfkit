@@ -368,7 +368,7 @@ fn equipped_ability_uses_one_exact_slot_on_the_matching_agent() {
                     compatible_checksum: Some(crc + u32::from(handle == h && case == "bad slot")),
                     ..declaration(1, 2, id)
                 };
-                gear.observe(schema, &row, ordinal);
+                gear.observe(schema, &row, ordinal, &classes);
             };
             set(0, h, 10, 12);
             if case == "two matches" {
@@ -445,7 +445,7 @@ fn buy_end_requires_three_distinct_bindings_and_three_observed_items() {
             compatible_checksum: Some(crc + u32::from(bad)),
             ..declaration(1, 2, id)
         };
-        gear.observe(PacketSchema(&cache), &r, ordinal);
+        gear.observe(PacketSchema(&cache), &r, ordinal, &classes);
         ordinal += 1;
     };
     set(1, 10, 2, 12, false);

@@ -112,6 +112,9 @@ pub(super) enum Change {
     ArmorType(Option<&'static str>),
     Credits(i32),
     Weapon(Option<&'static str>),
+    MagazineAmmo(Option<u32>),
+    ReserveAmmo(Option<u32>),
+    Reloading(Option<bool>),
     Ult(i32),
     Assists(i32),
     #[serde(untagged)]
@@ -268,6 +271,9 @@ impl Timeline {
                 Change::Armor(Some(_)) => "armor",
                 Change::ArmorType(Some(_)) => "armorType",
                 Change::Weapon(Some(_)) => "weapon",
+                Change::MagazineAmmo(Some(_)) => "magazineAmmo",
+                Change::ReserveAmmo(Some(_)) => "reserveAmmo",
+                Change::Reloading(Some(_)) => "reloading",
                 Change::HeldAbility { weapon, .. } => {
                     if weapon.is_some() {
                         count(&mut counts, "weapon", 1);
@@ -377,7 +383,9 @@ impl Timeline {
                 "loadouts" if n < players.len() as u64 * self.rounds.len() as u64 => "partial",
                 "rounds" if self.rounds.iter().any(|r| r.live.is_none()) => "partial",
                 "planting" | "defusing" | "drop" | "armor" | "armorType" | "weapon"
-                | "regenPool" | "equippedSlot" => "partial",
+                | "regenPool" | "equippedSlot" | "magazineAmmo" | "reserveAmmo" | "reloading" => {
+                    "partial"
+                }
                 _ => "present",
             };
             layers.insert(key, status);

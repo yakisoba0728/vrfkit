@@ -300,10 +300,15 @@ impl Source {
         for (i, row) in batch.fields.iter().enumerate() {
             self.last_time = self.last_time.max(row.time_ms);
             let ordinal = self.fields + i as u64;
-            self.gear.observe(batch.schema, row, ordinal);
+            self.gear.observe(batch.schema, row, ordinal, &self.classes);
             self.timeline
                 .observe(batch.schema, row, ordinal, &mut self.actions);
         }
+        self.gear.close_items(
+            batch.actors,
+            self.fields + batch.fields.len() as u64,
+            &self.classes,
+        );
         self.gear.vitals.observe(batch, self.fields);
         self.fields += batch.fields.len() as u64;
     }

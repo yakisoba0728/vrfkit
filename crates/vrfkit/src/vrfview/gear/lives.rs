@@ -102,7 +102,7 @@ pub(super) fn resets(out: &Timeline, players: &Players, phases: &[PhaseTransitio
             if id == p {
                 writes.push(Entry {
                     t,
-                    body,
+                    actor: body,
                     ordinal: ordinals.get(&t).copied().unwrap_or_default(),
                     key: Key::Reset,
                     value: None,
@@ -201,7 +201,7 @@ mod tests {
                 .map(|w| w.ordinal)
                 .eq([0, 0, 0, 0, 0, 20, 0, 0, 0, 0, 0, 0, 0, 0])
         );
-        assert!(writes.iter().map(|w| (w.t, w.body)).eq([
+        assert!(writes.iter().map(|w| (w.t, w.actor)).eq([
             (10, 2),
             (10, 4),
             (10, 6),
@@ -303,7 +303,7 @@ mod tests {
             }
             let observed: Vec<_> = resets(&out, &players, &[])
                 .iter()
-                .map(|w| (w.t, w.body))
+                .map(|w| (w.t, w.actor))
                 .collect();
             if matches!(case, "grant" | "time_gap" | "unresolved" | "revival") {
                 assert_eq!(observed, [(100, 2), (100, 4)], "{case}");
