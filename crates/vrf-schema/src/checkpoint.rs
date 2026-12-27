@@ -460,6 +460,7 @@ fn read_export_group<S: CheckpointTableSink>(
         }
         let compatible_checksum = reader.read_u32()?;
         let name = read_fname(reader)?;
+        let (kind, base, index, number) = name.parts();
         sink.on_export_field(
             group_ordinal,
             path_name_index,
@@ -468,10 +469,10 @@ fn read_export_group<S: CheckpointTableSink>(
             compatible_checksum,
             &name.rendered,
             exported_flag,
-            name.kind,
-            name.base(),
-            name.index,
-            name.number,
+            kind,
+            base,
+            index,
+            number,
         )
         .map_err(CheckpointReadError::Sink)?;
         cache.set_field_on_group_at(
