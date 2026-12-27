@@ -11,7 +11,7 @@
 ))]
 macro_rules! table {
     (@types $table:ident, $writer:ident, $row:ident $(, #[$doc:meta])*) => {
-        #[doc = concat!("Table marker for [`", stringify!($row), "`](crate::", stringify!($row), ").")]
+        #[doc = concat!("Table marker for [`crate::", stringify!($row), "`].")]
         pub struct $table;
 
         #[doc = concat!("Streaming Parquet writer for [`", stringify!($table), "`].")]
