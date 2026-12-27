@@ -27,18 +27,24 @@ class Link(NamedTuple):
     direct: int | None
     controller: int | None
     ordinals: list[int]
+    controller_candidates: list[int]
 
 
-def reconcile(controller, observations):
-    """Do not promote a partial binding or arbitrate a disagreement."""
+def reconcile(controller, observations, *, witnesses=()):
+    """A partial history can contradict a link even when it cannot establish one."""
     states = {state for matches in observations for state in matches}
     direct = next(iter(states)) if len(states) == 1 and all(observations) else None
     ordinals = sorted({i for matches in observations for i in matches.values()})
-    if len(states) > 1 or (controller and states and controller not in states):
-        return Link(None, "conflict", direct, controller, ordinals)
-    if direct:
-        return Link(direct, "both" if controller else "player_info", direct, controller, ordinals)
-    return Link(controller, "controller" if controller else "unknown", None, controller, ordinals)
+    known = set(witnesses)
+    if controller:
+        known.add(controller)
+    if len(states | known) > 1:
+        player, source = None, "conflict"
+    elif direct:
+        player, source = direct, "both" if controller else "player_info"
+    else:
+        player, source = controller, "controller" if controller else "unknown"
+    return Link(player, source, direct, controller, ordinals, sorted(known))
 
 
 class Bindings:

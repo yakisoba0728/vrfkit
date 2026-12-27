@@ -78,7 +78,7 @@ class BindingTests(unittest.TestCase):
 
 
 class BalanceTests(EconomyFixture):
-    def documents(self, fields, *, build="12.06", handle=29):
+    def documents(self, fields, *, build="12.06", handle=29, history=False):
         target = A | {"info": INFO}
         writes = [dict(r, channel_index=INFO // 2) for r in
                   info_rows(target, 1900, 10, 0, RoundNumber=0, StartOfRoundMoney=0, EndOfRoundMoney=800)]
@@ -94,12 +94,15 @@ class BalanceTests(EconomyFixture):
         table = read_parquet(net)
         pq.write_table(table.append_column("outer_net_guid", pa.nulls(table.num_rows, pa.uint32())), net)
         money = economy.build(self.export)
+        if history:
+            return money["round_snapshots"][0], money["counts"]
         records = observations.build(self.export)
         snapshot, = money["round_snapshots"]
         balance, = records["round_balances"]
         self.assertEqual(balance["player_state_guid"], snapshot["player_state_net_guid"])
         self.assertEqual(balance["player_link"], snapshot["player_join_source"])
         self.assertEqual(balance["player_info_row_ordinals"], snapshot["player_info_row_ordinals"])
+        self.assertEqual(balance["controller_player_state_candidates"], snapshot["controller_player_state_candidates"])
         return snapshot, money["counts"]
 
     def test_direct_binding_recovers_money_across_the_handle_shift_and_keeps_explicit_zero(self):
@@ -127,3 +130,35 @@ class BalanceTests(EconomyFixture):
             self.assertEqual(result["direct_player_state_net_guid"], A["ps"])
             self.assertEqual(result["controller_player_state_net_guid"], player["ps"])
             self.assertEqual(result["subject"], A["subject"] if player is A else None)
+
+    def test_controller_changes_and_partial_histories_preserve_contrary_witnesses(self):
+        for first, last, expected in ((A, B, "conflict"), (B, A, "conflict"), (B, None, "conflict"),
+                                      (None, B, "conflict"), (A, None, "player_info"),
+                                      (None, A, "player_info"), (A, A, "both")):
+            with self.subTest(first=first, last=last):
+                fields = [reference()]
+                for packet, player in ((3, first), (7, last)):
+                    owner = 90 + packet if player else 0
+                    fields.append(row(10, packet, INFO, player_info.GROUP, "Owner", value_i64=owner))
+                    if player:
+                        fields.append(row(10, packet, player["ps"], PS_GROUP, "Owner", value_i64=owner))
+                    if packet == 3:
+                        fields.extend(dict(r, channel_index=INFO // 2) for r in
+                                      info_rows(A | {"info": INFO}, 10, 5, 0, StartOfRoundMoney=300))
+                result, counts = self.documents(fields, history=True)
+                self.assertEqual(result["player_join_source"], expected)
+                self.assertEqual(result["controller_player_state_candidates"],
+                                 sorted({p["ps"] for p in (first, last) if p}))
+                self.assertEqual(result["subject"], None if expected == "conflict" else A["subject"])
+                self.assertEqual(result["round_infos_values"]["EndOfRoundMoney"], 800)
+                self.assertEqual(counts["RoundInfos elements with conflicting player links"], expected == "conflict")
+
+    def test_ambiguous_controller_writes_cannot_erase_a_conflicting_player(self):
+        fields = [reference()]
+        for player in (A, B):
+            for actor, group in ((INFO, player_info.GROUP), (player["ps"], PS_GROUP)):
+                fields.append(row(9, 8, actor, group, "Owner", value_i64=player["ctrl"]))
+        result, _ = self.documents(fields, history=True)
+        self.assertEqual(result["player_join_source"], "conflict")
+        self.assertEqual(result["controller_player_state_candidates"], [10, 20])
+        self.assertIsNone(result["subject"])

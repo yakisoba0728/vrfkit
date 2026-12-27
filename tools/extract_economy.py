@@ -318,7 +318,7 @@ def _info_players(reads, positions, subjects, counts, bindings):
                 counts["RoundInfos actors with more than one owner"] += len(owners) > 1
             for point, values in history.items():
                 counts["ambiguous Owner updates"] += len(values) > 1
-                changes.append((point, side, actor, next(iter(values)) if len(values) == 1 else None))
+                changes.append((point, side, actor, values))
     changes.sort(key=lambda item: item[0])
     current = {}
     linked = (defaultdict(set), defaultdict(set))
@@ -327,23 +327,28 @@ def _info_players(reads, positions, subjects, counts, bindings):
     cursor = 0
     for point, key in sorted((point, key) for key, points in positions.items() for point in points):
         while cursor < len(changes) and changes[cursor][0] <= point:
-            _, side, actor, controller = changes[cursor]
+            _, side, actor, values = changes[cursor]
             cursor += 1
-            if previous := current.get((side, actor)):
-                linked[side][previous].discard(actor)
-            current[(side, actor)] = controller
-            if controller:
-                linked[side][controller].add(actor)
+            for previous in current.get((side, actor), ()):
+                if previous:
+                    linked[side][previous].discard(actor)
+            current[side, actor] = values
+            for controller in values:
+                if controller:
+                    linked[side][controller].add(actor)
         info = key[0]
-        controller = current.get((0, info))
-        states = linked[1].get(controller, ())
+        owners = current.get((0, info), ())
+        states = {state for owner in owners if owner for state in linked[1].get(owner, ())}
+        candidates[key].update(states)
         player = None
         if len(states) > 1:
             multiple.add(info)
-        elif states:
+        elif states and len(owners) == 1:
+            controller, = owners
+            state, = states
             if len(linked[0][controller]) > 1:
                 shared.add(info)
-            elif (state := next(iter(states))) in subjects:
+            elif state in subjects and len(current[1, state]) == 1:
                 player = state
         candidates[key].add(player)
 
@@ -355,7 +360,7 @@ def _info_players(reads, positions, subjects, counts, bindings):
     result = {}
     for key, points in positions.items():
         matches = [bindings.prior(*reads.windows[key[0], *point]["first"]) for point in points]
-        link = player_info.reconcile(players.get(key), matches)
+        link = player_info.reconcile(players.get(key), matches, witnesses=candidates[key] - {None})
         counts["RoundInfos elements recovered by PlayerInfo"] += link.source == "player_info" and link.player in subjects
         counts["RoundInfos elements with both player links"] += link.source == "both"
         counts["RoundInfos elements with conflicting player links"] += link.source == "conflict"
@@ -497,6 +502,7 @@ def _snapshots(state: dict, players: dict, subjects: dict, reads: _Reads, rounds
             counts["RoundInfos elements without a RoundNumber"] += 1
         row = {"subject": subjects.get(player), "player_state_net_guid": player,
                "player_join_source": link.source, "controller_player_state_net_guid": link.controller,
+               "controller_player_state_candidates": link.controller_candidates,
                "direct_player_state_net_guid": link.direct, "player_info_row_ordinals": link.ordinals,
                "round_infos_values": {member: values.get(member) for member in ROUND_INFO_MEMBERS},
                "owner_info_net_guid": actor, "round_index": index, "round_number": number,

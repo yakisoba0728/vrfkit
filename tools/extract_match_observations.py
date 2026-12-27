@@ -633,7 +633,7 @@ def _round_balances(streams: _Streams, ambiguous: Counter, bindings) -> tuple[li
                       if controller and _value_at(timeline, time_ms, packet_id) == controller]
             state = players[0] if len(players) == len(owners) == 1 else None
             matches = bindings.prior(*streams.balance_rows[info_guid, slot, time_ms, packet_id])
-            link = player_info.reconcile(state, [matches])
+            link = player_info.reconcile(state, [matches], witnesses=players)
             join_source = "unavailable"
             if link.direct and link.player:
                 join_source = "PlayerState.PlayerInfo@prior"
@@ -645,6 +645,7 @@ def _round_balances(streams: _Streams, ambiguous: Counter, bindings) -> tuple[li
                 "time_ms": time_ms, "packet_id": packet_id, "owner_exclusive_info_guid": info_guid,
                 "owner_controller_guid": controller, "player_state_guid": link.player, "player_join_source": join_source,
                 "player_link": link.source, "controller_player_state_guid": link.controller,
+                "controller_player_state_candidates": link.controller_candidates,
                 "direct_player_state_guid": link.direct, "player_info_row_ordinals": link.ordinals,
                 "round_info_slot": slot, "value_kind": value_kind, "money": value,
             })
