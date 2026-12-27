@@ -109,9 +109,27 @@ def _observe(reader, vote, row, event):
             vote["states"].append({**event, "code": code})
 
 
-def _last(rows, time_ms, field=None):
-    return next((r for r in reversed(rows) if r["time_ms"] <= time_ms
-                 and (field is None or r["field"] == field)), None)
+def _prior(rows, at):
+    return next((r for r in reversed(rows) if r["physical_row_ordinal"] < at["physical_row_ordinal"]), None)
+
+
+def _tallies(vote, at, players):
+    # Option writes can follow the state in the same tick. Keep their order explicit.
+    def read(side, key):
+        return next((r for r in reversed(vote[side]) if r["time_ms"] <= at["time_ms"]
+                     and r["field"] == key), None)
+
+    rows = {"affirmative": read("yes", "Votes"), "negative": read("no", "Votes"),
+            "votes_needed": read("yes", "VotesNeeded")}
+    values = {k: r and r["value"] for k, r in rows.items()}
+    yes, no, needed = values["affirmative"], values["negative"], values["votes_needed"]
+    total = (yes or 0) + (no or 0)
+    within = total <= len(players) if players and (yes is not None or no is not None) else None
+    vote.update(values, threshold_met=yes >= needed if needed and yes is not None else None,
+                tallies_within_roster=within, tally_rows={
+                    k: r and {"physical_row_ordinal": r["physical_row_ordinal"],
+                              "after_state": r["physical_row_ordinal"] > at["physical_row_ordinal"]}
+                    for k, r in rows.items()})
 
 
 def _finish(vote, teams):
@@ -119,14 +137,11 @@ def _finish(vote, teams):
     decision = next((r for r in vote["states"] if r["code"] == 3), None)
     at = decision or last
     time_ms = at["time_ms"]
-    # Option writes can follow the deciding state in the same tick.
-    yes, needed = (_last(vote["yes"], time_ms, key) for key in ("Votes", "VotesNeeded"))
-    yes, needed = yes and yes["value"], needed and needed["value"]
-    threshold = yes >= needed if needed and yes is not None else None
-    request = _last(vote["requesters"], time_ms)
+    request = _prior(vote["requesters"], at)
     requester = request and request["player_state_net_guid"]
-    roster = _last(vote["rosters"], time_ms)
+    roster = _prior(vote["rosters"], at)
     players = roster["players"] if roster else []
+    _tallies(vote, at, players)
     assigned = {p: teams[p] for p in players if p in teams and teams[p]["time_ms"] <= time_ms
                 and teams[p]["packet_id"] <= at["packet_id"]
                 and teams[p]["physical_row_ordinal"] < at["physical_row_ordinal"]}
@@ -135,8 +150,9 @@ def _finish(vote, teams):
              and len(sides) == (2 if vote["kind"] == "draw" else 1))
     vote.update(decision=decision, terminal_state=last["code"], requester=requester, valid_roster=valid,
                 team=next(iter(sides)) if valid and len(sides) == 1 else None,
-                team_rows=[r["physical_row_ordinal"] for r in assigned.values()], affirmative=yes,
-                votes_needed=needed, threshold_met=threshold)
+                team_rows=[r["physical_row_ordinal"] for r in assigned.values()],
+                requester_row_ordinal=request and request["physical_row_ordinal"],
+                roster_row_ordinal=roster and roster["physical_row_ordinal"])
 
 
 def _timer(reader, row, event, opened):
@@ -197,6 +213,7 @@ def _timeouts(rows, votes):
         first = events[0]
         complete = _complete(events)
         candidates = [v for v in votes if v["kind"] == "timeout" and v["threshold_met"] and v["valid_roster"]
+                      and v["tallies_within_roster"]
                       and v["requester"] == first["value"] and v["decision"]
                       and v["decision"]["time_ms"] == first["time_ms"]] if complete else []
         match = candidates[0]["actor_net_guid"] if len(candidates) == 1 else None
@@ -222,6 +239,10 @@ def _corroboration(votes, summary, results):
     if len(hits) != 1:
         return None
     vote, = hits
+    state = summary.get("state")
+    if (not vote["tallies_within_roster"]
+            or (state and vote["decision"]["time_ms"] > state["time_ms"])):
+        return None
     position = vote["decision"]["physical_row_ordinal"]
     answer = {"kind": vote["kind"], "actor_net_guid": vote["actor_net_guid"], "decision_row_ordinal": position,
               "threshold_met": vote["threshold_met"]}
