@@ -33,6 +33,15 @@ pub struct RewardWrite {
 }
 
 impl RewardWrite {
+    /// Static index and little-endian bit pattern of each transmitted word.
+    /// Omitted slots are skipped. Explicit zero and high bits are preserved.
+    pub fn word_writes(&self) -> impl DoubleEndedIterator<Item = (usize, u32)> + '_ {
+        self.words
+            .iter()
+            .enumerate()
+            .filter_map(|(index, word)| word.map(|bytes| (index, u32::from_le_bytes(bytes))))
+    }
+
     /// Number of individual member windows present in this write.
     pub fn leaf_count(&self) -> usize {
         self.words.iter().flatten().count()

@@ -303,9 +303,8 @@ impl Builder {
             .iter()
             .filter(|v| Self::WIRE_ROUTES.contains(&v.route))
         {
-            let rows = batch
-                .fields
-                .get(obs.fields.clone())
+            let rows = obs
+                .source(batch.fields)
                 .filter(|r| !r.is_empty() && obs.fields.start >= end)
                 .ok_or(Error::Incomplete)?;
             end = obs.fields.end;

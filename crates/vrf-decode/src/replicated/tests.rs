@@ -357,6 +357,7 @@ fn reward_updates_preserve_each_word_and_all_declared_members() {
         let update = &decoded.writes[0];
         assert_eq!(update.index, 6);
         assert_eq!(update.words, words.map(|word| Some(word.to_le_bytes())));
+        assert!(update.word_writes().eq(words.into_iter().enumerate()));
         assert_eq!(update.name.as_deref(), Some("Example"));
         assert_eq!(
             update.localized_name,
@@ -417,6 +418,8 @@ fn sparse_rewards_distinguish_zero_absence_truncation_and_no_writes() {
     };
     b.words[4] = Some([0; 4]);
     assert_eq!(delta.writes, [a, b]);
+    assert!(delta.writes[0].word_writes().eq([(1, 0)]));
+    assert!(delta.writes[1].word_writes().eq([(4, 0)]));
     assert_eq!(
         delta
             .writes

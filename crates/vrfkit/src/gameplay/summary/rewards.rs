@@ -110,7 +110,7 @@ impl Builder {
     ) -> Result<(), MatchError> {
         for obs in values.iter().filter(|v| v.route == Route::TrackedRewards) {
             let (Some([field]), Ok(Value::TrackedRewards(delta))) =
-                (fields.get(obs.fields.clone()), &obs.value)
+                (obs.source(fields), &obs.value)
             else {
                 return Err(MatchError::Rewards);
             };

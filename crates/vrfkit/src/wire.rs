@@ -2,7 +2,7 @@
 //!
 //! Select routes with [`crate::ReadOptions::with_wire_routes`] or request
 //! every route with [`crate::ReadOptions::with_wire_values`]. For each observation,
-//! `&batch.fields[observation.fields.clone()]` is the complete source in that
+//! `observation.source(batch.fields)` is the complete source in that
 //! callback. Indices start over with each packet. Main-stream observations
 //! and each checkpoint have independent counters and NetGUID namespaces.
 //! No inferred item names, asset catalogue or audio playback are involved.
@@ -43,11 +43,28 @@ pub use vrf_decode::replicated::{
 };
 pub use vrf_decode::{FTextArgument, FTextArgumentValue, FTextName, FTextNumberFormat, FTextTree};
 
-/// An observed wire identity. Each variant has a separate zero-inclusive
-/// counter even when multiple variants use the same value type.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum Route {
+macro_rules! routes {
+    ($($variant:ident,)+) => {
+        /// One observed wire identity, with independent zero-inclusive counts.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        #[non_exhaustive]
+        pub enum Route { $($variant,)+ }
+
+        impl Route {
+            /// All routes in counter order. Its length grows as routes are added.
+            pub const ALL: [Self; [$(Self::$variant,)+].len()] = [$(Self::$variant,)+];
+
+            /// Iterate all supported routes without depending on their count.
+            pub fn all() -> impl ExactSizeIterator<Item = Self> + DoubleEndedIterator {
+                Self::ALL.into_iter()
+            }
+        }
+
+        const _: () = assert!(Route::ALL.len() <= u64::BITS as usize);
+    };
+}
+
+routes! {
     SlotModifiers,
     MultiContents,
     AttachmentDataAssetIds,
@@ -81,47 +98,10 @@ pub enum Route {
     SectionLifeChange,
 }
 
-impl Route {
-    /// All supported routes, in the order returned by [`Counts::iter`].
-    pub const ALL: [Self; 31] = [
-        Self::SlotModifiers,
-        Self::MultiContents,
-        Self::AttachmentDataAssetIds,
-        Self::TeamSwitches,
-        Self::AllSwitches,
-        Self::SpecificAllies,
-        Self::PredictedForceModules,
-        Self::ForceCleanup,
-        Self::Skin,
-        Self::SkinLevel,
-        Self::Charm,
-        Self::CharmLevel,
-        Self::Chroma,
-        Self::TrackedRewards,
-        Self::InputCapture,
-        Self::EffectStop,
-        Self::MeleeImpact,
-        Self::ActiveEffects,
-        Self::AbilityTunings,
-        Self::HaloAction,
-        Self::BombBeep,
-        Self::ZoomTransition,
-        Self::ZoomCooldown,
-        Self::VoiceEvent,
-        Self::VoicePriority,
-        Self::GameplayEffects,
-        Self::DamageBase,
-        Self::DamagePoint,
-        Self::Heal,
-        Self::OverhealDecay,
-        Self::SectionLifeChange,
-    ];
-}
-
 /// Set of selected wire identities. Selection only affects companion values.
 /// The default set is empty. Raw fields and source indices are unchanged.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub struct Routes(u32);
+pub struct Routes(u64);
 
 impl Routes {
     pub const NONE: Self = Self(0);
@@ -144,11 +124,25 @@ impl Routes {
         self.0 & (1 << route as usize) != 0
     }
 
+    /// Combine selections, retaining each identity once.
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    #[must_use]
+    pub const fn len(self) -> usize {
+        self.0.count_ones() as usize
+    }
+
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
     /// Selected routes in the same order as [`Route::ALL`].
     pub fn iter(self) -> impl Iterator<Item = Route> {
-        Route::ALL
-            .into_iter()
-            .filter(move |&route| self.contains(route))
+        Route::all().filter(move |&route| self.contains(route))
     }
 }
 
@@ -330,6 +324,15 @@ pub struct Observation {
     pub value: Result<Value, Error>,
 }
 
+impl Observation {
+    /// Borrow the source from the original packet's field slice. The range
+    /// is local to that packet and cannot identify a different batch.
+    #[must_use]
+    pub fn source<'a>(&self, fields: &'a [FieldRecord]) -> Option<&'a [FieldRecord]> {
+        fields.get(self.fields.clone())
+    }
+}
+
 /// One route's totals. `observed` equals `decoded` plus the three refusal
 /// counters. Counts of bits, elements and leaves cover successful values.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -385,11 +388,20 @@ impl RouteCounts {
 }
 
 /// All route counters in one stream or checkpoint.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Counts {
     /// Distinguishes unselected routes from selected routes with no observations.
     pub routes: Routes,
     totals: Box<[RouteCounts; Route::ALL.len()]>,
+}
+
+impl Default for Counts {
+    fn default() -> Self {
+        Self {
+            routes: Routes::NONE,
+            totals: Box::new([RouteCounts::default(); Route::ALL.len()]),
+        }
+    }
 }
 
 impl Counts {
@@ -404,7 +416,7 @@ impl Counts {
 
     /// Fixed order, including zeroes for every unselected route.
     pub fn iter(&self) -> impl ExactSizeIterator<Item = (Route, &RouteCounts)> {
-        Route::ALL.into_iter().map(|route| (route, self.get(route)))
+        Route::all().map(|route| (route, self.get(route)))
     }
 }
 

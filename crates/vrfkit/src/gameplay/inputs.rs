@@ -285,7 +285,7 @@ impl InputTimeline {
                 .ok_or(Error::Incomplete)?;
             self.writes(preceding, self.fields + next as u64, layout)?;
             let ordinal = self.fields + obs.fields.start as u64;
-            let rows = fields.get(obs.fields.clone()).ok_or(Error::Incomplete)?;
+            let rows = obs.source(fields).ok_or(Error::Incomplete)?;
             match (obs.route, &obs.value, rows) {
                 (Route::MultiContents, Ok(Value::MultiContents(delta)), [row]) => {
                     self.summary.multi(row, ordinal, delta)?;

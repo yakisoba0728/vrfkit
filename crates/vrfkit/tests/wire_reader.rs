@@ -162,7 +162,10 @@ fn wire_values_preserve_raw_rows_and_follow_each_snapshots_declarations() {
                     scopes.push(index);
                     assert_eq!(row.route, Route::TeamSwitches);
                     assert_eq!(row.fields, 0..1);
-                    let source = &batch.fields[row.fields.start];
+                    let [source] = row.source(batch.fields).unwrap() else {
+                        panic!()
+                    };
+                    assert!(row.source(&[]).is_none());
                     assert_eq!(source.handle, 2);
                     assert_eq!(
                         source.field_name.as_deref(),
@@ -196,6 +199,13 @@ fn wire_values_preserve_raw_rows_and_follow_each_snapshots_declarations() {
 #[test]
 fn route_selection_replaces_previous_choices_and_keeps_counter_order() {
     assert_eq!(ReadOptions::default().wire_routes, Routes::NONE);
+    assert!(Routes::NONE.is_empty());
+    assert_eq!(Routes::ALL.len(), Route::all().len());
+    assert!(
+        Route::all()
+            .enumerate()
+            .all(|(i, route)| route as usize == i)
+    );
     assert!(Routes::ALL.iter().eq(Route::ALL));
     assert_eq!(Routes::NONE.iter().next(), None);
     for route in Route::ALL {
@@ -208,6 +218,12 @@ fn route_selection_replaces_previous_choices_and_keeps_counter_order() {
         assert!(format!("{:?}", one.wire_routes).contains(&format!("{route:?}")));
     }
     let mixed = Routes::only(&[Route::MeleeImpact, Route::Skin, Route::SlotModifiers]);
+    let extra = ReadOptions::default()
+        .with_wire_routes(&[Route::Skin])
+        .with_additional_wire_routes(&[Route::MeleeImpact, Route::Skin, Route::SlotModifiers]);
+    assert_eq!(extra.wire_routes, mixed);
+    assert_eq!(extra.wire_routes.len(), 3);
+    assert_eq!(extra.with_wire_routes(&[]).wire_routes, Routes::NONE);
     assert!(
         mixed
             .iter()

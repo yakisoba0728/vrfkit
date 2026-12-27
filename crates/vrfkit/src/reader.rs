@@ -120,6 +120,14 @@ impl ReadOptions {
         self
     }
 
+    /// Add companion routes, for example to run two gameplay builders
+    /// that require different observations during the same read.
+    #[must_use]
+    pub const fn with_additional_wire_routes(mut self, routes: &[crate::wire::Route]) -> Self {
+        self.wire_routes = self.wire_routes.union(crate::wire::Routes::only(routes));
+        self
+    }
+
     fn movement_capture(self) -> MovementCapture {
         if self.movement_wire {
             MovementCapture::Wire
@@ -367,12 +375,11 @@ impl ReplayReader {
 
     /// Decode with explicit limits for this read's replay-wide schema cache.
     ///
-    /// The limits cover registered groups and declared field slots, including
-    /// empty slots. They do not bound total memory, input or decompressed
-    /// buffers, strings, GUID mappings or output retained by the consumer.
-    /// Zero is allowed: zero groups refuses every declaration; zero slots
-    /// allows only empty groups. Raising a limit increases the allocation an
-    /// input can request. Checkpoints are still skipped.
+    /// The limits cover groups, declared slots (including empty slots),
+    /// path rebuilds, live GUID mappings and retained schema text. Total
+    /// memory, input buffers, decompressed chunks and consumer storage
+    /// remain independent. Zero groups refuses all group declarations.
+    /// Zero slots permits empty groups. Checkpoints are still skipped.
     ///
     /// A refused declaration returns [`ReadError::Replay`]. Its error source
     /// chain retains [`crate::SchemaError::ResourceLimit`] with the requested

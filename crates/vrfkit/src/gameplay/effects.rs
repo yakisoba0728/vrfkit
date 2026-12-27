@@ -205,10 +205,7 @@ impl Builder {
             if obs.fields.start < end {
                 return Err(Error::Incomplete);
             }
-            let rows = batch
-                .fields
-                .get(obs.fields.clone())
-                .ok_or(Error::Incomplete)?;
+            let rows = obs.source(batch.fields).ok_or(Error::Incomplete)?;
             end = obs.fields.end;
             let start = self.fields + obs.fields.start as u64;
             self.window(batch.schema, rows, start, &obs.value)?;
