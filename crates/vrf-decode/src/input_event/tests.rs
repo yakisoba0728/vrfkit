@@ -106,9 +106,10 @@ fn shifted_slot_selection_reads_the_second_item_instead_of_a_plausible_third() {
 #[test]
 fn every_ten_bit_selection_needs_the_measured_build_slot_and_index() {
     let early = [(12, 1), (12, 2), (13, 1), (13, 2), (13, 3)];
-    let late = [(13, 1), (13, 2), (14, 1), (14, 2)];
+    let late = [(13, 1), (13, 2), (14, 1), (14, 2), (14, 3)];
     for (branch, stride, pairs) in [
         (EARLY, 128, early.as_slice()),
+        ("++Ares-Core+release-13.10", 256, &late[..4]),
         (SHIFTED, 256, late.as_slice()),
         ("++Ares-Core+release-13.09", 0, &[][..]),
         ("++Ares-Core+release-china-13.11", 0, &[][..]),
@@ -131,6 +132,29 @@ fn every_ten_bit_selection_needs_the_measured_build_slot_and_index() {
                 }),
                 "{branch} word {word}"
             );
+        }
+    }
+}
+
+#[test]
+fn fourth_item_is_scoped_to_both_edges_of_slot_14_on_13_11() {
+    for pressed in [false, true] {
+        let (bytes, n) =
+            window(1, BitWriter::new().bit(pressed).bits(14, 8).bits(3, 2), 0).finish();
+        assert_eq!(
+            decode(&bytes, n, SHIFTED),
+            Ok(InputEvent::SlotButton {
+                pressed,
+                slot: 14,
+                item_index: 3
+            })
+        );
+        for build in [
+            EARLY,
+            "++Ares-Core+release-13.10",
+            "++Ares-Core+release-china-13.11",
+        ] {
+            assert_eq!(decode(&bytes, n, build), Err(Error::Unsupported));
         }
     }
 }

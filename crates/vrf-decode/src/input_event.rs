@@ -58,7 +58,7 @@ pub enum Error {
     Time,
 }
 
-fn slot_selection(word: u32, index_bits: u8) -> Result<(u8, u8), Error> {
+fn slot_selection(word: u32, layout: Layout) -> Result<(u8, u8), Error> {
     // Only the low four bits were nonzero below the index. A ten-bit
     // selection of 269 means (13, 2) on 13.05 and (13, 1) on 13.11.
     if word & 0x70 != 0 {
@@ -66,10 +66,11 @@ fn slot_selection(word: u32, index_bits: u8) -> Result<(u8, u8), Error> {
     }
     let slot = (word & 15) as u8;
     let high = (word >> 7) as u8;
-    let index = match (index_bits, slot, high) {
+    let index = match (layout.index_bits, slot, high) {
         (_, _, 0) => 0,
         (3, 12 | 13, 1 | 2) | (3, 13, 3) => high,
         (2, 13 | 14, 2 | 4) => high / 2,
+        (2, 14, 6) if layout.fourth_in_slot_14 => 3,
         _ => return Err(Error::Unsupported),
     };
     Ok((slot, index))
@@ -149,6 +150,7 @@ pub struct InputCapture {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Layout {
     index_bits: u8,
+    fourth_in_slot_14: bool,
     relinquish: bool,
 }
 
@@ -165,6 +167,7 @@ impl Layout {
         };
         Some(Self {
             index_bits,
+            fourth_in_slot_14: version == "13.11",
             relinquish: !matches!(version, "12.10" | "12.11" | "13.00"),
         })
     }
@@ -203,8 +206,7 @@ impl Layout {
             (0, 41) => timed_button(&mut body)?,
             (1, 15) => {
                 let pressed = body.read_bit()?;
-                let (slot, item_index) =
-                    slot_selection(body.read_bits(10)? as u32, self.index_bits)?;
+                let (slot, item_index) = slot_selection(body.read_bits(10)? as u32, self)?;
                 InputEvent::SlotButton {
                     pressed,
                     slot,
