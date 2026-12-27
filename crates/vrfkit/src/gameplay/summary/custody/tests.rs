@@ -306,12 +306,12 @@ fn ownership_requires_a_matching_actor_lifetime_including_packet_ties() {
                 owner.packet_id = 5;
                 b.actor(&actor(ITEM, BOMB, "close", 4), 4);
             }
-            3 => b.actors[0].boundary.as_mut().unwrap().packet = 5,
+            3 => b.actors[0].packet = 5,
             4 => {
                 b.actor(&actor(ITEM, BOMB, "close", 3), 3);
                 b.actor(&actor(ITEM, BOMB, "open", 5), 4);
             }
-            5 => b.actors[0].boundary = None,
+            5 => b.actors[0].event = "dormant",
             _ => unreachable!(),
         }
         if case == 3 {
@@ -456,4 +456,108 @@ fn ordered_inventory_respects_packet_order_at_the_actor_close() {
         assert!(custody.intervals[0].in_hand);
         assert_eq!(custody.intervals[0].ordered_in_hand(), packet <= 20);
     }
+}
+
+#[test]
+fn pickup_identity_needs_an_earlier_open_or_a_unique_same_frame_open() {
+    for (opened, close, expected) in [
+        (8, false, SpikeHolder::Loose),
+        (10, false, SpikeHolder::Loose),
+        (10, true, SpikeHolder::Unknown),
+        (50, false, SpikeHolder::Unknown),
+    ] {
+        let mut b = builder();
+        let mut pickup = actor(30, GROUND, "open", opened);
+        pickup.packet_id += 1;
+        b.actor(&pickup, 2);
+        if close {
+            pickup.event = "close";
+            b.actor(&pickup, 3);
+        }
+        fields(&mut b, &[row("Owner", 10, 30)]);
+        let c = b.finish(&roster(), &[]).unwrap();
+        assert_eq!(c.intervals[0].holder, expected);
+        assert_eq!(c.intervals[0].owner_class.as_deref(), Some(GROUND));
+    }
+    let mut b = builder();
+    b.actor(&actor(30, "", "open", 8), 2);
+    b.actor(&actor(30, GROUND, "close", 50), 3);
+    fields(&mut b, &[row("Owner", 10, 30)]);
+    let c = b.finish(&roster(), &[]).unwrap();
+    assert_eq!(c.intervals[0].holder, SpikeHolder::Unknown);
+}
+
+fn wake_builder() -> Builder {
+    let mut b = builder();
+    b.fold_wakes = true;
+    fields(&mut b, &[row("Instigator", 2, BODY), row("Owner", 3, BOT)]);
+    b
+}
+
+#[test]
+fn compatible_wakes_retain_the_proxy_and_do_not_recycle_the_spike() {
+    for channel in [0, 8] {
+        let mut b = wake_builder();
+        for (i, (id, class)) in [(BOT, PROXY), (ITEM, BOMB)].into_iter().enumerate() {
+            let mut boundary = actor(id, class, "dormant", 4);
+            b.actor(&boundary, 2 + i as u64);
+            boundary = actor(id, class, "open", 5);
+            boundary.channel_index = channel;
+            b.actor(&boundary, 4 + i as u64);
+            boundary = actor(id, class, "close", 7);
+            boundary.channel_index = channel;
+            b.actor(&boundary, 6 + i as u64);
+        }
+        let c = b.finish(&roster(), &[]).unwrap();
+        let interval = c.carrier_at(6).unwrap();
+        assert!(matches!(
+            interval.holder,
+            SpikeHolder::Proxy {
+                instigator_field_row: 0,
+                ..
+            }
+        ));
+        assert_eq!(interval.from_ms, 3);
+        assert_eq!(interval.to_ms, Some(7));
+        assert!(c.carrier_at(7).is_none());
+    }
+    let mut b = wake_builder();
+    b.actor(&actor(BOT, PROXY, "close", 4), 2);
+    b.actor(&actor(BOT, PROXY, "open", 5), 3);
+    let c = b.finish(&roster(), &[]).unwrap();
+    assert!(c.carrier_at(3).is_some());
+    assert!(c.carrier_at(6).is_none());
+}
+
+#[test]
+fn wakes_reject_overlaps_changed_classes_regressions_and_recycled_spikes() {
+    for i in 0..7 {
+        let mut b = wake_builder();
+        let mut sleep = actor(ITEM, BOMB, "dormant", 4);
+        let mut wake = actor(ITEM, BOMB, "open", 5);
+        match i {
+            0 => sleep.event = "close",
+            1 => sleep.channel_index = 4,
+            2 => wake.class_path = Some(PROXY.into()),
+            3 => wake.packet_id = 3,
+            4 => wake.time_ms = 3,
+            5 => wake.class_path = None,
+            _ => {}
+        }
+        if i != 6 {
+            b.actor(&sleep, 2);
+        }
+        b.actor(&wake, 3);
+        assert_eq!(
+            b.finish(&roster(), &[]),
+            Err(MatchError::Custody),
+            "case {i}"
+        );
+    }
+    let mut b = wake_builder();
+    b.actor(&actor(BOT, PROXY, "open", 5), 2);
+    assert_eq!(b.finish(&roster(), &[]), Err(MatchError::Custody));
+    let default = MatchBuilder::default();
+    assert!(!default.custody.fold_wakes);
+    assert!(default.with_custody_wakes(true).custody.fold_wakes);
 }

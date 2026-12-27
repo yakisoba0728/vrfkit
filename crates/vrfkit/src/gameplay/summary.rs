@@ -106,6 +106,16 @@ impl MatchBuilder {
     /// Companion routes for rewards and explicit eliminated-team lists.
     pub const WIRE_ROUTES: &'static [Route] = &[Route::TrackedRewards, Route::RoundResults];
 
+    /// Treat matching Spike and proxy opens after dormancy as wakes.
+    /// A wake can change channel and retains the prior proxy instigator.
+    /// The default v1 behavior resets proxies on every open and requires
+    /// exactly one physical Spike open. A real close always ends that life.
+    #[must_use]
+    pub fn with_custody_wakes(mut self, enabled: bool) -> Self {
+        self.custody.fold_wakes = enabled;
+        self
+    }
+
     /// Observe every Reader callback in file order, including metadata.
     ///
     /// # Errors

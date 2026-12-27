@@ -71,7 +71,8 @@ pub struct CustodyInterval {
     pub bomb_net_guid: u32,
     pub owner_net_guid: u32,
     pub owner_field_row: u64,
-    /// Complete class path when available in the actor stream.
+    /// Class path observed anywhere in the actor stream. A later frame's
+    /// class alone cannot establish a loose pickup at this interval's start.
     pub owner_class: Option<Arc<str>>,
     pub holder: SpikeHolder,
     pub source: CustodySource,
@@ -197,11 +198,16 @@ fn inventory_evidence(
 struct ActorEvent {
     actor: u32,
     class: Option<Arc<str>>,
-    boundary: Option<Change>,
+    event: &'static str,
+    channel: u32,
+    packet: u32,
+    time_ms: u32,
+    ordinal: u64,
 }
 
 #[derive(Default)]
 pub(super) struct Builder {
+    pub(super) fold_wakes: bool,
     owners: BTreeMap<u32, Vec<Change>>,
     proxies: BTreeMap<u32, Vec<Change>>,
     actors: Vec<ActorEvent>,
@@ -222,20 +228,14 @@ fn reference(field: &FieldRecord, declared: bool) -> Result<u32, MatchError> {
 
 impl Builder {
     pub fn actor(&mut self, row: &ActorRecord, ordinal: u64) {
-        let source = match row.event {
-            "open" => Some(CustodySource::ActorOpen(ordinal)),
-            "close" => Some(CustodySource::ActorClose(ordinal)),
-            _ => None,
-        };
         self.actors.push(ActorEvent {
             actor: row.actor_net_guid,
             class: row.class_path.clone(),
-            boundary: source.map(|source| Change {
-                time_ms: row.time_ms,
-                packet: row.packet_id,
-                source,
-                target: 0,
-            }),
+            event: row.event,
+            channel: row.channel_index,
+            packet: row.packet_id,
+            time_ms: row.time_ms,
+            ordinal,
         });
     }
 
@@ -293,7 +293,7 @@ impl Builder {
         if self.owners.is_empty() {
             return Ok(custody);
         }
-        let actors = related_actors(&self.owners, self.actors, self.proxies)?;
+        let actors = related_actors(&self.owners, self.actors, self.proxies, self.fold_wakes)?;
         let mut inventory = BTreeMap::<_, Vec<_>>::new();
         for (actor, mut writes) in self.inventory {
             writes.sort_unstable_by_key(|&(at, _)| at);
@@ -337,7 +337,47 @@ impl Builder {
 #[derive(Default)]
 struct Actor {
     class: Option<Arc<str>>,
+    first_named_open: Option<Position>,
     changes: Vec<Change>,
+    lifetime: Lifetime,
+}
+
+#[derive(Default)]
+struct Lifetime {
+    channel: Option<u32>,
+    dormant: bool,
+    last: Option<(u32, u32)>,
+}
+
+impl Lifetime {
+    // Only a wake can continue the lifetime on a different channel.
+    fn is_wake(&mut self, e: &ActorEvent) -> Result<bool, MatchError> {
+        if self
+            .last
+            .is_some_and(|(ms, packet)| e.time_ms < ms || e.packet < packet)
+        {
+            return Err(MatchError::Custody);
+        }
+        self.last = Some((e.time_ms, e.packet));
+        let mut wake = false;
+        match e.event {
+            "open" if self.channel.is_none() || self.dormant => {
+                if e.class.as_deref().is_none_or(str::is_empty) {
+                    return Err(MatchError::Custody);
+                }
+                wake = self.dormant;
+                self.channel = Some(e.channel);
+                self.dormant = false;
+            }
+            "dormant" if !self.dormant && self.channel == Some(e.channel) => self.dormant = true,
+            "close" if self.channel == Some(e.channel) => {
+                self.channel = None;
+                self.dormant = false;
+            }
+            _ => return Err(MatchError::Custody),
+        }
+        Ok(wake)
+    }
 }
 
 // Actor and inventory observations can precede the first Owner. Index
@@ -346,6 +386,7 @@ fn related_actors(
     owners: &BTreeMap<u32, Vec<Change>>,
     events: Vec<ActorEvent>,
     mut proxies: BTreeMap<u32, Vec<Change>>,
+    fold_wakes: bool,
 ) -> Result<BTreeMap<u32, Actor>, MatchError> {
     let mut actors = BTreeMap::new();
     for (&bomb, log) in owners {
@@ -359,7 +400,7 @@ fn related_actors(
     }
     for event in events {
         if let Some(actor) = actors.get_mut(&event.actor) {
-            actor.record(event)?;
+            actor.record(event, fold_wakes)?;
         }
     }
     for (&id, actor) in &mut actors {
@@ -374,17 +415,49 @@ fn related_actors(
 }
 
 impl Actor {
-    fn record(&mut self, event: ActorEvent) -> Result<(), MatchError> {
-        if let Some(class) = event.class.filter(|s| !s.is_empty()) {
-            if self.class.as_ref().is_some_and(|c| *c != class) {
+    fn record(&mut self, event: ActorEvent, fold_wakes: bool) -> Result<(), MatchError> {
+        let named = event.class.as_ref().filter(|s| !s.is_empty());
+        if let Some(class) = named {
+            if self.class.as_ref().is_some_and(|c| c != class) {
                 return Err(MatchError::Custody);
             }
-            self.class = Some(class);
+            self.class.get_or_insert_with(|| Arc::clone(class));
         }
-        if let Some(change) = event.boundary {
-            self.changes.push(change);
+        if fold_wakes
+            && matches!(self.class.as_deref(), Some(BOMB | PROXY))
+            && self.lifetime.is_wake(&event)?
+        {
+            return Ok(());
         }
+        let source = match event.event {
+            "open" => CustodySource::ActorOpen(event.ordinal),
+            "close" => CustodySource::ActorClose(event.ordinal),
+            _ => return Ok(()),
+        };
+        let change = Change {
+            time_ms: event.time_ms,
+            packet: event.packet,
+            source,
+            target: 0,
+        };
+        if named.is_some() && event.event == "open" {
+            self.first_named_open.get_or_insert_with(|| change.order());
+        }
+        self.changes.push(change);
         Ok(())
+    }
+
+    fn pickup_known_at(&self, owner: Change) -> bool {
+        let Some(open) = self.first_named_open else {
+            return false;
+        };
+        if open.time <= owner.time_ms && open.packet <= owner.packet {
+            return true;
+        }
+        // One later open in this frame can identify the pickup class.
+        open.time == owner.time_ms
+            && self.changes.first().is_some_and(|c| c.order() == open)
+            && self.changes.get(1).is_none_or(|c| c.time_ms > open.time)
     }
 
     // Every measured Spike has one actor lifetime. It may still be open
@@ -468,7 +541,11 @@ impl Span<'_> {
         let mut from = self.owner;
         let mut holder = SpikeHolder::Unknown;
         match self.actor.class.as_deref() {
-            Some(GROUND | PROJECTILE) => holder = SpikeHolder::Loose,
+            Some(GROUND | PROJECTILE) => {
+                if self.actor.pickup_known_at(self.owner) {
+                    holder = SpikeHolder::Loose;
+                }
+            }
             Some(PROXY) => {
                 let i = changes.partition_point(|c| c.order() <= self.owner.order());
                 if let Some(latest) = changes[..i].last() {
