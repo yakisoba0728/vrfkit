@@ -163,10 +163,30 @@ fn route_flags_sentinels_and_payload_boundaries_are_independent() {
 
 #[test]
 fn tripwire_calls_have_one_surface_face_in_either_parameter_order() {
-    let face = window(0x49, 330, 301, Some(2));
-    let plain = window(0x79, 330, 0, None);
-    for first in [&face, &plain] {
-        for second in [&face, &plain] {
+    let mut markers = Vec::new();
+    for (flags, x, material, face, actor) in [
+        (0x49, 330, 301, Some(2), 501),
+        (0x5d, 331, 303, Some(0), 511),
+        (0x79, 330, 0, None, 521),
+        (0x61, 329, 0, None, 531),
+    ] {
+        let mut bits = window(flags, x, material, face);
+        let offset = bits.len() - (16 + 8 + 32 + 16 + 9 + 8 + 32 * usize::from(face.is_some()));
+        let component = actor + 2;
+        bits[offset..offset + 16].copy_from_slice(BitWriter::new().int_packed(actor));
+        bits[offset + 56..offset + 72].copy_from_slice(BitWriter::new().int_packed(component));
+        let marker = read(Kind::TripWireMarker, &bits).unwrap();
+        assert_eq!(marker.face_index, face);
+        assert_eq!(marker.physical_material_net_guid, material);
+        assert_eq!(marker.location, [x as i32, -7, 9]);
+        assert_eq!(
+            (marker.actor_net_guid, marker.component_net_guid),
+            (actor, component)
+        );
+        markers.push((bits, marker));
+    }
+    for (first, a) in &markers {
+        for (second, b) in &markers {
             let mut call = BitWriter::new();
             call.bit(false);
             for (h, bits) in [(1, first), (2, second)] {
@@ -174,9 +194,54 @@ fn tripwire_calls_have_one_surface_face_in_either_parameter_order() {
                     .int_packed(bits.bit_len())
                     .extend_bits(bits);
             }
-            let (raw, n) = call.int_packed(0).finish();
-            let result = trip_wire(BitReader::with_bit_len(&raw, n.into()).unwrap());
-            assert_eq!(result.is_ok(), first != second);
+            call.int_packed(0);
+            let decode = |bits: &BitWriter| {
+                let (raw, n) = bits.finish();
+                trip_wire(BitReader::with_bit_len(&raw, n.into()).unwrap())
+            };
+            if a.face_index.is_some() == b.face_index.is_some() {
+                assert_eq!(decode(&call), Err(Error::Value));
+            } else {
+                assert_eq!(decode(&call), Ok([a.clone(), b.clone()]));
+            }
+            *call.last_mut().unwrap() = true;
+            assert_eq!(decode(&call), Err(Error::Framing));
         }
+    }
+}
+
+#[test]
+fn trace_tolerance_includes_one_unit_per_axis_and_requires_a_finite_fraction() {
+    for (kind, flags, x, reversed) in [
+        (Kind::Entrance, 0x69, 330, 390),
+        (Kind::Exit, 0x68, 390, 330),
+    ] {
+        let bits = window(flags, x, 0, None);
+        for (axis, value) in [x as i32, -7, 9].into_iter().enumerate() {
+            let offset = 47 + 10 * axis;
+            for delta in [-2, -1, 1, 2] {
+                let mut edited = bits.clone();
+                edited[offset..offset + 10]
+                    .copy_from_slice(BitWriter::new().bits((value + delta) as u64, 10));
+                let result = read(kind, &edited);
+                if delta.abs() == 1 {
+                    assert_eq!(result.unwrap().location[axis], value + delta);
+                } else {
+                    assert_eq!(result, Err(Error::Value));
+                }
+            }
+        }
+        assert_eq!(
+            read(kind, &window(flags, reversed, 0, None)),
+            Err(Error::Value)
+        );
+        for fraction in [1., f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut edited = bits.clone();
+            edited[8..40].copy_from_slice(BitWriter::new().f32(fraction));
+            assert_eq!(read(kind, &edited), Err(Error::Value));
+        }
+        let mut residual = bits;
+        residual.push(false);
+        assert_eq!(read(kind, &residual), Err(Error::Framing));
     }
 }
