@@ -65,6 +65,37 @@ mod test_bits {
         pub spelled_name: Option<&'static str>,
     }
 
+    pub fn reliable(ch_index: u32) -> BunchSpec {
+        BunchSpec {
+            ch_index,
+            ..Default::default()
+        }
+    }
+
+    pub fn opening(ch_index: u32) -> BunchSpec {
+        BunchSpec {
+            b_open: true,
+            ..reliable(ch_index)
+        }
+    }
+
+    pub fn closing(ch_index: u32, dormant: bool) -> BunchSpec {
+        BunchSpec {
+            b_close: true,
+            dormant,
+            ..reliable(ch_index)
+        }
+    }
+
+    pub fn fragment(ch_index: u32, initial: bool, last: bool) -> BunchSpec {
+        BunchSpec {
+            b_partial: true,
+            b_partial_initial: initial,
+            b_partial_final: last,
+            ..reliable(ch_index)
+        }
+    }
+
     /// Append one bunch header declaring `payload_bit_count` bits, in
     /// `parse_bunch_header` order. The channel FName, hardcoded index 1, is
     /// written when the bunch is reliable or opens its channel.

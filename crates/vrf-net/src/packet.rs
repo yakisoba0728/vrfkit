@@ -417,8 +417,8 @@ mod tests {
     use super::*;
     use crate::bunch::RawBunchHeader;
     use crate::test_bits::{
-        BitWrite, BitWriter, BunchSpec, build_bunch_packet, build_packet, packet_of,
-        write_bunch_header,
+        BitWrite, BitWriter, BunchSpec, build_bunch_packet, build_packet, closing, fragment,
+        packet_of, reliable, write_bunch_header,
     };
 
     /// Read `packet`, keeping every parsed header.
@@ -442,32 +442,10 @@ mod tests {
         }
     }
 
-    /// An unreliable bunch on `ch_index` with no other flag set: no control
-    /// bits and no channel name.
     fn unreliable(ch_index: u32) -> BunchSpec {
         BunchSpec {
-            ch_index,
             unreliable: true,
-            ..Default::default()
-        }
-    }
-
-    /// A reliable bunch on `ch_index` with no other flag set.
-    fn reliable(ch_index: u32) -> BunchSpec {
-        BunchSpec {
-            ch_index,
-            ..Default::default()
-        }
-    }
-
-    /// A reliable partial fragment on `ch_index`.
-    fn fragment(ch_index: u32, initial: bool, last: bool) -> BunchSpec {
-        BunchSpec {
-            ch_index,
-            b_partial: true,
-            b_partial_initial: initial,
-            b_partial_final: last,
-            ..Default::default()
+            ..reliable(ch_index)
         }
     }
 
@@ -517,8 +495,6 @@ mod tests {
         assert_eq!(h.close_reason, ChannelCloseReason::Dormancy);
     }
 
-    /// `close_reason` folds every value but 1 into Destroyed; the raw value
-    /// is kept, and is 0 on a bunch that carries no close field.
     #[test]
     fn the_raw_close_reason_is_kept_beside_the_folded_one() {
         for raw in [0u32, 1, 2, 7, 14] {
@@ -646,70 +622,61 @@ mod tests {
         }
     }
 
-    #[test]
-    fn partial_initial_then_final_completes() {
-        let packet = packet_of(&[
-            (fragment(2, true, false), &[false; 8]),
-            (fragment(2, false, true), &[false; 4]),
-        ]);
-
+    #[track_caller]
+    fn partial_pair(
+        parts: &[(BunchSpec, &[bool])],
+        errors: u32,
+        pending: usize,
+    ) -> [RawBunchHeader; 2] {
         let mut reader = RawPacketReader::new();
-        let (result, headers) = read_headers(&mut reader, &packet, 0);
-
-        assert_eq!(headers.len(), 2);
-        assert_eq!(result.partial_error_count, 0);
-        assert!(headers[0].b_partial_initial);
-        assert!(!headers[0].has_partial_error);
-        assert!(headers[1].b_partial_final);
-        assert!(headers[1].is_partial_completed);
-        assert_eq!(
-            reader.partial_bunches.len(),
-            0,
-            "completed packet-level partial state must be retired"
-        );
+        let (result, headers) = read_headers(&mut reader, &packet_of(parts), 0);
+        assert!(!result.is_malformed);
+        assert_eq!(result.bunch_count, 2);
+        assert_eq!(result.partial_error_count, errors);
+        assert_eq!(reader.partial_bunches.len(), pending);
+        headers.try_into().unwrap()
     }
 
-    /// A partial that is both initial and final is a whole bunch and leaves no
-    /// tracker state, so the next one on the channel is not an overlap.
+    #[test]
+    fn partial_initial_then_final_completes() {
+        let [start, end] = partial_pair(
+            &[
+                (fragment(2, true, false), &[false; 8]),
+                (fragment(2, false, true), &[false; 4]),
+            ],
+            0,
+            0,
+        );
+        assert!(start.b_partial_initial && !start.has_partial_error);
+        assert!(end.b_partial_final && end.is_partial_completed);
+    }
+
     #[test]
     fn an_initial_final_partial_leaves_no_tracker_state() {
         let whole = || (fragment(2, true, true), &[false; 8][..]);
-        let packet = packet_of(&[whole(), whole()]);
-
-        let mut reader = RawPacketReader::new();
-        let (result, headers) = read_headers(&mut reader, &packet, 0);
-
-        assert_eq!(headers.len(), 2);
-        assert_eq!(result.partial_error_count, 0);
-        assert!(!headers[1].has_partial_error, "not an overlapping initial");
-        assert!(headers[0].is_partial_completed && headers[1].is_partial_completed);
-        assert!(reader.partial_bunches.is_empty());
+        let [first, next] = partial_pair(&[whole(), whole()], 0, 0);
+        assert!(!next.has_partial_error);
+        assert!(first.is_partial_completed && next.is_partial_completed);
     }
 
-    /// An initial on a channel whose assembly is still in flight overlaps it,
-    /// whether or not it is also final: one error, flagged on the new initial,
-    /// which replaces the tracked assembly or, as a whole bunch, leaves none.
     #[test]
     fn an_initial_over_one_in_flight_is_an_overlapping_initial() {
         for last in [false, true] {
-            let packet = packet_of(&[
-                (fragment(2, true, false), &[false; 8]),
-                (fragment(2, true, last), &[false; 8]),
-            ]);
-
-            let mut reader = RawPacketReader::new();
-            let (result, headers) = read_headers(&mut reader, &packet, 0);
-
-            assert_eq!(headers.len(), 2);
-            assert_eq!(result.partial_error_count, 1, "last: {last}");
-            assert!(!headers[0].has_partial_error);
-            assert!(headers[1].has_partial_error, "last: {last}");
+            let [first, next] = partial_pair(
+                &[
+                    (fragment(2, true, false), &[false; 8]),
+                    (fragment(2, true, last), &[false; 8]),
+                ],
+                1,
+                usize::from(!last),
+            );
+            assert!(!first.has_partial_error);
+            assert!(next.has_partial_error, "last: {last}");
             assert_eq!(
-                headers[1].partial_error_kind,
+                next.partial_error_kind,
                 Some(PartialSequenceKind::OverlappingInitial)
             );
-            assert!(!headers[1].is_partial_completed, "last: {last}");
-            assert_eq!(reader.partial_bunches.len(), usize::from(!last));
+            assert!(!next.is_partial_completed, "last: {last}");
         }
     }
 
@@ -759,8 +726,6 @@ mod tests {
         );
     }
 
-    /// The advisory tracker's continuation rule does not overflow either: an
-    /// unreliable partial's sequence is its packet id.
     #[test]
     fn a_continuation_at_the_largest_packet_id_does_not_overflow() {
         let half = |initial, last| {
@@ -816,33 +781,17 @@ mod tests {
     fn destroying_then_reusing_a_reliable_channel_restarts_its_state() {
         let mut reader = RawPacketReader::new();
         let mut seen = Vec::new();
-        reader.read_packet(&build_bunch_packet(&reliable(2), &[]), 0, |header, _| {
-            seen.push(header.ch_sequence)
-        });
-
-        let destroy = BunchSpec {
-            b_close: true,
-            ..reliable(2)
-        };
-        reader.read_packet(&build_bunch_packet(&destroy, &[]), 1, |header, _| {
-            seen.push(header.ch_sequence)
-        });
-
-        reader.read_packet(&build_bunch_packet(&reliable(2), &[]), 2, |header, _| {
-            seen.push(header.ch_sequence)
-        });
+        for (packet_id, spec) in [(0, reliable(2)), (1, closing(2, false)), (2, reliable(2))] {
+            reader.read_packet(&build_bunch_packet(&spec, &[]), packet_id, |h, _| {
+                seen.push(h.ch_sequence)
+            });
+        }
         assert_eq!(seen, [1, 2, 1]);
     }
 
-    /// A dormant close keeps the channel's state: its reliable sequence runs
-    /// on, and an unreliable partial in flight across it still completes.
     #[test]
     fn a_dormant_close_keeps_the_channels_sequence_and_partial_state() {
-        let dormant_close = BunchSpec {
-            b_close: true,
-            dormant: true,
-            ..reliable(2)
-        };
+        let dormant_close = closing(2, true);
         let unreliable_fragment = |initial, last| BunchSpec {
             unreliable: true,
             ..fragment(2, initial, last)
@@ -871,9 +820,7 @@ mod tests {
         assert_eq!(seen, [0, 1, 2, 3], "the reliable sequence does not restart");
     }
 
-    /// `FNetBitReader::SerializeName`: a name that is not hardcoded is an
-    /// FString and an `i32`, not an `IntPacked` index. Reading it as one used
-    /// to land the payload size inside the string.
+    // An inline channel name includes an FString followed by the number.
     #[test]
     fn a_spelled_out_channel_name_is_read_as_a_string_and_a_number() {
         let payload = [true, false, true];
@@ -921,8 +868,6 @@ mod tests {
         }
     }
 
-    /// A spelled-out name that does not read fails the bunch header, so the
-    /// packet is malformed instead of the remainder being misread.
     #[test]
     fn an_unreadable_spelled_out_channel_name_fails_the_bunch_header() {
         // A string claiming 2 MiB (past the 1 MiB bound), and one cut short.
@@ -937,7 +882,6 @@ mod tests {
         }
     }
 
-    /// The pipeline's reader skips the advisory tracker and nothing else.
     #[test]
     fn the_untracked_read_matches_the_tracked_one_but_for_the_partial_verdicts() {
         let packet = packet_of(&[
@@ -1014,14 +958,10 @@ mod tests {
     #[test]
     fn channel_retirement_uses_wire_flags_even_if_a_callback_edits_its_header() {
         let mut reader = RawPacketReader::new();
-        let close = BunchSpec {
-            b_close: true,
-            ..reliable(2)
-        };
         let packet = packet_of(&[
             (reliable(5), &[]),
             (reliable(2), &[]),
-            (close, &[]),
+            (closing(2, false), &[]),
             (reliable(2), &[]),
             (reliable(5), &[]),
         ]);

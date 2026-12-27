@@ -928,8 +928,10 @@ fn partial_payload_reason(cause: PartialDiscardCause) -> PartialPayloadReason {
 mod tests {
     use super::*;
     use crate::test_bits::{
-        BitWrite, BunchSpec, build_bunch_packet, build_packet, pack, packet_of, write_bunch,
+        BitWrite, BunchSpec, build_bunch_packet, build_packet, closing, fragment, opening, pack,
+        packet_of, reliable, write_bunch,
     };
+    use PartialPayloadReason::*;
 
     struct OwnedRejectedPartial {
         header: RawBunchHeader,
@@ -1087,17 +1089,29 @@ mod tests {
         ReplicationReader::new("++Ares-Core+release-13.01").unwrap()
     }
 
-    /// Process `packets` in order, packet ids from 0, on a fresh 13.01 reader.
+    #[track_caller]
     fn run_packets(packets: &[Vec<u8>]) -> (ReplicationReader, TestSink) {
+        run_timed(packets.iter().enumerate().map(|(i, p)| (i as i32, p)))
+    }
+
+    #[track_caller]
+    fn run_timed<P: AsRef<[u8]>>(
+        packets: impl IntoIterator<Item = (i32, P)>,
+    ) -> (ReplicationReader, TestSink) {
         let (mut reader, mut sink) = (reader(), TestSink::default());
-        for (packet_id, packet) in packets.iter().enumerate() {
-            reader.process_packet(packet, packet_id as i32, &mut sink);
+        for (id, packet) in packets {
+            reader.process_packet(packet.as_ref(), id, &mut sink);
+            let stats = reader.stats();
+            assert_eq!(stats.partial_unclassified_errors(), 0, "packet {id}");
+            assert_eq!(stats.partial_overclassified_errors(), 0, "packet {id}");
+            assert!(rejected_bits(&sink) <= stats.skipped_bits, "packet {id}");
+            assert_eq!(stats.actor_opens, sink.opens.len() as u64, "packet {id}");
+            assert_eq!(stats.actor_closes, sink.closes.len() as u64, "packet {id}");
         }
         (reader, sink)
     }
 
-    /// Refuse `packet` at the channel-state limit (no room for reliable
-    /// sequence state), then restore the packet reader.
+    // Deny reliable state for this packet and restart sequence tracking.
     fn process_refused(
         reader: &mut ReplicationReader,
         packet: &[u8],
@@ -1116,8 +1130,7 @@ mod tests {
         bits
     }
 
-    /// An actor RepLayout block with an empty body: hasRepLayout, isActor,
-    /// contentBits 0 -- 10 bits.
+    // Empty RepLayout on the actor takes ten bits.
     fn empty_actor_block() -> Vec<bool> {
         let mut bits = vec![true, true];
         bits.int_packed(0);
@@ -1132,58 +1145,37 @@ mod tests {
         bits
     }
 
-    /// One reliable, non-partial bunch that opens `ch_index` around `payload`.
     fn build_open_bunch_packet(ch_index: u32, payload: &[bool]) -> Vec<u8> {
-        let spec = BunchSpec {
-            ch_index,
-            b_open: true,
-            ..Default::default()
-        };
-        build_bunch_packet(&spec, payload)
+        build_bunch_packet(&opening(ch_index), payload)
     }
 
-    /// Channel 2 opens for static actor `actor`.
     fn open_on_two(actor: u32) -> Vec<u8> {
         build_open_bunch_packet(2, &static_actor(actor))
     }
 
-    /// A payload-less close of channel 2, destroying or dormant.
     fn close_on_two(dormant: bool) -> Vec<u8> {
-        let spec = BunchSpec {
-            ch_index: 2,
-            b_close: true,
-            dormant,
-            ..Default::default()
-        };
-        build_bunch_packet(&spec, &[])
+        build_bunch_packet(&closing(2, dormant), &[])
     }
 
-    /// A non-open bunch on channel 2 carrying one empty 10-bit actor block.
     fn later_block_on_two() -> Vec<u8> {
-        let spec = BunchSpec {
-            ch_index: 2,
-            ..Default::default()
-        };
-        build_bunch_packet(&spec, &empty_actor_block())
+        build_bunch_packet(&reliable(2), &empty_actor_block())
     }
 
-    /// A reliable partial fragment on channel 2.
     fn partial_packet(open: bool, initial: bool, last: bool, payload: &[bool]) -> Vec<u8> {
-        build_bunch_packet(
-            &BunchSpec {
-                ch_index: 2,
-                b_open: open,
-                b_partial: true,
-                b_partial_initial: initial,
-                b_partial_final: last,
-                ..Default::default()
-            },
-            payload,
-        )
+        let spec = BunchSpec {
+            b_open: open,
+            ..fragment(2, initial, last)
+        };
+        build_bunch_packet(&spec, payload)
     }
 
-    /// The reused staging buffer only grows: a short fragment after a long one
-    /// must not read the long one's bytes back.
+    fn last_fragment(b_close: bool) -> BunchSpec {
+        BunchSpec {
+            b_close,
+            ..fragment(2, false, true)
+        }
+    }
+
     #[test]
     fn fragment_staging_never_exposes_the_previous_fragment() {
         let mut buffer = Vec::new();
@@ -1209,8 +1201,6 @@ mod tests {
         );
     }
 
-    /// An unaligned window is realigned to bit zero of the staging buffer, the
-    /// only reason the copy exists.
     #[test]
     fn fragment_staging_realigns_an_offset_window() {
         let packet = [0b1111_0000u8, 0b0000_1111];
@@ -1222,19 +1212,10 @@ mod tests {
         assert_eq!(stage_fragment(window, &mut buffer), &[0b1111_1111]);
     }
 
-    /// A partial bunch split across two fragments reassembles and frames
-    /// exactly as an unsplit one would, and applies the close flag its final
-    /// fragment carried (see `process_bunch`).
     #[test]
     fn split_bunch_reassembles_and_frames() {
         for b_close in [false, true] {
-            let last = BunchSpec {
-                ch_index: 2,
-                b_close,
-                b_partial: true,
-                b_partial_final: true,
-                ..Default::default()
-            };
+            let last = last_fragment(b_close);
             let (reader, sink) = run_packets(&[
                 partial_packet(true, true, false, &guid(3)),
                 build_bunch_packet(&last, &empty_actor_block()),
@@ -1278,46 +1259,33 @@ mod tests {
         let mut payload = guid(3);
         payload.extend(empty_actor_block());
         payload.extend(empty_actor_block());
-        let (mut reader, mut sink) = (reader(), TestSink::default());
-        for (packet_id, packet) in [
+        let (reader, sink) = run_timed([
             (7, partial_packet(true, true, false, &payload[..8])),
             (19, partial_packet(false, false, false, &payload[8..16])),
             (41, partial_packet(false, false, true, &payload[16..])),
             (43, later_block_on_two()),
-        ] {
-            reader.process_packet(&packet, packet_id, &mut sink);
-        }
+        ]);
         assert_eq!(reader.stats().partial_completed, 1);
         assert_eq!(reader.stats().partial_errors, 0);
         assert_eq!(reader.stats().content_blocks, 3);
+        let context = |initial_packet_id, completion_packet_id, bunch_index, block_index| {
+            ContentBlockContext {
+                initial_packet_id,
+                completion_packet_id,
+                bunch_index,
+                block_index,
+            }
+        };
         assert_eq!(
             sink.block_contexts,
             [
-                ContentBlockContext {
-                    initial_packet_id: 7,
-                    completion_packet_id: 41,
-                    bunch_index: 2,
-                    block_index: 0,
-                },
-                ContentBlockContext {
-                    initial_packet_id: 7,
-                    completion_packet_id: 41,
-                    bunch_index: 2,
-                    block_index: 1,
-                },
-                ContentBlockContext {
-                    initial_packet_id: 43,
-                    completion_packet_id: 43,
-                    bunch_index: 3,
-                    block_index: 0,
-                },
+                context(7, 41, 2, 0),
+                context(7, 41, 2, 1),
+                context(43, 43, 3, 0)
             ]
         );
     }
 
-    /// A framing failure in a three-fragment partial names the completing
-    /// bunch, the reassembled length and both ends' flags, with payload-local
-    /// bit bounds.
     #[test]
     fn partial_diagnostic_uses_completion_provenance_and_reassembled_bounds() {
         use crate::stats::SkipReason;
@@ -1325,31 +1293,15 @@ mod tests {
         let mut assembled = guid(3);
         assembled.extend(truncated_subobject_header());
         assert_eq!(assembled.len(), 20);
-        let closing = BunchSpec {
-            ch_index: 2,
-            b_close: true,
-            b_partial: true,
-            b_partial_final: true,
-            ..Default::default()
-        };
+        let closing = last_fragment(true);
         let mut completion = Vec::new();
-        write_bunch(
-            &mut completion,
-            &BunchSpec {
-                ch_index: 9,
-                ..Default::default()
-            },
-            &[],
-        );
+        write_bunch(&mut completion, &reliable(9), &[]);
         write_bunch(&mut completion, &closing, &assembled[16..]);
-        let (mut reader, mut sink) = (reader(), TestSink::default());
-        for (packet_id, packet) in [
+        let (reader, _) = run_timed([
             (7, partial_packet(true, true, false, &assembled[..8])),
             (19, partial_packet(false, false, false, &assembled[8..16])),
             (41, build_packet(&completion)),
-        ] {
-            reader.process_packet(&packet, packet_id, &mut sink);
-        }
+        ]);
 
         let stats = reader.stats();
         assert_eq!(stats.partial_completed, 1);
@@ -1377,8 +1329,6 @@ mod tests {
         assert!(ev.bunch_flags.b_partial_final);
     }
 
-    /// A partial final with no initial is one error, counted once, by the
-    /// accumulator: the packet reader's tracker sees it too but is advisory.
     #[test]
     fn a_partial_final_without_an_initial_is_counted_once() {
         // Its payload, actor GUID 3, is never reached.
@@ -1396,7 +1346,7 @@ mod tests {
         assert_eq!(stats.partial_non_byte_aligned, 0);
         assert_eq!(
             rejected_rows(&sink),
-            vec![("current_fragment", PartialPayloadReason::MissingInitial, 8)]
+            vec![("current_fragment", MissingInitial, 8)]
         );
         let rejected = &sink.rejected_partials[0];
         assert_eq!(rejected.payload, &[6]);
@@ -1431,11 +1381,7 @@ mod tests {
         let (reader, _) = run_packets(&[vec![1, 2, 0]]);
         assert_eq!(reader.stats().framing_residuals.malformed_packet_bits, 24);
         let mut prefix = Vec::new();
-        let spec = BunchSpec {
-            ch_index: 2,
-            b_open: true,
-            ..Default::default()
-        };
+        let spec = opening(2);
         write_bunch(&mut prefix, &spec, &static_actor(3));
         let mut next = Vec::new();
         write_bunch(&mut next, &spec, &static_actor(5));
@@ -1483,8 +1429,6 @@ mod tests {
         assert_eq!(details.malformed_packet_bits, 0);
     }
 
-    /// An out-of-range GUID count drops every path declaration in the bunch:
-    /// a header failure with its bits tallied, not an export processed.
     #[test]
     fn a_package_map_export_with_an_impossible_guid_count_is_counted() {
         let mut payload = vec![false]; // hasRepLayoutExport
@@ -1508,8 +1452,6 @@ mod tests {
         );
     }
 
-    /// A RepLayout-export bunch is skipped whole, a deliberate limitation,
-    /// counted on its own line rather than in `skipped_bits`.
     #[test]
     fn a_rep_layout_export_bunch_is_counted_separately() {
         let mut payload = vec![true]; // hasRepLayoutExport: unsupported, skipped
@@ -1533,13 +1475,7 @@ mod tests {
 
     #[test]
     fn a_rejected_partial_close_still_retires_the_channel() {
-        let close = BunchSpec {
-            ch_index: 2,
-            b_close: true,
-            b_partial: true,
-            b_partial_final: true,
-            ..Default::default()
-        };
+        let close = last_fragment(true);
         let (reader, _) = run_packets(&[open_on_two(3), build_bunch_packet(&close, &[true; 8])]);
 
         assert_eq!(reader.stats().partial_errors, 1);
@@ -1548,8 +1484,6 @@ mod tests {
         assert!(reader.channels.is_empty());
     }
 
-    /// Opening a channel that is already open replaces its actor, as the wire
-    /// says; nothing else moves, so the replacement is counted.
     #[test]
     fn opening_an_already_open_channel_is_counted() {
         let (reader, _) = run_packets(&[open_on_two(3), open_on_two(5)]);
@@ -1560,9 +1494,7 @@ mod tests {
         assert_eq!(stats.channel_reopens_while_open, 1);
     }
 
-    /// A failed first open retires nothing, but the next bunch on the channel
-    /// is dropped at the guard and counted: the open's own 8 bits are the
-    /// header failure's, the later 10 are counted apart from `skipped_bits`.
+    // Charge the failed open and the later unopened block separately.
     #[test]
     fn a_bunch_after_a_failed_first_open_is_counted_not_silent() {
         // Dynamic actor 4 whose spawn block is missing.
@@ -1582,9 +1514,6 @@ mod tests {
         assert!(sink.content_blocks.is_empty());
     }
 
-    /// A dormant channel is not an open one: a failed reopen retires nothing,
-    /// and a bunch that then arrives is counted, not framed under the dormant
-    /// actor.
     #[test]
     fn a_bunch_on_a_dormant_channel_after_a_failed_reopen_is_counted() {
         let (reader, _) = run_packets(&[
@@ -1628,38 +1557,26 @@ mod tests {
         assert_eq!(sink.content_blocks[1].outer_net_guid, NetworkGuid(5));
     }
 
-    // --- open bunches stopped before their open, on a live channel ---
-    //
-    // Each probe opens channel 2 for static actor 3, sends an open bunch that
-    // stops short of its open, then a non-open bunch with an empty block. The
-    // later bunch must not be framed under actor 3's schema.
-
-    /// A must-be-mapped list that declares one GUID (u16 1, little-endian) and
-    /// ends there.
+    // An unfinished list with a count of one and no GUID.
     fn must_be_mapped_count_without_its_guid() -> Vec<bool> {
         let mut bits = Vec::new();
         bits.u16(1);
         bits
     }
 
-    /// What every probe must show: actor 3 was retired and counted, and the
-    /// later block dropped and counted at the guard, not framed as actor 3's.
+    #[track_caller]
     fn assert_actor_three_retired(reader: &ReplicationReader, sink: &TestSink) {
         let stats = reader.stats();
-        assert_eq!(stats.actor_opens, 1, "only actor 3's open completed");
-        assert_eq!(stats.channel_reopens_while_open, 0, "no reopen succeeded");
-        assert_eq!(stats.failed_reopens_while_open, 1, "actor 3 retired");
-        assert_eq!(stats.content_blocks, 1, "only actor 3's own block");
+        assert_eq!(stats.actor_opens, 1);
+        assert_eq!(stats.channel_reopens_while_open, 0);
+        assert_eq!(stats.failed_reopens_while_open, 1);
+        assert_eq!(stats.content_blocks, 1);
         assert_eq!(sink.content_blocks.len(), 1);
-        assert_eq!(stats.actor_closes, 0, "no close is fabricated");
-        assert_eq!(
-            (
-                stats.bunches_on_unopened_channel,
-                stats.unopened_channel_bits
-            ),
-            (1, 10),
-            "the later bunch is dropped and counted, with its whole 10-bit block"
-        );
+        assert_eq!(sink.content_blocks[0].outer_net_guid, NetworkGuid(3));
+        assert_eq!(stats.actor_closes, 0);
+        assert!(sink.closes.is_empty());
+        assert_eq!(stats.bunches_on_unopened_channel, 1);
+        assert_eq!(stats.unopened_channel_bits, 10);
     }
 
     #[test]
@@ -1752,11 +1669,8 @@ mod tests {
         // Both opens are in the same packet, so packet IDs cannot distinguish them.
         let mut bits = Vec::new();
         let mut spec = BunchSpec {
-            ch_index: 2,
             b_open: true,
-            b_partial: true,
-            b_partial_initial: true,
-            ..Default::default()
+            ..fragment(2, true, false)
         };
         write_bunch(&mut bits, &spec, &guid(5));
         spec.b_partial = false;
@@ -1781,28 +1695,18 @@ mod tests {
         for (replace, b_close) in [(false, false), (true, false), (true, true)] {
             let mut bits = Vec::new();
             let initial = BunchSpec {
-                ch_index: 2,
                 unreliable: true,
                 b_open: true,
-                b_partial: true,
-                b_partial_initial: true,
-                ..Default::default()
+                ..fragment(2, true, false)
             };
             write_bunch(&mut bits, &initial, &guid(4));
             if replace {
-                let open = BunchSpec {
-                    ch_index: 2,
-                    b_open: true,
-                    ..Default::default()
-                };
+                let open = opening(2);
                 write_bunch(&mut bits, &open, &static_actor(7));
             }
             let last = BunchSpec {
-                b_open: false,
-                b_close,
-                b_partial_initial: false,
-                b_partial_final: true,
-                ..initial
+                unreliable: true,
+                ..last_fragment(b_close)
             };
             write_bunch(&mut bits, &last, &[]);
             let (reader, sink) =
@@ -1845,14 +1749,13 @@ mod tests {
         assert!(sink.closes.is_empty());
     }
 
-    /// Run a probe: actor 3's open, `reopen`, then the later block.
+    #[track_caller]
     fn probe(reopen: Vec<u8>) -> ReplicationReader {
         let (reader, sink) = run_packets(&[open_on_two(3), reopen, later_block_on_two()]);
         assert_actor_three_retired(&reader, &sink);
         reader
     }
 
-    /// The open itself fails: dynamic actor 4 stops before its spawn block.
     #[test]
     fn a_failed_reopen_does_not_leave_the_previous_actor_live() {
         for reopen in [
@@ -1865,51 +1768,22 @@ mod tests {
 
     #[test]
     fn an_empty_reopen_retires_the_previous_actor() {
-        // Given: actor 3 is open before an empty complete reopen.
-        let packets = [
-            open_on_two(3),
-            build_open_bunch_packet(2, &[]),
-            later_block_on_two(),
-        ];
-
-        // When: the later actor content follows the failed reopen.
-        let (reader, sink) = run_packets(&packets);
-
-        // Then: only the original block belongs to actor 3; no close is invented.
-        assert_actor_three_retired(&reader, &sink);
-        assert_eq!(sink.content_blocks[0].outer_net_guid, NetworkGuid(3));
-        assert!(sink.closes.is_empty());
+        let reader = probe(build_open_bunch_packet(2, &[]));
         assert_eq!(reader.stats().bunch_header_failures, 1);
         assert_eq!(reader.stats().actor_opens_missing_spawn, 0);
-        assert_eq!(
-            reader.stats().skipped_bits,
-            0,
-            "the failed open has no bits"
-        );
+        assert_eq!(reader.stats().skipped_bits, 0);
     }
 
     #[test]
     fn a_one_bit_reopen_retires_the_previous_actor() {
-        // Given: a one-bit actor GUID cannot complete.
-        let reopen = build_open_bunch_packet(2, &[false]);
-
-        // When: actor 3's open, the truncated reopen and later content arrive.
-        let reader = probe(reopen);
-
-        // Then: the same failure accounting applies, charging the one wire bit.
+        let reader = probe(build_open_bunch_packet(2, &[false]));
         assert_eq!(reader.stats().bunch_header_failures, 1);
         assert_eq!(reader.stats().skipped_bits, 1);
     }
 
     #[test]
     fn a_payload_less_close_still_closes_the_live_actor() {
-        // Given: a live actor followed by an ordinary payload-less close.
-        let packets = [open_on_two(3), close_on_two(false)];
-
-        // When: the close passes through the packet pipeline.
-        let (reader, sink) = run_packets(&packets);
-
-        // Then: the close succeeds without a header failure or failed reopen.
+        let (reader, sink) = run_packets(&[open_on_two(3), close_on_two(false)]);
         assert_eq!(sink.closes, vec![(2, NetworkGuid(3), false)]);
         assert_eq!(reader.stats().actor_closes, 1);
         assert_eq!(reader.stats().bunch_header_failures, 0);
@@ -1917,15 +1791,11 @@ mod tests {
         assert_eq!(reader.stats().skipped_bits, 0);
     }
 
-    /// An open bunch whose must-be-mapped list fails to read is abandoned
-    /// before its open is reached.
     #[test]
     fn an_open_whose_must_be_mapped_read_fails_retires_the_live_actor() {
         let spec = BunchSpec {
-            ch_index: 2,
-            b_open: true,
             b_has_must_be_mapped_guids: true,
-            ..Default::default()
+            ..opening(2)
         };
         let reader = probe(build_bunch_packet(
             &spec,
@@ -1935,46 +1805,33 @@ mod tests {
         assert_eq!(reader.stats().skipped_bits, 16, "the abandoned window");
     }
 
-    /// An open bunch whose package-map exports fail to read -- a negative GUID
-    /// count -- is abandoned before its open is reached.
+    fn reopen_with_exports(count: i32) -> ReplicationReader {
+        let mut exports = vec![false];
+        exports.i32(count).extend_bits(&static_actor(3));
+        let spec = BunchSpec {
+            b_has_package_map_exports: true,
+            ..opening(2)
+        };
+        probe(build_bunch_packet(&spec, &exports))
+    }
+
     #[test]
     fn an_open_whose_package_map_read_fails_retires_the_live_actor() {
-        let mut exports = vec![false]; // hasRepLayoutExport
-        exports.i32(-1).extend_bits(&static_actor(3)); // the open, never reached
-        let spec = BunchSpec {
-            ch_index: 2,
-            b_open: true,
-            b_has_package_map_exports: true,
-            ..Default::default()
-        };
-        let reader = probe(build_bunch_packet(&spec, &exports));
-
+        let reader = reopen_with_exports(-1);
         let stats = reader.stats();
         assert_eq!(stats.bunch_header_failures, 1);
         assert_eq!(stats.package_map_exports, 0);
         assert_eq!(stats.skipped_bits, 51, "the abandoned window: 1 + 32 + 18");
     }
 
-    /// A clean export list can still precede a lost open.
     #[test]
     fn an_open_behind_clean_package_map_exports_retires_the_live_actor() {
-        let mut exports = vec![false]; // hasRepLayoutExport
-        exports.i32(0).extend_bits(&static_actor(3)); // no GUIDs; the open, never read
-        let spec = BunchSpec {
-            ch_index: 2,
-            b_open: true,
-            b_has_package_map_exports: true,
-            ..Default::default()
-        };
-        let reader = probe(build_bunch_packet(&spec, &exports));
-
+        let reader = reopen_with_exports(0);
         assert_eq!(reader.stats().package_map_exports, 1);
         assert_eq!(reader.stats().framing_residuals.package_map_tail_bits, 18);
         assert_eq!(reader.stats().bunch_header_failures, 0);
     }
 
-    /// An open bunch refused at the channel-state limit never reaches the
-    /// header stages at all.
     #[test]
     fn an_open_refused_at_the_channel_limit_retires_the_live_actor() {
         for reopen in [open_on_two(3), partial_packet(true, true, true, &guid(5))] {
@@ -1989,8 +1846,7 @@ mod tests {
         }
     }
 
-    /// The refusal arm retires before it closes: a refused open+close bunch
-    /// carried its own actor's close, not actor 3's, so actor 3 gets no close.
+    // The close belongs to the refused actor.
     #[test]
     fn an_open_and_close_refused_at_the_channel_limit_closes_nothing_it_did_not_open() {
         let (mut reader, mut sink) = run_packets(&[open_on_two(3)]);
@@ -2011,8 +1867,6 @@ mod tests {
         assert!(reader.channels.is_empty(), "the channel is still retired");
     }
 
-    /// Only an open bunch displaces an actor: a non-open bunch whose header
-    /// stage fails is abandoned, and actor 3 stays live. Pins the `b_open` gate.
     #[test]
     fn a_header_failure_without_an_open_leaves_the_live_actor_open() {
         let spec = BunchSpec {
@@ -2031,9 +1885,7 @@ mod tests {
         assert_eq!(stats.bunches_on_unopened_channel, 0);
     }
 
-    /// The guard counts what it drops: the payload left after the preambles,
-    /// nothing for a bunch whose preamble consumed every bit. A must-be-mapped
-    /// list is read and counted before the guard either way.
+    // A complete GUID list consumes its bits before the channel check.
     #[test]
     fn a_bunch_on_a_never_opened_channel_counts_only_what_it_drops() {
         let mut preamble = Vec::new();
@@ -2065,8 +1917,6 @@ mod tests {
         assert_eq!(stats.content_blocks, 0);
     }
 
-    /// A destroyed channel's row is retired, so channels do not accumulate,
-    /// and reopening it is the ordinary case, not an overwrite.
     #[test]
     fn a_destroyed_channel_is_retired_before_later_reuse() {
         let (mut reader, mut sink) = run_packets(&[open_on_two(3), close_on_two(false)]);
@@ -2087,8 +1937,6 @@ mod tests {
         );
     }
 
-    /// At the active-channel budget no bunch, open or not, adds a channel: it
-    /// is refused, abandoned and counted.
     #[test]
     fn a_bunch_beyond_the_active_channel_budget_fails_closed() {
         let max = crate::types::MAX_ACTIVE_CHANNELS;
@@ -2128,9 +1976,6 @@ mod tests {
         assert_eq!(reader.stats().skipped_bits, payload.len() as u64);
     }
 
-    /// A dynamic actor's spawn block is mandatory: a payload that ends at the
-    /// actor GUID is a failed open, not an actor with archetype 0 and no
-    /// transform.
     #[test]
     fn a_dynamic_open_without_its_spawn_block_is_a_failure_not_an_actor() {
         let (reader, sink) = run_packets(&[build_open_bunch_packet(2, &guid(2))]);
@@ -2142,8 +1987,6 @@ mod tests {
         assert!(sink.opens.is_empty(), "no open event may reach the sink");
     }
 
-    /// A static actor has no spawn block, so its open is complete at the actor
-    /// GUID.
     #[test]
     fn a_static_open_with_no_payload_left_is_still_an_actor() {
         let (reader, sink) = run_packets(&[build_open_bunch_packet(2, &guid(3))]);
@@ -2191,8 +2034,6 @@ mod tests {
         assert!(diagnostic.class_path.is_none());
     }
 
-    /// A partial whose continuation never arrives is loss only `finish` can
-    /// name, not a sequence error; a second `finish` counts nothing again.
     #[test]
     fn finish_counts_an_unfinished_partial_once() {
         let (mut reader, _) = run_packets(&[partial_packet(true, true, false, &guid(3))]);
@@ -2233,25 +2074,19 @@ mod tests {
         assert_eq!(reader.stats().malformed_packets, 1);
     }
 
-    /// A malformed packet hides how many fragments it carried, and neither a
-    /// locally counted reliable sequence nor a packet id shows the gap: an
-    /// assembly pending across one must be refused, not stitched together.
+    // A local reliable counter cannot expose gaps inside malformed packet tails.
     #[test]
     fn an_assembly_is_not_stitched_across_a_malformed_packet() {
-        let fragment = |ch_index, reliable: bool, initial: bool| BunchSpec {
-            ch_index,
+        let part = |ch_index, reliable: bool, initial: bool| BunchSpec {
             b_open: initial,
             unreliable: !reliable,
-            b_partial: true,
-            b_partial_initial: initial,
-            b_partial_final: !initial,
-            ..Default::default()
+            ..fragment(ch_index, initial, !initial)
         };
         // Two channels, so interrupting only one of them shows.
         let opening = |reliable| {
             let mut bits = Vec::new();
             for ch_index in [2, 4] {
-                write_bunch(&mut bits, &fragment(ch_index, reliable, true), &guid(3));
+                write_bunch(&mut bits, &part(ch_index, reliable, true), &guid(3));
             }
             bits
         };
@@ -2265,7 +2100,7 @@ mod tests {
             (false, vec![build_packet(&cut)]),
         ] {
             for ch_index in [2, 4] {
-                let last = fragment(ch_index, reliable, false);
+                let last = part(ch_index, reliable, false);
                 packets.push(build_bunch_packet(&last, &empty_actor_block()));
             }
             let (reader, sink) = run_packets(&packets);
@@ -2386,9 +2221,6 @@ mod tests {
         wire
     }
 
-    /// The unresolved callback receives the exact decoded block, not the wire
-    /// bytes or the reusable scratch tail, and the failure names the arm: the
-    /// walk never began, so offset 0 and no handle.
     #[test]
     fn unresolved_class_net_cache_exposes_the_decoded_whole_payload() {
         let Run {
@@ -2422,10 +2254,7 @@ mod tests {
         assert_eq!(stats.skipped_bits, 7);
     }
 
-    /// A transform failure goes back to the framing loop, which alone holds the
-    /// header and position its `ParseFailure` event needs. Framing never gets
-    /// here on its own (see `SkipReason::ParseFailure`), so an 8-bit block over
-    /// a 7-bit payload, called directly, is the way in.
+    // Only a direct call can declare a longer block than its input window.
     #[test]
     fn a_transform_failure_is_reported_back_to_framing() {
         // RepLayout, then ClassNetCache with a resolved function count.
@@ -2476,10 +2305,7 @@ mod tests {
         assert!(stats.diagnostics.is_empty());
     }
 
-    /// A ClassNetCache walk that returns `Ok` but abandons bits is a stream
-    /// failure with those bits in `skipped_bits`. With `function_count` 2 the
-    /// golden 0x66 gives one handle bit, then 6 bits -- fewer than the 8 a
-    /// payload length needs -- abandoned together: 7.
+    // The handle leaves six bits for a packed length, which needs at least eight.
     #[test]
     fn class_net_cache_overrun_ok_path_is_a_stream_failure() {
         let Run {
@@ -2513,8 +2339,6 @@ mod tests {
         decode_bits(&decoded_bits, None, sink)
     }
 
-    /// A zero handle closes only the RepLayout prefix. Bits after it belong to
-    /// the chained ClassNetCache stream and must reach the sink exactly.
     #[test]
     fn rep_layout_zero_terminator_hands_the_exact_tail_to_the_sink() {
         let Run {
@@ -2553,8 +2377,6 @@ mod tests {
         assert_eq!(sink.failures_before_payload, [1], "failure, then payload");
     }
 
-    /// A RepLayout `Ok` walk that abandoned a tail, in the record for handle 0
-    /// that began at bit 1, after the checksum.
     #[test]
     fn rep_layout_overrun_ok_path_is_a_stream_failure() {
         let mut decoded_bits = vec![false]; // property checksum
@@ -2582,10 +2404,7 @@ mod tests {
         );
     }
 
-    /// The `Err` arm charges the whole block, not the reader's remainder. Nine
-    /// decoded bits: the checksum, then 0x01 -- an `IntPacked` chunk promising
-    /// another the block lacks -- so the handle read fails with the window
-    /// consumed and `bits_remaining() == 0`.
+    // The packed handle promises a missing continuation after the checksum.
     #[test]
     fn rep_layout_err_at_the_exact_block_end_still_charges_the_block() {
         let mut decoded_bits = vec![false]; // property checksum
@@ -2622,13 +2441,10 @@ mod tests {
 
     #[test]
     fn rep_layout_checksum_only_is_a_stream_failure() {
-        // Given: a decoded window containing only the checksum bit.
         let decoded_bits = [false];
 
-        // When: the real transform and stream walker process that window.
         let Run { stats, sink, .. } = decode_bits(&decoded_bits, None, TestSink::default());
 
-        // Then: existing accounting charges the whole failed one-bit block.
         assert_eq!(stats.field_stream_failures, 1);
         assert_eq!(stats.skipped_bits, 1);
         assert_eq!(stats.fields, 0);
@@ -2647,14 +2463,11 @@ mod tests {
 
     #[test]
     fn rep_layout_checksum_and_zero_handle_is_a_clean_stream() {
-        // Given: checksum followed by the complete encoded zero terminator.
         let mut decoded_bits = vec![false];
         decoded_bits.int_packed(0);
 
-        // When: the real transform and stream walker process all nine bits.
         let Run { stats, sink, .. } = decode_bits(&decoded_bits, None, TestSink::default());
 
-        // Then: the valid empty stream produces neither failure nor lost bits.
         assert_eq!(stats.field_stream_failures, 0);
         assert_eq!(stats.skipped_bits, 0);
         assert_eq!(stats.fields, 0);
@@ -2664,14 +2477,11 @@ mod tests {
 
     #[test]
     fn rep_layout_missing_terminator_keeps_the_emitted_prefix_counted() {
-        // Given: one complete field ending exactly at the block boundary.
         let mut decoded_bits = vec![false];
         decoded_bits.int_packed(1).int_packed(8).u8(0x5a);
 
-        // When: the walker reaches EOF where the next handle should begin.
         let Run { stats, sink, .. } = decode_bits(&decoded_bits, None, TestSink::default());
 
-        // Then: the field stays emitted while failure accounting charges the block.
         assert_eq!(sink.fields, vec![(0, 8)]);
         assert_eq!(stats.fields, 1);
         assert_eq!(stats.field_stream_failures, 1);
@@ -2688,9 +2498,6 @@ mod tests {
         assert!(sink.rep_layout_tails.is_empty());
     }
 
-    /// The RPC `Err` arm, same shape: one handle bit, then 0x01.
-    /// `function_count` 2 walks the stream rather than taking the unresolved
-    /// arm, which has its own accounting.
     #[test]
     fn class_net_cache_err_at_the_exact_block_end_still_charges_the_block() {
         let mut decoded_bits = Vec::new();
@@ -2779,8 +2586,6 @@ mod tests {
         bits
     }
 
-    /// A header that fails to read has consumed what it read: the abort charges
-    /// those 12 bits, not the 0 left (see `framing::abort`).
     #[test]
     fn a_truncated_block_header_charges_the_bits_it_consumed() {
         let (stats, sink) = frame_bits(&truncated_subobject_header());
@@ -2796,8 +2601,6 @@ mod tests {
         assert_eq!((ev.consumed_bits, ev.remaining_bits), (0, 0));
     }
 
-    /// A `content_bits` continuation byte at the end of the bunch consumes 8
-    /// bits before the read fails: with the 2-bit actor header, 10 bits lost.
     #[test]
     fn a_truncated_content_bits_field_charges_the_bits_it_consumed() {
         let mut bits = vec![true, true]; // hasRepLayout, isActor
@@ -2815,8 +2618,6 @@ mod tests {
         assert_eq!((ev.consumed_bits, ev.remaining_bits), (2, 0));
     }
 
-    /// The charge starts at the failing block, not at the bunch: a block that
-    /// framed before it keeps its bits out of the loss.
     #[test]
     fn a_framing_abort_does_not_recharge_blocks_that_framed() {
         let mut bits = empty_actor_block(); // 10 bits, frames cleanly
@@ -2831,9 +2632,6 @@ mod tests {
         assert_eq!(stats.diagnostics[0].block_index_in_bunch, 1);
     }
 
-    /// A content-block overrun is a `DiagnosticEvent` with full context,
-    /// charged from the block's first bit: 2 + 16 + 8 = 26 bits, while 8
-    /// remained after the read.
     #[test]
     fn content_bits_overrun_emits_diagnostic() {
         use crate::stats::SkipReason;
@@ -2871,8 +2669,6 @@ mod tests {
         ));
     }
 
-    /// A diagnostic event names the archetype its channel's open read (9
-    /// here), not a plausible 0, and both GUIDs' paths from the sink's cache.
     #[test]
     fn a_diagnostic_event_carries_the_channel_archetype() {
         use crate::stats::SkipReason;
@@ -2882,11 +2678,7 @@ mod tests {
         let mut overrun = vec![false, true]; // ClassNetCache, isActor
         overrun.int_packed(999).repeat(false, 8); // declares far more than follows
         // One packet, so the overrun is its second bunch.
-        let mut spec = BunchSpec {
-            ch_index: 2,
-            b_open: true,
-            ..Default::default()
-        };
+        let mut spec = opening(2);
         let mut both = Vec::new();
         write_bunch(&mut both, &spec, &open);
         spec.b_open = false;
@@ -2933,8 +2725,6 @@ mod tests {
         assert_eq!(ev.class_path.as_deref(), Some("/Game/Default__Archetype_C"));
     }
 
-    // --- the controller's net-player-index byte ---
-
     /// Write a dynamic actor's spawn block: archetype, level, and the four
     /// optional transforms (location, rotation, scale, velocity) all absent.
     /// Velocity is read unconditionally; omitting it shifts every later bit.
@@ -2944,12 +2734,7 @@ mod tests {
         bits.extend([false; 4]); // location, rotation, scale, velocity absent
     }
 
-    /// A controller's opening bunch carries the net-player-index byte between
-    /// the spawn block and the first content-block header, consumed only when
-    /// the path cache resolves the archetype to the controller
-    /// (BaseReplayController, or BaseJanusController on 12.01-12.06).
-    /// Without the path the byte shifts the header, and the property block
-    /// (`PlayerState`, `SpawnLocation`) is never walked as the actor's.
+    // Controller archetypes insert a player index between spawn and the first block.
     #[test]
     fn controller_property_block_is_reached() {
         let mut payload = guid(2); // dynamic: a spawn block follows
@@ -2994,9 +2779,6 @@ mod tests {
         }
     }
 
-    /// A non-controller dynamic actor has no net-player-index byte: the header
-    /// follows the spawn data directly, and an unconditional byte read would
-    /// eat its first eight bits.
     #[test]
     fn non_controller_dynamic_actor_skips_net_player_index_byte() {
         let mut payload = guid(2);
@@ -3011,10 +2793,7 @@ mod tests {
         assert!(sink.content_blocks[0].is_actor);
     }
 
-    /// A controller's open that ends inside the net-player-index byte lost its
-    /// bunch header, and is counted as that, once, with every payload bit
-    /// charged. A full byte, and a bunch that ends right after the spawn
-    /// block, are not failures.
+    // The controller index may be absent. If present it occupies a full byte.
     #[test]
     fn a_short_net_player_index_is_a_bunch_header_failure() {
         for tail_bits in 0..=9usize {
@@ -3065,25 +2844,11 @@ mod tests {
         reader.process_packet(&build_open_bunch_packet(2, &payload), 1, &mut sink);
         reader.process_packet(&later_block_on_two(), 2, &mut sink);
 
-        let stats = reader.stats();
-        assert_eq!(stats.actor_opens, 1);
-        assert_eq!(sink.opens, [2], "only the original open was announced");
-        assert_eq!(stats.channel_reopens_while_open, 0);
-        assert_eq!(stats.failed_reopens_while_open, 1);
-        assert_eq!(stats.bunch_header_failures, 1);
-        assert_eq!(stats.actor_closes, 0);
-        assert_eq!(stats.skipped_bits, payload.len() as u64);
-        assert_eq!(stats.content_blocks, 1, "only the original actor's block");
-        assert_eq!(stats.bunches_on_unopened_channel, 1);
-        assert_eq!(stats.unopened_channel_bits, 10);
+        assert_actor_three_retired(&reader, &sink);
+        assert_eq!(sink.opens, [2]);
+        assert_eq!(reader.stats().bunch_header_failures, 1);
+        assert_eq!(reader.stats().skipped_bits, payload.len() as u64);
     }
-
-    // --- partial reassembly has exactly one authority ---
-    //
-    // The packet reader keeps an advisory partial tracker. Were its verdicts
-    // to reach the accumulator or the rejected-row condition, a disagreement
-    // would change what is reassembled and preserved with `partial_errors` at
-    // 0. Each test below is one such disagreement.
 
     fn rejected_rows(sink: &TestSink) -> Vec<(&'static str, PartialPayloadReason, usize)> {
         sink.rejected_partials
@@ -3099,8 +2864,6 @@ mod tests {
             .sum()
     }
 
-    /// A partial that is both initial and final is a whole bunch every time,
-    /// and frames exactly as the same payloads sent unfragmented.
     #[test]
     fn an_initial_final_partial_is_a_whole_bunch_every_time() {
         let (reader, sink) = run_packets(&[
@@ -3131,10 +2894,7 @@ mod tests {
         assert_eq!(stats.skipped_bits, reference.stats().skipped_bits);
     }
 
-    /// An unaligned continuation is rejected by the accumulator alone (the
-    /// packet reader keeps its assembly). What follows -- a whole bunch, or an
-    /// initial and final -- is still reassembled, and never also a rejected
-    /// row: every rejected bit is preserved exactly once.
+    // The advisory tracker keeps this assembly. Only the accumulator checks alignment.
     #[test]
     fn what_follows_an_unaligned_fragment_is_still_processed() {
         let whole = vec![partial_packet(true, true, true, &static_actor(3))];
@@ -3160,16 +2920,8 @@ mod tests {
             assert_eq!(
                 rejected_rows(&sink),
                 vec![
-                    (
-                        "accumulated_payload",
-                        PartialPayloadReason::NonByteAlignedFragment,
-                        8
-                    ),
-                    (
-                        "current_fragment",
-                        PartialPayloadReason::NonByteAlignedFragment,
-                        5
-                    ),
+                    ("accumulated_payload", NonByteAlignedFragment, 8),
+                    ("current_fragment", NonByteAlignedFragment, 5),
                 ]
             );
             assert_eq!(
@@ -3181,8 +2933,6 @@ mod tests {
         }
     }
 
-    /// A zero-bit final that overlaps an assembly is an error, not a
-    /// completion, and leaves no complete-but-untaken state behind.
     #[test]
     fn a_zero_bit_overlapping_final_is_not_a_completion() {
         let (reader, sink) = run_packets(&[
@@ -3202,17 +2952,11 @@ mod tests {
         assert_eq!(sink.rejected_partials[0].rejection_packet_id, Some(1));
         assert_eq!(
             rejected_rows(&sink),
-            vec![(
-                "accumulated_payload",
-                PartialPayloadReason::OverlappingInitial,
-                8
-            )]
+            vec![("accumulated_payload", OverlappingInitial, 8)]
         );
         assert_eq!(rejected_bits(&sink), stats.skipped_bits);
     }
 
-    /// A refused initial fragment is one rejected row: the empty assembly
-    /// started for it is not also a 0-bit `accumulated_payload` row.
     #[test]
     fn a_refused_initial_fragment_is_one_rejected_row() {
         let (reader, sink) = run_packets(&[partial_packet(false, true, false, &[true; 5])]);
@@ -3222,11 +2966,7 @@ mod tests {
         assert_eq!(stats.partial_non_byte_aligned, 1);
         assert_eq!(
             rejected_rows(&sink),
-            vec![(
-                "current_fragment",
-                PartialPayloadReason::NonByteAlignedFragment,
-                5
-            )]
+            vec![("current_fragment", NonByteAlignedFragment, 5)]
         );
         assert_eq!(stats.skipped_bits, 5);
         assert_eq!(rejected_bits(&sink), stats.skipped_bits);
@@ -3245,28 +2985,14 @@ mod tests {
         assert_eq!(
             rejected_rows(&sink),
             vec![
-                (
-                    "accumulated_payload",
-                    PartialPayloadReason::OverlappingInitial,
-                    8
-                ),
-                (
-                    "current_fragment",
-                    PartialPayloadReason::NonByteAlignedFragment,
-                    5
-                ),
+                ("accumulated_payload", OverlappingInitial, 8),
+                ("current_fragment", NonByteAlignedFragment, 5),
             ]
         );
         assert_eq!(sink.rejected_partials[0].payload, vec![6]);
         assert_eq!(rejected_bits(&sink), reader.stats().skipped_bits);
     }
 
-    // --- the preservation hand-off: pipeline -> `on_rejected_partial` ---
-    //
-    // Each test pins one hand-off by its bytes, reason and counters.
-
-    /// `finish_with_sink` is what the driver calls, not `finish`. It must count
-    /// the unfinished assembly and hand the sink its exact bytes, once.
     #[test]
     fn finish_with_sink_preserves_an_unfinished_assembly_exactly() {
         let (mut reader, mut sink) = run_packets(&[partial_packet(true, true, false, &guid(3))]);
@@ -3279,7 +3005,7 @@ mod tests {
         );
         assert_eq!(
             rejected_rows(&sink),
-            vec![("accumulated_payload", PartialPayloadReason::EndOfStream, 8)]
+            vec![("accumulated_payload", EndOfStream, 8)]
         );
         let row = &sink.rejected_partials[0];
         assert_eq!(row.payload, vec![6]);
@@ -3297,9 +3023,6 @@ mod tests {
         );
     }
 
-    /// A partial refused at the channel-state guard keeps its own reason (not
-    /// a missing initial) and still counts in `partial_bunches`, although it
-    /// returns before `process_bunch`, where the others are counted.
     #[test]
     fn a_partial_refused_for_channel_state_keeps_that_reason() {
         let (mut reader, mut sink) = (reader(), TestSink::default());
@@ -3310,18 +3033,12 @@ mod tests {
         assert_eq!(reader.stats().partial_bunches, 1, "still attempted");
         assert_eq!(
             rejected_rows(&sink),
-            vec![(
-                "current_fragment",
-                PartialPayloadReason::ChannelStateLimit,
-                8
-            )]
+            vec![("current_fragment", ChannelStateLimit, 8)]
         );
         assert_eq!(sink.rejected_partials[0].payload, vec![6]);
         assert_eq!(reader.stats().skipped_bits, 8);
     }
 
-    /// Closing a channel while a partial is buffered preserves the buffered
-    /// bytes under `ChannelClosed`, charged to the closing packet.
     #[test]
     fn closing_a_channel_mid_partial_preserves_the_buffered_payload() {
         let (reader, sink) = run_packets(&[
@@ -3334,41 +3051,26 @@ mod tests {
         assert_eq!(stats.partial_errors, 1);
         assert_eq!(
             rejected_rows(&sink),
-            vec![(
-                "accumulated_payload",
-                PartialPayloadReason::ChannelClosed,
-                8
-            )]
+            vec![("accumulated_payload", ChannelClosed, 8)]
         );
         assert_eq!(sink.rejected_partials[0].payload, vec![6]);
         assert_eq!(sink.rejected_partials[0].rejection_packet_id, Some(1));
         assert_eq!(stats.skipped_bits, 8);
     }
 
-    /// A dormant close keeps the channel's buffered partial (see
-    /// `close_channel`): the continuation completes it and nothing is lost.
-    /// The fragments are unreliable so the close does not break the sequence.
+    // Unreliable fragments ignore the intervening close in the reliable sequence.
     #[test]
     fn a_dormant_close_mid_partial_keeps_the_buffered_payload() {
-        let fragment = |initial, last| BunchSpec {
-            ch_index: 2,
+        let part = |initial: bool| BunchSpec {
             b_open: initial,
             unreliable: true,
-            b_partial: true,
-            b_partial_initial: initial,
-            b_partial_final: last,
-            ..Default::default()
+            ..fragment(2, initial, !initial)
         };
-        let dormant_close = BunchSpec {
-            ch_index: 2,
-            b_close: true,
-            dormant: true,
-            ..Default::default()
-        };
+        let dormant_close = closing(2, true);
         let opening = guid(3);
         let (reader, sink) = run_packets(&[
-            packet_of(&[(fragment(true, false), &opening), (dormant_close, &[])]),
-            build_bunch_packet(&fragment(false, true), &empty_actor_block()),
+            packet_of(&[(part(true), &opening), (dormant_close, &[])]),
+            build_bunch_packet(&part(false), &empty_actor_block()),
         ]);
 
         let stats = reader.stats();
