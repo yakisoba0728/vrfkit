@@ -38,7 +38,7 @@ from spike_calls import (BEGIN as PLANT_START, BOT, CANCEL as PLANT_CANCEL, DEFU
                          DONE as DEFUSED, EXPLODE, HALF as DEFUSE_CHECKPOINT, PLANT as PLANTED, PLANTER_KILLED,
                          START as DEFUSE_START, STOP as DEFUSE_STOP)
 from wire_bits import (PROPERTY_COLUMNS as _COLUMNS, InputError, check_typed_column, counted_vector,
-                       empty_payload, iter_selected, optional_scalar, require_field_keys, string_codes)
+                       empty_payload, iter_selected, optional_scalar, require_field_keys, string_codes, valid_window)
 
 SCHEMA_VERSION = 1
 EVENTS_SUFFIX = "Comp_BombEvents_C_ClassNetCache"
@@ -387,14 +387,18 @@ def _valid_stop(call):
     return empty_payload(row) and all(row[k] is None for k in ("value_bool", "value_i64", "value_f64", "value_str"))
 
 
-def _instant_reset(calls, fields, history, index):
-    """A second stop needs an active actor and a complete cancellation reset."""
-    stop, start, final = calls
-    at = stop["time_ms"], stop["packet_id"], stop["order"]
+def _active_bomb(history, index, first):
+    at = first["time_ms"], first["packet_id"], first["order"]
     if not index or lifetime_index(history, at) != index:
         return False
     _, event, path = history[index - 1]
-    if event != "open" or not (path or "").endswith(TIMED_BOMB_SUFFIX):
+    return event == "open" and (path or "").endswith(TIMED_BOMB_SUFFIX)
+
+
+def _instant_reset(calls, fields, history, index):
+    """A second stop needs an active actor and a complete cancellation reset."""
+    stop, start, final = calls
+    if not _active_bomb(history, index, stop):
         return False
     return (final["key"][:2] == start["key"][:2] and final["packet_id"] >= start["packet_id"]
             and _valid_stop(final)
@@ -403,10 +407,42 @@ def _instant_reset(calls, fields, history, index):
             and fields["DefuseProgress"] in (0, 3.5) and (fields["TimeRemainingToExplode"] or 0) > 0)
 
 
+def _tap(start, stop, writes, events, bombs, defuses, counts):
+    """A hold can start and stop between two successive clock writes."""
+    who = start["params"].get("Defuser")
+    if (len(writes) != 1 or not who or set(start["params"]) != {"Defuser"} or not _valid_stop(stop)
+            or not all(start["key"][:2]) or start["key"][:2] != stop["key"][:2]):
+        return
+    i, row = writes[0]
+    key = row["lifetime"]
+    bomb = bombs.get(key)
+    if (not bomb or bomb["open"] or bomb["completed"] or row["field_name"] != "TimeRemainingToExplode"
+            or row["object_net_guid"] is not None or not valid_window(row["raw_bits"], row["bit_count"], 64)
+            or not start["last_order"] < stop["order"] <= stop["last_order"] < i
+            or not start["packet_id"] < stop["packet_id"] < row["packet_id"]
+            or not _active_bomb(events.get(key[0], ()), key[1], start)):
+        return
+    t, clock = start["time_ms"], bomb["clock"]
+    if (not clock.initialized or clock.last_ms is None or clock.last_ms >= t
+            or row["value"] is None or not 0 < row["value"] < clock.last_s):
+        return
+    actor = events.get(who, ())
+    at = lifetime_index(actor, (t, start["packet_id"], start["order"]))
+    if not at or actor[at-1][1] != "open" or not (actor[at-1][2] or "").endswith("_PC_C"):
+        return
+    attempt = _new_defuse(t, start["packet_id"], bomb, who, "instant")
+    _close_defuse(attempt, bomb, t, stop["packet_id"], "cancelled")
+    defuses.append(attempt)
+    counts["same-millisecond defuses recovered from paired RPCs"] += 1
+
+
 def _restart(calls, writes, events, bombs, defuses, counts):
     """Handle a restart hidden between replicated bomb states."""
     calls = [c for c in calls if c["rpc"] not in NOTIFICATIONS]
     names = [c["rpc"] for c in calls]
+    if names == [DEFUSE_START, DEFUSE_STOP]:
+        _tap(*calls, writes, events, bombs, defuses, counts)
+        return
     if names not in ([DEFUSE_STOP, DEFUSE_START], [DEFUSE_STOP, DEFUSE_START, DEFUSE_STOP]) or not writes:
         return
     stop, start = calls[:2]

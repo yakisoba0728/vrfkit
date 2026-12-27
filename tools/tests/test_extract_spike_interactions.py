@@ -762,6 +762,46 @@ class BombCloseTests(SpikeFixture):
         doc = spike.build(self.export)
         return doc["plant_attempts"][0]["clock"], doc["counts"]
 
+    def test_start_stop_between_clock_writes_needs_an_active_bomb_and_character(self):
+        init = bomb(6000, 40, BOMB_1, "BombInitializeComplete", raw_bits=bytes([1]), bit_count=1)
+        before = self.reading(6010, 41, 44.99)
+        start = ref(6020, 42, "BombDefuseStartRPC.Defuser", A["pawn"])
+        stop = rpc(6020, 43, "BombDefuseStopRPC", bit_count=0)
+        after = self.reading(6020, 44, 44.98)
+        bomb_actor = BOMB_1, "open", 6000, 40, TIMED_CLASS
+        player = A["pawn"], "open", 5500, 35, "/Game/Characters/Test/Test_PC.Test_PC_C"
+
+        def report(rows, actors=(bomb_actor, player)):
+            self.write([*self.base_rows(), *flat(*rows)])
+            self.actor_rows(*actors)
+            return spike.build(self.export)
+
+        rows = [init, before, start, stop, after]
+        result = report(rows)
+        attempt, = result["defuse_attempts"]
+        self.assertEqual((attempt["duration_ms"], attempt["start_packet_id"], attempt["end_packet_id"]), (0, 42, 43))
+        self.assertEqual((attempt["start_source"], attempt["subject"], attempt["outcome"]),
+                         ("instant", "subject-a", "cancelled"))
+        self.assertEqual((attempt["progress_writes"], attempt["time_remaining_at_end"]), (0, 44.99))
+        self.assertEqual(result["counts"]["defuse start RPCs without an attempt"], 0)
+        self.assertEqual(result["counts"]["defuse stop RPCs without an attempt end"], 0)
+        for actors in ((bomb_actor,), (player,), (bomb_actor, player, (A["pawn"], "close", 6015, 41, None)),
+                       (bomb_actor, player, (BOMB_1, "close", 6015, 41, None)),
+                       (bomb_actor, (*player[:4], "/Game/Objects/Other.Other_C"))):
+            with self.subTest(actors=actors):
+                self.assertFalse(report(rows, actors)["defuse_attempts"])
+        for changes in (rows[1:], rows[:1] + rows[2:], rows[:-1], [*rows, after],
+                        [*rows[:3], dict(stop, bit_count=9), after],
+                        [*rows[:3], dict(stop, packet_id=42), after],
+                        [*rows[:3], dict(stop, object_net_guid=999), after],
+                        [*rows[:-1], self.reading(6020, 44, 45.)],
+                        [*rows[:-1], self.reading(6020, 44, float("nan"))],
+                        [*rows[:-1], dict(after, raw_bits=None, value_f64=42.)],
+                        [*rows[:-1], dict(after, object_net_guid=88)],
+                        [init, before, defuse_state(6015, 41, 1, defuser=B["pawn"]), *rows[2:]]):
+            with self.subTest(changes=changes):
+                self.assertEqual(report(changes)["counts"]["same-millisecond defuses recovered from paired RPCs"], 0)
+
     def test_countdown_retains_each_anomaly_and_breaks_adjacency_on_a_bad_sample(self):
         clock, counts = self.timed(
             self.reading(6000, 40, 45), self.reading(6050, 41, 44), self.reading(6060, 42, 44),
