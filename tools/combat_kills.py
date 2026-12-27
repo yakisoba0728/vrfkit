@@ -7,7 +7,7 @@ source stream and never fill a missing assistant from a later update.
 """
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 
 import extract_kill_observations as kills
 from wire_bits import VALUE_COLUMNS, InputError, WireError, same_coordinates
@@ -44,7 +44,12 @@ def _kill(row, hit, ordered):
             "after_call": row["physical_parent_row_ordinal"] > hit["last_row_ordinal"],
             "amount_agrees": members["damage_taken"] == data["DamageTaken"],
             "region_agrees": members["damage_region"] == data["RegionalDamage"],
-            "assisters": refs, "assister_order_agrees": (refs or []) == ordered}
+            "assisters": refs, "assister_order_agrees": (refs or []) == ordered,
+            "assister_members_agree": Counter(refs or []) == Counter(ordered)}
+
+
+def _opposes(team, victim):
+    return team["code"] != victim["code"] if team and victim else None
 
 
 class Links:
@@ -93,9 +98,20 @@ class Links:
             return [_kill(row, hit, ordered) for row in self.kills.get(key, ())]
 
         assists = [self._assist(entry, time, credit, target, life) for entry in entries]
+        player_code = self.roster.teams.player_code
+        victim_team = player_code(target, hit) if fatal and target else None
+        damager_team = player_code(source, hit) if fatal and source else None
+        credit_team = player_code(credit, hit) if fatal and credit else None
+        for entry in assists:
+            team = player_code(entry["Assister"], hit)
+            entry.update(team=team, opposes_victim=_opposes(team, victim_team))
         if source and target:
             self.damage[*life, source].append((hit["first_row_ordinal"], data["DamageDealt"], data["DamageTaken"]))
         return {"credit_player_state_net_guid": credit, "has_kill_credit_parameter": "KillCreditPlayerState" in data,
+                "credit_matches_damager": credit == source if "KillCreditPlayerState" in data else None,
+                "damager_team": damager_team, "victim_team": victim_team, "credit_team": credit_team,
+                "damager_opposes_victim": _opposes(damager_team, victim_team),
+                "credit_opposes_victim": _opposes(credit_team, victim_team),
                 "kill_data": matches(time), "plus_2s_kill_data": matches(time + 2000),
                 "aggregate_kill_row_ordinals": self._scores(credit, "Kills", time) if fatal and target else [],
                 "aggregate_death_row_ordinals": self._scores(target, "Deaths", time) if fatal and target else [],

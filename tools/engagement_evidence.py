@@ -50,7 +50,8 @@ def _assist(entry, counts):
             label = {"Assist.Blind": "blind", "Assist.Smoke": "smoke"}.get(tag, "other_tagged")
             counts["confirmed_" + label + "_assists"] += 1
     return {"player_state_net_guid": entry["Assister"], "assist_type": entry["AssistType"], "tag": tag,
-            "confirmed": confirmed, "report_row_ordinals": [r["parent_row_ordinal"] for r in found],
+            "confirmed": confirmed, "opposes_victim": entry["opposes_victim"],
+            "report_row_ordinals": [r["parent_row_ordinal"] for r in found],
             "prior_damage_row_ordinals": entry["prior_damage_row_ordinals"]}
 
 
@@ -168,6 +169,8 @@ class Evidence:
             counts["enemy_kills" if enemy else "self_kills" if own else "team_kills"] += 1
         record.update(killer=killer, killer_character=pawn["character_net_guid"] if pawn else None,
                       killer_team=team, enemy_kill=enemy, explicit_credit=links["has_kill_credit_parameter"],
+                      credit_matches_damager=links["credit_matches_damager"],
+                      damager_opposes_victim=links["damager_opposes_victim"],
                       kill_data_rows=[k["parent_row_ordinal"] for k in links["kill_data"]],
                       assists=[_assist(a, counts) for a in links["assists"]])
         self._join(record, links)

@@ -10,6 +10,11 @@ without reports, and a row without damage calls whose source equals its target.
 `self_booked_pairs` counts matching candidates. Avoid summing both rows.
 Missing wall parameters and comparisons without reliable counter bases
 remain null. The latter keep the affected report ordinals on each side.
+
+Scores compare observed prefixes with writes in physical order. The side
+comparison checks damager and assister teams against the victim separately.
+It excludes untyped lethals and the registered bomb blast from death counts.
+An initial gap can reflect a recording that starts mid-match.
 """
 from __future__ import annotations
 
@@ -32,6 +37,7 @@ import damage_calls as damage
 from domain_report import Report, source_files
 from extract_kill_ledger import event_candidate
 from extract_kill_observations import GROUP as KILL_GROUP
+from team_state import TEAM
 from wire_bits import FIELDS, WireError, event_rows, iter_selected, text_mask
 
 INPUTS = (*stream.INPUTS, "events.parquet")
@@ -43,10 +49,12 @@ COUNTS = (
     "with_kill_data", "with_death_event", "plus_2s_kill_data", "plus_2s_death_event", "assist_reports",
     "plus_2s_assist_reports", "regional", "both_sides", "mirrored", "report_only", "damage_only",
     "candidate_agrees", "raw_agrees", "after_last_score", "self_booked_pairs",
+    "side_agrees", "side_disagrees", "side_unknown", "side_after_last_score",
+    "null_type_lethals", "credit_conflicts", "lethals_without_death_event",
 )
 
 
-def _source(export, *collect):
+def _source(export, *collect, include_teams=True):
     names = pa.array([*actors.FIELDS, "Owner", actors.SPAWN])
     parents = pa.array([reports.GROUP, KILL_GROUP])
 
@@ -58,9 +66,16 @@ def _source(export, *collect):
         name = text_mask(batch, "field_name", field)
         group = text_mask(batch, "group_path", pc.is_in, parents)
         parent = pc.and_(group, pc.equal(batch.column("handle"), 2))
-        return pc.or_kleene(pc.or_kleene(name, parent), stream.damage_mask(batch))
+        selected = pc.or_kleene(pc.or_kleene(name, parent), stream.damage_mask(batch))
+        if include_teams:
+            selected = pc.or_kleene(selected, text_mask(batch, "group_path", pc.equal, TEAM))
+        return selected
 
     for i, row in iter_selected(export / "fields.parquet", FIELDS, mask, collect=collect):
+        if row["group_path"] == TEAM:
+            if include_teams:
+                yield "history", (i, row)
+            continue
         if stream.selected(row):
             yield "damage", (i, row)
             continue
@@ -142,8 +157,8 @@ class Combat(Report):
             self.counts["complete_elements" if row["members_complete"] else "partial_elements"] += 1
         self.emit("kill_updates", dict(_array(rows), status="decoded", parent_row_ordinal=rows[-1][0], updates=updates))
 
-    def read(self, export, *collect, events=None):
-        with closing(_source(export, *collect)) as selected:
+    def read(self, export, *collect, events=None, include_teams=True):
+        with closing(_source(export, *collect, include_teams=include_teams)) as selected:
             for key, block in groupby(selected, key=itemgetter(0)):
                 source = map(itemgetter(1), block)
                 if key == "history":
@@ -177,6 +192,10 @@ class Combat(Report):
             self.emit("deaths", {"first_row_ordinal": hit["first_row_ordinal"], "time_ms": hit["time_ms"],
                                  "victim": hit["victim"], **events, **links})
             count["fatal_body"] += bool(hit["victim"] and hit["parameters"]["bDamageKilledTarget"])
+            if hit["victim"] and hit["parameters"]["bDamageKilledTarget"]:
+                count["null_type_lethals"] += not hit["parameters"]["DamageType"]
+                count["credit_conflicts"] += links["credit_matches_damager"] is False
+                count["lethals_without_death_event"] += not events["death_events"]
             count["with_kill_data"] += bool(links["kill_data"])
             count["with_death_event"] += bool(events["death_events"])
             count["plus_2s_kill_data"] += bool(links["plus_2s_kill_data"])
@@ -189,6 +208,12 @@ class Combat(Report):
             count["candidate_agrees"] += bool(row["candidate_agrees"])
             count["raw_agrees"] += bool(row["raw_agrees"])
             count["after_last_score"] += row["score_row_ordinal"] is None
+            if row["score_row_ordinal"] is None:
+                count["side_after_last_score"] += len(row["side_row_ordinals"])
+            else:
+                count["side_agrees"] += row["side_agrees"] is True
+                count["side_disagrees"] += row["side_agrees"] is False
+                count["side_unknown"] += row["side_agrees"] is None
 
     def compare(self):
         self.ledger()

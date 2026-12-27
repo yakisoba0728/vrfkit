@@ -158,6 +158,26 @@ class ExportTests(TempDirTestCase):
         self.assertIsNone(scores[202]["candidate_agrees"])
         self.assertEqual([x["redacted"] for x in load(out, "history")[:2]], [True, True])
 
+    def test_standalone_ledger_uses_the_assisters_team_even_without_a_report(self):
+        team = "/Script/ShooterGame.BombTeamComponent"
+        profiles = a.declarations() | d.decl() | r.declaration(False) | {GROUP: DECL, team: {2: ("241", 965928656)}}
+        sides = {30: 0, 90: 1, 200: 1, 202: 0}
+        components, calls = {}, []
+        for i, (actor, code) in enumerate(sides.items()):
+            obj = 400 + 2 * i
+            components[obj] = ("BombTeam", actor)
+            calls.append(dict(a.row(actor, "PlayerId", code), object_net_guid=obj, group_path=team,
+                              handle=2, field_name="241", compatible_checksum=965928656,
+                              raw_bits=bytes([code]), bit_count=8))
+        out, c = self.export([*calls, *records()], declarations=profiles, registry=components)
+        self.assertEqual((c["side_agrees"], c["side_disagrees"], c["side_unknown"], c["side_after_last_score"]),
+                         (2, 1, 0, 1))
+        row, = load(out, "deaths")
+        self.assertEqual(row["damager_team"], {"code": 0, "row_ordinal": 0})
+        self.assertEqual(row["victim_team"], {"code": 1, "row_ordinal": 1})
+        self.assertTrue(row["damager_opposes_victim"])
+        self.assertEqual([a["opposes_victim"] for a in row["assists"]], [False, True])
+
     def test_conflicting_death_labels_are_rejected_without_a_join(self):
         for override in ({"group": "other", "payload_name": None}, {"group": None, "payload_tag": None}):
             with self.subTest(override=override):

@@ -17,7 +17,6 @@ from extract_round_participants import PARENT, Participants, selection
 import extract_rounds
 import life_stream
 import tactical_signals as wire
-import team_history
 import team_state
 from wire_bits import FIELDS, PendingTuples, WireError, event_rows, require_field_clock, text_mask
 
@@ -116,17 +115,16 @@ class Match:
         self._check_events(events)
         self.participants = Participants(manifest, self.starts, {None: roster.declared}, {None: roster.actors})
         self.penalties = defaultdict(list)
-        self.teams = team_history.History(team_state.Decoder(roster.build, roster.declared,
-                                                             roster.registry, roster.actors))
+        self.teams = roster.teams
         lives = life_stream.Stream(roster)
         self.signals = defaultdict(list)
         self.combat = _Combat(roster, self._reject)
         routes = _routes(roster, lives, self.teams)
         pending = PendingTuples(_mask(roster, lives, routes), FIELDS, limit_bytes=buffer_bytes)
-        self.combat.read(export, pending, events=events)
-        self.combat.ledger()
+        self.combat.read(export, pending, events=events, include_teams=False)
         with closing(pending.dict_rows(export / "fields.parquet")) as rows:
             self._read_fields(rows, lives, routes)
+        self.combat.ledger()
         self.counts["rejected"] = len(self.rejections)
         self.counts = closed_counts(self.counts, COUNTS)
 

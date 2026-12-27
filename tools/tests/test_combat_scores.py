@@ -35,6 +35,52 @@ def score(time, i, value):
 
 
 class CounterTests(unittest.TestCase):
+    def test_team_rule_separates_damager_credit_and_assist_reports(self):
+        totals = scores.Totals(REGISTRY)
+        hit = damage(credit=202)
+        hit["parameters"]["DamageType"] = 111
+        totals.mark(hit, {"credit_player_state_net_guid": 202, "damager_opposes_victim": True,
+                          "assists": [{"Assister": 200, "opposes_victim": True, "reports": []},
+                                      {"Assister": 202, "opposes_victim": False, "reports": [{}]}]})
+        records = {(r["player_state_net_guid"], r["counter"]): r for r in totals.compare({})}
+        for key, expected in (((30, "AggregateKills"), (0, 1)), ((202, "AggregateKills"), (1, 0)),
+                              ((200, "AggregateAssists"), (0, 1)), ((202, "AggregateAssists"), (1, 0))):
+            with self.subTest(key=key):
+                record = records[key]
+                self.assertEqual((record["candidate_total"], record["side_total"]), expected)
+                self.assertIsNone(record["side_agrees"])
+                self.assertIsNone(record["score"])
+
+    def test_self_blast_unbound_blast_and_null_type_have_no_death_credit(self):
+        totals = scores.Totals(REGISTRY)
+        for i, source, kind in ((10, 90, 115), (50, 0, 115), (90, 30, 0), (130, 90, 111)):
+            hit = damage(i, killer=source, credit=source)
+            hit["parameters"]["DamageType"] = kind
+            totals.mark(hit, {"credit_player_state_net_guid": source, "assists": [],
+                              "damager_opposes_victim": source == 30})
+        writes = {(90, "AggregateDeaths", 180): [score(180, 190, 1)]}
+        rows = list(totals.compare(writes))
+        deaths, = [x for x in rows if x["counter"] == "AggregateDeaths"]
+        self.assertEqual((deaths["raw_total"], deaths["candidate_total"], deaths["side_total"]), (4, 3, 1))
+        self.assertTrue(deaths["side_agrees"])
+        self.assertEqual(deaths["side_row_ordinals"], [130])
+        self.assertFalse(any(r["side_total"] for r in rows if r["counter"] == "AggregateKills"))
+
+    def test_only_complete_calls_precede_a_write_and_unknown_sides_remain_unknown(self):
+        totals = scores.Totals(REGISTRY)
+        for first, opposes in ((10, True), (60, False), (110, None), (160, True)):
+            totals.mark(damage(first), {"credit_player_state_net_guid": 30, "assists": [],
+                                        "damager_opposes_victim": opposes})
+        writes = {(30, "AggregateKills", 100): [score(100, 42, 0), score(100, 93, 1), score(100, 145, 1)],
+                  (30, "AggregateKills", 900): [score(900, 200, 2)]}
+        rows = [r for r in totals.compare(writes) if r["counter"] == "AggregateKills"]
+        self.assertEqual([r["side_total"] for r in rows], [0, 1, None, None])
+        self.assertEqual([r["side_agrees"] for r in rows], [True, True, None, None])
+        self.assertEqual([r["side_row_ordinals"] for r in rows], [[], [10], [], [160]])
+        self.assertEqual(rows[2]["side_unknown_row_ordinals"], [110])
+        self.assertEqual(rows[3]["side_unknown_total"], 1)
+        self.assertEqual(rows[3]["side_delay_ms"], [800])
+
     def test_all_body_deaths_and_distinct_killer_hypothesis(self):
         s = scores.Totals(REGISTRY)
         mark(s, credit=90)

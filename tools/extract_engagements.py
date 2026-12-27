@@ -33,7 +33,8 @@ COUNTS = (*OUTPUTS, *DAMAGE_COUNTS, *ultimates.COUNTS, "rejected", "analysis_wit
           "last_player_windows", "last_player_unknown",
           *("last_player_" + reason for reason in GAPS), "clutch_ceremonies", "unresolved_clutch_player",
           "observed_plants", "observed_retakes", "plants_without_known_winner", "unlinked_transitions",
-          "rounds_without_combat", "scoreboard_disagreements", "scoreboard_tails")
+          "rounds_without_combat", "scoreboard_disagreements", "scoreboard_tails",
+          "side_score_disagreements", "side_score_unknown", "side_score_tails")
 
 
 def _single(rows):
@@ -192,6 +193,11 @@ class Analysis:
         for record in self.rows["scoreboard"]:
             self.counts["scoreboard_disagreements"] += record["candidate_agrees"] is False
             self.counts["scoreboard_tails"] += record["score_row_ordinal"] is None
+            if record["score_row_ordinal"] is None:
+                self.counts["side_score_tails"] += len(record["side_row_ordinals"])
+            else:
+                self.counts["side_score_disagreements"] += record["side_agrees"] is False
+                self.counts["side_score_unknown"] += record["side_agrees"] is None
         self.counts["unlinked_transitions"] = len(match.signals[END])
         for item in match.rounds:
             self.rows["rounds"].append(self._round(item))
