@@ -493,9 +493,7 @@ fn check_frame_offset(reader: &BitReader<'_>, frame_offset_word: u32) -> Result<
     let map_end = (reader.position() / 8) as usize;
     // `usize::MAX` on overflow (32-bit targets) is never a reachable map end,
     // so an out-of-range word reports the mismatch instead of wrapping.
-    let expected = (frame_offset_word as usize)
-        .checked_add(8)
-        .unwrap_or(usize::MAX);
+    let expected = (frame_offset_word as usize).saturating_add(8);
     if map_end != expected {
         return Err(SchemaError::CheckpointFrameOffsetMismatch { map_end, expected });
     }

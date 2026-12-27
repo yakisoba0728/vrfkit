@@ -605,9 +605,7 @@ mod tests {
             (&[0x10, 0x20, 0x67, 0x93][..], false, true, 2_483),
         ];
 
-        for (packet_id, (bytes, initial, is_final, payload_bits)) in
-            (790..).zip(fixtures.into_iter())
-        {
+        for (packet_id, (bytes, initial, is_final, payload_bits)) in (790..).zip(fixtures) {
             let mut bits = BitReader::with_bit_len(bytes, 31).unwrap();
             let mut header = RawBunchHeader {
                 packet_id,

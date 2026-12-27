@@ -9,7 +9,6 @@ edition = "2024"
 rust-version = "1.86"
 license = "Apache-2.0"
 repository = "https://github.com/yakisoba0728/vrfkit"
-description = "VALORANT replay (.vrf) parser and analysis toolkit"
 
 [workspace.dependencies]
 vrf-bitio = { path = "crates/vrf-bitio" }

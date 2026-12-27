@@ -32,7 +32,7 @@ fn native_unused_bit_count_above_seven_is_not_a_clean_movement_rpc() {
 #[test]
 fn native_structural_errors_and_unknown_bodies_do_not_hide_or_drop_later_updates() {
     let movement = build_move(true, 7, 1.0, 2.0, 3.0);
-    let mut payload = section(&[movement.clone()], &[]);
+    let mut payload = section(std::slice::from_ref(&movement), &[]);
     let terminator = payload.len() - 3;
     let boundary = payload.len();
     let input_start = boundary + 16;
