@@ -25,7 +25,7 @@ import bundle_packets
 import bundle_payloads
 import bundle_shots
 import to_valplay_bundle as bundle
-from wire_fixtures import packed
+from wire_fixtures import array, packed
 
 
 OLD_GUARDIAN = "/Game/Equippables/Guns/SniperRifles/Dmr/DMR.DMR_C"
@@ -1404,6 +1404,37 @@ class EffectFramingTallyTests(unittest.TestCase):
 
     def test_a_well_formed_array_leaves_nothing(self):
         self.assertEqual(self.residual(self.ONE_ELEMENT), ([(284, 1.0)], 0))
+
+    def test_repeated_members_quarantine_only_the_affected_shot_slot(self):
+        tag, other = (7, 8, packed(1)), (7, 8, packed(2))
+        value, extra = (8, 32, struct.pack("<f", 2.)), (8, 32, struct.pack("<f", 9.))
+        ctx = bundle_shots.ShotContext({1: "FiringState.NumProjectiles", 2: "FiringState.AmmoRemaining"})
+        for fields in ((tag, value, extra), (extra, value, tag), (tag, other, value),
+                       (value, tag, tag), (tag, value, tag, value), (tag, value, (8, 8, packed(0)))):
+            with self.subTest(handles=[h for h, _, _ in fields]):
+                blob = bundle_shots.EffectBlob(*array([(0, fields), (1, [extra, other])]))
+                tally = bundle._Tally()
+                shot = bundle_shots.build_shot_event(
+                    ctx, 1, 2, 3, 4, 5, {}, bundle_shots.EffectBlobs(floats=blob), tally)["shot"]
+                self.assertIsNone(shot["num_projectiles"])
+                self.assertEqual(shot["ammo_remaining"], 9)
+                self.assertEqual(tally["effect_framing_deviations"], 1)
+                self.assertEqual(tally["effect_half_read_pairs"], 1)
+                self.assertEqual(tally["effect_array_residual_bits"], 0)
+
+    def test_tag_order_extra_fields_and_duplicate_tags_in_separate_slots(self):
+        tag = (7, 8, packed(3))
+        value = (8, 32, struct.pack("<f", 2.))
+        extra = (9, 8, packed(4))
+        for slots, deviations, duplicate, expected in (
+                ([[tag, value]], 0, 0, 2.), ([[value, tag]], 0, 0, 2.),
+                ([[tag, extra, value]], 1, 0, 2.),
+                ([[tag, value], [tag, (8, 32, struct.pack("<f", 8.))]], 0, 1, 8.)):
+            blob = bundle_shots.EffectBlob(*array(enumerate(slots)))
+            tally = bundle._Tally()
+            self.assertEqual(bundle_shots._decode_effect_blob(blob, self.SPEC, {3: "A"}, tally), {"A": expected})
+            self.assertEqual(tally["effect_framing_deviations"], deviations)
+            self.assertEqual(tally["effect_duplicate_tags"], duplicate)
 
     def test_width_index_and_terminator_deviations_count_once_per_blob(self):
         one = self.ONE_ELEMENT
