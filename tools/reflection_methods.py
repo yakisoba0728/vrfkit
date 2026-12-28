@@ -4,7 +4,8 @@ method_call needs the original RPC bytes, this call's source slice and both
 live slot counts. A flat fields export cannot prove a boundary. Query
 individual scalar and array arguments separately when the original payload
 or the packet-local bounds are unavailable. Handles and row indices start
-at zero. A method layout lists transmitted arguments only.
+at zero. A method layout lists transmitted arguments only. The two 13.01
+handle-only modifier receivers also require this packet's object registry.
 """
 from __future__ import annotations
 
@@ -12,7 +13,7 @@ from collections import defaultdict
 from functools import cache
 from typing import NamedTuple
 
-from export_scan import is_u32
+from export_scan import RELEASE_PREFIX, is_u32
 from reflection_arrays import ArrayUpdate, array
 from reflection_properties import _projection
 from reflection_schema import (declares, group_fields, measured, owned, parameter_group,
@@ -24,6 +25,17 @@ from wire_bits import WireError, check_typed_column, field_scope, same_coordinat
 class ParameterGroup(NamedTuple):
     path: str
     slots: int
+
+
+class ArgumentSource(NamedTuple):
+    handle_only: bool = False
+    agreeing: ParameterGroup | None = None
+
+
+class ModifierChange(NamedTuple):
+    calling_player: int
+    new_value: bool | None
+    selected_display_name: dict | None
 
 
 class Method(NamedTuple):
@@ -140,6 +152,14 @@ class MethodCall(NamedTuple):
     payload_bits: int
     parameter_bits: int
     arguments: tuple[Parameter, ...]
+    argument_source: ArgumentSource = ArgumentSource()
+
+    def modifier_change(self):
+        """Keep an omitted Boolean distinct from an explicit false or a text choice."""
+        if self.method.name == "ClientNotifyValueChanged":
+            if self.method.receiver == _CHANGE:
+                return ModifierChange(self.scalar(0), None, self.scalar(1))
+            return ModifierChange(self.scalar(0), self.scalar(1), None)
 
     def argument(self, handle):
         if type(handle) is int:
@@ -302,15 +322,66 @@ def _children(row, before, value):
         raise WireError("rpc_extra_children")
 
 
-def _parameter(build, declarations, method, fields, source, index, handle, offset):
+_ROOT = "/Game/GameModes/Modifiers/"
+_GHOST = _ROOT + "GhostInputModifier.GhostInputModifier_C_ClassNetCache"
+_CHANGE = _ROOT + "CharacterChangeModifier.CharacterChangeModifier_C_ClassNetCache"
+_INPUT = _ROOT + "BaseBoolInputModifier.BaseBoolInputModifier_C:ClientNotifyValueChanged"
+_BOOL = _ROOT + "BaseBoolModifier.BaseBoolModifier_C:ClientNotifyValueChanged"
+_CHOICE = _ROOT + "BaseChoicesModifier.BaseChoicesModifier_C:ClientNotifyValueChanged"
+
+
+def _origin(build, method, first, declarations, registry):
+    receiver = method.receiver
+    path = parameter_group(declarations.members, receiver, method.name)
+    if receiver not in (_GHOST, _CHANGE) or build != RELEASE_PREFIX + "13.01":
+        if path != method.parameters.path:
+            raise WireError("rpc_parameter_group")
+        return ArgumentSource()
+    choice = receiver == _CHANGE
+    actor, obj = first["actor_net_guid"], first["object_net_guid"]
+    component = "CharacterChangeModifier" if choice else "GhostInputModifier"
+    if (path is not None or method.parameters.path != (_CHOICE if choice else _INPUT)
+            or (obj | actor) & 1 or registry is None or registry.get(obj) != (component, actor)
+            or not is_u32(registry[obj][1])):
+        raise WireError("rpc_modifier_component")
+    candidates = {k for k in declarations.members if k.endswith(":ClientNotifyValueChanged")}
+    if not {_BOOL, _INPUT} <= candidates <= {_BOOL, _INPUT, _CHOICE} or choice and _CHOICE not in candidates:
+        raise WireError("rpc_modifier_declarations")
+    for group in candidates:
+        fields = group_fields(declarations, group, 3, True)
+        second = ("SelectedDisplayName", 1039992496) if group == _CHOICE else ("NewValue", 2686166430)
+        if (not fields or not declares(fields, 0, "CallingPlayer", 1044773357)
+                or not declares(fields, 1, *second) or 2 in fields):
+            raise WireError("rpc_modifier_conflict")
+    return ArgumentSource(True, None if choice else ParameterGroup(_BOOL, 3))
+
+
+def _modifier_value(name, width, value):
+    if name == "CallingPlayer":
+        return width == 8 and value != 0 and not value & 1
+    if name == "NewValue":
+        return width == 1 and type(value) is bool
+    if name == "SelectedDisplayName":
+        return (width in (689, 713) and value["kind"] == "string_table" and not value["flags"]
+                and not value["table"]["number"] and bool(value["table"]["name"]) and bool(value["key"])
+                and "\0" not in value["table"]["name"] and "\0" not in value["key"])
+    return False
+
+
+def _parameter(build, declarations, method, fields, source, index, handle, offset, origin):
     spec = _argument_layout(build, method.parameters, handle, False)
     if spec is None or handle not in fields:
         raise WireError("rpc_argument_layout")
     row = source[index]
     _, name, crc, kind = spec
     actual = fields[handle][0]
-    if (not parameter_name(actual, name, crc) or not declares(fields, handle, actual, crc)
-            or row["compatible_checksum"] != crc or row["field_name"] != method.name + "." + actual):
+    if not parameter_name(actual, name, crc) or not declares(fields, handle, actual, crc):
+        raise WireError("rpc_argument_declaration")
+    if origin.handle_only:
+        if row["compatible_checksum"] is not None or row["field_name"] != f"{method.name}._h{handle}":
+            raise WireError("rpc_placeholder")
+        check_typed_column(row, None, "rpc_placeholder_projection")
+    elif row["compatible_checksum"] != crc or row["field_name"] != method.name + "." + actual:
         raise WireError("rpc_argument_declaration")
     if kind == "array":
         value = array(row, build, declarations, saved=False)
@@ -320,10 +391,12 @@ def _parameter(build, declarations, method, fields, source, index, handle, offse
         reader = "code" + kind[4:] if kind.startswith("enum") else kind
         value = decode(reader, row["raw_bits"], row["bit_count"])
         _projection(row, reader, value)
+        if origin.handle_only and not _modifier_value(name, row["bit_count"], value):
+            raise WireError("rpc_modifier_value")
     return Parameter(name, crc, handle, kind, index, offset, row["bit_count"], value)
 
 
-def method_call(build, declarations, source, raw, bit_count, *, saved):
+def method_call(build, declarations, source, raw, bit_count, *, saved, registry=None):
     """Decode one complete original payload or raise WireError without returning a prefix."""
     bits = window(raw, bit_count)
     if saved is not False or not source:
@@ -346,8 +419,8 @@ def method_call(build, declarations, source, raw, bit_count, *, saved):
     group = method.parameters
     if group is None:
         return _marker(method, source, raw, bit_count)
-    if (parameter_group(declarations.members, receiver, method.name) != group.path
-            or declarations.slots.get(group.path) != group.slots):
+    origin = _origin(build, method, first, declarations, registry)
+    if declarations.slots.get(group.path) != group.slots:
         raise WireError("rpc_parameter_group")
     fields = group_fields(declarations, group.path, group.slots, False)
     if not fields or bits.read(1):
@@ -361,7 +434,7 @@ def method_call(build, declarations, source, raw, bit_count, *, saved):
         width = bits.packed()
         offset = bits.pos
         first_child = i
-        while i < len(source) and source[i]["compatible_checksum"] is None:
+        while not origin.handle_only and i < len(source) and source[i]["compatible_checksum"] is None:
             i += 1
         if i >= len(source):
             raise WireError("rpc_missing_argument")
@@ -369,7 +442,7 @@ def method_call(build, declarations, source, raw, bit_count, *, saved):
         if (not valid_window(row["raw_bits"], row["bit_count"], width)
                 or row["raw_bits"] != bits.take_bytes(width)):
             raise WireError("rpc_argument_bits")
-        arg = _parameter(build, declarations, method, fields, source, i, handle, offset)
+        arg = _parameter(build, declarations, method, fields, source, i, handle, offset, origin)
         _children(row, source[first_child:i], arg.value)
         args.append(arg)
         i += 1
@@ -378,4 +451,4 @@ def method_call(build, declarations, source, raw, bit_count, *, saved):
     matches = [m for m in options if m.parameters == group and m.handles == handles]
     if not args or i != len(source) or len(matches) != 1:
         raise WireError("rpc_layout")
-    return MethodCall(matches[0], bit_count, sum(a.bit_count for a in args), tuple(args))
+    return MethodCall(matches[0], bit_count, sum(a.bit_count for a in args), tuple(args), origin)

@@ -44,6 +44,11 @@ def fixture(method, build=CURRENT):
     group = m.parameters
     declarations.slots[group.path] = group.slots
     declarations.members[group.path] = {}
+    handle_only = build == rpc.RELEASE_PREFIX + "13.01" and m.receiver in (rpc._GHOST, rpc._CHANGE)
+    if handle_only:
+        for path in (rpc._BOOL, rpc._INPUT):
+            declarations.members[path] = {0: ("CallingPlayer", 1044773357), 1: ("NewValue", 2686166430)}
+            declarations.slots[path] = 3
     source = []
     for h in m.handles:
         (name, crc, kind, _), = [arg for arg in rpc._parameters()[group, h] if measured(arg[3], build, False)]
@@ -55,11 +60,23 @@ def fixture(method, build=CURRENT):
             raw, width = b"\x06", 8
         source.append(dict(first, field_name=m.name + "." + name, compatible_checksum=crc,
                            raw_bits=raw, bit_count=width))
+        if handle_only:
+            if h == 0:
+                raw, width = BitWriter().packed(8).to_bytes()
+            if name == "SelectedDisplayName":
+                raw, width = (BitWriter().write(0, 32).write(11, 8).write(0, 1)
+                              .write(6, 32).raw(b"Table\0", 48).write(0, 32)
+                              .write(63, 32).raw(b"K" * 62 + b"\0", 504).to_bytes())
+            source[-1].update(field_name=f"{m.name}._h{h}", compatible_checksum=None, raw_bits=raw, bit_count=width)
     return declarations, source, frame(source, m.handles)
 
 
 def read(declarations, source, raw, build=CURRENT):
-    return rpc.method_call(build, declarations, source, *raw.to_bytes(), saved=False)
+    registry = {}
+    if source and source[0]["group_path"] in (rpc._GHOST, rpc._CHANGE):
+        name = "GhostInputModifier" if source[0]["group_path"] == rpc._GHOST else "CharacterChangeModifier"
+        registry[6] = name, 4
+    return rpc.method_call(build, declarations, source, *raw.to_bytes(), saved=False, registry=registry)
 
 
 class MethodLayouts(unittest.TestCase):
@@ -97,9 +114,40 @@ class MethodLayouts(unittest.TestCase):
                                      (arg.handle, arg.name, arg.checksum, arg.kind))
                 self.assertIsNone(rpc.parameter_binding(build, m, 64, saved=False))
                 self.assertIsNone(rpc.parameter_binding(build, m, 0, saved=True))
-        self.assertEqual((len(names), len(rpc._methods()), len(identities), count), (285, 895, 975, 1826))
-        self.assertEqual(sum(map(len, rpc._parameters().values())), 449)
+        self.assertEqual((len(names), len(rpc._methods()), len(identities), count), (285, 896, 976, 1827))
+        self.assertEqual(sum(map(len, rpc._parameters().values())), 451)
         self.assertGreater(templates, 0)
+
+    def test_modifier_handles_preserve_omission_and_require_matching_live_base_groups(self):
+        build = rpc.RELEASE_PREFIX + "13.01"
+        for receiver in (rpc._GHOST, rpc._CHANGE):
+            for m in rpc.method_bindings(build, receiver, 0, saved=False):
+                decl, rows, raw = fixture(m, build)
+                call = read(decl, rows, raw, build)
+                self.assertTrue(call.argument_source.handle_only)
+                self.assertEqual(bool(call.argument_source.agreeing), receiver == rpc._GHOST)
+                change = call.modifier_change()
+                self.assertEqual(change.calling_player, 8)
+                if receiver == rpc._GHOST:
+                    self.assertIs(change.new_value, False if 1 in m.handles else None)
+                else:
+                    self.assertEqual(change.selected_display_name["kind"], "string_table")
+                    self.assertEqual(call.argument(1).bit_count, 689)
+                self.assertTrue(all(row["compatible_checksum"] is None for row in rows))
+                with self.assertRaises(WireError):
+                    rpc.method_call(build, decl, rows, *raw.to_bytes(), saved=False)
+                for first in (dict(rows[0], field_name="ClientNotifyValueChanged._h1"),
+                              dict(rows[0], compatible_checksum=1044773357),
+                              dict(rows[0], value_i64=8)):
+                    with self.assertRaises(WireError):
+                        read(decl, [first, *rows[1:]], raw, build)
+                decl.members[rpc._BOOL][1] = ("Other", 2686166430)
+                with self.assertRaises(WireError):
+                    read(decl, rows, raw, build)
+                decl.members[rpc._BOOL][1] = ("NewValue", 2686166430)
+                decl.members["/Script/Other:ClientNotifyValueChanged"] = {}
+                with self.assertRaises(WireError):
+                    read(decl, rows, raw, build)
 
     def test_repeated_names_keep_their_own_handles_and_sparse_omissions(self):
         call = read(*fixture(pick("NetMulticastUpdateNodeGrid")))

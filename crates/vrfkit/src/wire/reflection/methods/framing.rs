@@ -1,7 +1,7 @@
 use super::super::{MemberValue, packed, properties, table};
 use super::{
-    Body, Decoder, Error, Method, MethodCall, Parameter, ParameterGroup, ParameterKind,
-    ParameterValue, Scope, registry,
+    ArgumentSource, Body, Decoder, Error, Method, MethodCall, Parameter, ParameterGroup,
+    ParameterKind, ParameterValue, Scope, modifiers, registry,
 };
 use crate::wire::{declarations::same_source, enums};
 use crate::{FieldRecord, PacketSchema};
@@ -37,6 +37,7 @@ fn marker(
     }
     Ok(MethodCall {
         method,
+        argument_source: ArgumentSource::Named,
         payload_bits: row.bit_count,
         parameter_bits: 0,
         arguments: Vec::new(),
@@ -110,6 +111,7 @@ fn children(
 }
 
 struct Frame<'a> {
+    argument_source: ArgumentSource,
     decoder: Decoder,
     scope: Scope,
     schema: PacketSchema<'a>,
@@ -131,18 +133,24 @@ impl Frame<'_> {
             .schema
             .field(self.group.path, handle)
             .ok_or(Error::Declaration)?;
-        if crc != spec.crc
-            || !table::parameter_name(name, spec.name, spec.crc)
-            || row.compatible_checksum != Some(crc)
-            || row.field_name.as_deref().and_then(|s| s.split_once('.'))
-                != Some((self.function, name))
-        {
+        let labelled = match self.argument_source {
+            ArgumentSource::Named => {
+                row.compatible_checksum == Some(crc)
+                    && row.field_name.as_deref().and_then(|s| s.split_once('.'))
+                        == Some((self.function, name))
+            }
+            ArgumentSource::Handles { .. } => modifiers::placeholder(row, handle),
+        };
+        if crc != spec.crc || !table::parameter_name(name, spec.name, spec.crc) || !labelled {
             return Err(Error::Declaration);
         }
         let scalar = |kind| {
             let raw = row.raw_bits.as_deref().ok_or(Error::Projection)?;
             let value = value::decode(raw, row.bit_count, kind)?;
-            if !properties::consistent(&row.value, &value) {
+            if !properties::consistent(&row.value, &value)
+                || (self.argument_source != ArgumentSource::Named
+                    && !modifiers::accepts(name, row.bit_count, &value))
+            {
                 return Err(Error::Projection);
             }
             Ok(ParameterValue::Scalar(value))
@@ -205,7 +213,9 @@ impl Frame<'_> {
                 if !same_source(first, row) || row.handle != first.handle {
                     return Err(Error::Declaration);
                 }
-                if row.compatible_checksum.is_some() {
+                if self.argument_source != ArgumentSource::Named
+                    || row.compatible_checksum.is_some()
+                {
                     break row;
                 }
                 next += 1;
@@ -262,10 +272,12 @@ impl Decoder {
         let Some(group) = method.parameters else {
             return marker(method, source, payload);
         };
-        if parameters != Some(group.path) || schema.slot_count(group.path) != Some(group.slots) {
+        if schema.slot_count(group.path) != Some(group.slots) {
             return Err(Error::Declaration);
         }
+        let argument_source = modifiers::source(self, schema, first, method, group, parameters)?;
         let frame = Frame {
+            argument_source,
             decoder: self,
             scope,
             schema,
@@ -279,6 +291,7 @@ impl Decoder {
             .ok_or(Error::Framing)?;
         Ok(MethodCall {
             method,
+            argument_source,
             payload_bits,
             parameter_bits,
             arguments,

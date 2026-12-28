@@ -2,6 +2,7 @@
 //! cannot establish whether a second call started between two arguments.
 
 mod framing;
+mod modifiers;
 mod registry;
 #[cfg(test)]
 mod tests;
@@ -9,6 +10,7 @@ mod tests;
 use super::table::Coverage;
 use super::{ArrayUpdate, Decoder, Error, Kind, Scope, Value};
 use crate::{FieldRecord, PacketSchema};
+pub use modifiers::{ArgumentSource, ModifierChange};
 use vrf_bitio::BitReader;
 
 /// Physical payload of a declared method. A zero-bit marker is distinct
@@ -40,6 +42,8 @@ pub struct Method {
     pub handle: u32,
     pub compatible_checksum: u32,
     pub slots: u32,
+    /// A supporting parameter declaration. For handle-only labels see
+    /// [MethodCall::argument_source] before attributing a declaring class.
     pub parameters: Option<ParameterGroup>,
     pub body: Body,
     handles: u64,
@@ -101,6 +105,7 @@ pub enum ParameterValue {
 #[non_exhaustive]
 pub struct MethodCall {
     pub method: &'static Method,
+    pub argument_source: ArgumentSource,
     /// Original payload size, including the checksum flag, packed headers
     /// and terminator when present.
     pub payload_bits: u32,

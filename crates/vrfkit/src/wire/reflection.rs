@@ -32,8 +32,8 @@ pub use instances::{
     InstancePacket, InstanceProperty, InstanceReader, InstanceSource,
 };
 pub use methods::{
-    Body, Method, MethodCall, Parameter, ParameterBinding, ParameterGroup, ParameterKind,
-    ParameterValue,
+    ArgumentSource, Body, Method, MethodCall, ModifierChange, Parameter, ParameterBinding,
+    ParameterGroup, ParameterKind, ParameterValue,
 };
 pub use properties::ScalarUpdate;
 pub(super) use properties::status_context;

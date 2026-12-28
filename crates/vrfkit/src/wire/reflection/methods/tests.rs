@@ -5,7 +5,7 @@ use crate::gameplay::tests::{group_sized, set_field};
 use crate::wire::tests::field;
 use crate::wire::{Capture, Route, Routes, Value as WireValue};
 use std::collections::BTreeSet;
-use vrf_schema::NetGuidCache;
+use vrf_schema::{NetGuidCache, NetworkGuid};
 use vrf_testkit::{BitWrite, BitWriter};
 
 fn pick(name: &str, body: Body) -> &'static Method {
@@ -44,6 +44,38 @@ impl Fixture {
         };
         if let Some(group) = method.parameters {
             group_sized(&mut cache, 2, group.path, group.slots, []);
+            let placeholders = modifiers::handle_only(decoder, method.receiver);
+            if placeholders {
+                let selected = method.receiver == modifiers::CHANGE;
+                let leaf = if selected {
+                    "CharacterChangeModifier"
+                } else {
+                    "GhostInputModifier"
+                };
+                cache
+                    .set_net_guid_path(6, leaf, Some(NetworkGuid(4)))
+                    .unwrap();
+                for (index, base) in [(3, "BaseBoolModifier"), (4, "BaseBoolInputModifier")] {
+                    let path = format!(
+                        "/Game/GameModes/Modifiers/{base}.{base}_C:ClientNotifyValueChanged"
+                    );
+                    if path != group.path {
+                        group_sized(
+                            &mut cache,
+                            index,
+                            path,
+                            3,
+                            [
+                                (0, "CallingPlayer", 1044773357),
+                                (1, "NewValue", 2686166430),
+                            ],
+                        );
+                    }
+                }
+                if !selected && method.handles().count() == 1 {
+                    set_field(&mut cache, 2, 1, "NewValue", 2686166430);
+                }
+            }
             bits.bit(false);
             for h in method.handles() {
                 let spec = registry::argument(decoder, Scope::Main, group, h).unwrap();
@@ -56,10 +88,25 @@ impl Fixture {
                     ParameterKind::Scalar(Kind::NetGuid) if spec.name == "AttributeOwner" => {
                         BitWriter::new().int_packed(3).finish()
                     }
+                    ParameterKind::Scalar(Kind::NetGuid) if placeholders => {
+                        BitWriter::new().int_packed(8).finish()
+                    }
+                    ParameterKind::Scalar(Kind::Text) if placeholders => BitWriter::new()
+                        .u32(0)
+                        .u8(11)
+                        .bit(false)
+                        .fstring("Table")
+                        .i32(0)
+                        .fstring(&"K".repeat(62))
+                        .finish(),
                     ParameterKind::Scalar(kind) => payload(kind),
                     ParameterKind::Enum(w) => payload(Kind::Code(w)),
                 };
                 let mut row = source(&format!("{}.{}", method.name, spec.name), spec.crc, &raw);
+                if placeholders {
+                    row.compatible_checksum = None;
+                    row.field_name = Some(format!("{}._h{h}", method.name).into());
+                }
                 row.bit_count = width;
                 rows.push(row);
                 bits.int_packed(h + 1).int_packed(width);
@@ -176,6 +223,7 @@ fn all_archived_method_shapes_are_unambiguous_in_their_measured_builds() {
                 ),
                 "MulticastEnterPlayspace" => assert!(call.playspace().is_some()),
                 "MulticastNotifyKilledEnemy" => assert!(call.kill_notice().is_some()),
+                "ClientNotifyValueChanged" => assert!(call.modifier_change().is_some()),
                 "ClientResetRemoteMovementPrediction" => {
                     assert_eq!(
                         call.prediction_reset().unwrap().is_possess.is_some(),
@@ -203,8 +251,60 @@ fn all_archived_method_shapes_are_unambiguous_in_their_measured_builds() {
             );
         }
     }
-    assert_eq!((names.len(), identities.len(), methods), (285, 975, 1826));
+    assert_eq!((names.len(), identities.len(), methods), (285, 976, 1827));
     assert!(refused_templates > 0);
+}
+
+#[test]
+fn inherited_modifier_arguments_require_all_agreeing_live_declarations() {
+    let decoder = Decoder::for_version("13.01").unwrap();
+    for receiver in [modifiers::GHOST, modifiers::CHANGE] {
+        for method in decoder.method_bindings(receiver, 0, Scope::Main) {
+            let mut fixture = Fixture::new(method, decoder);
+            let call = fixture.read().unwrap();
+            let ArgumentSource::Handles { agreeing } = call.argument_source else {
+                panic!()
+            };
+            assert_eq!(agreeing.is_some(), receiver == modifiers::GHOST);
+            assert!(fixture.rows.iter().all(|r| r.compatible_checksum.is_none()));
+            match call.modifier_change().unwrap() {
+                ModifierChange::Boolean {
+                    calling_player,
+                    new_value,
+                } => {
+                    assert_eq!(calling_player, 8);
+                    assert_eq!(new_value, (method.handles().count() == 2).then_some(false));
+                }
+                ModifierChange::Choice {
+                    selected_display_name,
+                    ..
+                } => {
+                    assert!(matches!(
+                        selected_display_name,
+                        vrf_decode::FTextTree::StringTable { .. }
+                    ));
+                    assert_eq!(call.argument(1).unwrap().bit_count, 689);
+                }
+            }
+            fixture.rows[0].compatible_checksum = Some(1_044_773_357);
+            assert!(fixture.read().is_err());
+            fixture.rows[0].compatible_checksum = None;
+            fixture.rows[0].field_name = Some("ClientNotifyValueChanged._h1".into());
+            assert_eq!(fixture.read(), Err(Error::Declaration));
+            fixture.rows[0].field_name = Some("ClientNotifyValueChanged._h0".into());
+            set_field(&mut fixture.cache, 3, 1, "Other", 2_686_166_430);
+            assert_eq!(fixture.read(), Err(Error::Declaration));
+            set_field(&mut fixture.cache, 3, 1, "NewValue", 2_686_166_430);
+            group_sized(
+                &mut fixture.cache,
+                5,
+                "/Script/Other:ClientNotifyValueChanged",
+                3,
+                [],
+            );
+            assert_eq!(fixture.read(), Err(Error::Declaration));
+        }
+    }
 }
 
 #[test]

@@ -200,10 +200,12 @@
 /Game/GameModes/Components/Comp_GameState_KillChampion.Comp_GameState_KillChampion_C:MulticastUpdateChampion	2	0	NewChampion	4086908247	ref	MMMMMMMMMMMMMMMM---MMMMMMMMMM
 /Game/GameModes/Components/Comp_GameState_KillChampion.Comp_GameState_KillChampion_C:MulticastUpdateTeamChampion	3	0	Attacker Champion	2894162468	ref	-------------MMM---MMMMMMMMMM
 /Game/GameModes/Components/Comp_GameState_KillChampion.Comp_GameState_KillChampion_C:MulticastUpdateTeamChampion	3	1	Defender Champion	331113424	ref	-------------MMM---MMMMMMMMMM
-/Game/GameModes/Modifiers/BaseBoolInputModifier.BaseBoolInputModifier_C:ClientNotifyValueChanged	3	0	CallingPlayer	1044773357	ref	------------------M----------
-/Game/GameModes/Modifiers/BaseBoolInputModifier.BaseBoolInputModifier_C:ClientNotifyValueChanged	3	1	NewValue	2686166430	flag	------------------M----------
+/Game/GameModes/Modifiers/BaseBoolInputModifier.BaseBoolInputModifier_C:ClientNotifyValueChanged	3	0	CallingPlayer	1044773357	ref	------------------MM---------
+/Game/GameModes/Modifiers/BaseBoolInputModifier.BaseBoolInputModifier_C:ClientNotifyValueChanged	3	1	NewValue	2686166430	flag	------------------MM---------
 /Game/GameModes/Modifiers/BaseBoolModifier.BaseBoolModifier_C:ClientNotifyValueChanged	3	0	CallingPlayer	1044773357	ref	-------------------MM--------
 /Game/GameModes/Modifiers/BaseBoolModifier.BaseBoolModifier_C:ClientNotifyValueChanged	3	1	NewValue	2686166430	flag	-------------------MM--------
+/Game/GameModes/Modifiers/BaseChoicesModifier.BaseChoicesModifier_C:ClientNotifyValueChanged	3	0	CallingPlayer	1044773357	ref	-------------------M---------
+/Game/GameModes/Modifiers/BaseChoicesModifier.BaseChoicesModifier_C:ClientNotifyValueChanged	3	1	SelectedDisplayName	1039992496	text	-------------------M---------
 /Game/GameModes/Modifiers/BaseTriggerModifier.BaseTriggerModifier_C:ClientNotifyTriggered	2	0	CallingPlayer	1044773357	ref	--------------M-MMMM---------
 /Game/GameObjects/SegmentedGameObject/GameObject_Segment.GameObject_Segment_C:Reset Segment	2	0	NewLocation	1845417484	vector	-----------M--M----MMMM---MM-
 /Game/Gear/PlasmaArmor/PlasmaArmorItem.PlasmaArmorItem_C:ForceRegenPoolUpdate	2	0	RegenPool	3985044800	f64	MMMMMMMMMMMMMMMM---MMMMMM-MMM
