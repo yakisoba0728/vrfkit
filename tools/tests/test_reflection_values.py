@@ -24,6 +24,32 @@ def resolve(parent, handle):
 
 
 class ReflectionValuesTests(unittest.TestCase):
+    def test_declared_quantization_and_uncompressed_fallback(self):
+        for scale in (1, 10, 100):
+            for scaled in (0, 1):
+                w = BitWriter().write(5, 6).write(scaled, 1).write(-7, 5).write(0, 5).write(10, 5)
+                divisor = scale if scaled else 1
+                self.assertEqual(v.decode(f"quant{scale}", *w.to_bytes()), (-7 / divisor, 0., 10 / divisor))
+                with self.assertRaises(WireError):
+                    v.decode(f"quant{scale}", *w.write(0, 1).to_bytes())
+        for header, fmt in [(0, "<fff"), (64, "<ddd")]:
+            w = BitWriter().write(header, 7).raw(struct.pack(fmt, 3., 2., -1.), 8 * struct.calcsize(fmt))
+            self.assertEqual(v.decode("quant100", *w.to_bytes()), (3., 2., -1.))
+            bad = BitWriter().write(header, 7).raw(struct.pack(fmt, 0., math.inf, 0.), 8 * struct.calcsize(fmt))
+            with self.assertRaises(WireError):
+                v.decode("quant1", *bad.to_bytes())
+
+    def test_one_segment_attribute_path(self):
+        def path(count=1, text=b"Health\0", number=0, owner=201):
+            w = BitWriter().write(count, 32).write(0, 1).write(len(text), 32).raw(text, len(text) * 8)
+            return w.write(number, 32).packed(owner)
+
+        self.assertEqual(v.decode("attribute_path", *path().to_bytes()), v.AttributePath("Health", 201))
+        for bad in (path(count=0), path(count=2), path(number=1), path(text=b""), path(text=b"foo"),
+                    path(text=b"\0\0"), path(text=b"\xff\0"), path(owner=2), path().write(0, 1)):
+            with self.assertRaises(WireError):
+                v.decode("attribute_path", *bad.to_bytes())
+
     def test_tagged_words_and_redacted_subjects(self):
         payload = BitWriter().write(1, 1).write(4, 32).raw(b"sky\0", 32)
         self.assertEqual(v.decode("tagged", *payload.to_bytes()), "sky")

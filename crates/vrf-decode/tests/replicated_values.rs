@@ -11,6 +11,64 @@ fn read(w: &BitWriter, kind: Kind) -> Result<Value, Error> {
 }
 
 #[test]
+fn quantization_uses_both_the_live_scale_and_the_packed_flag() {
+    for scale in [1, 10, 100] {
+        for scaled in [false, true] {
+            let mut w = BitWriter::new();
+            w.bits(5, 6).bit(scaled).bits(25, 5).bits(0, 5).bits(10, 5);
+            let divisor = if scaled { f64::from(scale) } else { 1. };
+            let Ok(Value::Vector(v)) = read(&w, Kind::Quantized(scale)) else {
+                panic!("packed vector")
+            };
+            assert_eq!(v.to_array(), [-7. / divisor, 0., 10. / divisor]);
+            assert!(read(w.bit(false), Kind::Quantized(scale)).is_err());
+        }
+    }
+    let mut w = BitWriter::new();
+    w.bits(0, 7).f32(3.).f32(2.).f32(-1.);
+    assert!(matches!(read(&w, Kind::Quantized(100)), Ok(Value::Vector(v)) if v.z == -1.));
+    assert_eq!(read(&w, Kind::Quantized(2)), Err(Error::Scope));
+    w.clear();
+    w.bits(64, 7)
+        .bits(1_f64.to_bits(), 64)
+        .bits(f64::NAN.to_bits(), 64)
+        .bits(0, 64);
+    assert_eq!(read(&w, Kind::Quantized(1)), Err(Error::Value));
+}
+
+#[test]
+fn attribute_paths_require_one_unnumbered_segment_and_static_owner() {
+    let path = |count: i32, name: &str, number, owner| {
+        let mut w = BitWriter::new();
+        w.i32(count)
+            .bit(false)
+            .fstring(name)
+            .i32(number)
+            .int_packed(owner);
+        w
+    };
+    let mut valid = path(1, "Health", 0, 201);
+    assert_eq!(
+        read(&valid, Kind::AttributePath),
+        Ok(Value::AttributePath {
+            name: "Health".into(),
+            owner_net_guid: 201
+        })
+    );
+    for invalid in [
+        path(2, "Health", 0, 201),
+        path(1, "", 0, 201),
+        path(1, "Health", -1, 201),
+        path(1, "Health", 1, 201),
+        path(1, "Health", 0, 202),
+        path(1, "Health", 0, 0),
+        valid.bit(false).clone(),
+    ] {
+        assert!(read(&invalid, Kind::AttributePath).is_err());
+    }
+}
+
+#[test]
 fn wire_identity_does_not_depend_on_a_display_string() {
     let mut w = BitWriter::new();
     w.bit(true).int_packed(200);

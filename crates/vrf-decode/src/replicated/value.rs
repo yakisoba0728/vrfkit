@@ -27,6 +27,8 @@ pub enum Kind {
     /// A minimally packed integer with no object identity implied.
     Packed,
     Name,
+    /// One literal field-path segment and its static owner.
+    AttributePath,
     String,
     /// A set bit followed by a terminated FString.
     TaggedString,
@@ -36,6 +38,9 @@ pub enum Kind {
     UniqueSubject,
     Text,
     Vector,
+    /// Packed signed components, with a declaration-selected scale of 1,
+    /// 10 or 100. The uncompressed fallback can contain floats or doubles.
+    Quantized(u8),
     /// Three doubles whose coordinate system is unspecified.
     Triple,
     /// Short-axis compressed rotator.
@@ -68,6 +73,7 @@ pub enum Value {
     NetGuid(u32),
     Packed(u32),
     Name(Name),
+    AttributePath { name: String, owner_net_guid: u32 },
     String(String),
     Redacted,
     Text(Box<FTextTree>),
@@ -127,6 +133,29 @@ pub fn read(mut r: BitReader<'_>, kind: Kind) -> Result<Value> {
             }
             Name::Inline { text, number }
         }),
+        Kind::AttributePath => {
+            if r.read_i32()? != 1 || r.read_bit()? {
+                return Err(Error::Value);
+            }
+            // This path carries the same literal, unnumbered name as
+            // FGameplayAttribute.AttributeName, followed by its owner.
+            let count = r.clone().read_i32()?;
+            if !(2..=1024).contains(&count) {
+                return Err(Error::Value);
+            }
+            let name = string(&mut r)?;
+            if r.read_i32()? != 0 {
+                return Err(Error::Value);
+            }
+            let owner_net_guid = packed(&mut r)?;
+            if owner_net_guid & 1 == 0 {
+                return Err(Error::Value);
+            }
+            Value::AttributePath {
+                name,
+                owner_net_guid,
+            }
+        }
         Kind::String => Value::String(string(&mut r)?),
         Kind::TaggedString => {
             if !r.read_bit()? {
@@ -147,6 +176,15 @@ pub fn read(mut r: BitReader<'_>, kind: Kind) -> Result<Value> {
             Value::Redacted
         }
         Kind::Text => Value::Text(Box::new(crate::ftext::decode_ftext_tree_from(&mut r)?)),
+        Kind::Quantized(scale @ (1 | 10 | 100)) => {
+            let [x, y, z] = r.read_quantized_vector(scale.into())?;
+            let v = FVector { x, y, z };
+            if !v.is_finite() {
+                return Err(Error::Value);
+            }
+            Value::Vector(v)
+        }
+        Kind::Quantized(_) => return Err(Error::Scope),
         Kind::Vector | Kind::Triple => {
             let v = FVector::read_doubles(&mut r)?;
             if !v.is_finite() {

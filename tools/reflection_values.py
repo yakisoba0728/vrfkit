@@ -16,8 +16,9 @@ from wire_bits import ExactBits, MAX_ELEMENTS, MAX_FIELDS, WireError
 
 _NUMBERS = {"i32": "<i", "u32": "<I", "i64": "<q", "u64": "<Q", "f32": "<f", "f64": "<d"}
 _CODES = {f"code{i}": i for i in range(1, 9)}
+_QUANTIZED = {f"quant{i}": i for i in (1, 10, 100)}
 KINDS = frozenset((*_NUMBERS, *_CODES, "flag", "ref", "packed", "word", "name", "string", "text",
-                   "tagged", "subject", "unique_subject",
+                   "tagged", "subject", "unique_subject", "attribute_path", *_QUANTIZED,
                    "vector", "triple", "rotation", "normal"))
 
 
@@ -25,6 +26,11 @@ class Name(NamedTuple):
     index: int | None
     text: str | None
     number: int | None
+
+
+class AttributePath(NamedTuple):
+    name: str
+    owner_net_guid: int
 
 
 class Field(NamedTuple):
@@ -97,6 +103,16 @@ def _finite(v):
     if not math.isfinite(v):
         raise WireError("nonfinite")
     return v
+
+
+def _quantized(bits, scale):
+    width, scaled = bits.read(6), bits.read(1)
+    if not width:
+        fmt = "<ddd" if scaled else "<fff"
+        return tuple(map(_finite, struct.unpack(fmt, bits.take_bytes(8 * struct.calcsize(fmt)))))
+    sign = 1 << (width - 1)
+    divisor = scale if scaled else 1
+    return tuple(((bits.read(width) ^ sign) - sign) / divisor for _ in range(3))
 
 
 def _archive_bool(bits):
@@ -174,6 +190,22 @@ def read(kind, bits):
         value = bits.take_bytes(32)
     elif kind == "name":
         value = Name(bits.packed(), None, None) if bits.read(1) else _inline(bits)
+    elif kind == "attribute_path":
+        if bits.i32() != 1 or bits.read(1):
+            raise WireError("attribute_path")
+        length = bits.i32()
+        if not 2 <= length <= 1024:
+            raise WireError("attribute_length")
+        data = bits.take_bytes(length * 8)
+        if data[-1] or 0 in data[:-1] or bits.i32():
+            raise WireError("attribute_segment")
+        owner = bits.packed()
+        if not owner & 1:
+            raise WireError("attribute_owner")
+        try:
+            value = AttributePath(data[:-1].decode("utf-8"), owner)
+        except UnicodeError as exc:
+            raise WireError("attribute_encoding") from exc
     elif kind in ("string", "tagged"):
         if kind == "tagged" and not bits.read(1):
             raise WireError("string_tag")
@@ -189,6 +221,8 @@ def read(kind, bits):
         value = _text(bits, [256], 0)
     elif kind in ("vector", "triple"):
         value = tuple(map(_finite, struct.unpack("<ddd", bits.take_bytes(192))))
+    elif kind in _QUANTIZED:
+        value = _quantized(bits, _QUANTIZED[kind])
     elif kind == "normal":
         value = tuple((bits.read(16) - 32768) / 32767 for _ in range(3))
     elif kind == "rotation":
@@ -258,7 +292,7 @@ def read_delta(bits, root, resolve, *, resize=False):
                 elif (kind == "empty" and not width) or (kind == "opaque" and width):
                     v = None
                 else:
-                    if kind in ("name", "string", "tagged", "text"):
+                    if kind in ("name", "string", "tagged", "text", "attribute_path"):
                         text_bytes -= (width + 7) // 8
                         if text_bytes < 0:
                             raise WireError("array_text_limit")

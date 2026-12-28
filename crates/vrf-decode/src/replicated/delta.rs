@@ -203,6 +203,7 @@ impl<F: FnMut(Field, u32) -> Option<(u32, Layout)>> Walk<F> {
                             value::Kind::String
                                 | value::Kind::TaggedString
                                 | value::Kind::Name
+                                | value::Kind::AttributePath
                                 | value::Kind::Text
                         ) {
                             self.text_bytes = self
