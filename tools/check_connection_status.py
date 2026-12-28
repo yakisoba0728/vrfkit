@@ -18,10 +18,11 @@ from atomic_io import load_manifest, run_export_check
 import connection_events
 from connection_history import History, counters
 from connection_scope import ARRAY, GROUPS, MEMBERS, Scope, roster, routes
+from extract_kill_ledger import read_candidates
 from movement_evidence import Actors
 from replication_schema import read_declarations
 import team_state
-from wire_bits import (FIELD_LABELS, WireError, checkpoint_labels, event_rows, iter_selected, load_net_guids,
+from wire_bits import (FIELD_LABELS, WireError, checkpoint_labels, iter_selected, load_net_guids,
                        projected_file, remember_checkpoint, rows_at, text_mask)
 
 PROBE = ["group_path", "field_name", "compatible_checksum", "handle"]
@@ -111,7 +112,8 @@ def check(export):
     labels = {}
     declared = read_declarations(export, manifest, (*GROUPS, team_state.TEAM), labels=labels)
     scope, history, counts = main_history(export, build, players, declared)
-    evidence = connection_events.summarize(list(event_rows(export)), tuple(players), history.first_full_ms,
+    events = read_candidates(export, connection_events.ROUND_GROUP, connection_events.SWITCH_GROUP)
+    evidence = connection_events.summarize((row for _, row in events), tuple(players), history.first_full_ms,
                                            scope.clears, history.flags)
     saved = counters(True)
     seen = set()

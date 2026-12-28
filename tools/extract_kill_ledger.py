@@ -17,8 +17,8 @@ import extract_kill_observations as observation_extractor, kill_state
 from atomic_io import count_lines, run_json_cli, sha256_file as file_sha, source_hashes
 from domain_lifetimes import Dormancy
 from domain_report import source_files
-from export_scan import is_u32
-from wire_bits import (InputError, column_records, event_rows, exact_ref, iter_selected, raw_hex, read_parquet,
+from export_scan import is_u32, read_events
+from wire_bits import (InputError, column_records, exact_ref, iter_selected, raw_hex, read_parquet,
                        require_u32_keys, text_mask, valid_window)
 
 MAX_REPLICATION_LAG_MS = 50
@@ -190,6 +190,10 @@ def event_candidate(row, *groups):
     return None
 
 
+def read_candidates(export, *groups, all_columns=False):
+    return read_events(export / "events.parquet", groups, layouts=EVENT_LAYOUTS, all_columns=all_columns)
+
+
 def event_issue(row, group, mismatch="payload_group"):
     if row.get("group") != group:
         return mismatch
@@ -337,13 +341,14 @@ def _event(row, **metadata):
     return record
 
 
-def _events(events, identity, counts):
+def _read_events(export, identity, counts):
+    events = read_candidates(export, "roundStarted", "characterDeath", all_columns=True)
     rounds, deaths = [], []
-    for i, row in enumerate(events):
+    for i, row in events:
         if event_candidate(row, "roundStarted"):
             issue = event_issue(row, "roundStarted")
             rounds.append(_event(row, event_row_ordinal=i, payload_issue=issue))
-    for i, row in enumerate(events):
+    for i, row in events:
         if not event_candidate(row, "characterDeath"):
             continue
         issue = event_issue(row, "characterDeath")
@@ -377,7 +382,7 @@ def extract(export):
     del actor_rows
     identity_counts = Counter({side+':'+status: 0 for side in ('killer', 'victim')
                                for status in IDENTITY_STATUSES})
-    rounds, deaths = _events(list(event_rows(export, all_columns=True)), identity, identity_counts)
+    rounds, deaths = _read_events(export, identity, identity_counts)
     complete_indices = [i for i,x in enumerate(observations['observations'])
                         if x['source_table']=='fields' and x['members_complete']]
     complete = [observations['observations'][i] for i in complete_indices]

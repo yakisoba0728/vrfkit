@@ -69,7 +69,9 @@ class Evidence:
         self.alternate = alternate
         self.rounds = []
         self.deaths = defaultdict(list)
-        for event in Events(events).records:
+        if not isinstance(events, Events):
+            events = Events(events)
+        for event in events.records:
             if event["status"] != "decoded":
                 raise WireError("item_event")
             point = event["time_ms"], event["event_row_ordinal"]

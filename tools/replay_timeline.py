@@ -22,8 +22,8 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from atomic_io import JsonRows, atomic_write_json, console, protected_tables, refuse_input_path
-from export_scan import is_u32
-from wire_bits import (column_records, movement_key, read_parquet, require_projection, rows_at,
+from export_scan import is_u32, projected_batches
+from wire_bits import (column_records, movement_key, require_projection, rows_at,
                        selected_batches, text_mask)
 
 #: Event groups the export emits (crates/vrf-container/src/event.rs); a name
@@ -35,15 +35,20 @@ MOVEMENT = ["time_ms", "packet_id", "character_net_guid", "pos_x", "pos_y", "pos
 
 
 def _bookmarks(export):
-    events = read_parquet(export / "events.parquet", columns=["time1", "group", "word0", "word1"])
-    kind = events["group"].type
-    if pa.types.is_dictionary(kind):
-        kind = kind.value_type
-    if not (pa.types.is_string(kind) or pa.types.is_large_string(kind)):
-        # Casting binary payloads to strings could turn them into bookmarks.
-        return []
-    mask = text_mask(events, "group", pc.is_in, pa.array(sorted(BOOKMARKS)))
-    return list(rows_at(events, pc.indices_nonzero(mask), 0))
+    columns = ["time1", "group", "word0", "word1"]
+    labels = pa.array(sorted(BOOKMARKS))
+    result, base = [], 0
+    with closing(projected_batches(export / "events.parquet", columns)) as batches:
+        for batch in batches:
+            kind = batch["group"].type
+            if pa.types.is_dictionary(kind):
+                kind = kind.value_type
+            # Casting binary payloads to strings could turn them into bookmarks.
+            if pa.types.is_string(kind) or pa.types.is_large_string(kind):
+                mask = text_mask(batch, "group", pc.is_in, labels)
+                result.extend(rows_at(batch, pc.indices_nonzero(mask), base))
+            base += len(batch)
+    return result
 
 
 def _check_measurements(hits, indices):

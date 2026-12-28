@@ -1,7 +1,8 @@
 """Independent synthetic result windows, physical projections and match-end writes."""
 import json
+from unittest import mock
 
-from support import TempDirTestCase, run_cli
+from support import TempDirTestCase, read_parquet, run_cli
 from test_check_connection_status import write_table
 from test_connection_events import event
 from test_continuous_effects import fname
@@ -9,6 +10,7 @@ import test_team_state as team
 from wire_fixtures import CHECKPOINT_FIELD_SCHEMA, FIELD_SCHEMA, array, field_row, write_checkpoint_declarations
 import extract_match_observations as app
 import match_results as results
+import movement_evidence
 from movement_evidence import Actors
 from wire_bits import WireError
 
@@ -242,3 +244,19 @@ class ResultTests(TempDirTestCase):
         self.assertEqual(run_cli(app.main, *args)[0], 1)
         self.assertEqual(output.read_bytes(), prior)
         self.assertNotIn("result_snapshots", app.extract(root))
+
+    def test_spilled_result_children_cross_batches_and_reject_a_reopened_scope(self):
+        root = self.tmp()
+        self.fixture(root)
+        expected = app.extract(root, with_checkpoints=True)["result_snapshots"]
+        with mock.patch.multiple(movement_evidence, SNAPSHOT_BATCH_ROWS=1, SNAPSHOT_MEMORY_ROWS=1):
+            self.assertEqual(app.extract(root, with_checkpoints=True)["result_snapshots"], expected)
+            for name in ("fields", "actors", "net_guids", "export_groups", "export_fields"):
+                table = read_parquet(root / f"checkpoint_{name}.parquet")
+                rows = table.to_pylist()
+                copies = rows + [dict(r, checkpoint_index=2) for r in rows]
+                if name == "fields":
+                    copies.extend(rows)
+                write_table(root, "checkpoint_" + name, copies, table.schema)
+            with self.assertRaisesRegex(WireError, "^result_snapshot_scope$"):
+                app.extract(root, with_checkpoints=True)

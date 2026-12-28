@@ -15,11 +15,11 @@ from continuous_values import name, small
 from export_scan import is_u32, release_builds
 from inventory_slots import BUILDS, SHIFTED, reference
 import match_votes
-from movement_evidence import Actors, snapshot_evidence
+from movement_evidence import SNAPSHOT_LABELS, Actors, checkpoint_rows, snapshot_evidence
 from replication_schema import main_declarations
 from team_history import ROLES
 from team_state import Decoder, EARLY, GAME, INLINE, PREFIX, TEAM, TRANSITION
-from wire_bits import (CP_FIELDS, WireError, check_typed_column, event_rows, iter_selected, parse_array,
+from wire_bits import (WireError, check_typed_column, parse_array,
                        same_coordinates, text_mask, valid_window)
 
 ARRAY = "RoundResults"
@@ -284,16 +284,19 @@ def _snapshots(export, manifest, main):
     def mask(batch):
         return text_mask(batch, "field_name", pc.starts_with, ARRAY)
 
-    records = list(iter_selected(export / "checkpoint_fields.parquet", CP_FIELDS, mask,
-                                 probe_columns=["field_name"], require_columns=True))
-    declared, registries, actors = snapshot_evidence(export, manifest, GAME, records)
+    with checkpoint_rows(export, mask, ["field_name"], required=True) as read:
+        evidence = snapshot_evidence(export, manifest, GAME, read(SNAPSHOT_LABELS))
+        return _compare_snapshots(manifest["replay_build"], main, read(), *evidence)
+
+
+def _compare_snapshots(build, main, records, declared, registries, actors):
     wanted = [_value(r) for r in main]
     seen, comparisons = set(), []
     for k, group in groupby(records, key=lambda p: p[1]["checkpoint_index"]):
         if k in seen or k not in declared:
             raise WireError("result_snapshot_scope")
         seen.add(k)
-        decoder = Decoder(manifest["replay_build"], declared[k].members, registries[k], actors[k])
+        decoder = Decoder(build, declared[k].members, registries[k], actors[k])
         saved, _ = ledger(decoder, group, scope=k)
         time = saved[-1]["time_ms"]
         through = bisect_right(main, time, key=lambda r: r["time_ms"])
@@ -323,7 +326,7 @@ def report(export, records, registry, actors=None, *, vote_rows=(), with_checkpo
     paths = (*GAME, TEAM, *match_votes.GROUPS, match_votes.CACHE)
     decoder = Decoder(build, main_declarations(manifest, paths=paths), registry, actors or Actors.read(export))
     main, terminal = ledger(decoder, records)
-    starts = Rounds(event_rows(export)).starts if main or terminal else []
+    starts = Rounds.read(export).starts if main or terminal else []
     for row in main:
         index = row["result_index"]
         row["start"] = starts[index] if index < len(starts) else None

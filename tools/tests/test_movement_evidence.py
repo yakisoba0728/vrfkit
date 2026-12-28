@@ -3,12 +3,14 @@ from __future__ import annotations
 
 import unittest
 from unittest import mock
+import weakref
 
+import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 
 from support import TempDirTestCase, dictionary_columns
-from movement_evidence import Actors, Movement, checkpoint_registries
+from movement_evidence import Actors, Movement, _point_positions, checkpoint_registries
 import movement_timeline as timeline
 from wire_bits import InputError, WireError
 
@@ -153,6 +155,84 @@ class PointQueries(TempDirTestCase):
                 root = self.write([(4, 1, 1, t), (2, 5, 100, 55), (2, 9, 113, 56)])
                 with self.assertRaisesRegex(ValueError, "timestamp"):
                     Movement.read(root, queries=[(2, 100)])
+
+    def test_many_target_groups_pick_the_same_physical_positions_as_individual_queries(self):
+        physical = np.arange(65536, dtype=np.uint32)
+        actors, times = physical % 71, physical // 8
+        queries = {a: np.array([0, 13, a + 1000, 8200], np.int64) for a in range(100)}
+        queries[2**32 - 1] = np.array([0], np.int64)
+        expected = np.unique(np.concatenate([_point_positions(actors, times, {a: q})
+                                             for a, q in queries.items()]))
+        np.testing.assert_array_equal(_point_positions(actors, times, queries), expected)
+
+    def test_late_unordered_batch_releases_selections_before_full_read(self):
+        root = self.write([(2, p, p, p) for p in (5, 6, 7, 8, 9, 4)])
+        selected = []
+        iterate, read = pq.ParquetFile.iter_batches, pq.ParquetFile.read
+
+        class Batch:
+            def __init__(self, data):
+                self.data = data
+
+            def __len__(self):
+                return len(self.data)
+
+            def __getitem__(self, key):
+                return self.data[key]
+
+            def take(self, positions):
+                result = self.data.take(positions)
+                selected.append(weakref.ref(result))
+                return result
+
+        def batches(source, **options):
+            for batch in iterate(source, **options):
+                yield Batch(batch)
+
+        def check(source, **options):
+            self.assertEqual(len(selected), 2)
+            self.assertTrue(all(ref() is None for ref in selected))
+            return read(source, **options)
+
+        with (mock.patch.object(Movement, "BATCH_SIZE", 2),
+              mock.patch.object(pq.ParquetFile, "iter_batches", batches),
+              mock.patch.object(pq.ParquetFile, "read", check)):
+            result = Movement.read(root, queries=[(2, 8)])
+        self.assertEqual(result.order.tolist(), [5, 0, 1, 2, 3, 4])
+
+
+class ActorBatches(TempDirTestCase):
+    def test_dormancy_and_physical_wake_cross_a_batch_and_a_row_group(self):
+        rows = [lifecycle("ignored", 4, 0)] * 8190
+        rows.extend([lifecycle("open", 4, 1), lifecycle("dormant", 4, 2),
+                     lifecycle("open", 9, 5), lifecycle("close", 9, 8)])
+        root = self.tmp()
+        table = dictionary_columns(pa.Table.from_pylist(rows), "event", "class_path")
+        pq.write_table(table, root / "actors.parquet", row_group_size=8191)
+        with mock.patch.object(pq.ParquetFile, "read", side_effect=AssertionError("full read")):
+            actors = Actors.read(root)
+        self.assertEqual(actors.wake_ordinals, {8192})
+        self.assertEqual(actors.opens[8]["physical_row_ordinal"], 8190)
+        self.assertEqual(actors.closes[8]["physical_row_ordinal"], 8193)
+        self.assertEqual(actors.at(8, moment(5))["channel_index"], 9)
+        self.assertIsNone(actors.at(8, moment(9)))
+
+    def test_read_failure_in_later_batch_precedes_invalid_coordinates(self):
+        root = self.tmp()
+        path = root / "actors.parquet"
+        pq.write_table(pa.Table.from_pylist([lifecycle("open", -1, 1)]), path)
+        iterate = pq.ParquetFile.iter_batches
+
+        def broken(source, **options):
+            yield from iterate(source, **options)
+            raise OSError("late actor read")
+
+        with (mock.patch.object(pq.ParquetFile, "iter_batches", broken),
+              self.assertRaisesRegex(OSError, "late actor read")):
+            Actors.read(root)
+        with self.assertRaisesRegex(InputError, "channel_index"):
+            Actors.read(root)
+        path.unlink()
 
 
 class DormantActors(unittest.TestCase):

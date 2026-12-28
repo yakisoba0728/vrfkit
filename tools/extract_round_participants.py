@@ -20,7 +20,7 @@ from movement_evidence import Actors, checkpoint_registries
 from player_identity import manifest_subjects
 from replication_schema import main_declarations, read_declarations, snapshot_index
 from team_state import GAME
-from wire_bits import (CP_FIELDS, FIELDS, InputError, WireError, check_typed_column, event_rows,
+from wire_bits import (CP_FIELDS, FIELDS, InputError, WireError, check_typed_column,
                        iter_selected, parse_array, require_field_clock, require_u32_keys, text_mask)
 
 INPUTS = ("manifest.json", "fields.parquet", "actors.parquet", "events.parquet")
@@ -188,7 +188,7 @@ class Participants:
 
 def write(export, stage, saved):
     manifest = load_manifest(export)
-    build, starts = manifest["replay_build"], Rounds(event_rows(export)).starts
+    build, starts = manifest["replay_build"], Rounds.read(export).starts
     actors = {None: Actors.read(export)}
     labels = {}
     if saved:

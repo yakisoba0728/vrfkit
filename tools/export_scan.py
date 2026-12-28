@@ -348,14 +348,83 @@ def ordered_round_starts(rows):
     return rows
 
 
+def projected_batches(path, columns, *, batch_size=8192):
+    """Read a flat projection in file order with read_parquet's missing-name errors."""
+    import pyarrow.parquet as pq
+    from wire_bits import read_parquet, require_projection
+
+    with pq.ParquetFile(path, pre_buffer=False) as source:
+        if set(columns).issubset(source.schema_arrow.names):
+            require_projection(source, columns)
+            for batch in source.iter_batches(columns=columns, batch_size=batch_size, use_threads=False):
+                yield batch.select(columns)
+            return
+    # ParquetFile silently drops missing fields, while read_parquet uses the
+    # dataset reader for these legacy or nested projections.
+    yield from read_parquet(path, columns=columns).to_batches(max_chunksize=batch_size)
+
+
+_EVENT_PAYLOAD = ("group", "word0", "word1", "payload_tag", "payload_size", "payload_name", "time1",
+                  "payload_seconds", "raw_payload")
+EVENT_BATCH_SIZE = 8192
+
+
+def read_events(path, groups, columns=("group", "time1"), *, layouts=None, all_columns=False):
+    """Return (physical ordinal, row) pairs, including contradictory payload labels.
+
+    Scan the complete projection before consumers validate individual rows.
+    This keeps a read failure ahead of a bad candidate from an earlier batch.
+    """
+    import pyarrow as pa
+    import pyarrow.compute as pc
+    import pyarrow.parquet as pq
+    from wire_bits import InputError, require_projection, require_text_columns, rows_at, selected_batches, text_mask
+
+    labels = pa.array(sorted(groups))
+    if layouts is not None:
+        columns = _EVENT_PAYLOAD
+        names = pa.array([layouts[g][2] for g in groups])
+        tags = [layouts[g][1] for g in groups]
+
+    def selected(batch):
+        mask = text_mask(batch, "group", pc.is_in, labels)
+        if layouts is None:
+            return mask
+        mask = pc.or_kleene(mask, text_mask(batch, "payload_name", pc.is_in, names))
+        column = batch["payload_tag"]
+        if pa.types.is_dictionary(column.type):
+            column = pc.dictionary_decode(column)
+        # event_candidate deliberately excludes bools, floats and text tags.
+        if pa.types.is_integer(column.type):
+            mask = pc.or_kleene(mask, pc.is_in(column, pa.array(tags, type=column.type)))
+        return mask
+
+    with pq.ParquetFile(path, pre_buffer=False) as source:
+        fields = source.schema_arrow.names
+        projection = fields if all_columns else list(columns)
+        if layouts is not None and not all_columns and "time2" in fields:
+            projection.append("time2")
+        require_projection(source, [*columns, *projection])
+        require_text_columns(source.schema_arrow, "group")
+        if layouts is not None:
+            try:
+                require_text_columns(source.schema_arrow, "payload_name")
+            except InputError:
+                # event_rows checks this label after the full projection has read.
+                for _ in source.iter_batches(columns=projection, batch_size=EVENT_BATCH_SIZE, use_threads=False):
+                    pass
+                raise
+        result = []
+        for base, batch, mask in selected_batches(source, projection, selected, batch_size=EVENT_BATCH_SIZE):
+            result.extend(rows_at(batch.select(projection), pc.indices_nonzero(mask), base))
+            del batch, mask
+    return result
+
+
 def read_round_starts(export: Path):
     """Return parallel start times and round numbers for time-based joins."""
-    import pyarrow.compute as pc
-    from wire_bits import event_table, text_mask
-
-    table = event_table(export / "events.parquet", ["group", "time1", "word0"])
-    starts = table.filter(text_mask(table, "group", pc.equal, "roundStarted"))
-    rows = ordered_round_starts(zip(starts["time1"].to_pylist(), starts["word0"].to_pylist()))
+    starts = read_events(export / "events.parquet", ("roundStarted",), ("group", "time1", "word0"))
+    rows = ordered_round_starts((r["time1"], r["word0"]) for _, r in starts)
     return [t for t, _ in rows], [n for _, n in rows]
 
 

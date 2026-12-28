@@ -2,17 +2,20 @@
 from __future__ import annotations
 
 from bisect import bisect_left
+from contextlib import ExitStack, closing, contextmanager
 import math
+from tempfile import TemporaryFile
 
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
+import pyarrow.parquet as pq
 
 from domain_lifetimes import LIFETIME_COLUMNS, Dormancy, channel_opening, class_changed
-from export_scan import is_u32
+from export_scan import is_u32, projected_batches
 from replication_schema import read_declarations, snapshot_index
-from wire_bits import (InputError, checkpoint_labels, column_records, movement_key,
-                       projected_file, read_parquet, require_checkpoint_keys, require_u32_keys,
+from wire_bits import (CP_FIELDS, InputError, checkpoint_labels, column_records, movement_key,
+                       projected_file, require_checkpoint_keys, require_projection, require_u32_keys,
                        rows_at, selected_batches, sorted_u32, uint32_column)
 
 
@@ -71,8 +74,15 @@ class Actors:
 
     @classmethod
     def read(cls, export, *, include_static=False):
-        table = read_parquet(export / "actors.parquet", columns=LIFETIME_COLUMNS)
-        return cls(column_records(table, LIFETIME_COLUMNS), include_static=include_static)
+        with closing(projected_batches(export / "actors.parquet", LIFETIME_COLUMNS)) as batches:
+            rows = (row for batch in batches for row in column_records(batch, LIFETIME_COLUMNS))
+            try:
+                return cls(rows, include_static=include_static)
+            except InputError:
+                # A late Parquet error used to precede per-row validation.
+                for _ in batches:
+                    pass
+                raise
 
     @property
     def dormant_guids(self):
@@ -163,6 +173,75 @@ def checkpoint_registries(export, scopes, *, include_static=False, labels=None):
     return guids, actors
 
 
+SNAPSHOT_LABELS = ("checkpoint_index", "checkpoint_id")
+SNAPSHOT_BATCH_ROWS = 8192
+SNAPSHOT_MEMORY_ROWS = 4096
+SNAPSHOT_MEMORY_BYTES = 2 << 20
+
+
+def _numbered_rows(batches, columns, select):
+    for batch in batches:
+        if select is not None:
+            positions = pc.indices_nonzero(select(batch))
+            if not len(positions):
+                continue
+            if len(positions) != len(batch):
+                batch = batch.take(positions)
+        indices = batch.column(0).to_numpy()
+        names = batch.column_names[1:]
+        if columns is not None:
+            names = [name for name in names if name in columns]
+        yield from zip(indices.tolist(), column_records(batch.select(names)), strict=True)
+
+
+@contextmanager
+def checkpoint_rows(export, mask, probe, *, required=False):
+    """Yield a sequential reader factory for scope discovery and decoding.
+
+    Every pass sees the same selected rows. Keep small populations as Arrow
+    batches. A larger one uses a single private IPC stream, closed by
+    the caller's context even when decoding or publication stops mid-batch.
+    """
+    pending = []
+    size = count = 0
+    scratch = None
+    with ExitStack() as files:
+        with pq.ParquetFile(export / "checkpoint_fields.parquet", pre_buffer=False) as source, ExitStack() as writers:
+            require_projection(source, CP_FIELDS, optional=not required)
+            for base, batch, selected in selected_batches(
+                    source, CP_FIELDS, mask, probe_columns=probe, batch_size=SNAPSHOT_BATCH_ROWS):
+                positions = pc.indices_nonzero(selected)
+                if not len(positions):
+                    del positions, batch, selected
+                    continue
+                hits = batch.take(positions)
+                indices = pc.add(positions, pa.scalar(base, type=positions.type))
+                numbered = pa.record_batch([indices, *hits.columns], names=["ordinal", *hits.column_names])
+                count += len(numbered)
+                size += numbered.get_total_buffer_size()
+                if scratch is None and (count > SNAPSHOT_MEMORY_ROWS or size > SNAPSHOT_MEMORY_BYTES):
+                    scratch = files.enter_context(TemporaryFile())
+                    writer = writers.enter_context(pa.ipc.new_stream(scratch, numbered.schema))
+                    if pending:
+                        writer.write_table(pa.Table.from_batches(pending))
+                        pending.clear()
+                if scratch is None:
+                    pending.append(numbered)
+                else:
+                    writer.write_batch(numbered)
+                del numbered, hits, indices, positions, batch, selected
+
+        def read(columns=None, *, select=None):
+            if scratch is None:
+                yield from _numbered_rows(pending, columns, select)
+            else:
+                scratch.seek(0)
+                with pa.ipc.open_stream(scratch) as batches:
+                    yield from _numbered_rows(batches, columns, select)
+
+        yield read
+
+
 def snapshot_evidence(export, manifest, paths, rows, *, labels=None, extra_indices=(), include_static=False):
     """Join selected field rows to their own declarations, NetGUIDs and actor openings.
 
@@ -194,6 +273,21 @@ def sorted_index(keys):
 BRACKET_MS = 25
 
 
+def _target_groups(characters, targets):
+    # Avoid sorting a batch for the usual handful of pawns. With many
+    # targets, group once, keeping physical order inside each character.
+    if len(targets) < 64 or not all(map(is_u32, targets)):
+        for actor, queries in targets.items():
+            yield np.flatnonzero(characters == actor), queries
+        return
+    order, grouped = sorted_index(characters)
+    actors = np.fromiter(targets, dtype=np.uint32)
+    starts = grouped.searchsorted(actors)
+    ends = grouped.searchsorted(actors, side="right")
+    for start, end, queries in zip(starts, ends, targets.values(), strict=True):
+        yield order[start:end], queries
+
+
 def _point_positions(characters, times, targets):
     """Keep the 25-ms bracket window and two neighbors on each side.
 
@@ -202,8 +296,7 @@ def _point_positions(characters, times, targets):
     can turn a seemingly unique packet into a tie.
     """
     keep = np.zeros(len(times), dtype=bool)
-    for actor, queries in targets.items():
-        positions = np.flatnonzero(characters == actor)
+    for positions, queries in _target_groups(characters, targets):
         if not positions.size:
             continue
         stamps = times[positions]
@@ -269,6 +362,23 @@ class Movement:
         return keys
 
     @classmethod
+    def _neighborhoods(cls, source, columns, mismatch, targets):
+        """Drop all selected batches and ordinals before falling back to a full read."""
+        batches, ordinals = [], []
+        last_packet = last_time = 0
+        for offset, _, batch in movement_batches(source, columns, cls.BATCH_SIZE, mismatch):
+            actors, packets, times, _ = (movement_key(batch, k).to_numpy() for k in cls.INTS)
+            if (packets[0] < last_packet or times[0] < last_time
+                    or np.any(packets[1:] < packets[:-1]) or np.any(times[1:] < times[:-1])):
+                return None
+            last_packet, last_time = packets[-1], times[-1]
+            positions = _point_positions(actors, times, targets)
+            if positions.size or not batches:
+                batches.append(batch.take(positions))
+                ordinals.append(offset + positions)
+        return (batches, ordinals) if batches else None
+
+    @classmethod
     def read(cls, export, *, queries=None):
         """Optionally index only neighborhoods of (character, time_ms) points.
 
@@ -297,21 +407,13 @@ class Movement:
         for actor, time in queries:
             points.setdefault(actor, set()).add(time)
         targets = {a: np.array(sorted(ts), dtype=np.int64) for a, ts in points.items()}
-        batches, ordinals = [], []
-        last_packet = last_time = 0
+        del points
         with projected_file(path, columns) as source:
-            for offset, _, batch in movement_batches(source, columns, cls.BATCH_SIZE, mismatch):
-                actors, packets, times, _ = (movement_key(batch, k).to_numpy() for k in cls.INTS)
-                if (packets[0] < last_packet or times[0] < last_time
-                        or np.any(packets[1:] < packets[:-1]) or np.any(times[1:] < times[:-1])):
-                    return cls(source.read(columns=columns, use_threads=False))
-                last_packet, last_time = packets[-1], times[-1]
-                positions = _point_positions(actors, times, targets)
-                if positions.size or not batches:
-                    batches.append(batch.take(positions))
-                    ordinals.append(offset + positions)
-            if not batches:
+            kept = cls._neighborhoods(source, columns, mismatch, targets)
+            del targets
+            if kept is None:
                 return cls(source.read(columns=columns, use_threads=False))
+        batches, ordinals = kept
         result = cls(pa.Table.from_batches(batches))
         result._ordinals = np.concatenate(ordinals)
         return result

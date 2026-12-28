@@ -1,8 +1,11 @@
 """Frozen sparse cast histories and scope-local checkpoint evidence."""
 from __future__ import annotations
 
+from collections import Counter
+from contextlib import closing
 import json
 import unittest
+from unittest import mock
 
 from support import TempDirTestCase, read_parquet, run_cli
 import test_ability_history as frames
@@ -14,10 +17,12 @@ from wire_fixtures import CHECKPOINT_FIELD_SCHEMA
 
 from ability_checkpoints import Snapshots
 from ability_history import History
+from atomic_io import load_manifest
 from combat_reports import Write
 from domain_report import CHECKPOINTS
 import extract_ability_outcomes as tool
-from wire_bits import WireError
+import movement_evidence
+from wire_bits import InputError, WireError
 
 
 def snapshot(t=100, scope=3, **kw):
@@ -228,3 +233,47 @@ class ReportTests(TempDirTestCase):
                 self.assertEqual(result["counts"]["saved_rejected"], options.get("copies", 1))
                 self.assertEqual(result["counts"]["matched_heals"], 3)
                 self.assertEqual({r["status"] for r in rows}, {"cast_snapshot_" + expected})
+
+    def test_spilled_windows_keep_late_identities_duplicates_and_physical_gaps(self):
+        for identities, reason in (((30,), "duplicate"), ((), "missing_player"), ((30, 90), "ambiguous_player")):
+            with self.subTest(identities=identities):
+                src = saved_export(self.tmp(), copies=2, identities=identities)
+                path = src / "checkpoint_fields.parquet"
+                rows = read_parquet(path).to_pylist()
+                width = (len(rows) - len(identities)) // 2
+                rows.insert(width, dict(rows[0], group_path="other", field_name="other"))
+                write(src, "checkpoint_fields", rows, CHECKPOINT_FIELD_SCHEMA)
+                manifest = load_manifest(src)
+                counts = Counter()
+                expected = list(Snapshots().records(src, manifest, counts))
+                self.assertEqual([r["first_row_ordinal"] for r in expected], [0, width + 1])
+                self.assertEqual([r["status"] for r in expected], ["cast_snapshot_" + reason] * 2)
+                with mock.patch.multiple(movement_evidence, SNAPSHOT_BATCH_ROWS=3, SNAPSHOT_MEMORY_ROWS=4):
+                    actual = Counter()
+                    self.assertEqual(list(Snapshots().records(src, manifest, actual)), expected)
+                    self.assertEqual(actual, counts)
+
+    def test_spill_closes_on_consumer_stop_and_checks_labels_before_registries(self):
+        src = saved_export(self.tmp(), copies=2)
+        manifest = load_manifest(src)
+        handles = []
+        create = movement_evidence.TemporaryFile
+
+        def track():
+            handles.append(create())
+            return handles[-1]
+
+        with mock.patch.multiple(movement_evidence, SNAPSHOT_BATCH_ROWS=2, SNAPSHOT_MEMORY_BYTES=1,
+                                 TemporaryFile=track):
+            with closing(Snapshots().records(src, manifest, Counter())) as stream:
+                self.assertEqual(next(stream)["status"], "cast_snapshot_duplicate")
+                self.assertFalse(handles[-1].closed)
+            self.assertTrue(handles[-1].closed)
+            rows = read_parquet(src / "checkpoint_fields.parquet").to_pylist()
+            rows[-1]["checkpoint_id"] = "changed"
+            write(src, "checkpoint_fields", rows, CHECKPOINT_FIELD_SCHEMA)
+            (src / "checkpoint_actors.parquet").unlink()
+            with self.assertRaisesRegex(InputError, "conflicting checkpoint_id"):
+                list(Snapshots().records(src, manifest, Counter()))
+            self.assertEqual(len(handles), 2)
+            self.assertTrue(all(handle.closed for handle in handles))

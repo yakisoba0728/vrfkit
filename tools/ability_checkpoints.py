@@ -14,10 +14,10 @@ from ability_updates import ARRAY, DECLARED, GROUP, Decoder
 from combat_actors import FIELDS, Roster
 from combat_reports import grouped
 from combat_stream import COORDS
-from movement_evidence import snapshot_evidence
+from movement_evidence import SNAPSHOT_LABELS, checkpoint_rows, snapshot_evidence
 from player_identity import PLAYER_STATE_GROUPS
 from replication_schema import Declarations
-from wire_bits import CP_FIELDS, WireError, iter_selected, text_mask
+from wire_bits import WireError, text_mask
 
 COUNTS = ("saved_full_layout", "saved_prefix_13_01", "saved_prefix_13_02", "saved_empty_roots",
           "saved_casts", "saved_ranked_casts", "saved_identity_conflict", "saved_round_conflict",
@@ -29,16 +29,21 @@ IDENTITY = itemgetter(3, 5, 4, 7, 8)
 KEY = itemgetter("actor_net_guid", "object_net_guid")
 SAVED_KEY = itemgetter("checkpoint_index", "time_ms", "actor_net_guid", "object_net_guid")
 ID_HANDLE = FIELDS["UniqueId"][0]
+_STATE_GROUPS = pa.array(sorted(PLAYER_STATE_GROUPS))
+
+
+def _casts(batch):
+    names = text_mask(batch, "field_name", pc.starts_with, ARRAY)
+    group = text_mask(batch, "group_path", pc.equal, GROUP)
+    return pc.fill_null(pc.or_kleene(names, group), False)
 
 
 def _mask(batch):
-    states = pa.array(sorted(PLAYER_STATE_GROUPS))
-    names = text_mask(batch, "field_name", pc.starts_with, ARRAY)
-    group = text_mask(batch, "group_path", pc.equal, GROUP)
+    casts = _casts(batch)
     identity = pc.or_kleene(text_mask(batch, "field_name", pc.equal, "UniqueId"),
                             pc.equal(batch.column("handle"), ID_HANDLE))
-    actor = text_mask(batch, "group_path", pc.is_in, states)
-    return pc.or_kleene(pc.or_kleene(names, group), pc.and_kleene(actor, identity))
+    actor = text_mask(batch, "group_path", pc.is_in, _STATE_GROUPS)
+    return pc.or_kleene(casts, pc.and_kleene(actor, identity))
 
 
 class _SavedRoster(Roster):
@@ -57,24 +62,26 @@ class _SavedRoster(Roster):
         return found
 
 
-def _populations(export, manifest):
-    rows = list(iter_selected(export / "checkpoint_fields.parquet", CP_FIELDS, _mask,
-                              probe_columns=("field_name", "group_path", "handle")))
-    declarations, registries, actors = snapshot_evidence(export, manifest, {GROUP, *PLAYER_STATE_GROUPS}, rows)
-    rosters, decoders = {}, {}
+def _populations(export, manifest, read):
+    paths = {GROUP, *PLAYER_STATE_GROUPS}
+    declarations, registries, actors = snapshot_evidence(export, manifest, paths, read(SNAPSHOT_LABELS))
+    decoders = {}
     for scope, population in actors.items():
         schema = declarations.get(scope, Declarations())
         roster = _SavedRoster(manifest["replay_build"], schema.members, registries[scope], population)
-        rosters[scope] = roster
         decoders[scope] = Decoder(roster, checkpoint_index=scope, slots=schema.slots.get(GROUP))
-    casts = []
-    for i, row in rows:
-        if row["group_path"] == GROUP or (row["field_name"] or "").startswith(ARRAY):
-            casts.append((i, row))
-        else:
-            rosters[row["checkpoint_index"]].observe(i, row)
-    for window in grouped(casts, ARRAY):
-        yield decoders[window[-1][1]["checkpoint_index"]], window
+
+    # Even the last identity in a snapshot can resolve its first cast.
+    for i, row in read(select=lambda batch: pc.invert(_casts(batch))):
+        decoders[row["checkpoint_index"]].roster.observe(i, row)
+
+    def windows(columns=None):
+        return grouped(read(columns, select=_casts), ARRAY)
+
+    # Count whole windows, including malformed ones, before decoding any.
+    keys = ("field_name", "checkpoint_index", "time_ms", "actor_net_guid", "object_net_guid")
+    multiplicity = Counter(SAVED_KEY(rows[-1][1]) for rows in windows(keys))
+    return multiplicity, ((decoders[rows[-1][1]["checkpoint_index"]], rows) for rows in windows())
 
 
 def _slot(saved, prior, scope, first_rounds):
@@ -154,8 +161,11 @@ class Snapshots:
                 "later_main_update": position < len(series), "slots": slots}
 
     def records(self, export, manifest, counts):
-        windows = list(_populations(export, manifest))
-        multiplicity = Counter(SAVED_KEY(rows[-1][1]) for _, rows in windows)
+        with checkpoint_rows(export, _mask, ("field_name", "group_path", "handle")) as read:
+            multiplicity, windows = _populations(export, manifest, read)
+            yield from self._records(windows, multiplicity, counts)
+
+    def _records(self, windows, multiplicity, counts):
         for decoder, rows in windows:
             j, parent = rows[-1]
             scope = parent["checkpoint_index"]

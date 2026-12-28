@@ -662,6 +662,13 @@ class TimelineBookmarkAndWindowTests(TempDirTestCase):
         self.assertEqual([e["kind"] for e in doc["timeline"]], groups[:-1])
         self.assertNotIn("roundEnded", timeline.BOOKMARKS)
 
+    def test_filtered_batches_never_restart_bookmark_ordinals(self):
+        root = self.export(["roundStarted", *(["other"] * 8190), "characterDeath",
+                            "switchTeams", *(["other"] * 8192), "spikeDefused"])
+        doc = timeline.build(root)
+        self.assertEqual([e["source_index"] for e in doc["timeline"]], [0, 8191, 8192, 16385])
+        self.assertEqual([e["round_number"] for e in doc["timeline"]], [1] * 4)
+
     def test_bookmark_names_are_real_event_groups(self):
         source = (Path(__file__).resolve().parents[2] / "crates" / "vrf-container" / "src" / "event.rs")
         text = source.read_text(encoding="utf-8")
