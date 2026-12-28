@@ -267,6 +267,7 @@ pub struct Entry {
     pub reset_span: Option<usize>,
     pub casts: Vec<usize>,
     pub grant_pattern: Option<Grant>,
+    /// Classification from the point step and same-round evidence.
     pub debit_pattern: Option<Debit>,
     pub action_gate: Option<Gate>,
 }
@@ -276,6 +277,17 @@ impl Entry {
     pub fn measured(&self) -> Option<Change> {
         self.step.change.filter(|_| self.status == Check::Compared)
     }
+
+    /// Refine an otherwise unclassified debit when a prior span ended on the
+    /// immediately preceding reset. This does not change the measured amount.
+    #[must_use]
+    pub fn debit_with_reset(&self) -> Option<Debit> {
+        match (self.debit_pattern, self.reset_span) {
+            (Some(Debit::Other), Some(_)) => Some(Debit::ResetThenBuy),
+            (pattern, _) => pattern,
+        }
+    }
+
     #[must_use]
     pub fn measured_gate(&self) -> Option<Gate> {
         self.measured().and(self.action_gate)

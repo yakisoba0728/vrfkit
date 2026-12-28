@@ -7,7 +7,7 @@ from unittest.mock import patch
 import pyarrow as pa
 
 import support  # noqa: F401
-from ultimate_evidence import (History, Change, Observation, Pulse, Totals, _debit, _grant, _reset,
+from ultimate_evidence import (History, Change, Observation, Pulse, Step, Totals, _debit, _grant, _reset,
                                compare, gate, modeled_cost)
 import ultimate_points as points
 import ultimate_orbs as orbs
@@ -312,6 +312,17 @@ class Accounting(unittest.TestCase):
         self.assertIsNone(_additional_pattern(row, 4, None, 8, [], [], actions, [witness]))
         self.assertIsNone(_additional_pattern(row, 4, None, 8, [], [], [], []))
         self.assertEqual(_additional_pattern(row, 4, None, 4, [], [], [], []), "BalanceFill")
+
+    def test_reset_detail_refines_only_other_and_preserves_the_base_pattern(self):
+        step = Step(observation(), phase=3, round_number=2, cost=8, reset=None,
+                    actions=(), pulses=(), markers=(), life=(), possession=None,
+                    near_use_events=(), span_starts=(), casts=(), grant_pattern=None,
+                    debit_pattern="Other", action_gate=None, statistic=None)
+        self.assertEqual(step.debit_with_reset, "Other")
+        detailed = replace(step, reset_span_start=0)
+        self.assertEqual(detailed.debit_with_reset, "ResetThenBuy")
+        self.assertEqual(detailed.debit_pattern, "Other")
+        self.assertIsNone(replace(detailed, debit_pattern=None).debit_with_reset)
 
     def test_reset_end_requires_adjacent_exact_phase_clocks(self):
         from ultimate_evidence import _reset_span

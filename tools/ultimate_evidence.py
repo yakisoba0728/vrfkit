@@ -145,6 +145,13 @@ class Step:
         return self.observation.conditional
 
     @property
+    def debit_with_reset(self) -> str | None:
+        """Refine an unclassified debit with the immediately preceding reset span."""
+        if self.debit_pattern == "Other" and self.reset_span_start is not None:
+            return "ResetThenBuy"
+        return self.debit_pattern
+
+    @property
     def measured_gate(self):
         return self.action_gate if self.measured else None
 
@@ -558,8 +565,6 @@ def _steps(observations, reader, mode, timeline, starts, switches, pulses, actio
         previous = None
         if debit == "Other" and current and phase == 3:
             previous = _reset_span(timeline, ms, active[player])
-            if previous:
-                debit = "ResetThenBuy"
         role, statistic = gate(row, recent, matches, markers)
         yield Step(row, phase, number, cost, reset, recent, matches, markers, lives, possession, near,
                    tuple(s["start_row_ordinal"] for s in flag), observed, grant, debit, role, statistic,

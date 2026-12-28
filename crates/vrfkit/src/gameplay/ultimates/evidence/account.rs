@@ -409,9 +409,6 @@ impl History {
             && at_open.is_some()
         {
             s.reset_span = table.and_then(|t| self.prior_reset_span(t, s.player, s.step.time_ms));
-            if s.reset_span.is_some() {
-                s.debit_pattern = Some(Debit::ResetThenBuy);
-            }
         }
     }
 
@@ -464,8 +461,13 @@ impl History {
             {
                 return Some(Grant::DelayedDeathReward);
             }
-            if c.removed>0 && p.position.source.time_ms==ms
-                && one(actions().filter(|a|a.role==Role::Death && a.witness.source.time_ms==ms)).is_some(){
+            if c.removed > 0
+                && p.position.source.time_ms == ms
+                && one(actions().filter(|a| {
+                    a.role == Role::Death && a.witness.source.time_ms == ms
+                }))
+                .is_some()
+            {
                 return Some(Grant::MixedDeath);
             }
         }
@@ -786,6 +788,18 @@ mod tests {
             &mut arithmetic::Chain::known(at(0, 0)),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn reset_detail_refines_only_other_and_preserves_the_base_pattern() {
+        let mut step = entry(200, 0);
+        step.debit_pattern = Some(Debit::Other);
+        assert_eq!(step.debit_with_reset(), Some(Debit::Other));
+        step.reset_span = Some(0);
+        assert_eq!(step.debit_with_reset(), Some(Debit::ResetThenBuy));
+        assert_eq!(step.debit_pattern, Some(Debit::Other));
+        step.debit_pattern = None;
+        assert_eq!(step.debit_with_reset(), None);
     }
 
     fn fixture() -> History {
