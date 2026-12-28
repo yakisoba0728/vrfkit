@@ -1,0 +1,345 @@
+use super::*;
+use crate::gameplay::tests::{group_sized, set_field};
+use crate::wire::tests::field;
+use crate::{FieldRecord, FieldValue, PacketSchema};
+use std::collections::BTreeSet;
+use vrf_schema::NetGuidCache;
+use vrf_testkit::{BitWrite, BitWriter};
+
+fn decoder(version: &str) -> Decoder {
+    Decoder::for_branch(&format!("++Ares-Core+release-{version}")).unwrap()
+}
+
+fn source(
+    binding: &Binding,
+    raw: &[u8],
+    members: &[(u32, &str, u32)],
+) -> (NetGuidCache, FieldRecord) {
+    let mut cache = NetGuidCache::new();
+    let (name, index) = if let Some(arg) = binding.argument {
+        let (function, name) = binding.name.split_once('.').unwrap();
+        group_sized(
+            &mut cache,
+            1,
+            binding.receiver,
+            binding.slots,
+            [(binding.handle, function, arg.function_checksum)],
+        );
+        group_sized(
+            &mut cache,
+            2,
+            arg.group,
+            arg.slots,
+            [(arg.handle, name, binding.compatible_checksum)],
+        );
+        (name, 2)
+    } else {
+        group_sized(
+            &mut cache,
+            1,
+            binding.receiver,
+            binding.slots,
+            [(binding.handle, binding.name, binding.compatible_checksum)],
+        );
+        (binding.name, 1)
+    };
+    assert!(!name.is_empty());
+    for &(relative, label, crc) in members {
+        set_field(
+            &mut cache,
+            index,
+            binding.field_handle() + relative,
+            label,
+            crc,
+        );
+    }
+    let mut row = field(
+        binding.receiver,
+        binding.handle,
+        binding.name,
+        binding.compatible_checksum,
+        raw,
+    );
+    if !binding.component {
+        row.object_net_guid = None;
+    }
+    (cache, row)
+}
+
+fn one(h: u32, bytes: &[u8]) -> Vec<u8> {
+    BitWriter::new()
+        .int_packed(4)
+        .int_packed(3)
+        .int_packed(h + 1)
+        .int_packed(bytes.len() as u32 * 8)
+        .bytes(bytes)
+        .int_packed(0)
+        .int_packed(0)
+        .finish()
+        .0
+}
+
+fn binding(v: &str, scope: Scope, crc: u32) -> &'static Binding {
+    decoder(v).array_bindings(crc, scope).next().unwrap()
+}
+
+#[test]
+fn every_registered_source_resolves_against_its_own_declarations() {
+    assert!(Decoder::for_branch("13.11").is_none());
+    assert!(Decoder::for_branch("++Ares-Core+release-13.03").is_none());
+    let mut roots = BTreeSet::new();
+    let mut paths = BTreeSet::new();
+    let mut declarations = 0;
+    for [crc, name, _, receiver, _, h, slots, _, _, ph, plen, mask] in table::rows(arrays::ROOTS) {
+        let crc = table::number(crc);
+        roots.insert(crc);
+        let i = mask.bytes().position(|x| x != b'-').unwrap();
+        let scope = if mask.as_bytes()[i] == b'C' {
+            Scope::Checkpoint
+        } else {
+            Scope::Main
+        };
+        let d = decoder(table::VERSIONS[i]);
+        let b = d
+            .array_bindings(crc, scope)
+            .find(|b| {
+                b.receiver == receiver
+                    && b.name == name
+                    && b.handle == table::number(h)
+                    && b.slots == table::number(slots)
+                    && b.argument.is_none_or(|arg| {
+                        arg.handle == table::number(ph) && arg.slots == table::number(plen)
+                    })
+            })
+            .unwrap();
+        let (cache, mut row) = source(b, &[0, 0], &[]);
+        let update = d.array(PacketSchema(&cache), &row, scope).unwrap().unwrap();
+        assert_eq!(update.binding, b);
+        assert_eq!(update.delta.capacity, 0);
+        assert!(update.delta.edits.is_empty());
+        if update.path().is_some() {
+            paths.insert(crc);
+        }
+        row.object_net_guid = Some(row.actor_net_guid);
+        assert_eq!(
+            d.array(PacketSchema(&cache), &row, scope),
+            Some(Err(Error::Scope))
+        );
+        declarations += 1;
+    }
+    assert_eq!((roots.len(), paths.len(), declarations), (91, 7, 764));
+}
+
+#[test]
+fn all_edges_have_unique_identities_and_repeated_recipes_reproduce() {
+    let mut edges = BTreeSet::new();
+    let mut nested = BTreeSet::new();
+    let mut crc_set = BTreeSet::new();
+    let mut repeated = BTreeSet::new();
+    for [
+        root,
+        parent,
+        rel,
+        child,
+        name,
+        spelling,
+        kind,
+        cpp,
+        width,
+        mask,
+    ] in table::rows(arrays::MEMBERS)
+    {
+        let (root, parent, child) = (
+            table::number(root),
+            table::number(parent),
+            table::number(child),
+        );
+        assert!(edges.insert((root, parent, table::number(rel), child)));
+        crc_set.insert(child);
+        assert_eq!(name.ends_with('*'), spelling != "-");
+        let _ = table::Coverage::parse(mask);
+        let _ = table::layout(kind);
+        if kind == "array" {
+            nested.insert(child);
+        }
+        if cpp != "-" {
+            assert_eq!(rel, "1");
+            let expected = if width == "-" {
+                vrf_schema::property_checksum(name, cpp, parent)
+            } else {
+                vrf_schema::enum_checksum(name, cpp, parent, width.parse().unwrap())
+            };
+            assert_eq!(expected, Some(child), "{name}");
+            repeated.insert(child);
+        }
+    }
+    assert_eq!(
+        (edges.len(), crc_set.len(), nested.len(), repeated.len()),
+        (471, 447, 18, 41)
+    );
+    for [_, coverage] in table::rows(arrays::RESIZES) {
+        assert!(coverage.bytes().all(|s| matches!(s, b'M' | b'-')));
+    }
+}
+
+#[test]
+fn the_same_rule_bytes_use_different_group_lengths_and_keep_nonboolean_codes() {
+    let early = binding("11.06", Scope::Main, 2281685007);
+    let current = binding("china-13.11", Scope::Checkpoint, 2281685007);
+    assert_eq!((early.slots, current.slots), (51, 82));
+    let raw = one(6, &[13]);
+    let (mut cache, mut row) = source(early, &raw, &[(1, early.name, 3120757323)]);
+    let d = decoder("11.06");
+    let u = d
+        .array(PacketSchema(&cache), &row, Scope::Main)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        u.match_rules().unwrap().collect::<Vec<_>>(),
+        [(2, Rule::GameRule(13))]
+    );
+    assert!(u.points().is_none());
+    assert_eq!(
+        decoder("13.11").array(PacketSchema(&cache), &row, Scope::Main),
+        Some(Err(Error::Scope))
+    );
+    row.value = FieldValue::I64(13);
+    assert_eq!(
+        d.array(PacketSchema(&cache), &row, Scope::Main),
+        Some(Err(Error::Projection))
+    );
+    row.value = FieldValue::None;
+    set_field(&mut cache, 1, 6, early.name, 3120757322);
+    assert_eq!(
+        d.array(PacketSchema(&cache), &row, Scope::Main),
+        Some(Err(Error::Declaration))
+    );
+    set_field(&mut cache, 1, 6, "GameRuleBoolValue", 3120757323);
+    assert_eq!(
+        d.array(PacketSchema(&cache), &row, Scope::Main),
+        Some(Err(Error::Declaration))
+    );
+}
+
+#[test]
+fn inherited_point_argument_checks_both_groups_and_the_function_handle() {
+    let b = binding("13.11", Scope::Main, 4144369403);
+    let arg = b.argument.unwrap();
+    assert_eq!((b.handle, arg.handle), (2, 0));
+    let raw = one(1, &[0; 24]);
+    let (mut cache, mut row) = source(b, &raw, &[(1, "InitialPoints", 3821313957)]);
+    let d = decoder("13.11");
+    let u = d
+        .array(PacketSchema(&cache), &row, Scope::Main)
+        .unwrap()
+        .unwrap();
+    assert_eq!(u.path(), Some(Path::Initial));
+    let p = u.points().unwrap().next().unwrap();
+    assert_eq!((p.index, p.coordinates.unwrap().to_array()), (2, [0.; 3]));
+    assert_eq!(
+        d.array(PacketSchema(&cache), &row, Scope::Checkpoint),
+        Some(Err(Error::Scope))
+    );
+    row.handle = arg.handle;
+    assert!(
+        d.array(PacketSchema(&cache), &row, Scope::Main)
+            .unwrap()
+            .is_err()
+    );
+    row.handle = b.handle;
+    set_field(
+        &mut cache,
+        1,
+        b.handle,
+        "MulticastInitializeFromPoints",
+        arg.function_checksum ^ 1,
+    );
+    assert_eq!(
+        d.array(PacketSchema(&cache), &row, Scope::Main),
+        Some(Err(Error::Scope))
+    );
+    set_field(
+        &mut cache,
+        1,
+        b.handle,
+        "MulticastInitializeFromPoints",
+        arg.function_checksum,
+    );
+    group_sized(
+        &mut cache,
+        3,
+        "/Script/Test.Other:MulticastInitializeFromPoints",
+        4,
+        [(0, "InitialPoints", b.compatible_checksum)],
+    );
+    assert_eq!(
+        d.array(PacketSchema(&cache), &row, Scope::Main),
+        Some(Err(Error::Declaration))
+    );
+}
+
+#[test]
+fn empty_omitted_and_null_are_distinct_by_build_and_stream() {
+    let b = binding("11.06", Scope::Main, 301884067);
+    let d = decoder("11.06");
+    let (cache, row) = source(b, &[2, 0, 0], &[]);
+    let u = d
+        .array(PacketSchema(&cache), &row, Scope::Main)
+        .unwrap()
+        .unwrap();
+    assert!(u.delta.resize_only());
+    assert_eq!(u.references().count(), 0);
+    assert!(
+        d.array(PacketSchema(&cache), &row, Scope::Checkpoint)
+            .unwrap()
+            .is_err()
+    );
+    let (cache, row) = source(
+        b,
+        &one(b.handle + 1, &[0]),
+        &[(1, "PlayerArray", 2556172603)],
+    );
+    let u = d
+        .array(PacketSchema(&cache), &row, Scope::Main)
+        .unwrap()
+        .unwrap();
+    assert_eq!(u.references().next().map(|(i, _, n)| (i, n)), Some((2, 0)));
+}
+
+#[test]
+fn reject_a_plausible_generated_label_with_the_wrong_suffix() {
+    let b = binding("13.11", Scope::Main, 3189510968);
+    let label = format!("TimeSlowGoal_3_{}", "0".repeat(32));
+    let (cache, row) = source(
+        b,
+        &one(b.handle + 1, &1_f32.to_le_bytes()),
+        &[(1, &label, 3168352887)],
+    );
+    assert_eq!(
+        decoder("13.11").array(PacketSchema(&cache), &row, Scope::Main),
+        Some(Err(Error::Declaration))
+    );
+}
+
+#[test]
+fn sparse_round_writes_do_not_turn_omissions_into_zeroes() {
+    let b = binding("13.11", Scope::Checkpoint, 2783881932);
+    let (cache, row) = source(
+        b,
+        &one(b.handle + 4, &0_i32.to_le_bytes()),
+        &[(4, "EndOfRoundMoney", 37311277)],
+    );
+    let u = decoder("13.11")
+        .array(PacketSchema(&cache), &row, Scope::Checkpoint)
+        .unwrap()
+        .unwrap();
+    let value = u.round_balances().unwrap().next().unwrap();
+    assert_eq!(
+        (value.index, value.round, value.start_money, value.end_money),
+        (2, None, None, Some(0))
+    );
+    assert!(u.slow_time().is_none());
+    assert!(u.level_statuses().is_none());
+    assert!(u.projectile_path().is_none());
+    assert!(u.levitations().is_none());
+}

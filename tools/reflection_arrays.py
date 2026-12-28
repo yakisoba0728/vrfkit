@@ -1,0 +1,220 @@
+"""Verified sparse property and parameter arrays for all measured releases.
+
+Use array(row, build, declarations, saved=...) with replication_schema.Declarations
+from the same stream. A parameter row is one argument, never a whole RPC.
+Indices and handles are zero-based. Clear, resize and omission stay distinct.
+"""
+from __future__ import annotations
+
+from collections import defaultdict
+from functools import cache
+import re
+from typing import NamedTuple
+
+from checksum_model import compatible_checksum, repeated_array_element
+from continuous_values import check_values
+from export_scan import is_u32
+from reflection_schema import Binding, bindings, measured, resolve, rows
+from reflection_values import Delta, Field, Name, delta
+from wire_bits import WireError
+
+_PATHS = {1988749543: "current", 2339181609: "rewind", 4144369403: "initial",
+          895303746: "trajectory", 2929458498: "player_trajectory",
+          3532098156: "patch_locations", 2052180909: "world_location"}
+_RULES = {2281685007: "game_rule", 1274837508: "feature",
+          4227353041: "vote_class", 1282071439: "bomb_reward_stack"}
+_EFFECTS = frozenset({2603685570, 1776347100, 303434240})
+
+
+class Point(NamedTuple):
+    index: int
+    coordinates: tuple[float, float, float] | None
+
+
+class SlowTime(NamedTuple):
+    index: int
+    goal: float | None
+    remaining: float | None
+    speed: float | None
+    requestor: int | None
+
+
+class RoundBalance(NamedTuple):
+    index: int
+    round: int | None
+    start_money: int | None
+    start_loadout: int | None
+    end_money: int | None
+    end_loadout: int | None
+
+
+class LevelStatus(NamedTuple):
+    index: int
+    package: Name | None
+    lod_index: int | None
+    loaded: bool | None
+    visible: bool | None
+    block_on_load: bool | None
+    block_on_unload: bool | None
+
+
+class ProjectilePoint(NamedTuple):
+    index: int
+    timestamp: float | None
+    location: tuple | None
+    velocity: tuple | None
+
+
+class Levitation(NamedTuple):
+    index: int
+    player: int | None
+    start: tuple | None
+    floor: tuple | None
+
+
+class ArrayUpdate(NamedTuple):
+    binding: Binding
+    delta: Delta
+
+    def scalar_writes(self):
+        for edit in self.delta.edits:
+            for member in edit.members:
+                if member.kind not in ("empty", "opaque", "array", "resize"):
+                    yield edit.index, member.field, member.value
+
+    def references(self):
+        for edit in self.delta.edits:
+            for member in edit.members:
+                if member.kind == "ref":
+                    yield edit.index, member.field, member.value
+
+    def path(self):
+        return _PATHS.get(self.binding.checksum)
+
+    def points(self):
+        """A non-finite patch location keeps its index with coordinates=None."""
+        if self.path() is None:
+            return None
+        return tuple(Point(e.index, e.members[0].value) for e in self.delta.edits)
+
+    def match_rules(self):
+        """Outer index, storage family and value. A game rule code is a whole byte."""
+        rule = _RULES.get(self.binding.checksum)
+        if rule is None:
+            return None
+        return tuple((i, rule, v) for i, _, v in self.scalar_writes())
+
+    def _project(self, root, row, keys):
+        if self.binding.checksum != root:
+            return None
+        out = []
+        for edit in self.delta.edits:
+            values = {m.field.checksum: m.value for m in edit.members}
+            out.append(row(edit.index, *(values.get(k) for k in keys)))
+        return tuple(out)
+
+    def slow_time(self):
+        return self._project(3189510968, SlowTime, (3168352887, 1517627611, 479789190, 2571548191))
+
+    def round_balances(self):
+        return self._project(2783881932, RoundBalance,
+                             (3206196468, 2663644575, 645144304, 37311277, 1601533977))
+
+    def level_statuses(self):
+        return self._project(3290863829, LevelStatus,
+                             (2765405952, 1275334329, 1191662026, 1083477668, 2750693661, 611696420))
+
+    def projectile_path(self):
+        return self._project(2930105559, ProjectilePoint, (428236735, 3297288707, 3164680651))
+
+    def levitations(self):
+        return self._project(2706379034, Levitation, (1627709180, 1653133176, 824292044))
+
+
+@cache
+def _edges():
+    result = defaultdict(list)
+    for root, parent, rel, crc, name, spelling, kind, cpp, width, mask in rows("members"):
+        key = int(root), int(parent), int(rel), int(crc)
+        result[key].append((name, None if spelling == "-" else int(spelling), kind,
+                            cpp, None if width == "-" else int(width), mask))
+    return result
+
+
+@cache
+def _resizes():
+    return {int(crc): mask for crc, mask in rows("resizes")}
+
+
+def _resize(crc, build, saved):
+    mask = _resizes().get(crc)
+    return mask is not None and measured(mask, build, saved)
+
+
+def _spelling(actual, name, fingerprint):
+    if fingerprint is None:
+        return actual == name
+    return (isinstance(actual, str) and actual.startswith(name[:-1])
+            and re.fullmatch("[a-fA-F0-9]{32}", actual[len(name) - 1:]) is not None
+            and compatible_checksum(actual, "TArray") == fingerprint)
+
+
+def array_bindings(build, checksum, *, saved):
+    return bindings("arrays", build, checksum, saved=saved)
+
+
+def _member(fields, root, build, saved, parent, handle):
+    actual = fields.get(handle)
+    if actual is None:
+        return None
+    label, crc = actual
+    if not is_u32(crc):
+        return None
+    key = root, parent.checksum, handle - parent.handle, crc
+    for name, spelling, kind, cpp, width, mask in _edges().get(key, ()):
+        if not measured(mask, build, saved) or not _spelling(label, name, spelling):
+            continue
+        if cpp != "-" and (handle != parent.handle + 1 or
+                           repeated_array_element(fields, parent.handle, cpp, width) is None):
+            return None
+        if kind == "array" and _resize(crc, build, saved):
+            kind = "resize"
+        return crc, kind
+    return None
+
+
+def _projection(row, root, tree):
+    if any(row.get(k) is not None for k in ("value_bool", "value_i64", "value_f64")):
+        raise WireError("array_projection")
+    text = row.get("value_str")
+    if text is None:
+        return
+    if (root not in _EFFECTS or tree.capacity != len(tree.edits)
+            or any(len(e.members) != 2 for e in tree.edits)):
+        raise WireError("array_projection")
+    check_values(text, [(e.members[0].value, e.members[1].value) for e in tree.edits], "array_projection")
+
+
+def array(row, build, declarations, *, saved):
+    """Return an ArrayUpdate, None for unrelated checksums, or raise WireError."""
+    binding = resolve("arrays", row, build, declarations, saved=saved)
+    if binding is None:
+        return None
+    root = Field(binding.field_handle, binding.checksum)
+    fields = declarations.members[binding.field_group]
+
+    def child(parent, handle):
+        return _member(fields, root.checksum, build, saved, parent, handle)
+
+    tree = delta(row["raw_bits"], row["bit_count"], root, child,
+                 resize=_resize(root.checksum, build, saved))
+    _projection(row, root.checksum, tree)
+    return ArrayUpdate(binding, tree)
+
+
+def arrays(records, build, declarations, *, saved):
+    """Yield physical ordinals and updates. The first rejected source raises WireError."""
+    for ordinal, row in enumerate(records):
+        update = array(row, build, declarations, saved=saved)
+        if update is not None:
+            yield ordinal, update

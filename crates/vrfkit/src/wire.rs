@@ -11,6 +11,7 @@ pub mod aliases;
 mod declarations;
 /// Additional direct and nested codes available on demand.
 pub mod enums;
+pub mod reflection;
 #[cfg(test)]
 mod tests;
 

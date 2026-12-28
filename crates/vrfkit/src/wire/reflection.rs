@@ -1,0 +1,61 @@
+//! Declaration-checked projections of retained replication windows.
+//!
+//! Use this packet's schema, separately for each stream. The methods return
+//! the original row ordinal and never synthesize changes for omitted array
+//! indices. RPC argument rows describe only their own field. They cannot
+//! establish call boundaries. No wire route or export change is required.
+//!
+//! The checked-in facts use one coverage character per measured build and
+//! keep the exact declaration, including enclosing group sizes. Only
+//! transmitted children require a live export. A clear can precede them.
+
+mod arrays;
+mod table;
+#[cfg(test)]
+mod tests;
+mod views;
+
+pub use arrays::ArrayUpdate;
+pub use table::{Argument, Binding};
+pub use views::{
+    LevelStatus, Levitation, Path, Point, ProjectilePoint, RoundBalance, Rule, SlowTime,
+};
+pub use vrf_decode::continuous_effects::SnapshotScope as Scope;
+pub use vrf_decode::replicated::delta::{Delta, Edit, Field, Member, Value as MemberValue};
+pub use vrf_decode::replicated::value::{Kind, Name, Value};
+
+/// Refusals are local to the selected source. No partially verified prefix
+/// escapes and the caller retains the original row.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum Error {
+    #[error("unmeasured build, stream, receiver or slot")]
+    Scope,
+    #[error("missing or inconsistent live declaration")]
+    Declaration,
+    #[error("missing raw window or inconsistent typed projection")]
+    Projection,
+    #[error(transparent)]
+    Wire(#[from] vrf_decode::replicated::Error),
+}
+
+/// A branch selector. It retains no actors, objects or field exports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Decoder {
+    version: u8,
+}
+
+impl Decoder {
+    /// Require the exact release branch, including any regional qualifier.
+    #[must_use]
+    pub fn for_branch(branch: &str) -> Option<Self> {
+        Self::for_version(vrf_decode::measured_version(branch)?)
+    }
+
+    pub(super) fn for_version(version: &str) -> Option<Self> {
+        let index = table::VERSIONS.iter().position(|&v| v == version)?;
+        Some(Self {
+            version: index as u8,
+        })
+    }
+}

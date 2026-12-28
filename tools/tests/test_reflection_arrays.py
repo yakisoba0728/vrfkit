@@ -1,0 +1,167 @@
+"""Declaration drift, sparse writes and RPC arguments under the shared tables."""
+from collections import Counter
+import struct
+import unittest
+
+import support
+from checksum_model import compatible_checksum, compatible_enum_checksum
+import reflection_arrays as arrays
+import reflection_schema as schema
+from reflection_values import KINDS
+from replication_schema import Declarations
+from wire_bits import WireError
+from wire_fixtures import array, field_row, packed
+
+CURRENT = schema.RELEASE_PREFIX + "13.11"
+EARLY = schema.RELEASE_PREFIX + "11.06"
+CHINA = schema.RELEASE_PREFIX + "china-13.11"
+
+
+def binding(crc, build=CURRENT, saved=False):
+    return next(arrays.array_bindings(build, crc, saved=saved))
+
+
+def fixture(spec, value=(b"\0\0", 16), children=()):
+    raw, bits = value
+    row = field_row(group_path=spec.receiver, field_name=spec.name, handle=spec.handle,
+                    actor_net_guid=4, object_net_guid=6 if spec.component else None,
+                    compatible_checksum=spec.checksum, raw_bits=raw, bit_count=bits)
+    slots = {spec.receiver: spec.slots}
+    if spec.argument is None:
+        members = {spec.receiver: {spec.handle: (spec.name, spec.checksum)}}
+    else:
+        arg = spec.argument
+        function, name = spec.name.split(".", 1)
+        members = {spec.receiver: {spec.handle: (function, arg.function_checksum)},
+                   arg.group: {arg.handle: (name, spec.checksum)}}
+        slots[arg.group] = arg.slots
+    for rel, label, crc in children:
+        members[spec.field_group][spec.field_handle + rel] = label, crc
+    return row, Declarations(members, slots)
+
+
+class ArrayDeclarations(unittest.TestCase):
+    def test_every_signature_round_trips_with_its_own_live_slots(self):
+        roots = set()
+        paths = set()
+        count = 0
+        for crc, by_receiver in schema._index("arrays").items():
+            roots.add(crc)
+            for signatures in by_receiver.values():
+                for b in signatures:
+                    count += 1
+                    i = next(i for i, s in enumerate(b.coverage) if s != "-")
+                    build = schema.BUILDS[i]
+                    saved = b.coverage[i] == "C"
+                    row, decl = fixture(b)
+                    result = arrays.array(row, build, decl, saved=saved)
+                    self.assertEqual(result.binding, b)
+                    self.assertEqual(result.delta.capacity, 0)
+                    self.assertFalse(result.delta.edits)
+                    if result.path():
+                        paths.add(crc)
+                    with self.assertRaises(WireError):
+                        arrays.array(dict(row, object_net_guid=4), build, decl, saved=saved)
+        self.assertEqual((len(roots), len(paths), count), (91, 7, 764))
+
+    def test_member_coverage_and_all_repeated_recipes(self):
+        repeated = set()
+        nested = set()
+        counts = Counter()
+        for (_, parent, rel, crc), edges in arrays._edges().items():
+            self.assertEqual(len(edges), 1)
+            name, spelling, kind, cpp, width, mask = edges[0]
+            counts[kind] += 1
+            if kind == "array":
+                nested.add(crc)
+            self.assertIn(kind, KINDS | {"empty", "point", "array", "opaque"})
+            self.assertEqual((len(mask), name.endswith("*")), (29, spelling is not None))
+            if cpp != "-":
+                self.assertEqual(rel, 1)
+                value = (compatible_checksum(name, cpp, parent=parent) if width is None else
+                         compatible_enum_checksum(name, cpp, width, parent))
+                self.assertEqual(value, crc)
+                repeated.add(crc)
+        self.assertEqual((len(arrays._edges()), len(repeated)), (471, 41))
+        self.assertEqual((len(nested), counts["array"]), (18, 23))
+        self.assertEqual(len(arrays._resizes()), 11)
+        self.assertTrue(all(set(m) <= set("M-") for m in arrays._resizes().values()))
+
+    def test_layout_drift_and_bounded_main_manifest(self):
+        old = binding(2281685007, EARLY)
+        current = binding(2281685007, CHINA, True)
+        self.assertEqual((old.slots, current.slots), (51, 82))
+        row, decl = fixture(old, array([(2, [(6, 8, b"\r")])]), [(1, old.name, 3120757323)])
+        self.assertEqual(arrays.array(row, EARLY, decl, saved=False).match_rules(), ((2, "game_rule", 13),))
+        with self.assertRaises(WireError):
+            arrays.array(row, CHINA, decl, saved=True)
+        self.assertIsNone(arrays.array(row, "11.06", decl, saved=False))
+        decl.slots[old.receiver] = None
+        self.assertIsNotNone(arrays.array(row, EARLY, decl, saved=False))
+        with self.assertRaises(WireError):
+            arrays.array(row, EARLY, decl, saved=True)
+        decl.members[old.receiver][old.slots] = "Other", 1
+        with self.assertRaises(WireError):
+            arrays.array(row, EARLY, decl, saved=False)
+
+    def test_negative_controls_do_not_coerce_numbers_or_trust_unsigned_bytes(self):
+        spec = binding(2281685007)
+        row, decl = fixture(spec, array([(0, [(6, 8, b"\1")])]), [(1, spec.name, 3120757323)])
+        for patch in (dict(handle=5.0), dict(actor_net_guid=True), dict(object_net_guid=0),
+                      dict(compatible_checksum=float(spec.checksum)), dict(raw_bits=None),
+                      dict(group_path=spec.receiver.lower()), dict(value_bool=True)):
+            with self.assertRaises(WireError):
+                arrays.array(dict(row, **patch), CURRENT, decl, saved=False)
+        for label, crc in [(spec.name, 3120757323.0), (spec.name, 3120757324), ("other", 3120757323)]:
+            decl.members[spec.receiver][6] = label, crc
+            with self.assertRaises(WireError):
+                arrays.array(row, CURRENT, decl, saved=False)
+
+    def test_inherited_argument_preserves_path_coordinates_and_refuses_ambiguity(self):
+        b = binding(4144369403)
+        self.assertEqual((b.handle, b.field_handle), (2, 0))
+        point = (1.5, -3.0, 0.25)
+        row, decl = fixture(b, array([(2, [(1, 192, struct.pack("<ddd", *point))])]),
+                            [(1, "InitialPoints", 3821313957)])
+        update = arrays.array(row, CURRENT, decl, saved=False)
+        self.assertEqual(update.path(), "initial")
+        self.assertEqual(update.points(), (arrays.Point(2, point),))
+        for saved, handle in [(True, 2), (False, 0)]:
+            with self.assertRaises(WireError):
+                arrays.array(dict(row, handle=handle), CURRENT, decl, saved=saved)
+        function = "MulticastInitializeFromPoints"
+        decl.members[b.receiver][2] = function, b.argument.function_checksum + 1
+        with self.assertRaises(WireError):
+            arrays.array(row, CURRENT, decl, saved=False)
+        decl.members[b.receiver][2] = function, b.argument.function_checksum
+        decl.members["/Script/Test.Other:" + function] = dict(decl.members[b.field_group])
+        with self.assertRaises(WireError):
+            arrays.array(row, CURRENT, decl, saved=False)
+
+    def test_main_only_resize_and_explicit_null_reference(self):
+        b = binding(301884067, EARLY)
+        row, decl = fixture(b, (packed(3, 0, 0), 24))
+        self.assertTrue(arrays.array(row, EARLY, decl, saved=False).delta.resize_only())
+        with self.assertRaises(WireError):
+            arrays.array(row, EARLY, decl, saved=True)
+        row, decl = fixture(b, array([(1, [(17, 8, packed(0))])]), [(1, b.name, 2556172603)])
+        unrelated = dict(row, compatible_checksum=None)
+        (i, update), = arrays.arrays([unrelated, row], EARLY, decl, saved=False)
+        self.assertEqual(i, 1)
+        self.assertEqual([(i, ref) for i, _, ref in update.references()], [(1, 0)])
+
+    def test_sparse_round_balance_and_unverified_generated_suffix(self):
+        b = binding(2783881932, CURRENT, True)
+        row, decl = fixture(b, array([(1, [(b.handle + 4, 32, bytes(4))])]),
+                            [(4, "EndOfRoundMoney", 37311277)])
+        update = arrays.array(row, CURRENT, decl, saved=True)
+        self.assertEqual(update.round_balances(), (arrays.RoundBalance(1, None, None, None, 0, None),))
+        self.assertIsNone(update.slow_time())
+        self.assertIsNone(update.projectile_path())
+        self.assertIsNone(update.levitations())
+        self.assertIsNone(update.level_statuses())
+        b = binding(3189510968)
+        row, decl = fixture(b, array([(0, [(b.handle + 1, 32, bytes(4))])]),
+                            [(1, "TimeSlowGoal_3_" + "0" * 32, 3168352887)])
+        with self.assertRaises(WireError):
+            arrays.array(row, CURRENT, decl, saved=False)
