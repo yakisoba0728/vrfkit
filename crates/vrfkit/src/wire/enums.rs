@@ -140,6 +140,19 @@ impl<'a> Decoder<'a> {
         })
     }
 
+    /// The seven-bit `AbilityCastsThisRound[].Effects[].Statistic` descriptor.
+    /// Its C++ spelling changed in 12.03. This selects the expected descriptor
+    /// only. Use [`Self::decode`] to check the actual array and declarations.
+    #[must_use]
+    pub fn ability_statistic(self) -> &'static Signature {
+        let crc = match self.version {
+            "11.06" | "11.07" | "11.08" | "11.09" | "11.10" | "11.11" | "12.00" | "12.01"
+            | "12.02" => 2_902_927_578,
+            _ => 1_046_360_960,
+        };
+        signature(crc).expect("both statistic layouts are registered")
+    }
+
     /// Decode one row with a measured declaration checksum. Unrelated rows
     /// return `None`. A refusal preserves the original row without publishing
     /// a prefix of an invalid array.

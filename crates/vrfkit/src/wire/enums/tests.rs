@@ -24,7 +24,7 @@ fn descriptor_widths_and_negative_controls_cover_every_signature() {
         for value in codes {
             assert!(u32::from(value) < 1 << spec.width);
         }
-        if matches!(crc, 4228208913 | 2267879547) {
+        if spec.generated {
             assert!(!spec.verifies(spec.property));
             assert!(!spec.verifies(&format!("{}_{}", spec.property, "0".repeat(32))));
             continue;
@@ -43,7 +43,7 @@ fn descriptor_widths_and_negative_controls_cover_every_signature() {
             );
         }
     }
-    assert_eq!((ids.len(), nested), (77, 27));
+    assert_eq!((ids.len(), nested), (81, 29));
     for (crc, expected) in [
         (965928656, &[0, 1][..]),
         (1266963872, &[1, 2, 3, 4]),
@@ -58,6 +58,167 @@ fn descriptor_widths_and_negative_controls_cover_every_signature() {
     assert!(signature(0).is_none());
     assert!(Decoder::for_branch("13.11").is_none());
     assert!(Decoder::for_branch("++Ares-Core+release-13.03").is_none());
+}
+
+#[test]
+fn smoke_state_requires_the_numbered_name_on_the_exact_main_actor() {
+    const CRC: u32 = 2_250_887_200;
+    let check = |release: &str, path, name, slot, obj, scope, byte| {
+        let branch = format!("++Ares-Core+release-{release}");
+        let mut cache = NetGuidCache::new();
+        declare(&mut cache, 1, path, slot, &[(name, CRC)]);
+        let mut row = field(path, slot, name, CRC, &[byte]);
+        row.bit_count = 3;
+        row.object_net_guid = obj;
+        Decoder::for_branch(&branch)
+            .unwrap()
+            .decode(PacketSchema(&cache), &row, scope)
+            .unwrap()
+    };
+    for path in context::SMOKES {
+        for branch in ["13.10", "13.11", "china-13.11"] {
+            let Update::Direct(code) =
+                check(branch, path, "200", 15, None, Scope::Main, 1).unwrap()
+            else {
+                panic!()
+            };
+            assert!(code.observed());
+            assert_eq!((code.value, code.signature.property), (1, "State"));
+            assert!(code.signature.verifies("200"));
+        }
+    }
+    let path = context::SMOKES[0];
+    for (branch, group, name, slot, obj, scope, byte, error) in [
+        ("13.09", path, "200", 15, None, Scope::Main, 1, Error::Scope),
+        (
+            "13.10",
+            "Other",
+            "200",
+            15,
+            None,
+            Scope::Main,
+            1,
+            Error::Scope,
+        ),
+        (
+            "13.11",
+            path,
+            "State",
+            15,
+            None,
+            Scope::Main,
+            1,
+            Error::Declaration,
+        ),
+        ("13.11", path, "200", 14, None, Scope::Main, 1, Error::Scope),
+        (
+            "13.11",
+            path,
+            "200",
+            15,
+            Some(6),
+            Scope::Main,
+            1,
+            Error::Scope,
+        ),
+        (
+            "13.11",
+            path,
+            "200",
+            15,
+            None,
+            Scope::Checkpoint,
+            1,
+            Error::Scope,
+        ),
+        ("13.11", path, "200", 15, None, Scope::Main, 9, Error::Value),
+    ] {
+        assert_eq!(
+            check(branch, group, name, slot, obj, scope, byte),
+            Err(error)
+        );
+    }
+}
+
+#[test]
+fn external_slot_distinguishes_absent_subobjects_and_unknown_codes() {
+    const PATH: &str = "/Script/ShooterGame.ExternalResourceComponent";
+    const CRC: u32 = 4_096_927_958;
+    let mut cache = NetGuidCache::new();
+    declare(&mut cache, 1, PATH, 3, &[("ExternalSlot", CRC)]);
+    let schema = PacketSchema(&cache);
+    let mut row = field(PATH, 3, "ExternalSlot", CRC, &[4]);
+    for scope in [Scope::Main, Scope::Checkpoint] {
+        for version in [
+            "13.02",
+            "13.04",
+            "13.05",
+            "13.06",
+            "13.08",
+            "13.09",
+            "13.10",
+            "13.11",
+            "china-13.11",
+        ] {
+            let branch = format!("++Ares-Core+release-{version}");
+            let update = Decoder::for_branch(&branch)
+                .unwrap()
+                .decode(schema, &row, scope)
+                .unwrap()
+                .unwrap();
+            assert!(
+                update
+                    .codes()
+                    .map(|v| (v.value, v.observed()))
+                    .eq([(4, true)])
+            );
+        }
+    }
+    let early = Decoder::for_branch("++Ares-Core+release-13.01").unwrap();
+    assert_eq!(
+        early.decode(schema, &row, Scope::Main),
+        Some(Err(Error::Scope))
+    );
+    for obj in [None, Some(0), Some(row.actor_net_guid)] {
+        row.object_net_guid = obj;
+        assert_eq!(
+            decoder().decode(schema, &row, Scope::Main),
+            Some(Err(Error::Scope))
+        );
+    }
+    row.object_net_guid = Some(8);
+    row.value = FieldValue::I64(5);
+    assert_eq!(
+        decoder().decode(schema, &row, Scope::Main),
+        Some(Err(Error::Value))
+    );
+    row.raw_bits.as_mut().unwrap()[0] = 5;
+    let update = decoder()
+        .decode(schema, &row, Scope::Main)
+        .unwrap()
+        .unwrap();
+    assert!(
+        update
+            .codes()
+            .map(|v| (v.value, v.observed()))
+            .eq([(5, false)])
+    );
+}
+
+#[test]
+fn drift_in_a_numbered_name_is_still_counted() {
+    let group = context::SMOKES[3];
+    let mut cache = NetGuidCache::new();
+    declare(&mut cache, 1, group, 15, &[("200", 42)]);
+    let mut row = field(group, 15, "200", 42, &[1]);
+    row.object_net_guid = None;
+    let packet = ReplayRecords {
+        schema: PacketSchema(&cache),
+        fields: std::slice::from_ref(&row),
+        ..crate::gameplay::tests::batch(&[], &[])
+    };
+    assert_eq!(decoder().coverage(packet, Scope::Main).unmatched, 1);
+    assert_eq!(decoder().coverage(packet, Scope::Checkpoint).unmatched, 0);
 }
 
 #[test]

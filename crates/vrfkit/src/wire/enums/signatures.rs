@@ -19,11 +19,12 @@ pub struct Signature {
 }
 
 impl Signature {
-    /// Recompute the checksum from the complete live name. The three
+    /// Recompute the checksum from the complete live name. The four
     /// hardcoded FNames are rendered numerically by the schema reader.
     #[must_use]
     pub fn verifies(&self, rendered: &str) -> bool {
         let name = match rendered {
+            "200" if self.compatible_checksum == 2250887200 => "State",
             "215" => "Role",
             "216" => "RemoteRole",
             "241" => "Team",
@@ -40,6 +41,7 @@ impl Signature {
 
     pub(super) fn rendered(self) -> &'static str {
         match self.compatible_checksum {
+            2250887200 => "200",
             1710918439 => "215",
             4109980037 => "216",
             965928656 => "241",
@@ -72,7 +74,7 @@ macro_rules! signatures {
                 $($crc => Some(&Signature {
                     property: $name, cpp_type:$cpp, parent:$parent,
                     compatible_checksum:$crc, width:$width, nested:$nested,
-                    generated: const { matches!($crc as u32, 4228208913 | 2267879547) },
+                    generated: const { matches!($crc as u32, 4228208913 | 2267879547 | 1046360960 | 2902927578) },
                 }),)+
                 _ => None,
             }
@@ -98,6 +100,10 @@ macro_rules! signatures {
 
 #[rustfmt::skip]
 signatures! {
+    (2250887200, "State", "TEnumAsByte<SmokeState>", 0, 3, false, 1),
+    (4096927958, "ExternalSlot", "EAresItemSlot", 0, 8, false, 4),
+    (2902927578, "Statistic_2", "TEnumAsByte<ECharacterAbilityStatisticList>", 2611805390, 7, true, 0..=10 | 12..=19 | 25 | 27 | 35 | 36 | 50..=51 | 53 | 56..=57 | 62 | 65),
+    (1046360960, "Statistic_2", "ECharacterAbilityStatisticList", 2611805390, 7, true, 0..=10 | 12..=19 | 25 | 27 | 35 | 36 | 50..=51 | 53 | 56..=57 | 62 | 65 | 67..=68 | 73),
     (2591136279, "StopEffectType", "EStopEffectType", 0, 2, false, 1),
     (2146801015, "Priority", "EVOLinePriority", 0, 3, false, 1..=6),
     (4213044345, "CooldownOption", "EZoomCooldownOption", 2303398978, 2, false, 0..=1),

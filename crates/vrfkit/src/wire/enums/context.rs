@@ -14,6 +14,15 @@ const AUTO: &str = "/Script/ShooterGame.AutoEquipTransitionContext";
 const TEAM: &str = "/Script/ShooterGame.BaseTeamState";
 const TIMED: &str = "/Game/GameModes/Bomb/TimedBomb.TimedBomb_C";
 
+pub(super) const SMOKES: [&str; 6] = [
+    "/Game/Characters/Iris/S0/Ability_E/GameObject_Iris_E_Smoke.GameObject_Iris_E_Smoke_C",
+    "/Game/Characters/Mage/S0/Ability_E/GameObject_Mage_E_WorldSmoke.GameObject_Mage_E_WorldSmoke_C",
+    "/Game/Characters/Sarge/S0/Ability_MapTargetSmoke/GameObject_Sarge_4_Smoke_ProductionNEW.GameObject_Sarge_4_Smoke_ProductionNEW_C",
+    "/Game/Characters/Smonk/S0/Ability_E/MapTargetSmoke/GameObject_Smonk_NewSmoke.GameObject_Smonk_NewSmoke_C",
+    "/Game/Characters/Smonk/S0/Ability_E/MapTargetSmoke/GameObject_Smonk_NewSmoke_PDS.GameObject_Smonk_NewSmoke_PDS_C",
+    "/Game/Characters/Wraith/S0/Ability_4/Zone_Wraith_4_Smoke.Zone_Wraith_4_Smoke_C",
+];
+
 impl Decoder<'_> {
     pub(super) fn context(
         self,
@@ -44,7 +53,38 @@ impl Decoder<'_> {
                     row.handle,
                 );
         }
-        self.property(field)
+        match field.compatible_checksum {
+            2250887200 => {
+                matches!(self.version, "13.10" | "13.11" | "china-13.11")
+                    && scope == Scope::Main
+                    && row.actor_net_guid != 0
+                    && row.object_net_guid.is_none()
+                    && field.handle == 15
+                    && field.group_path == row.group_path.as_ref()
+                    && SMOKES.contains(&field.group_path)
+            }
+            4096927958 => {
+                matches!(
+                    self.version,
+                    "13.02"
+                        | "13.04"
+                        | "13.05"
+                        | "13.06"
+                        | "13.08"
+                        | "13.09"
+                        | "13.10"
+                        | "13.11"
+                        | "china-13.11"
+                ) && row.actor_net_guid != 0
+                    && row
+                        .object_net_guid
+                        .is_some_and(|n| n != 0 && n != row.actor_net_guid)
+                    && field.handle == 3
+                    && field.group_path == row.group_path.as_ref()
+                    && field.group_path == "/Script/ShooterGame.ExternalResourceComponent"
+            }
+            _ => self.property(field),
+        }
     }
 
     fn property(self, field: FieldDeclaration<'_>) -> bool {
