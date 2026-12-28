@@ -3,13 +3,16 @@
 //! Use this packet's schema, separately for each stream. The methods return
 //! the original row ordinal and never synthesize changes for omitted array
 //! indices. RPC argument rows describe only their own field. They cannot
-//! establish call boundaries. No wire route or export change is required.
+//! establish call boundaries. Use the opt-in DeclaredRpc route to retain
+//! original calls. Individual scalar and array queries require no route.
 //!
 //! The checked-in facts use one coverage character per measured build and
 //! keep the exact declaration, including enclosing group sizes. Only
 //! transmitted children require a live export. A clear can precede them.
 
 mod arrays;
+mod calls;
+mod methods;
 mod properties;
 mod table;
 #[cfg(test)]
@@ -17,6 +20,14 @@ mod tests;
 mod views;
 
 pub use arrays::ArrayUpdate;
+pub use calls::{
+    AttributeChange, ForceModule, GunRequest, ItemPickup, KillNotice, NodeGrid, Placement,
+    PlacementProjectile, Playspace, PredictionReset,
+};
+pub use methods::{
+    Body, Method, MethodCall, Parameter, ParameterBinding, ParameterGroup, ParameterKind,
+    ParameterValue,
+};
 pub use properties::ScalarUpdate;
 pub(super) use properties::status_context;
 pub use table::{Argument, Binding};
@@ -38,6 +49,8 @@ pub enum Error {
     Declaration,
     #[error("missing raw window or inconsistent typed projection")]
     Projection,
+    #[error("invalid call boundary, packed header or argument sequence")]
+    Framing,
     #[error(transparent)]
     Wire(#[from] vrf_decode::replicated::Error),
 }

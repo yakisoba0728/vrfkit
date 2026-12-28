@@ -103,6 +103,7 @@ pub(super) const REWARDS: &[Signature] = &[
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Plan {
+    pub(super) reflection: super::reflection::Decoder,
     modifiers: ModifierLayout,
     selection: decode::SelectionLayout,
     rounds: vrf_decode::structs::RoundResultLayout,
@@ -136,6 +137,7 @@ impl Plan {
         let version = branch.strip_prefix("++Ares-Core+release-")?;
         let characters = !matches!(version, "12.10" | "12.11" | "13.00");
         Some(Self {
+            reflection: super::reflection::Decoder::for_branch(branch)?,
             modifiers,
             selection: decode::SelectionLayout::for_branch(branch)?,
             rounds: vrf_decode::structs::RoundResultLayout::for_branch(branch)?,
@@ -869,7 +871,7 @@ pub(crate) fn input_rows(
     Ok((player, data))
 }
 
-fn same_source(first: &FieldRecord, r: &FieldRecord) -> bool {
+pub(super) fn same_source(first: &FieldRecord, r: &FieldRecord) -> bool {
     r.group_path == first.group_path
         && r.actor_net_guid == first.actor_net_guid
         && r.object_net_guid == first.object_net_guid

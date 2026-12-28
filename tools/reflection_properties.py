@@ -36,6 +36,15 @@ def _projection(row, kind, value):
             raise WireError(reason)
     elif kind in ("string", "tagged"):
         check_typed_column(row, "value_str", reason, expected=value)
+    elif kind == "name":
+        name = str(value.index) if value.index is not None else value.text
+        if value.number:
+            name += f"_{value.number - 1}"
+        check_typed_column(row, "value_str", reason, expected=name)
+    elif kind == "rotation":
+        check_typed_column(row, "value_str", reason)
+        if row["value_str"] is not None and not exported_matches("RotationShort", row["value_str"], value):
+            raise WireError(reason)
     elif kind in ("vector", "text") or kind.startswith("quant"):
         check_typed_column(row, "value_str", reason)
         shown = row["value_str"]

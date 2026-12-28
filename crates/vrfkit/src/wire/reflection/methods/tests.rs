@@ -1,0 +1,429 @@
+use super::super::{table, tests::payload};
+use super::*;
+use crate::FieldValue;
+use crate::gameplay::tests::{group_sized, set_field};
+use crate::wire::tests::field;
+use crate::wire::{Capture, Route, Routes, Value as WireValue};
+use std::collections::BTreeSet;
+use vrf_schema::NetGuidCache;
+use vrf_testkit::{BitWrite, BitWriter};
+
+fn pick(name: &str, body: Body) -> &'static Method {
+    let d = Decoder::for_version("13.11").unwrap();
+    registry::all()
+        .find(|m| m.name == name && m.body == body && m.coverage.contains(d, Scope::Main))
+        .unwrap()
+}
+
+struct Fixture {
+    decoder: Decoder,
+    cache: NetGuidCache,
+    method: &'static Method,
+    rows: Vec<FieldRecord>,
+    bits: BitWriter,
+}
+
+impl Fixture {
+    fn new(method: &'static Method, decoder: Decoder) -> Self {
+        let mut cache = NetGuidCache::new();
+        group_sized(
+            &mut cache,
+            1,
+            method.receiver,
+            method.slots,
+            [(method.handle, method.name, method.compatible_checksum)],
+        );
+        let mut bits = BitWriter::new();
+        let mut rows = Vec::new();
+        let source = |name: &str, c, raw: &[u8]| {
+            let mut row = field(method.receiver, method.handle, name, c, raw);
+            if !method.component {
+                row.object_net_guid = None;
+            }
+            row
+        };
+        if let Some(group) = method.parameters {
+            group_sized(&mut cache, 2, group.path, group.slots, []);
+            bits.bit(false);
+            for h in method.handles() {
+                let spec = registry::argument(decoder, Scope::Main, group, h).unwrap();
+                set_field(&mut cache, 2, h, spec.name, spec.crc);
+                let (raw, width) = match spec.kind {
+                    ParameterKind::Array => (vec![0; 2], 16),
+                    ParameterKind::Scalar(Kind::String) if spec.name == "AttributeName" => {
+                        BitWriter::new().fstring("Test").finish()
+                    }
+                    ParameterKind::Scalar(Kind::NetGuid) if spec.name == "AttributeOwner" => {
+                        BitWriter::new().int_packed(3).finish()
+                    }
+                    ParameterKind::Scalar(kind) => payload(kind),
+                    ParameterKind::Enum(w) => payload(Kind::Code(w)),
+                };
+                let mut row = source(&format!("{}.{}", method.name, spec.name), spec.crc, &raw);
+                row.bit_count = width;
+                rows.push(row);
+                bits.int_packed(h + 1).int_packed(width);
+                for i in 0..width {
+                    bits.bit(raw[(i / 8) as usize] & (1 << (i % 8)) != 0);
+                }
+            }
+            bits.int_packed(0);
+        } else {
+            let mut row = source(method.name, 0, &[0, 0]);
+            row.compatible_checksum = None;
+            if method.body == Body::ZeroBits {
+                row.raw_bits = None;
+                row.bit_count = 0;
+            } else {
+                bits.bit(false).int_packed(0);
+                row.bit_count = 9;
+            }
+            rows.push(row);
+        }
+        Self {
+            decoder,
+            cache,
+            method,
+            rows,
+            bits,
+        }
+    }
+
+    fn read(&self) -> Result<MethodCall, Error> {
+        let (raw, bits) = self.bits.finish();
+        self.decoder.method_call(
+            PacketSchema(&self.cache),
+            Scope::Main,
+            &self.rows,
+            &raw,
+            bits,
+        )
+    }
+
+    fn current(name: &str, body: Body) -> Self {
+        Self::new(pick(name, body), Decoder::for_version("13.11").unwrap())
+    }
+}
+
+#[test]
+fn all_archived_method_shapes_are_unambiguous_in_their_measured_builds() {
+    let mut names = BTreeSet::new();
+    let mut identities = BTreeSet::new();
+    let mut shapes = BTreeSet::new();
+    let mut methods = 0;
+    let mut refused_templates = 0;
+    for m in registry::all() {
+        methods += 1;
+        names.insert(m.name);
+        identities.insert((m.receiver, m.name, m.handle));
+        for version in table::VERSIONS {
+            let d = Decoder::for_version(version).unwrap();
+            assert!(!m.coverage.contains(d, Scope::Checkpoint));
+            if !m.coverage.contains(d, Scope::Main) {
+                continue;
+            }
+            assert!(shapes.insert((version, m.receiver, m.handle, m.body as u8, m.handles)));
+            let data = Fixture::new(m, d);
+            if data
+                .rows
+                .iter()
+                .any(|r| r.field_name.as_deref().unwrap().ends_with('*'))
+            {
+                assert!(data.read().is_err());
+                refused_templates += 1;
+                continue;
+            }
+            let call = data
+                .read()
+                .unwrap_or_else(|e| panic!("{version} {} {} {e}", m.receiver, m.name));
+            assert_eq!(call.method, m);
+            for arg in &call.arguments {
+                let spec = d.parameter_binding(m, arg.handle, Scope::Main).unwrap();
+                assert_eq!(spec.name, arg.name);
+                assert_eq!(spec.compatible_checksum, arg.compatible_checksum);
+                assert_eq!(spec.kind, arg.kind);
+                assert!(
+                    d.parameter_binding(m, arg.handle, Scope::Checkpoint)
+                        .is_none()
+                );
+            }
+            assert!(d.parameter_binding(m, 64, Scope::Main).is_none());
+            match m.name {
+                "MulticastAddTunnelPoint"
+                | "MulticastAddAnchor"
+                | "MulticastAddSmokeScreenPoint" => {
+                    assert_eq!(
+                        call.placement().unwrap().projectile.is_some(),
+                        call.argument(3).is_some()
+                    );
+                }
+                "Multicast_OnInPerilAttributeChanged" => {
+                    let attribute = call.in_peril().unwrap();
+                    assert_eq!((attribute.name, attribute.owner), ("Test", 3));
+                    assert_ne!(attribute.old.is_some(), attribute.new.is_some());
+                }
+                "NetMulticastMakeGunRequest"
+                | "NetMulticastFulfillGunRequest"
+                | "NetMulticastCancelGunRequest" => {
+                    assert_eq!(
+                        call.gun_request().unwrap().fulfilling_player.is_some(),
+                        call.argument(2).is_some()
+                    );
+                }
+                "MulticastItemPickedUp" => assert_eq!(
+                    call.item_pickup().unwrap().current_was_dropped.is_some(),
+                    call.argument(1).is_some()
+                ),
+                "MulticastEnterPlayspace" => assert!(call.playspace().is_some()),
+                "MulticastNotifyKilledEnemy" => assert!(call.kill_notice().is_some()),
+                "ClientResetRemoteMovementPrediction" => {
+                    assert_eq!(
+                        call.prediction_reset().unwrap().is_possess.is_some(),
+                        m.body == Body::Parameters
+                    );
+                }
+                "NetMulticastUpdateNodeGrid" => assert_eq!(
+                    call.node_grid().unwrap().nodes.is_some(),
+                    call.argument(7).is_some()
+                ),
+                "NetMulticastApplyForceModule" | "NetMulticastRemoveForceModule" => {
+                    assert!(call.force_module().is_some())
+                }
+                "ClientGamePhaseBegin"
+                | "ClientGamePhaseEnded"
+                | "MulticastSetPhase"
+                | "OnPhaseChangeEvent" => assert_eq!(call.phase_code(), Some(1)),
+                _ => assert!(call.placement().is_none()),
+            }
+            assert!(call.arguments.iter().map(|a| a.handle).eq(m.handles()));
+            assert_eq!(call.payload_bits as usize, data.bits.len());
+            assert_eq!(
+                call.parameter_bits,
+                call.arguments.iter().map(|a| a.bit_count).sum::<u32>()
+            );
+        }
+    }
+    assert_eq!((names.len(), identities.len(), methods), (285, 975, 1826));
+    assert!(refused_templates > 0);
+}
+
+#[test]
+fn original_boundaries_do_not_join_adjacent_calls_or_accept_trailing_headers() {
+    let mut f = Fixture::current("MulticastAddTunnelPoint", Body::Parameters);
+    let c = f.read().unwrap();
+    assert_eq!(c.parameter_bits, 576);
+    assert_eq!(c.payload_bits, 657);
+    assert_eq!(c.argument(0).unwrap().bit_offset, 25);
+    assert_eq!(c.named("Translation").next().unwrap().row_index, 1);
+    assert!(matches!(
+        c.argument(0).unwrap().value,
+        ParameterValue::Scalar(Value::Triple(_))
+    ));
+    assert!(c.argument(3).is_none());
+    let (raw, count) = f.bits.finish();
+    let schema = PacketSchema(&f.cache);
+    assert!(
+        f.decoder
+            .method_call(schema, Scope::Checkpoint, &f.rows, &raw, count)
+            .is_err()
+    );
+    assert!(
+        f.decoder
+            .method_call(schema, Scope::Main, &f.rows[1..], &raw, count)
+            .is_err()
+    );
+    assert!(
+        f.decoder
+            .method_call(schema, Scope::Main, &f.rows[..2], &raw, count)
+            .is_err()
+    );
+    let mut padded = raw;
+    *padded.last_mut().unwrap() |= 128;
+    assert!(
+        f.decoder
+            .method_call(schema, Scope::Main, &f.rows, &padded, count)
+            .is_err()
+    );
+    f.bits.bit(false);
+    assert!(f.read().is_err());
+    f.bits.pop();
+    f.bits[0] = true;
+    assert!(f.read().is_err());
+    f.bits[0] = false;
+    f.bits
+        .splice(1..9, BitWriter::new().u8(3).u8(0).iter().copied());
+    assert!(f.read().is_err());
+}
+
+#[test]
+fn declaration_owner_coordinate_and_projection_changes_reject_the_entire_call() {
+    let mut f = Fixture::current("MulticastAddTunnelPoint", Body::Parameters);
+    let original = f.rows[1].clone();
+    for change in [
+        FieldRecord {
+            channel_index: 5,
+            ..original.clone()
+        },
+        FieldRecord {
+            time_ms: 2,
+            ..original.clone()
+        },
+        FieldRecord {
+            packet_id: 0,
+            ..original.clone()
+        },
+        FieldRecord {
+            actor_net_guid: 0,
+            ..original.clone()
+        },
+        FieldRecord {
+            object_net_guid: Some(8),
+            ..original.clone()
+        },
+        FieldRecord {
+            handle: 99,
+            ..original.clone()
+        },
+        FieldRecord {
+            compatible_checksum: None,
+            ..original.clone()
+        },
+        FieldRecord {
+            raw_bits: None,
+            ..original.clone()
+        },
+        FieldRecord {
+            value: FieldValue::I64(0),
+            ..original.clone()
+        },
+    ] {
+        f.rows[1] = change;
+        assert!(f.read().is_err());
+    }
+    f.rows[1] = original;
+    f.rows[1].raw_bits.as_mut().unwrap()[0] = 2;
+    assert!(f.read().is_err());
+    f.rows[1].raw_bits.as_mut().unwrap()[0] = 0;
+    assert!(f.read().is_ok());
+    set_field(&mut f.cache, 2, 1, "Translation", 1558103965);
+    assert!(f.read().is_err());
+    set_field(&mut f.cache, 2, 1, "Translation", 1558103964);
+    set_field(
+        &mut f.cache,
+        1,
+        f.method.handle,
+        f.method.name,
+        f.method.compatible_checksum ^ 1,
+    );
+    assert!(f.read().is_err());
+}
+
+#[test]
+fn the_new_route_is_independent_and_counts_explicit_arguments_only() {
+    assert_eq!(Route::Resurrect as usize, 54);
+    assert_eq!(Route::DeclaredRpc as usize, 55);
+    assert_eq!(Route::SUPPORTED[55], Route::DeclaredRpc);
+    let mut capture = Capture::new(
+        "++Ares-Core+release-13.11",
+        Routes::only(&[Route::DeclaredRpc]),
+    );
+    let off = Capture::new(
+        "++Ares-Core+release-13.11",
+        Routes::only(&[Route::VoiceEvent]),
+    );
+    let mut bits_consumed = 0;
+    let mut parameters = 0;
+    for (name, body) in [
+        ("MulticastAddTunnelPoint", Body::Parameters),
+        ("ClientResetRemoteMovementPrediction", Body::Omitted),
+        ("MulticastOnItemMovedToPersistentData", Body::ZeroBits),
+    ] {
+        let mut f = Fixture::current(name, body);
+        let m = f.method;
+        let (raw, bits) = f.bits.finish();
+        let window = BitReader::with_bit_len(&raw, bits.into()).unwrap();
+        let cap = |c: &Capture| c.capture_call(m.receiver, m.handle, Some(name), &window);
+        assert!(cap(&off).is_none());
+        let call = cap(&capture).unwrap();
+        capture.call(&f.cache, &f.rows, 0, m.parameters.map(|g| g.path), call);
+        assert_eq!(capture.rows.len(), 1);
+        let Ok(WireValue::DeclaredRpc(v)) = &capture.rows[0].value else {
+            panic!("verified call")
+        };
+        assert_eq!(v.method, m);
+        bits_consumed += u64::from(v.parameter_bits);
+        parameters += v.arguments.len() as u64;
+        capture.clear_packet();
+        if body != Body::Parameters {
+            f.rows[0].value = FieldValue::Bool(false);
+            assert!(f.read().is_err());
+        }
+    }
+    let counts = capture.counts.get(Route::DeclaredRpc);
+    assert_eq!(
+        (counts.observed, counts.decoded, counts.elements),
+        (3, 3, 3)
+    );
+    assert_eq!(
+        (counts.leaves, counts.consumed_bits),
+        (parameters, bits_consumed)
+    );
+}
+
+#[test]
+fn repeated_argument_names_keep_both_handles() {
+    let f = Fixture::current("NetMulticastUpdateNodeGrid", Body::Parameters);
+    let v = f.read().unwrap();
+    assert!(v.named("X").map(|arg| arg.handle).eq([0, 2]));
+    assert!(v.named("Y").map(|arg| arg.handle).eq([1, 3]));
+    assert!(v.argument(14).is_none());
+}
+
+#[test]
+fn map_click_expansion_is_checked_but_never_counted_twice() {
+    let mut f = Fixture::current("MulticastRespondToValidMapClick", Body::Parameters);
+    set_field(&mut f.cache, 2, 1, "WorldLocation", 3965480401);
+    let mut array = BitWriter::new();
+    array
+        .int_packed(1)
+        .int_packed(1)
+        .int_packed(2)
+        .int_packed(192)
+        .bytes(&[0; 24])
+        .int_packed(0)
+        .int_packed(0);
+    let (raw, width) = array.finish();
+    f.bits.clear();
+    f.bits
+        .bit(false)
+        .int_packed(1)
+        .int_packed(width)
+        .extend_bits(&array)
+        .int_packed(0);
+    let parent = &mut f.rows[0];
+    parent.raw_bits = Some(raw.as_slice().into());
+    parent.bit_count = width;
+    let mut child = parent.clone();
+    child.bit_count = 192;
+    child.raw_bits = Some((&[0; 24][..]).into());
+    child.compatible_checksum = None;
+    child.field_name =
+        Some("MulticastRespondToValidMapClick.WorldLocation[0].WorldLocation".into());
+    child.value = FieldValue::Str("(0,0,0)".into());
+    f.rows.insert(0, child);
+    let call = f.read().unwrap();
+    assert_eq!(
+        (
+            call.arguments.len(),
+            call.arguments[0].row_index,
+            call.parameter_bits
+        ),
+        (1, 1, width)
+    );
+    assert_eq!(call.array(0).unwrap().delta.capacity, 1);
+    f.rows[0].raw_bits.as_mut().unwrap()[0] = 1;
+    assert!(f.read().is_err());
+    f.rows[0].raw_bits.as_mut().unwrap()[0] = 0;
+    f.rows[0].value = FieldValue::Str("(0,1,0)".into());
+    assert!(f.read().is_err());
+}

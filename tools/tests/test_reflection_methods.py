@@ -1,0 +1,225 @@
+"""Original call boundaries, slot changes and declaration-driven argument layouts."""
+import unittest
+
+import support
+import reflection_methods as rpc
+from reflection_schema import BUILDS, measured
+from replication_schema import Declarations
+from test_reflection_arrays import CURRENT, EARLY
+from test_reflection_properties import payload
+from wire_bits import WireError
+from wire_fixtures import BitWriter, array, field_row
+
+
+def pick(name, body="parameters", build=CURRENT):
+    return next(m for layouts in rpc._methods().values() for m in layouts
+                if m.name == name and m.body == body and measured(m.coverage, build, False))
+
+
+def frame(rows, handles):
+    w = BitWriter().write(0, 1)
+    for row, h in zip(rows, handles, strict=True):
+        w.packed(h + 1).packed(row["bit_count"]).raw(row["raw_bits"], row["bit_count"])
+    return w.packed(0)
+
+
+def argument_value(kind):
+    if kind == "array":
+        return array([])
+    if kind in ("i64", "rotation"):
+        return (bytes(8), 64) if kind == "i64" else (b"\0", 3)
+    return payload("code" + kind[4:] if kind.startswith("enum") else kind)
+
+
+def fixture(method, build=CURRENT):
+    m = method
+    declarations = Declarations({m.receiver: {m.handle: (m.name, m.checksum)}}, {m.receiver: m.slots})
+    first = field_row(time_ms=1, packet_id=2, channel_index=3, actor_net_guid=4,
+                      object_net_guid=6 if m.component else None, handle=m.handle,
+                      group_path=m.receiver, field_name=m.name)
+    if m.parameters is None:
+        if m.body == "zero":
+            return declarations, [dict(first, bit_count=0)], BitWriter()
+        return declarations, [dict(first, raw_bits=bytes(2), bit_count=9)], BitWriter().write(0, 9)
+    group = m.parameters
+    declarations.slots[group.path] = group.slots
+    declarations.members[group.path] = {}
+    source = []
+    for h in m.handles:
+        (name, crc, kind, _), = [arg for arg in rpc._parameters()[group, h] if measured(arg[3], build, False)]
+        declarations.members[group.path][h] = name, crc
+        raw, width = argument_value(kind)
+        if name == "AttributeName":
+            raw, width = b"\x05\0\0\0Test\0", 72
+        if name == "AttributeOwner":
+            raw, width = b"\x06", 8
+        source.append(dict(first, field_name=m.name + "." + name, compatible_checksum=crc,
+                           raw_bits=raw, bit_count=width))
+    return declarations, source, frame(source, m.handles)
+
+
+def read(declarations, source, raw, build=CURRENT):
+    return rpc.method_call(build, declarations, source, *raw.to_bytes(), saved=False)
+
+
+class MethodLayouts(unittest.TestCase):
+    def test_every_layout_and_argument_slot_is_unique_in_measured_releases(self):
+        signatures = set()
+        names = set()
+        identities = set()
+        count = templates = 0
+        for choices in rpc._methods().values():
+            for m in choices:
+                names.add(m.name)
+                identities.add((m.receiver, m.handle, m.name))
+                count += 1
+                self.assertEqual(tuple(sorted(set(m.handles))), m.handles)
+                self.assertEqual(set(m.coverage) - {"-", "M"}, set())
+                for i, c in enumerate(m.coverage):
+                    if c == "M":
+                        key = (i, m.receiver, m.handle, m.body, m.handles)
+                        self.assertNotIn(key, signatures)
+                        signatures.add(key)
+                build = BUILDS[m.coverage.index("M")]
+                decl, source, raw = fixture(m, build)
+                if any(r["field_name"].endswith("*") for r in source):
+                    templates += 1
+                    with self.assertRaises(WireError):
+                        read(decl, source, raw, build)
+                    continue
+                call = read(decl, source, raw, build)
+                self.assertEqual(call.method, m)
+                self.assertEqual(call.payload_bits, len(raw))
+                self.assertEqual(tuple(a.handle for a in call.arguments), m.handles)
+                self.assertEqual(call.parameter_bits, sum(a.bit_count for a in call.arguments))
+                for arg in call.arguments:
+                    self.assertEqual(rpc.parameter_binding(build, m, arg.handle, saved=False),
+                                     (arg.handle, arg.name, arg.checksum, arg.kind))
+                self.assertIsNone(rpc.parameter_binding(build, m, 64, saved=False))
+                self.assertIsNone(rpc.parameter_binding(build, m, 0, saved=True))
+        self.assertEqual((len(names), len(rpc._methods()), len(identities), count), (285, 895, 975, 1826))
+        self.assertEqual(sum(map(len, rpc._parameters().values())), 449)
+        self.assertGreater(templates, 0)
+
+    def test_repeated_names_keep_their_own_handles_and_sparse_omissions(self):
+        call = read(*fixture(pick("NetMulticastUpdateNodeGrid")))
+        self.assertEqual([a.handle for a in call.named("X")], [0, 2])
+        self.assertEqual([a.handle for a in call.named("Y")], [1, 3])
+        self.assertEqual(call.argument(0).row_index, 0)
+        self.assertIsNone(call.argument(14))
+        self.assertIsNone(call.argument(False))
+        grid = call.node_grid()
+        self.assertEqual(grid.min, (0, 0))
+        self.assertEqual(grid.max, (0, 0))
+        self.assertEqual(grid.nodes, call.array(7))
+        self.assertIsNone(call.scalar(7))
+
+    def test_domain_views_preserve_explicit_zero_and_omitted_values(self):
+        def example(name, body="parameters"):
+            return read(*fixture(pick(name, body)))
+
+        placement = example("MulticastAddTunnelPoint").placement()
+        self.assertEqual(placement.rotation_xyz, (0., 0., 0.))
+        self.assertIsNone(placement.projectile)
+        reset = "ClientResetRemoteMovementPrediction"
+        self.assertIsNone(example(reset, "omitted").prediction_reset().is_possess)
+        self.assertIs(example(reset).prediction_reset().is_possess, False)
+        self.assertEqual(example("MulticastItemPickedUp").item_pickup().item, 0)
+        self.assertEqual(example("MulticastEnterPlayspace").playspace(), (0, 0, False, False))
+        self.assertEqual(example("MulticastNotifyKilledEnemy").kill_notice().killed_character, 0)
+        self.assertEqual(example("ClientGamePhaseBegin").phase_code(), 1)
+        self.assertIsNone(example("NetMulticastMakeGunRequest").gun_request().fulfilling_player)
+        self.assertEqual(example("NetMulticastFulfillGunRequest").gun_request().fulfilling_player, 0)
+        self.assertIsInstance(example("NetMulticastApplyForceModule").force_module(), rpc.ApplyForce)
+        self.assertIsInstance(example("NetMulticastRemoveForceModule").force_module(), rpc.RemoveForce)
+
+    def test_attribute_requires_both_copies_of_name_and_owner(self):
+        m = pick("Multicast_OnInPerilAttributeChanged")
+        decl, source, raw = fixture(m)
+        change = read(decl, source, raw).in_peril()
+        self.assertEqual((change.name, change.owner), ("Test", 3))
+        self.assertNotEqual(change.old is None, change.new is None)
+        source[3]["raw_bits"] = b"\x0a"
+        self.assertIsNone(read(decl, source, frame(source, m.handles)).in_peril())
+
+    def test_distinct_marker_layouts_have_no_projected_parameters(self):
+        for name, body, bits in [
+            ("MulticastOnItemMovedToPersistentData", "zero", 0),
+            ("ClientResetRemoteMovementPrediction", "omitted", 9),
+        ]:
+            decl, src, raw = fixture(pick(name, body))
+            call = read(decl, src, raw)
+            self.assertEqual(call.method.body, body)
+            self.assertEqual((call.payload_bits, call.parameter_bits, call.arguments), (bits, 0, ()))
+            for changes in [dict(value_i64=0), dict(bit_count=False), dict(compatible_checksum=0),
+                            dict(raw_bits=b""), dict(field_name="Unknown")]:
+                with self.assertRaises(WireError):
+                    read(decl, [dict(src[0], **changes)], raw)
+
+    def test_parameter_boundaries_are_checked_against_the_original_bits(self):
+        m = pick("MulticastAddTunnelPoint")
+        decl, src, raw = fixture(m)
+        call = read(decl, src, raw)
+        self.assertEqual((call.parameter_bits, call.payload_bits), (576, 657))
+        self.assertEqual(call.argument(0).value, (0., 0., 0.))
+        self.assertEqual(call.argument(0).bit_offset, 25)
+        self.assertEqual(call.named("Translation")[0].row_index, 1)
+        for rows in (src[1:], src[:-1], src * 2, src[::-1]):
+            with self.assertRaises(WireError):
+                read(decl, rows, raw)
+        for changes in [dict(object_net_guid=6), dict(time_ms=0), dict(packet_id=1),
+                        dict(channel_index=0), dict(handle=True), dict(actor_net_guid=0),
+                        dict(checkpoint_index=1), dict(value_f64=0.), dict(bit_count=191),
+                        dict(compatible_checksum=None), dict(raw_bits=bytes([1]) * 24)]:
+            with self.assertRaises(WireError):
+                read(decl, [src[0], dict(src[1], **changes), src[2]], raw)
+        bad = frame(src, m.handles)
+        bad.bits[1:9] = BitWriter().write(3, 8).write(0, 8).bits
+        for data in [bad, frame(src, [0, 0, 2]), frame(src, [1, 0, 2]),
+                     frame(src, m.handles).write(0, 1), frame(src[:-1], m.handles[:-1])]:
+            with self.assertRaises(WireError):
+                read(decl, src, data)
+        raw.bits[0] = 1
+        with self.assertRaises(WireError):
+            read(decl, src, raw)
+
+    def test_exact_build_and_both_slot_counts_are_mandatory(self):
+        m = pick("MulticastAddTunnelPoint")
+        decl, src, raw = fixture(m)
+        with self.assertRaises(WireError):
+            read(decl, src, raw, EARLY)
+        with self.assertRaises(WireError):
+            rpc.method_call(CURRENT, decl, src, *raw.to_bytes(), saved=True)
+        for path in (m.receiver, m.parameters.path):
+            n = decl.slots.pop(path)
+            with self.assertRaises(WireError):
+                read(decl, src, raw)
+            decl.slots[path] = n + 1
+            with self.assertRaises(WireError):
+                read(decl, src, raw)
+            decl.slots[path] = n
+        decl.members[m.receiver][m.handle] = m.name, m.checksum ^ 1
+        with self.assertRaises(WireError):
+            read(decl, src, raw)
+        decl.members[m.receiver][m.handle] = m.name, m.checksum
+        decl.members[m.parameters.path][1] = "Translation", 1558103965
+        with self.assertRaises(WireError):
+            read(decl, src, raw)
+
+    def test_map_click_children_repeat_parent_bits_and_do_not_add_arguments(self):
+        m = pick("MulticastRespondToValidMapClick")
+        decl, src, _ = fixture(m)
+        parent = src[0]
+        contents, size = array([(0, [(1, 192, bytes(24))])])
+        parent.update(raw_bits=contents, bit_count=size)
+        decl.members[m.parameters.path][1] = "WorldLocation", 3965480401
+        data = frame([parent], [0])
+        child = dict(parent, compatible_checksum=None, bit_count=192, raw_bits=bytes(24),
+                     field_name=parent["field_name"] + "[0].WorldLocation", value_str="(0,0,0)")
+        value = read(decl, [child, parent], data)
+        self.assertEqual((len(value.arguments), value.argument(0).row_index, value.parameter_bits), (1, 1, size))
+        self.assertEqual(value.array(0).delta.capacity, 1)
+        for changes in [dict(field_name=parent["field_name"] + "[1].WorldLocation"),
+                        dict(raw_bits=bytes([1]) * 24), dict(value_str="(0,1,0)")]:
+            with self.assertRaises(WireError):
+                read(decl, [dict(child, **changes), parent], data)

@@ -1,5 +1,5 @@
 use super::table::Index;
-use super::{Binding, Decoder, Error, Scope, Value};
+use super::{Binding, Decoder, Error, Name, Scope, Value};
 use crate::{FieldDeclaration, FieldRecord, FieldValue, PacketSchema, ReplayRecords};
 use std::sync::LazyLock;
 use vrf_decode::replicated::value;
@@ -46,7 +46,7 @@ pub(in crate::wire) fn status_context(
         })
 }
 
-fn consistent(projection: &FieldValue, value: &Value) -> bool {
+pub(super) fn consistent(projection: &FieldValue, value: &Value) -> bool {
     match (projection, value) {
         (FieldValue::None, _) => true,
         (FieldValue::I64(a), Value::Code(b)) => *a == i64::from(*b),
@@ -59,6 +59,12 @@ fn consistent(projection: &FieldValue, value: &Value) -> bool {
         (FieldValue::F64(a), Value::F64(b)) => a.to_bits() == b.to_bits(),
         (FieldValue::Bool(a), Value::Flag(b)) => a == b,
         (FieldValue::Str(a), Value::Vector(b)) => a == &b.to_string(),
+        (FieldValue::Str(a), Value::Rotation(b)) => a == &b.to_string(),
+        (FieldValue::Str(a), Value::Name(Name::Index(index))) => a == &index.to_string(),
+        (FieldValue::Str(a), Value::Name(Name::Inline { text, number: 0 })) => a == text,
+        (FieldValue::Str(a), Value::Name(Name::Inline { text, number })) => {
+            a == &format!("{text}_{}", number - 1)
+        }
         (FieldValue::Str(a), Value::Text(b)) => a == &b.to_json(),
         (FieldValue::Str(a), Value::String(b)) => a == b,
         _ => false,

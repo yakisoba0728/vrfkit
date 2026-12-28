@@ -146,6 +146,7 @@ routes! {
     LocationStop,
     ResetForRespawn,
     Resurrect,
+    DeclaredRpc,
 }
 
 impl Route {
@@ -250,6 +251,9 @@ pub struct VoiceEvent {
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum Value {
+    /// A measured ClassNetCache method at its original call boundary.
+    /// One argument can have several earlier, derived child rows.
+    DeclaredRpc(Box<reflection::MethodCall>),
     SlotModifiers(SlotModifiers),
     MultiContents(MultiContents),
     /// The transition context's stored slots, even when the active context is null.
@@ -350,6 +354,7 @@ pub enum Value {
 impl Value {
     fn dimensions(&self) -> (u64, u64) {
         let (elements, width) = match self {
+            Self::DeclaredRpc(call) => (1, call.arguments.len()),
             Self::SlotModifiers(SlotModifiers::Components(_)) | Self::SpecificAllies(_) => (2, 1),
             Self::SlotModifiers(SlotModifiers::Inline(_)) => (2, 2),
             Self::MultiContents(items) => (items.writes.len(), 1),
@@ -451,6 +456,8 @@ pub enum Error {
     #[error("invalid damage or health RPC framing")]
     Health,
     #[error(transparent)]
+    DeclaredRpc(reflection::Error),
+    #[error(transparent)]
     LifeChange(#[from] vrf_decode::life_changes::Error),
     #[error(transparent)]
     LifeNotification(#[from] vrf_decode::temporary_death::Error),
@@ -506,6 +513,7 @@ impl RouteCounts {
                 self.consumed_bits += match v {
                     // Section child rows repeat bits of the original list.
                     Value::Health(call) => u64::from(call.parameter_bits),
+                    Value::DeclaredRpc(call) => u64::from(call.parameter_bits),
                     _ => source
                         .iter()
                         .map(|row| u64::from(row.bit_count))
@@ -523,6 +531,7 @@ impl RouteCounts {
                 | Error::ContinuousEffect(_)
                 | Error::GameplayEffect(_)
                 | Error::Health
+                | Error::DeclaredRpc(_)
                 | Error::LifeChange(_)
                 | Error::LifeNotification(_)
                 | Error::ResetPose(_)
@@ -573,6 +582,7 @@ impl Counts {
 /// Only these functions consume a complete call. All other RPC routes
 /// retain individual arguments as they arrive, with disjoint function names.
 pub(crate) enum Call<'a> {
+    Declared(BitReader<'a>),
     Actor {
         route: Route,
         payload: BitReader<'a>,
@@ -656,6 +666,12 @@ impl Capture {
             }
             HALO_RPC if routes.contains(Route::HaloAction) => {
                 Some(Call::Notification(&notifications::HALO, payload.clone()))
+            }
+            _ if routes.contains(Route::DeclaredRpc)
+                && self.scope == SnapshotScope::Main
+                && self.plan?.reflection.selects_method(group, handle, name) =>
+            {
+                Some(Call::Declared(payload.clone()))
             }
             _ => None,
         }
@@ -744,12 +760,37 @@ impl Capture {
         call: Call<'_>,
     ) {
         let (earlier, rows) = fields.split_at(start);
+        // A changed call may introduce a parameter already handled by an
+        // individual route. Never claim its source rows a second time.
+        if matches!(call, Call::Declared(_)) && self.start > start {
+            return;
+        }
         self.block(cache, earlier);
         let plan = self
             .plan
             .filter(|_| self.scope == SnapshotScope::Main)
             .ok_or(Error::Unmeasured);
         let (route, value) = match call {
+            Call::Declared(bits) => (
+                Route::DeclaredRpc,
+                plan.and_then(|p| {
+                    p.reflection
+                        .call_window(
+                            crate::PacketSchema(cache),
+                            self.scope,
+                            rows,
+                            parameters,
+                            bits,
+                        )
+                        .map(|call| Value::DeclaredRpc(Box::new(call)))
+                        .map_err(|e| match e {
+                            reflection::Error::Scope | reflection::Error::Declaration => {
+                                Error::Declaration
+                            }
+                            _ => Error::DeclaredRpc(e),
+                        })
+                }),
+            ),
             Call::Actor {
                 route,
                 payload,

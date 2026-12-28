@@ -5,7 +5,7 @@ fn scalar(crc: u32, scope: Scope) -> &'static Binding {
     decoder("13.11").scalar_bindings(crc, scope).next().unwrap()
 }
 
-fn payload(kind: Kind) -> (Vec<u8>, u32) {
+pub(in crate::wire::reflection) fn payload(kind: Kind) -> (Vec<u8>, u32) {
     let mut w = BitWriter::new();
     match kind {
         Kind::Flag => {
@@ -17,7 +17,7 @@ fn payload(kind: Kind) -> (Vec<u8>, u32) {
         Kind::I32 | Kind::U32 | Kind::F32 => {
             w.u32(1);
         }
-        Kind::U64 | Kind::F64 => {
+        Kind::I64 | Kind::U64 | Kind::F64 => {
             w.bits(1, 64);
         }
         Kind::NetGuid | Kind::Packed => {
@@ -49,6 +49,9 @@ fn payload(kind: Kind) -> (Vec<u8>, u32) {
         }
         Kind::Normal => {
             w.bits(0, 48);
+        }
+        Kind::Rotation => {
+            w.bits(0, 3);
         }
         _ => panic!("unverified kind {kind:?}"),
     };
