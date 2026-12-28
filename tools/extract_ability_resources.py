@@ -16,7 +16,7 @@ from atomic_io import load_manifest, ndjson_files, run_report_cli, staged_output
 from domain_report import Report as StreamReport, source_files
 import combat_stream
 import extract_ability_outcomes as outcomes
-from extract_kill_ledger import MAX_REPLICATION_LAG_MS, event_candidate
+from extract_kill_ledger import MAX_REPLICATION_LAG_MS, event_candidate, read_candidates
 from inventory_slots import BUILDS
 from phase_clocks import Timeline
 from phase_samples import ELAPSED, WORLD
@@ -28,7 +28,7 @@ from resource_links import Context
 from resource_respawns import Signals
 import resource_stream
 from resource_timing import Spending, WINDOW_MS
-from wire_bits import PendingRows, WireError, event_rows
+from wire_bits import PendingRows, WireError
 
 INPUTS = outcomes.INPUTS
 CHECKPOINTS = resource_stream.CHECKPOINTS
@@ -140,12 +140,12 @@ class Report(StreamReport):
         roster = combat_stream.roster(export)
         if roster.build not in BUILDS:
             raise ValueError("unvalidated build")
-        events = list(event_rows(export))
+        events = read_candidates(export, "roundStarted", "characterDeath", "characterUltimateUsed", consume=dict)
         stream = Stream(roster)
-        context = Context(stream, Rounds(events))
+        context = Context(stream, Rounds(events.items(), indexed=True))
         for start in context.rounds.starts:
             self.emit("rounds", start)
-        for i, event in enumerate(events):
+        for i, event in events.items():
             if event_candidate(event, "characterDeath"):
                 self.emit("deaths", context.death(i, event))
         resources, signals = resource_stream.Resources(roster), Signals(roster)

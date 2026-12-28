@@ -12,14 +12,14 @@ from atomic_io import load_manifest
 import combat_stream
 from domain_report import closed_counts
 from extract_combat import Combat, INPUTS as INPUTS
-from extract_kill_ledger import event_candidate, event_issue
+from extract_kill_ledger import event_candidate, event_issue, event_items, read_candidates
 from extract_round_participants import PARENT, Participants, selection
 import extract_rounds
 import life_stream
 import tactical_signals as wire
 import team_state
 from ultimate_points import group_payloads
-from wire_bits import FIELDS, PendingTuples, WireError, event_rows, group_slots, require_field_clock, text_mask
+from wire_bits import FIELDS, PendingTuples, WireError, group_slots, require_field_clock, text_mask
 
 COUNTS = ("started_rounds", "played_rounds", "awarded_unplayed", "started_awards", "unknown_results",
           "objective_events", "switch_events", "ultimate_events",
@@ -112,8 +112,9 @@ class Match:
         self.counts["started_awards"] = counts["RoundResults awards at a started index"]
         self.counts["unknown_results"] = counts["starts without a known result"]
         self.counts["awarded_unplayed"] = counts["RoundResults awarded, not played"]
-        events = list(event_rows(export))
-        self.starts = Rounds(events).starts
+        events = read_candidates(export, "roundStarted", "characterDeath", "switchTeams", "characterUltimateUsed",
+                                 *extract_rounds.SPIKE_COLUMNS, consume=dict)
+        self.starts = Rounds(events.items(), indexed=True).starts
         self._check_events(events)
         self.participants = Participants(manifest, self.starts, {None: roster.declared}, {None: roster.actors})
         self.penalties = defaultdict(list)
@@ -151,7 +152,7 @@ class Match:
                            for name, column in extract_rounds.SPIKE_COLUMNS.items() if r[column] is not None)
         self.objectives = {}
         self.ultimates = []
-        for i, row in enumerate(events):
+        for i, row in event_items(events):
             group = event_candidate(row, *extract_rounds.SPIKE_COLUMNS, "characterUltimateUsed", "switchTeams")
             if group is None:
                 continue

@@ -220,6 +220,11 @@ def read_candidates(export, *groups, all_columns=False, consume=list):
                        consume=consume)
 
 
+def event_items(events):
+    """Walk either the full stream or selected rows keyed by their original ordinals."""
+    return events.items() if isinstance(events, dict) else enumerate(events)
+
+
 def event_issue(row, group, mismatch="payload_group"):
     if row.get("group") != group:
         return mismatch
