@@ -1,0 +1,236 @@
+"""Synthetic main-stream joins. No recorded gameplay is needed for these tests."""
+from types import SimpleNamespace
+from dataclasses import replace
+import unittest
+
+import support  # noqa: F401
+from ultimate_evidence import (Change, Observation, Pulse, _debit, _grant, _reset, compare, gate, modeled_cost)
+import ultimate_orbs as orbs
+from ultimate_rewards import Binding, Fold, Position, Reader, STREAK, TEAM
+from ultimate_signals import Action, Marker, Life, Return, TEMP, objective_actions
+from wire_bits import WireError
+
+
+def observation(ms=200, delta=1, removed=0):
+    change = Change(delta, delta + removed, removed)
+    return Observation(6, ms, 40, 41, 30, 4, 12, True, True, change, change, "decoded")
+
+
+def reward(fold, i, patch, ms=200):
+    fold.apply(Position(i, ms, i, 4), Binding(6, 1, 6), 2, {1: patch})
+    return fold.edits[-1]
+
+
+def pulse(step, amount=1):
+    edit = reward(Fold(), 50, {6: amount, 10: "Kill", 12: 0, 13: 0, 14: 1})
+    return Pulse(edit, compare([step], 200, amount, 8))
+
+
+class Rewards(unittest.TestCase):
+    def test_sparse_presence_rename_and_shrink(self):
+        fold = Fold()
+        first = reward(fold, 20, {1: 0, 6: 4, 10: "Kill", 12: 0, 13: 0, 14: 1})
+        self.assertEqual((first.amount, first.role, first.words[0], first.words[1]), (4, "K", 0, None))
+        self.assertTrue(first.transmitted(0))
+        with self.assertRaises(IndexError):
+            first.transmitted(-1)
+        rename = reward(fold, 21, {10: "Death", 14: 2})
+        self.assertEqual((rename.role, rename.first_row, rename.words[5], rename.amount), ("D", 21, 4, None))
+        self.assertEqual(reward(fold, 22, {6: 6}).amount, 2)
+        self.assertIsNone(reward(fold, 23, {6: 0}).amount)
+        self.assertEqual(reward(fold, 24, {6: 1, 10: "Kill", 14: 1}).amount, 1)
+        fold.apply(Position(25, 201, 25, 4), Binding(6, 1, 6), 1, {})
+        new = reward(fold, 26, {6: 1})
+        self.assertEqual((new.first_row, new.role, new.amount, new.strategy), (26, None, 1, None))
+        self.assertEqual([r.reason for r in fold.retirements], ["renamed", "renamed", "truncated"])
+
+    def test_omitted_word_cannot_be_an_award_or_an_assumed_prior(self):
+        fold = Fold()
+        reward(fold, 1, {10: "Kill", 13: 1, 14: 0})
+        later = reward(fold, 2, {6: 2, 12: 3})
+        self.assertIsNone(later.role)
+        self.assertIsNone(later.amount)
+        self.assertIsNone(reward(fold, 3, {12: 4}).amount)
+        self.assertEqual(reward(fold, 4, {6: 3}).amount, 1)
+
+    def test_binding_requires_one_strictly_prior_info_and_no_conflicting_owner(self):
+        roster = SimpleNamespace(actors=SimpleNamespace(at=lambda *_: True), states={6, 8})
+        reader = Reader(roster)
+        at = Position(50, 100, 12, 4)
+        reader.players[6] = at, 4
+        self.assertIsNone(reader.binding(at, {}).player)
+        reader.players[6] = Position(49, 100, 12, 6), 4
+        self.assertEqual(reader.binding(at, {}).player, 6)
+        reader.owners = {x: (Position(1, 1, 1, x), 20) for x in (4, 8)}
+        self.assertFalse(reader.binding(at, {}).agreement)
+        self.assertIsNone(reader.binding(at, {}).player)
+        reader.players[8] = Position(40, 50, 5, 8), 4
+        self.assertIsNone(reader.binding(at, {}).direct)
+
+    def test_loss_team_clear_is_independent_from_count(self):
+        group = orbs.GAME[0]
+        roster = SimpleNamespace(build="++Ares-Core+release-13.11", registry={28: ("RedTeam", 4)},
+                                 actors=SimpleNamespace(on_channel=lambda row: {"class_path": group}),
+                                 declared={group: {137: (STREAK, 1863385026), 138: (TEAM, 22256526)}})
+        reader = Reader(roster)
+
+        def send(i, key, value):
+            slot = 137 if key == STREAK else 138
+            packet = 1 if i < 2 else i
+            row = dict(time_ms=packet, packet_id=packet, channel_index=5, actor_net_guid=4, object_net_guid=None,
+                       group_path=group, field_name=key, handle=slot, compatible_checksum=roster.declared[group][slot][1],
+                       value_i64=value, value_bool=None, value_f64=None, value_str=None,
+                       bit_count=32 if slot == 137 else 8,
+                       raw_bits=value.to_bytes(4, 'little') if slot == 137 else bytes([value << 1]))
+            reader._streak(Position.at(i, row), row, key)
+        send(0, STREAK, 2)
+        send(1, TEAM, 28)
+        send(2, TEAM, 0)
+        send(3, STREAK, 0)
+        first, clear, count = reader.streaks
+        self.assertEqual((first.color, first.team_present, first.streak_present), ("Red", True, True))
+        self.assertEqual((clear.team, clear.streak, clear.streak_present), (0, 2, False))
+        self.assertEqual((count.team_row, count.streak, count.team_present), (2, 0, False))
+        with self.assertRaises(WireError):
+            send(3, STREAK, 9)
+
+
+class Orbs(unittest.TestCase):
+    def setUp(self):
+        self.a = orbs.Call(1, 200, 3, 2, 10, 8, 6, 12, 17)
+        self.b = replace(self.a, first_row=3, packet_id=4)
+        self.h = orbs.Hold(12, 17, 8, 6, 14, 16, 1, 2, 50, 200, 1, "closed", True, 3, .9, 1)
+        self.close = {12: dict(time_ms=200, packet_id=5, physical_row_ordinal=6)}
+
+    def receipts(self, calls=None, holds=None):
+        return list(orbs.collect(calls or [self.a, self.b], holds or [self.h], self.close))
+
+    def test_twin_requires_complete_matching_coordinates(self):
+        self.assertEqual(len(self.receipts()), 1)
+        for key in ("first_row", "time_ms", "packet_id", "actor", "channel", "body", "player", "orb", "opening"):
+            with self.subTest(key=key):
+                self.assertFalse(self.receipts([self.a, replace(self.b, **{key: getattr(self.b, key) + 1})]))
+        self.assertFalse(self.receipts([self.a]))
+        self.assertFalse(self.receipts([self.a, self.b, self.b]))
+
+    def test_completion_gate_never_promotes_interruption(self):
+        for patch in (dict(reciprocal=False), dict(body=10), dict(positive_samples=0),
+                      dict(status="open_at_end"), dict(finish=2), dict(end_ms=201), dict(opening=1)):
+            with self.subTest(patch=patch):
+                self.assertFalse(self.receipts(holds=[replace(self.h, **patch)]))
+        self.assertFalse(self.receipts(holds=[self.h, self.h]))
+        self.close[12]["time_ms"] += 1
+        self.assertFalse(self.receipts())
+
+    def test_delayed_authority_requires_one_adjacent_progress_packet(self):
+        sample = dict(time_ms=108, packet_id=8, row=24, value=.007813)
+        proof = dict(time_ms=108, packet_id=8, row=26, user_net_guid=4)
+
+        def confirm(auth, values):
+            return orbs._confirmation(auth, values, 4, 100, 100)
+
+        self.assertEqual(confirm([proof], [sample]), proof)
+        for patch in (dict(packet_id=9), dict(user_net_guid=6), dict(row=27), dict(time_ms=109)):
+            self.assertIsNone(confirm([dict(proof, **patch)], [sample]))
+        self.assertIsNone(confirm([proof], [dict(sample, value=.1)]))
+        self.assertIsNone(confirm([proof] * 2, [sample]))
+        self.assertIsNone(confirm([dict(proof, time_ms=100, user_net_guid=2), proof], [sample]))
+
+    def test_orb_counter_must_follow_both_calls(self):
+        a = Action(6, "O", 200, None, 200, 37, 39)
+        step = observation()
+        self.assertEqual(gate(step, [a], [], []), ("O", "prior"))
+        self.assertIsNone(gate(step, [replace(a, last_row=40)], [], [])[0])
+        self.assertIsNone(gate(step, [a], [pulse(step)], [])[0])
+
+
+class Accounting(unittest.TestCase):
+    def test_cost_bands_and_unmeasured_modes(self):
+        prefix = "++Ares-Core+release-"
+        for stem, early, late, old, new in (("Breach", "11.07", "11.08", 9, 8),
+                                            ("Vampire", "12.01", "12.02", 6, 7),
+                                            ("Phoenix", "13.01", "13.02", 6, 7)):
+            self.assertEqual(modeled_cost(prefix + early, orbs.GAME[0], stem), old)
+            self.assertEqual(modeled_cost(prefix + late, orbs.GAME[1], stem), new)
+        for mode in ("TDM", "Deathmatch", None):
+            self.assertIsNone(modeled_cost(prefix + "13.11", mode, "Smonk"))
+        self.assertEqual(modeled_cost(prefix + "china-13.11", orbs.GAME[0], "Smonk"), 8)
+        self.assertIsNone(modeled_cost(prefix + "13.11", orbs.GAME[0], "Unknown"))
+        self.assertIsNone(modeled_cost(prefix + "14.00", orbs.GAME[0], "Phoenix"))
+
+    def test_comparison_is_bounded_and_does_not_cherry_pick_later_amounts(self):
+        rows = [observation(100), observation(210, 2), observation(700), observation(701)]
+        result = compare(rows, 200, 1, 4)
+        self.assertTrue(result.at_cap)
+        self.assertEqual(len(result.candidates), 2)
+        self.assertIsNone(result.first)
+        self.assertEqual(compare(rows, 200, 2, 4).delay_ms, 10)
+        self.assertEqual(compare(rows[2:], 200, 1, 4).delay_ms, 500)
+        self.assertIsNone(compare(rows[3:], 200, 1, 4).first)
+        self.assertIsNone(compare([observation(210, 1, 1)], 200, 1, 4).first)
+
+    def test_double_kill_and_initial_statistic_are_independent_evidence(self):
+        step = observation(delta=2)
+        actions = [Action(6, "K", i, i, 200, 42, 42) for i in (150, 180)]
+        stat = Marker(6, "K", Position(41, 200, 31, 6), 2)
+        evidence = [pulse(step, 2)]
+        self.assertEqual(gate(step, actions, evidence, [stat]), ("K", "initial_stat"))
+        self.assertEqual(gate(step, actions, evidence, [stat._replace(previous=0)]), ("K", "prior"))
+        self.assertIsNone(gate(step, actions, evidence * 2, [stat])[0])
+        self.assertIsNone(gate(step, actions, evidence, [stat] * 2)[0])
+        for change in (dict(time_ms=149), dict(witness_ms=201), dict(role="D")):
+            self.assertIsNone(gate(step, [replace(actions[0], **change), actions[1]], evidence, [stat])[0])
+
+    def test_objective_join_requires_uniqueness_on_both_sides(self):
+        from unittest.mock import patch
+        call = ("P", Position(1, 250, 1, 2), 3, 6, True)
+        native = dict(group="spikePlanted", time1=200)
+        with patch("ultimate_signals.balance.event_candidate", lambda row, group: row["group"] == group), \
+                patch("ultimate_signals.balance.event_issue", return_value=None):
+            self.assertTrue(list(objective_actions([native], [call]))[0].indirect)
+            self.assertFalse(list(objective_actions([native] * 2, [call])))
+            self.assertFalse(list(objective_actions([native], [call] * 2)))
+            self.assertFalse(list(objective_actions([dict(native, time1=199)], [call])))
+
+    def test_overtime_needs_a_transition_a_switch_and_an_independent_reward(self):
+        starts = [dict(time_ms=i) for i in range(24)]
+        transitions = [dict(time_ms=200, old_phase=5, phase=2, state_row_ordinal=41, round_event_ordinal=None)]
+        switches = [(5, dict(time1=150, word0=23))]
+        edit = reward(Fold(), 50, {10: "OvertimeStart", 13: 0, 14: 0})
+        step = observation(delta=0, removed=10)
+
+        def classify(events, edits):
+            return _reset(orbs.GAME[0], step, transitions, events, starts, edits)
+
+        self.assertIsNone(classify(switches, [edit]).next_start)
+        self.assertIsNone(classify([(5, dict(time1=149, word0=23))], [edit]))
+        self.assertIsNone(classify(switches * 2, [edit]))
+        self.assertIsNone(classify(switches, []))
+        transitions[0]["old_phase"] = 2
+        self.assertIsNone(classify(switches, [edit]))
+
+    def test_clove_requires_life_witnesses_and_swift_opening_has_precedence(self):
+        at = Position(10, 200, 8, 4)
+        possession = Return(6, at, at, 12)
+        reset = Life(6, at, 11, 4, None)
+        raise_ = Life(6, at, 14, 4, 22)
+        markers = [Marker(6, "respawn", at, 4, 3)]
+        args = (markers, possession, [reset, raise_], True, [])
+        self.assertEqual(_grant(observation(), orbs.GAME[0], 4, None, None, *args), "ReturnLive")
+        self.assertIsNone(_grant(observation(), orbs.GAME[0], 4, None, None, *args[:2], [reset], True, []))
+        start = dict(round=4, time_ms=199)
+        for amount in (2, 3):
+            step = observation(delta=amount)._replace(held=amount)
+            self.assertEqual(_grant(step, orbs.GAME[1], 3, start, None, *args), "Swift")
+        self.assertIsNone(_grant(observation(delta=2), orbs.GAME[1], 3, start, None, *args))
+
+    def test_gekkos_mixed_recast_preserves_both_amounts(self):
+        step = observation(delta=-7, removed=8)
+        markers = [Marker(6, TEMP, Position(40, 200, 4, 56), False)]
+        self.assertEqual(step.conditional, Change(-7, 1, 8))
+        self.assertEqual(_debit(step, 4, None, None, markers, [], [1], {1}, []), "Recast")
+        self.assertEqual(_grant(step, orbs.GAME[0], 4, None, None, markers, None, [], False, []), "TempOff")
+
+
+if __name__ == "__main__":
+    unittest.main()

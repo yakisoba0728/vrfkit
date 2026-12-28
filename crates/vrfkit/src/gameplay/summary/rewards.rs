@@ -269,7 +269,7 @@ impl RewardLedger {
     }
 }
 
-fn merge(old: &mut RewardWrite, new: RewardWrite) {
+pub(in crate::gameplay) fn merge(old: &mut RewardWrite, new: RewardWrite) {
     for (word, next) in old.words.iter_mut().zip(new.words) {
         *word = next.or(*word);
     }

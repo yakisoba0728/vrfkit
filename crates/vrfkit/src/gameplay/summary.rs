@@ -1,14 +1,14 @@
 //! Whole-main-stream projections. All source ordinals are zero-based physical
 //! rows in the corresponding export table. No export files are needed.
 
-mod association;
+pub(in crate::gameplay) mod association;
 pub mod combat;
 mod custody;
 pub mod review;
 
 pub use association::{Association, Associations};
 mod ledger;
-mod rewards;
+pub(in crate::gameplay) mod rewards;
 mod rounds;
 mod spike;
 

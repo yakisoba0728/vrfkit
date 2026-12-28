@@ -8,7 +8,7 @@ pub(in crate::gameplay) mod rpc;
 pub(in crate::gameplay) use context::{Context, Cursor};
 
 use super::{MatchBuilder, MatchError, MatchSummary, RosterBuilder, combat};
-use crate::gameplay::{counters::Origin, economy, lives, scores, spike};
+use crate::gameplay::{abilities, counters::Origin, economy, lives, scores, spike, ultimates};
 use crate::{ReadError, ReadOptions, ReplayEvent, ReplayReader, ReplaySummary, wire::Route};
 use thiserror::Error;
 
@@ -18,6 +18,11 @@ pub struct Selection {
     pub combat: bool,
     pub spike: bool,
     pub economy: bool,
+    /// Includes the match clock, independent rewards and orbs. Add combat for K and D evidence.
+    pub ultimates: bool,
+    pub orbs: bool,
+    pub rewards: bool,
+    pub streaks: bool,
 }
 
 impl Selection {
@@ -27,6 +32,10 @@ impl Selection {
             combat: true,
             spike: true,
             economy: true,
+            ultimates: true,
+            orbs: true,
+            rewards: true,
+            streaks: true,
         }
     }
 
@@ -34,10 +43,19 @@ impl Selection {
     #[must_use]
     pub fn wire_routes(self) -> Vec<Route> {
         let mut routes = Vec::new();
-        if self.combat {
+        if self.combat || self.ultimates {
             routes.extend_from_slice(MatchBuilder::WIRE_ROUTES);
-            routes.extend_from_slice(scores::Builder::WIRE_ROUTES);
             routes.extend_from_slice(lives::Builder::WIRE_ROUTES);
+        }
+        if self.combat {
+            routes.extend_from_slice(scores::Builder::WIRE_ROUTES);
+        }
+        if self.ultimates {
+            for &route in abilities::Builder::WIRE_ROUTES {
+                if !routes.contains(&route) {
+                    routes.push(route);
+                }
+            }
         }
         routes
     }
@@ -71,6 +89,10 @@ pub struct History {
     pub economy: Option<Result<economy::History, economy::Error>>,
     pub combat: Option<Result<combat::History, combat::Error>>,
     pub spike: Option<spike::History>,
+    pub ultimates: Option<ultimates::evidence::History>,
+    pub orbs: Option<ultimates::orbs::History>,
+    pub rewards: Option<ultimates::rewards::History>,
+    pub streaks: Option<economy::streaks::History>,
 }
 
 /// One physical record scan shared by the selected projections.
@@ -82,6 +104,10 @@ pub struct Builder {
     economy: Option<Result<economy::Builder, economy::Error>>,
     combat: Option<combat::Builder>,
     spike: Option<spike::Builder>,
+    ultimates: Option<ultimates::evidence::Builder>,
+    orbs: Option<ultimates::orbs::Builder>,
+    rewards: Option<ultimates::rewards::Builder>,
+    streaks: Option<economy::streaks::Builder>,
 }
 
 impl Default for Builder {
@@ -97,12 +123,20 @@ impl Builder {
             context: Context::default(),
             error: None,
             roster: RosterBuilder::default(),
-            game: selection.combat.then(|| Ok(MatchBuilder::without_roster())),
+            game: (selection.combat || selection.ultimates)
+                .then(|| Ok(MatchBuilder::without_roster())),
             economy: selection
                 .economy
                 .then(|| Ok(economy::Builder::without_roster())),
             combat: selection.combat.then(combat::Builder::default),
             spike: selection.spike.then(spike::Builder::default),
+            ultimates: selection
+                .ultimates
+                .then(ultimates::evidence::Builder::default),
+            orbs: (selection.orbs || selection.ultimates).then(ultimates::orbs::Builder::default),
+            rewards: (selection.rewards || selection.ultimates)
+                .then(ultimates::rewards::Builder::default),
+            streaks: selection.streaks.then(economy::streaks::Builder::default),
         }
     }
 
@@ -147,8 +181,29 @@ impl Builder {
                 }
             }
         }
-        if let (Some(b), ReplayEvent::Records(batch), Some(row)) = (&mut self.spike, event, first) {
-            b.observe(self.context.actors(), *batch, row);
+        if let (ReplayEvent::Records(batch), Some(row)) = (event, first) {
+            let version = self
+                .context
+                .stream
+                .branch
+                .as_deref()
+                .and_then(vrf_decode::measured_version)
+                .ok_or(Error::Unsupported)?;
+            if let Some(b) = &mut self.spike {
+                b.observe(self.context.actors(), *batch, row);
+            }
+            if let Some(b) = &mut self.orbs {
+                b.observe(self.context.actors(), *batch, row, version);
+            }
+            if let Some(b) = &mut self.rewards {
+                b.observe(self.context.actors(), *batch, row, version);
+            }
+            if let Some(b) = &mut self.streaks {
+                b.observe(self.context.actors(), *batch, row, version);
+            }
+        }
+        if let Some(b) = &mut self.ultimates {
+            b.observe(event, first, &self.context);
         }
         if let Some(b) = &mut self.combat {
             b.observe(event, first, &self.context);
@@ -183,11 +238,30 @@ impl Builder {
                 game.as_ref().and_then(|g| g.as_ref().ok()),
             )
         });
+        let rewards = self.rewards.map(|b| b.finish(&self.context));
+        let orbs = self.orbs.map(|b| b.finish(&self.context));
+        let ultimates = self
+            .ultimates
+            .map(|b| {
+                Ok(b.finish(
+                    replay,
+                    &self.context,
+                    game.as_ref().and_then(|g| g.as_ref().ok()),
+                    combat.as_ref().and_then(|c| c.as_ref().ok()),
+                    rewards.as_ref().ok_or(Error::Incomplete)?,
+                    orbs.as_ref().ok_or(Error::Incomplete)?,
+                ))
+            })
+            .transpose()?;
         Ok(History {
             game,
             economy,
             combat,
             spike: self.spike.map(spike::Builder::finish),
+            orbs,
+            rewards,
+            ultimates,
+            streaks: self.streaks.map(economy::streaks::Builder::finish),
         })
     }
 }

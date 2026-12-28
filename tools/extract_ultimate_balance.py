@@ -104,12 +104,12 @@ def _record(roster, i, row, scope=None):
     return item
 
 
-def _read(export, roster):
+def _read(export, roster, *, collect=()):
     phases = phase_clocks.Decoder(roster)
     routes = state_routes(roster.build)
     measures = {routes[k][0] for k in STATE_FIELDS}
     samples, writes, scores = [], [], {}
-    for i, row in iter_selected(export / "fields.parquet", FIELDS, _mask(roster.build, phases)):
+    for i, row in iter_selected(export / "fields.parquet", FIELDS, _mask(roster.build, phases), collect=collect):
         name, group, handle = row["field_name"], row["group_path"], row["handle"]
         if (group == signals.SCORE or (group in PLAYER_STATE_GROUPS and handle in measures)
                 or name in STATE_FIELDS):

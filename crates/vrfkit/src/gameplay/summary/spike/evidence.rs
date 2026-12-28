@@ -215,7 +215,12 @@ fn property(actors: &Actors, batch: ReplayRecords<'_>, row: &FieldRecord) -> Opt
     })
 }
 
-fn call(actors: &Actors, batch: ReplayRecords<'_>, i: usize, ordinal: u64) -> Option<Call> {
+pub(in crate::gameplay) fn call(
+    actors: &Actors,
+    batch: ReplayRecords<'_>,
+    i: usize,
+    ordinal: u64,
+) -> Option<Call> {
     let row = &batch.fields[i];
     let (name, crc) = match row.handle {
         1 => ("BombDefuseCheckpointReachedRPC", 1958841084),

@@ -102,6 +102,7 @@ class Fatal:
     dealer_died_earlier: bool | None
     victim_controller: int | None
     dealer_controller: int | None
+    kill_ms: int | None = None
 
     @property
     def opposed_credit(self):
@@ -544,7 +545,7 @@ class _Claims:
                 kill and kill["physical_parent_row_ordinal"], kill and kill["element_index"],
                 kill and kill["actor_net_guid"], tuple(checks), paired, verified, cause != "blast",
                 tuple(self.assistant(hit, link, number, a, verified) for a in link["assists"]),
-                reader.notification(hit, dealer), dead, victim_owner, dealer_owner)
+                reader.notification(hit, dealer), dead, victim_owner, dealer_owner, kill and kill["time_ms"])
 
 
 def build(directory: Path | str) -> Evidence:

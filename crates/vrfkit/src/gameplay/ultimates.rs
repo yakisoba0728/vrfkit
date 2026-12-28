@@ -16,6 +16,9 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
+pub mod evidence;
+pub mod orbs;
+pub mod rewards;
 mod source;
 #[cfg(test)]
 mod tests;
