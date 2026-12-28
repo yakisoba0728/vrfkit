@@ -173,13 +173,20 @@ fn all_edges_have_unique_identities_and_repeated_recipes_reproduce() {
             } else {
                 vrf_schema::enum_checksum(name, cpp, parent, width.parse().unwrap())
             };
-            assert_eq!(expected, Some(child), "{name}");
+            if spelling == "-" {
+                assert_eq!(expected, Some(child), "{name}");
+            } else {
+                // Only the complete live name can reproduce a generated member.
+                assert_eq!((cpp, width), ("FVector", "-"));
+                assert_ne!(expected, Some(child));
+                assert!(matches!(child, 157437919 | 3691946994));
+            }
             repeated.insert(child);
         }
     }
     assert_eq!(
         (edges.len(), crc_set.len(), nested.len(), repeated.len()),
-        (471, 447, 18, 41)
+        (471, 447, 18, 48)
     );
     for [_, coverage] in table::rows(arrays::RESIZES) {
         assert!(coverage.bytes().all(|s| matches!(s, b'M' | b'-')));
