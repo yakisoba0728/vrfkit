@@ -138,6 +138,16 @@ impl MethodCall {
         }
     }
 
+    /// The explicit UDamageResponse pointer. A null reference is Some(0).
+    #[must_use]
+    pub fn damage_response(&self) -> Option<u32> {
+        match self.method.name {
+            "HandleTargetDeath" => arg!(self, 1, NetGuid),
+            "MulticastReceivePlayerTemporaryDeathEvent" => arg!(self, 2, NetGuid),
+            _ => None,
+        }
+    }
+
     /// The anchor, tunnel and smoke-screen point layouts. Only the
     /// extended smoke-screen form transmits the projectile fields.
     #[must_use]

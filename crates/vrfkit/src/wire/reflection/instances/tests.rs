@@ -302,3 +302,51 @@ fn active_open_is_local_to_one_reader_and_ends_after_close() {
     );
     assert_eq!(reader.packet(packet), Err(Error::Order));
 }
+
+#[test]
+fn damage_response_is_a_null_object_distinct_from_an_omitted_parameter() {
+    let d = decoder("13.11");
+    for (name, crc) in [("Response", 1483554659), ("DamageResponse", 3137896242)] {
+        assert_eq!(
+            vrf_schema::property_checksum(name, "UDamageResponse*", 0),
+            Some(crc)
+        );
+    }
+    for method in d
+        .instance_methods("WaitForInitialKillOrAssistState", Scope::Main)
+        .filter(|m| m.name == "MulticastKillOrAssist")
+    {
+        let supplied = method.handles().any(|h| h == 1);
+        let mut bits = BitWriter::new();
+        bits.bit(false).int_packed(1).int_packed(16).int_packed(256);
+        if supplied {
+            bits.int_packed(2).int_packed(8).int_packed(0);
+        }
+        bits.int_packed(0);
+        let (c, a, row) = fixture(
+            method,
+            &bits,
+            &[
+                (0, "VictimCharacter", 2912315680),
+                (1, "Response", 1483554659),
+            ],
+        );
+        let result = decode(d, &c, &a, &row).unwrap();
+        assert_eq!(result.damage_response(), supplied.then_some(0));
+        assert_eq!(result.scalar(1), supplied.then_some(&Value::NetGuid(0)));
+        if supplied {
+            let mut other = BitWriter::new();
+            other
+                .bit(false)
+                .int_packed(1)
+                .int_packed(16)
+                .int_packed(256)
+                .int_packed(2)
+                .int_packed(8)
+                .int_packed(6)
+                .int_packed(0);
+            let (_, _, altered) = fixture(method, &other, &[]);
+            assert!(decode(d, &c, &a, &altered).is_err());
+        }
+    }
+}

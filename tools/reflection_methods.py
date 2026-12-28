@@ -210,6 +210,14 @@ class MethodCall(NamedTuple):
     arguments: tuple[Parameter, ...]
     argument_source: ArgumentSource = ArgumentSource()
 
+    def damage_response(self):
+        """A supplied UDamageResponse pointer. Keep an explicit zero distinct from omission."""
+        if self.method.name == "HandleTargetDeath":
+            return self.scalar(1)
+        if self.method.name == "MulticastReceivePlayerTemporaryDeathEvent":
+            return self.scalar(2)
+        return None
+
     def modifier_change(self):
         """Keep an omitted Boolean distinct from an explicit false or a text choice."""
         if self.method.name == "ClientNotifyValueChanged":

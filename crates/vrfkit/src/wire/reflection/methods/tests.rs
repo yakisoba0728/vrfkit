@@ -259,6 +259,11 @@ fn all_archived_method_shapes_are_unambiguous_in_their_measured_builds() {
 
 fn check_commands(version: &str, call: &MethodCall) {
     let n = call.method.name;
+    let supplied = call
+        .arguments
+        .iter()
+        .any(|arg| matches!(arg.compatible_checksum, 1483554659 | 3137896242));
+    assert_eq!(call.damage_response(), supplied.then_some(0));
     let effect = call.effect();
     let selected = matches!(
         n,

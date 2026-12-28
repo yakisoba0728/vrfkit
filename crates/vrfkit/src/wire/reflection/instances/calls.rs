@@ -54,6 +54,16 @@ impl InstanceCall {
         }
     }
 
+    /// A supplied response reference on a kill-or-assist notification.
+    /// None means omitted. Only explicit nulls have been measured here.
+    #[must_use]
+    pub fn damage_response(&self) -> Option<u32> {
+        match (self.method.name, self.scalar(1)?) {
+            ("MulticastKillOrAssist", Value::NetGuid(id)) => Some(*id),
+            _ => None,
+        }
+    }
+
     /// A numeric phase change on a wall plate or shootable actor.
     #[must_use]
     pub fn phase_code(&self) -> Option<u8> {

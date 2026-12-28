@@ -153,6 +153,8 @@ class InstanceCalls(unittest.TestCase):
                     row, *other = fixture(m, build)
                     call = read(row, *other)
                     self.assertEqual(call.method, m)
+                    supplied = any(a.checksum == 1483554659 for a in call.arguments)
+                    self.assertEqual(call.damage_response(), 0 if supplied else None)
                     self.assertEqual(tuple(a.handle for a in call.arguments), m.handles)
                     self.assertEqual(call.body_bit_offset + call.body_bit_count, row["bit_count"])
                     for a in call.arguments:

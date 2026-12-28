@@ -171,6 +171,8 @@ class MethodLayouts(unittest.TestCase):
                     continue
                 call = read(decl, source, raw, build)
                 self.assertEqual(call.method, m)
+                supplied = any(a.checksum in (1483554659, 3137896242) for a in call.arguments)
+                self.assertEqual(call.damage_response(), 0 if supplied else None)
                 self.assertEqual(call.payload_bits, len(raw))
                 self.assertEqual(tuple(a.handle for a in call.arguments), m.handles)
                 self.assertEqual(call.parameter_bits, sum(a.bit_count for a in call.arguments))

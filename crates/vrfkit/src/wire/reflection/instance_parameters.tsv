@@ -38,7 +38,7 @@
 /Game/Characters/States/FireProjectileMulticast_StateComponent.FireProjectileMulticast_StateComponent_C:Multicast Fire Projectiles	4	1	FiringLocation	3359985314	vector	-	-	MM-MMMMMMMMMMMMM---MMMMMMMMMM
 /Game/Characters/States/FireProjectileMulticast_StateComponent.FireProjectileMulticast_StateComponent_C:Multicast Fire Projectiles	4	2	FiringDireciton	1978525106	vector	-	-	MM-MMMMMMMMMMMMM---MMMMMMMMMM
 /Game/Characters/States/StateComponent_WaitForKillOrAssist.StateComponent_WaitForKillOrAssist_C:MulticastKillOrAssist	3	0	VictimCharacter	2912315680	ref	-	-	MMMMMMMMMMMMMMMM---MMMMMMMMMM
-/Game/Characters/States/StateComponent_WaitForKillOrAssist.StateComponent_WaitForKillOrAssist_C:MulticastKillOrAssist	3	1	Response	1483554659	code8	-	-	MMMMMMMMMMMMMMMM---MMMMMMMMMM
+/Game/Characters/States/StateComponent_WaitForKillOrAssist.StateComponent_WaitForKillOrAssist_C:MulticastKillOrAssist	3	1	Response	1483554659	ref	-	-	MMMMMMMMMMMMMMMM---MMMMMMMMMM
 /Game/Characters/States/StateComponent_WaitUntilHitscanEquippableFired.StateComponent_WaitUntilHitscanEquippableFired_C:OnWeaponFired	7	0	249	3835149061	triple	-	-	MMMMM-MMMMMMMM-M---MMMMMM-MMM
 /Game/Characters/States/StateComponent_WaitUntilHitscanEquippableFired.StateComponent_WaitUntilHitscanEquippableFired_C:OnWeaponFired	7	1	Translation	936101465	vector	-	-	MMMMM-MMMMMMMM-M---MMMMMM-MMM
 /Game/Characters/States/StateComponent_WaitUntilHitscanEquippableFired.StateComponent_WaitUntilHitscanEquippableFired_C:OnWeaponFired	7	2	Scale3D	3465372300	vector	-	-	MMMMM-MMMMMMMM-M---MMMMMM-MMM

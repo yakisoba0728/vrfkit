@@ -30,7 +30,7 @@
 /Game/Characters/AggroBot/S0/Ability_E/Projectile_E_Aggrobot_DiscTurret_PowerWave.Projectile_E_Aggrobot_DiscTurret_PowerWave_C:PlayProjectileAudio	4	0	TargetedShooterCharacters	2740605618	array	MMMMMMM----------------------
 /Game/Characters/AggroBot/S0/Ability_Q/Pawn_Aggrobot_SeekerNade.Pawn_Aggrobot_SeekerNade_C:Attack	2	0	AttackTarget	743176695	ref	-M-MMM-MMM--M------MMMM---MMM
 /Game/Characters/AggroBot/S0/Ability_Q/Pawn_Aggrobot_SeekerNade.Pawn_Aggrobot_SeekerNade_C:HandleTargetDeath	3	0	Character	3100711439	ref	--------M----------MMMM---MMM
-/Game/Characters/AggroBot/S0/Ability_Q/Pawn_Aggrobot_SeekerNade.Pawn_Aggrobot_SeekerNade_C:HandleTargetDeath	3	1	Response	1483554659	code8	--------M----------MMMM---MMM
+/Game/Characters/AggroBot/S0/Ability_Q/Pawn_Aggrobot_SeekerNade.Pawn_Aggrobot_SeekerNade_C:HandleTargetDeath	3	1	Response	1483554659	ref	--------M----------MMMM---MMM
 /Game/Characters/AggroBot/S0/Ability_Q/Pawn_Aggrobot_SeekerNade.Pawn_Aggrobot_SeekerNade_C:HandleTargetSelected	2	0	TargetCharacter	3954908637	ref	-------MMM--MM-----MMMM---MMM
 /Game/Characters/AggroBot/S0/Ability_Q/Pawn_Aggrobot_SeekerNade.Pawn_Aggrobot_SeekerNade_C:HandleTargetTeleported	2	0	Character	3100711439	ref	-------M------------M-M------
 /Game/Characters/AggroBot/S0/Ability_Q/Pawn_Aggrobot_SeekerNade.Pawn_Aggrobot_SeekerNade_C:Initialize Tracking Target	2	0	InputPin	794079279	ref	-M-MMM-----------------------
@@ -397,7 +397,7 @@
 /Script/ShooterGame.ShooterGameState:MulticastReceivePlayerRecoveryEvent	3	1	RecoveredPlayerState	157821252	ref	---------M---M-----M---------
 /Script/ShooterGame.ShooterGameState:MulticastReceivePlayerTemporaryDeathEvent	6	0	DamagerPlayer	2447358772	ref	-MMM-------------------------
 /Script/ShooterGame.ShooterGameState:MulticastReceivePlayerTemporaryDeathEvent	6	1	DownedPlayer	3199165706	ref	-MMM-------------------------
-/Script/ShooterGame.ShooterGameState:MulticastReceivePlayerTemporaryDeathEvent	6	2	DamageResponse	3137896242	code8	-MMM-------------------------
+/Script/ShooterGame.ShooterGameState:MulticastReceivePlayerTemporaryDeathEvent	6	2	DamageResponse	3137896242	ref	-MMM-------------------------
 /Script/ShooterGame.ShooterGameState:MulticastReceivePlayerTemporaryDeathEvent	6	3	EquippableUsed	2818282164	ref	-MMM-------------------------
 /Script/ShooterGame.ShooterGameState:MulticastReceivePlayerTemporaryDeathEvent	6	4	bRecoversInstantly	1664494080	flag	-MMM-------------------------
 /Script/ShooterGame.ShooterGameState:MulticastReceivePlayerTemporaryDeathEvent_Base	31	1	DownedPlayer	3199165706	ref	-------------------MMMM--M---

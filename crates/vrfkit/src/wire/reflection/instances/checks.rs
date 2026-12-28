@@ -93,7 +93,7 @@ pub(super) fn scalar(
             }
         }
         ("NewPhase", Value::Code(2..=6)) => phase(schema),
-        ("Response", Value::Code(0)) | ("Priority", Value::Code(3)) => true,
+        ("Response", Value::NetGuid(0)) | ("Priority", Value::Code(3)) => true,
         ("QueueTimeout", Value::F64(v)) => *v == 1. || *v == 5.,
         ("RandomSeed", Value::I32(_)) => true,
         ("RandomInt", Value::I32(n)) => *n > 0 && f64::from(*n as f32) == f64::from(*n),

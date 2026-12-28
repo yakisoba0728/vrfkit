@@ -72,6 +72,10 @@ class InstanceCall(NamedTuple):
         a = self.argument(handle)
         return a.value if a and isinstance(a.value, Delta) else None
 
+    def damage_response(self):
+        """Only explicit null response pointers have been measured on this route."""
+        return self.scalar(1) if self.method.name == "MulticastKillOrAssist" else None
+
     def phase_code(self):
         return self.scalar(0) if self.method.name == "OnPhaseChangeEvent" else None
 
@@ -245,6 +249,11 @@ def _scalar(method, name, bits, registry, declarations):
                      "/Script/ShooterGame.AresPlayerController:ClientGamePhaseBegin"):
             if not declares(declarations.members.get(path, {}), 0, "NewPhase", 3954716686):
                 raise WireError("instance_phase")
+    if name == "Response":
+        if bits.packed() != 0:
+            raise WireError("instance_response")
+        bits.finish()
+        return 0
     value = _instance_value(leaf, name, bits, (), registry)
     bits.finish()
     if name == "NewState":
