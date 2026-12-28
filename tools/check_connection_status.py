@@ -88,17 +88,27 @@ def _actor_rows(source, columns, labels):
         wanted.update(pc.unique(relevant(batch)).to_pylist())
     targets = pa.array(list(wanted), type=pa.uint32())
     del wanted
-    base = 0
-    checked = None if labels is None else labels.copy()
+
+    # A single grouping preserves the insertion order of the caller's label map.
+    # Once validated, all rows of an index share the same nonempty string.
+    checked = None
     pending = None
+    if labels is not None and "checkpoint_id" in schema.names:
+        columns = [key for key in columns if key != "checkpoint_id"]
+        checked = labels.copy()
+        try:
+            checkpoint_labels(source.read(columns=["checkpoint_index", "checkpoint_id"], use_threads=False), checked)
+        except InputError as exc:
+            # Finish the actor read before exposing any label changes or errors.
+            pending = exc
+    base = 0
     for batch in source.iter_batches(columns=columns, batch_size=ACTOR_BATCH_ROWS, use_threads=False):
-        if checked is not None and pending is None:
-            try:
-                checkpoint_labels(batch, checked)
-            except InputError as exc:
-                pending = exc
         if pending is None and len(targets):
-            yield from rows_at(batch, pc.indices_nonzero(pc.is_in(batch[guid], targets)), base)
+            positions = pc.indices_nonzero(pc.is_in(batch[guid], targets))
+            for ordinal, row in rows_at(batch, positions, base):
+                if checked is not None:
+                    row["checkpoint_id"] = checked[row["checkpoint_index"]]
+                yield ordinal, row
         base += len(batch)
     if checked is not None:
         labels.update(checked)

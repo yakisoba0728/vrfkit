@@ -68,6 +68,7 @@ class CheckTests(TempDirTestCase):
         self.assertEqual(list(buckets), [1, 2])
         self.assertEqual(buckets[1].closes[8]["physical_row_ordinal"], 1)
         self.assertEqual(buckets[2].opens[8]["physical_row_ordinal"], 4)
+        self.assertEqual(buckets[2].opens[8]["checkpoint_id"], "shared")
         self.assertEqual(buckets[2].conflicts, {8})
         self.assertNotIn(700, buckets[1].opens)
 
@@ -83,6 +84,35 @@ class CheckTests(TempDirTestCase):
         self.actor_source(root, [other, bad, other])
         with self.assertRaisesRegex(InputError, "actors row 1 has invalid packet_id"):
             checker._actors(root, True)
+
+    @mock.patch.object(checker, "ACTOR_BATCH_ROWS", 2)
+    def test_label_order_matches_a_single_grouping_across_actor_batches(self):
+        root = self.tmp()
+        self.actor_source(root, [dict(actors()[0], class_path="Other", checkpoint_index=i,
+                                      checkpoint_id=f"test{i}") for i in range(20)])
+        columns = ["checkpoint_index", "checkpoint_id"]
+        with pq.ParquetFile(root / "checkpoint_actors.parquet") as source:
+            table = source.read(columns=columns, use_threads=False)
+        grouped = table.group_by(columns, use_threads=False).aggregate([])
+        expected = list(zip(*(grouped[key].to_pylist() for key in columns), strict=True))
+        labels = {}
+        self.assertEqual(checker._actors(root, True, labels), {})
+        self.assertEqual(list(labels.items()), expected)
+
+    @mock.patch.object(checker, "ACTOR_BATCH_ROWS", 1)
+    def test_unlabelled_checkpoint_actors_never_gain_an_id_from_another_table(self):
+        root = self.tmp()
+        row = dict(actors()[0], checkpoint_index=1, checkpoint_id="one")
+        self.actor_source(root, [row, dict(row, event="close", class_path=None)])
+        path = root / "checkpoint_actors.parquet"
+        with pq.ParquetFile(path) as source:
+            table = source.read(use_threads=False).drop(["checkpoint_id"])
+        pq.write_table(table, path, row_group_size=1)
+        labels = {1: "external"}
+        buckets = checker._actors(root, True, labels)
+        self.assertNotIn("checkpoint_id", buckets[1].opens[8])
+        self.assertNotIn("checkpoint_id", buckets[1].closes[8])
+        self.assertEqual(labels, {1: "external"})
 
     @mock.patch.object(checker, "ACTOR_BATCH_ROWS", 1)
     def test_late_actor_read_failure_leaves_the_shared_labels_untouched(self):
