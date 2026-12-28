@@ -385,9 +385,16 @@ impl Evidence<'_> {
         let hit = &self.history.scores.hits[death.hit];
         let d = &hit.damage;
         let event = death.native.index().map(|i| &self.game.ledger.deaths[i]);
-        if event.is_none_or(|e|e.victim.pawn.net_guid!=d.character || e.killer.pawn.net_guid!=d.event_instigator_pawn
-            || e.victim.status!=IdentityStatus::Resolved || e.victim.player_state_net_guid!=Some(death.victim)
-            || !matches!(e.round,DeathRound::Resolved(start) if Some(start.round_number)==death.round_number)) {
+        if event.is_none_or(|e| {
+            e.victim.pawn.net_guid != d.character
+                || e.killer.pawn.net_guid != d.event_instigator_pawn
+                || e.victim.status != IdentityStatus::Resolved
+                || e.victim.player_state_net_guid != Some(death.victim)
+                || !matches!(
+                    e.round,
+                    DeathRound::Resolved(start) if Some(start.round_number) == death.round_number
+                )
+        }) {
             death.checks.push(Issue::Native);
         }
         if credit(hit) != death.dealer {
