@@ -36,6 +36,54 @@ struct Move {
     pose: Option<[f32; 5]>,
 }
 
+impl Move {
+    fn key(&self) -> (u32, Option<u32>) {
+        (self.t, self.packet)
+    }
+}
+
+// Release each input allocation as soon as its rows have moved into player
+// histories. Those histories grow in the same increments, so the allocator can
+// reuse the released storage and no single growing Vec retains the full input.
+const CHUNK_ROWS: usize = 1024;
+
+#[derive(Default)]
+pub(super) struct Movement {
+    chunks: Vec<Vec<Move>>,
+}
+
+impl Movement {
+    fn push(&mut self, m: Move) {
+        if let Some(last) = self.chunks.last_mut().filter(|v| v.len() < CHUNK_ROWS) {
+            last.push(m);
+        } else if self.chunks.is_empty() {
+            self.chunks.push(vec![m]);
+        } else {
+            let mut chunk = Vec::with_capacity(CHUNK_ROWS);
+            chunk.push(m);
+            self.chunks.push(chunk);
+        }
+    }
+
+    fn ordered(mut self) -> impl Iterator<Item = Move> {
+        // Most histories are already in packet and time order. Only collect
+        // one player's moves for a stable sort if the clock actually regressed.
+        if !self.chunks.iter().flatten().is_sorted_by_key(Move::key) {
+            let mut all = Vec::with_capacity(self.len());
+            for chunk in self.chunks {
+                all.extend(chunk);
+            }
+            all.sort_by_key(Move::key);
+            self.chunks = vec![all];
+        }
+        self.chunks.into_iter().flatten()
+    }
+
+    fn len(&self) -> usize {
+        self.chunks.iter().map(Vec::len).sum()
+    }
+}
+
 struct Reset {
     t: u32,
     body: u32,
@@ -45,12 +93,9 @@ struct Reset {
 
 #[derive(Default)]
 struct History {
-    moves: Vec<Move>,
+    moves: Movement,
     resets: Vec<Reset>,
 }
-
-#[derive(Default)]
-pub(super) struct Movement(Vec<Move>);
 
 impl Movement {
     pub fn observe(&mut self, moves: &[MovementRecord], diag: &mut Counters) {
@@ -66,7 +111,7 @@ impl Movement {
                 Some(pose)
             };
             // A rejected first observation still consumes a pending reset.
-            self.0.push(Move {
+            self.push(Move {
                 t: m.time_ms,
                 body: m.character_net_guid,
                 packet: Some(m.packet_id),
@@ -112,7 +157,7 @@ impl Movement {
                 pose: transform,
             });
         }
-        for m in self.0 {
+        for m in self.chunks.into_iter().flatten() {
             if let Some(p) = players.body(m.body) {
                 history.entry(p).or_default().moves.push(m);
             } else if m.pose.is_some() {
@@ -135,13 +180,12 @@ impl History {
         boundaries: &[u32],
         diag: &mut Counters,
     ) -> Option<Track> {
-        self.moves.sort_by_key(|m| (m.t, m.packet));
         self.resets.sort_by_key(|r| (r.t, r.packet));
         let mut times: Vec<_> = self.resets.iter().map(|r| r.t).collect();
         times.dedup();
         let mut resets = self.resets.into_iter().peekable();
         let mut samples = Vec::with_capacity(self.moves.len() + times.len());
-        for m in self.moves {
+        for m in self.moves.ordered() {
             let mut pending = None;
             while let Some(r) = resets
                 .next_if(|r| r.t < m.t || r.t == m.t && m.packet.is_some_and(|p| p >= r.packet))
@@ -225,7 +269,11 @@ fn sample(
     });
     count(diag, "duplicateTimes", (all - rows.len()) as u64);
     let mut cuts = Vec::new();
-    let mut keep = vec![false; rows.len()];
+    let mut keep = if hz == 0 {
+        Vec::new()
+    } else {
+        vec![false; rows.len()]
+    };
     let bin = |t: u32| u64::from(t) * u64::from(hz) / 1000;
     let mut pending = resets.iter().copied().peekable();
     for (i, pair) in rows.windows(2).enumerate() {
@@ -302,6 +350,17 @@ fn flat<S: Serializer>(samples: &[Sample], serializer: S) -> Result<S::Ok, S::Er
 }
 
 #[cfg(test)]
+impl From<Vec<Move>> for Movement {
+    fn from(rows: Vec<Move>) -> Self {
+        let mut movement = Self::default();
+        for m in rows {
+            movement.push(m);
+        }
+        movement
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -351,8 +410,14 @@ mod tests {
                 samples[i].body = 4;
             }
             let mut diag = Counters::new();
-            let tracks =
-                Movement(samples).tracks(&players, &Classes::default(), hz, &[], &[], &mut diag);
+            let tracks = Movement::from(samples).tracks(
+                &players,
+                &Classes::default(),
+                hz,
+                &[],
+                &[],
+                &mut diag,
+            );
             let [track] = tracks.as_slice() else { panic!() };
             assert_eq!(diag["duplicateTimes"], 2);
             assert!(
@@ -462,7 +527,7 @@ mod tests {
             make(40, [-50000., 3., -49900.]),
         ];
         let m = moves(&[0, 15, 20, 20, 30, 50], 6);
-        let tracks = Movement(m).tracks(&players, &classes, 1, &[], &calls, &mut d);
+        let tracks = Movement::from(m).tracks(&players, &classes, 1, &[], &calls, &mut d);
         let [track] = tracks.as_slice() else { panic!() };
         assert_eq!(track.cuts, [10, 20]);
         assert_eq!(track.gaps, [40]);
@@ -482,7 +547,7 @@ mod tests {
         for hz in [0, 1, 12] {
             let mut d = Counters::new();
             let m = moves(&[0, 100, 100, 130], 6);
-            let tracks = Movement(m).tracks(&players, &classes, hz, &[], &[reset], &mut d);
+            let tracks = Movement::from(m).tracks(&players, &classes, hz, &[], &[reset], &mut d);
             let [track] = tracks.as_slice() else { panic!() };
             assert_eq!(track.cuts, [100]);
             assert!(track.gaps.is_empty());
@@ -551,7 +616,7 @@ mod tests {
                     _ => (),
                 }
                 let mut d = Counters::new();
-                let tracks = Movement(m).tracks(&players, &classes, hz, &[], &calls, &mut d);
+                let tracks = Movement::from(m).tracks(&players, &classes, hz, &[], &calls, &mut d);
                 let [track] = tracks.as_slice() else { panic!() };
                 assert_eq!(track.respawn_poses(), u64::from(insert), "{case} {hz}");
                 assert_eq!(track.cuts.contains(&100), insert, "{case} {hz}");
@@ -583,7 +648,7 @@ mod tests {
                     m.pop();
                 }
                 let mut d = Counters::new();
-                let tracks = Movement(m).tracks(&players, &classes, 1, &[], &[r], &mut d);
+                let tracks = Movement::from(m).tracks(&players, &classes, 1, &[], &[r], &mut d);
                 let [track] = tracks.as_slice() else { panic!() };
                 assert_eq!(track.respawn_poses(), u64::from(later));
                 assert_eq!(track.gaps.contains(&100), !later);
@@ -676,3 +741,7 @@ mod tests {
         assert!(!spatial(9_007_199_254_740_992.));
     }
 }
+
+#[cfg(test)]
+#[path = "motion_tests.rs"]
+mod motion_tests;
