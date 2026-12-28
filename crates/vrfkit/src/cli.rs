@@ -403,6 +403,16 @@ mod viewer_output {
         force: bool,
     }
 
+    struct Cleanup<'a>(Option<&'a Path>);
+
+    impl Drop for Cleanup<'_> {
+        fn drop(&mut self) {
+            if let Some(path) = self.0 {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+
     impl Destination {
         pub(super) fn new(input: &str, output: &str, force: bool) -> Result<Self, CliError> {
             let path = Path::new(output);
@@ -474,32 +484,30 @@ mod viewer_output {
                     continue;
                 }
                 let temp = self.path.with_file_name(name);
+                // Declare cleanup first so an unwinding writer closes the file first on Windows.
+                let mut cleanup = Cleanup(None);
                 let mut file = match options.open(&temp) {
                     Ok(file) => file,
                     Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
                     Err(_) => return Err(UNAVAILABLE),
                 };
+                cleanup.0 = Some(&temp);
                 let result = write(&mut file).and_then(|()| file.sync_all());
                 drop(file); // Close before either publication or cleanup on Windows.
-                let result = result
-                    .map_err(|_| CliError::Redacted("cannot write --out file"))
-                    .and_then(|()| self.check())
-                    .and_then(|()| {
-                        if self.force {
-                            fs::rename(&temp, &self.path)
-                        } else {
-                            // Atomic create-if-absent even if a competing writer won after check().
-                            fs::hard_link(&temp, &self.path)
-                        }
-                        .map_err(|e| match e.kind() {
-                            ErrorKind::AlreadyExists if !self.force => EXISTS,
-                            _ => CliError::Redacted("cannot publish --out file"),
-                        })
-                    });
-                if !self.force || result.is_err() {
-                    let _ = fs::remove_file(temp);
+                result.map_err(|_| CliError::Redacted("cannot write --out file"))?;
+                self.check()?;
+                let failed = CliError::Redacted("cannot publish --out file");
+                if self.force {
+                    fs::rename(&temp, &self.path).map_err(|_| failed)?;
+                    cleanup.0 = None;
+                } else {
+                    // Atomic create-if-absent even if a competing writer won after check().
+                    fs::hard_link(&temp, &self.path).map_err(|e| match e.kind() {
+                        ErrorKind::AlreadyExists => EXISTS,
+                        _ => failed,
+                    })?;
                 }
-                return result;
+                return Ok(());
             }
             Err(UNAVAILABLE)
         }
@@ -607,6 +615,16 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.to_string(), "cannot write --out file");
         assert_eq!(fs::read(&output).unwrap(), b"new owner");
+        let interrupted = prepare(true);
+        let result = std::panic::catch_unwind(|| {
+            interrupted.publish(|sink| {
+                sink.write_all(b"partial")?;
+                panic!("interrupted writer")
+            })
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read(&output).unwrap(), b"new owner");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
         let error = prepare(true)
             .publish(|sink| {
                 sink.write_all(b"staged")?;
