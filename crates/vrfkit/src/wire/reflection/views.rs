@@ -126,6 +126,9 @@ macro_rules! member {
     };
 }
 
+mod casts;
+pub use casts::{AffectedTarget, CastEffect, CastWrite};
+
 impl ArrayUpdate {
     pub fn effect_floats(&self) -> Option<impl ExactSizeIterator<Item = EffectWrite<f32>> + '_> {
         (self.binding.compatible_checksum == 1776347100).then(|| {

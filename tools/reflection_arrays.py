@@ -31,6 +31,77 @@ class Point(NamedTuple):
     coordinates: tuple[float, float, float] | None
 
 
+def _writes(edit):
+    return {m.field.checksum: m.value for m in edit.members}
+
+
+def _project(delta, row, keys):
+    if delta is None:
+        return None
+    out = []
+    for edit in delta.edits:
+        values = _writes(edit)
+        out.append(row(edit.index, *(values.get(k) for k in keys)))
+    return tuple(out)
+
+
+class AffectedTarget(NamedTuple):
+    index: int
+    player: int | None
+    value: float | None
+
+
+class CastEffect(NamedTuple):
+    index: int
+    statistic: int | None
+    localized: dict | None
+    value: float | None
+    time: float | None
+    target_changes: Delta | None
+
+    def targets(self):
+        return _project(self.target_changes, AffectedTarget, (1155505403, 1449763166))
+
+    def statistic_key(self):
+        """A code, table and key transmitted together. No label is inferred."""
+        text = self.localized
+        if (self.statistic is None or text is None or text["kind"] != "string_table"
+                or text["flags"] or text["table"]["number"]):
+            return None
+        name, key = text["table"]["name"], text["key"]
+        if any(not s or not s.isascii() or "\0" in s for s in (name, key)):
+            return None
+        return self.statistic, name, key
+
+
+class CastWrite(NamedTuple):
+    """One sparse cast edit. Omitted arrays are None, clears have zero capacity."""
+    index: int
+    player_supplied: bool
+    slot: int | None
+    round: int | None
+    phase: int | None
+    time: float | None
+    location: tuple | None
+    destroyed_count: int | None
+    location_changes: Delta | None
+    effect_changes: Delta | None
+
+    def locations(self):
+        return _project(self.location_changes, Point, (157437919,))
+
+    def effects(self):
+        if self.effect_changes is None:
+            return None
+        out = []
+        for edit in self.effect_changes.edits:
+            v = _writes(edit)
+            out.append(CastEffect(edit.index, v.get(1046360960, v.get(2902927578)),
+                                  v.get(1501442154), v.get(1381242086), v.get(3277153980),
+                                  v.get(1657992962)))
+        return tuple(out)
+
+
 class EffectWrite(NamedTuple):
     index: int
     tag_index: int | None
@@ -138,6 +209,19 @@ class ArrayUpdate(NamedTuple):
     binding: Binding
     delta: Delta
 
+    def casts(self):
+        """Only the supplied cast slots. The player subject has been discarded."""
+        if self.binding.checksum != 576266545:
+            return None
+        out = []
+        for edit in self.delta.edits:
+            v = _writes(edit)
+            out.append(CastWrite(edit.index, 1654862958 in v, v.get(4228208913),
+                                 v.get(2136933654), v.get(2267879547), v.get(3411988874),
+                                 v.get(2086392256), v.get(3570241064), v.get(4177120669),
+                                 v.get(4212215710)))
+        return tuple(out)
+
     def particles(self):
         """Begin, duration, end, ground-end or damage array in wire order."""
         if particle_time_dilation(self.binding.checksum) is None:
@@ -191,11 +275,7 @@ class ArrayUpdate(NamedTuple):
     def _project(self, root, row, keys):
         if self.binding.checksum != root:
             return None
-        out = []
-        for edit in self.delta.edits:
-            values = {m.field.checksum: m.value for m in edit.members}
-            out.append(row(edit.index, *(values.get(k) for k in keys)))
-        return tuple(out)
+        return _project(self.delta, row, keys)
 
     def slot_modifiers(self):
         """Legacy component references or inline edits. Omission remains None."""

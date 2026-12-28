@@ -10,7 +10,7 @@ import reflection_schema as schema
 from reflection_values import KINDS
 from replication_schema import Declarations
 from wire_bits import WireError
-from wire_fixtures import array, field_row, packed
+from wire_fixtures import BitWriter, array, field_row, packed
 
 CURRENT = schema.RELEASE_PREFIX + "13.11"
 EARLY = schema.RELEASE_PREFIX + "11.06"
@@ -41,6 +41,39 @@ def fixture(spec, value=(b"\0\0", 16), children=()):
 
 
 class ArrayDeclarations(unittest.TestCase):
+    def test_cast_effects_pair_each_key_with_its_own_statistic_and_target(self):
+        from ability_updates import DECLARED
+
+        table = BitWriter().write(0, 32).write(11, 8).write(0, 1)
+        table.write(5, 32).raw(b"Test\0", 40).write(0, 32).write(4, 32).raw(b"Key\0", 32)
+        raw, bits = table.to_bytes()
+        label = 15, bits, raw
+        target, nb = array([(2, [(19, 8, b"\0"), (20, 32, struct.pack("<f", -1.5))])])
+        zero = 14, 7, b"\0"
+        effects, eb = array([(0, [label]), (3, [zero]),
+                             (4, [zero, label, (16, 32, bytes(4)), (18, nb, target)])])
+        source = array([(1, [(9, 16, bytes(2)), (13, eb, effects)])])
+        for suffix, crc in (("12.02", 2902927578), ("12.03", 1046360960), ("china-13.11", 1046360960)):
+            build = schema.RELEASE_PREFIX + suffix
+            spec = binding(576266545, build)
+            fields = [(h - 2, DECLARED[h][0], crc if h == 14 else DECLARED[h][1])
+                      for h in (9, 13, 14, 15, 16, 18, 19, 20)]
+            row, decl = fixture(spec, source, fields)
+            cast, = arrays.array(row, build, decl, saved=False).casts()
+            self.assertEqual((cast.index, cast.player_supplied, cast.slot), (1, False, None))
+            self.assertEqual(cast.locations(), ())
+            first, second, third = cast.effects()
+            self.assertIsNone(first.statistic_key())
+            self.assertIsNone(second.statistic_key())
+            self.assertIsNone(first.targets())
+            self.assertEqual((third.index, third.value), (4, 0.0))
+            self.assertEqual(third.statistic_key(), (0, "Test", "Key"))
+            self.assertEqual(third.targets(), ((2, 0, -1.5),))
+            self.assertIsNone(third._replace(localized=dict(third.localized, flags=1)).statistic_key())
+            decl.members[spec.receiver][14] = DECLARED[14][0], crc ^ 2902927578 ^ 1046360960
+            with self.assertRaises(WireError):
+                arrays.array(row, build, decl, saved=False)
+
     def test_sparse_tagged_writes_do_not_infer_names_or_drop_nulls(self):
         for crc, tag, label, child, raw, key, expected in (
             (1776347100, 2145146086, "Float", 3654548506, bytes(4), "effect_floats", 0.0),

@@ -1,3 +1,5 @@
+#[path = "tests/casts.rs"]
+mod cast_tests;
 #[path = "tests/properties.rs"]
 mod properties_tests;
 pub(super) use properties_tests::payload;
