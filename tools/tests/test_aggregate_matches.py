@@ -13,6 +13,11 @@ from support import TempDirTestCase, run_cli  # Adds tools to sys.path.
 
 # isort: split
 import aggregate_matches as agg
+import atomic_io
+import domain_report
+
+PINNED_REPORT_SOURCE = agg.REPORT_SOURCE
+PINNED_REPORT_SOURCES = agg.REPORT_SOURCES
 
 BUILD = "++Ares-Core+release-13.11"
 CANARY = "PRIVATE_INPUT_CANARY"
@@ -656,6 +661,12 @@ class AggregateTests(TempDirTestCase):
             receipt[section].popitem()
             rewrite(path, "receipt.json", encode(receipt))
             self.m(status=3)
+        real_sources = atomic_io.source_hashes(domain_report.source_files("match_report.py"))
+        self.assertIn(digest(agg.canonical(real_sources)), PINNED_REPORT_SOURCES)
+        real_receipt = copy.deepcopy(base)
+        real_receipt["source_sha256"] = real_sources
+        with mock.patch.object(agg, "REPORT_SOURCE", PINNED_REPORT_SOURCE):
+            agg.receipt_info(real_receipt)
         self.assertFalse(self.output.exists())
 
     def test_rehashed_report_must_agree(self):
