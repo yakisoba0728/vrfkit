@@ -10,6 +10,7 @@ import re
 
 from checksum_model import EnumSignature, compatible_checksum, compatible_enum_checksum
 from export_scan import SAMPLED_29, release_builds
+from reflection_schema import declares, resolve
 from wire_bits import WireError, check_typed_column
 
 SMOKE_BUILDS = release_builds("13.10 13.11 china-13.11")
@@ -27,6 +28,8 @@ SMOKES = frozenset({
 
 STATE = EnumSignature("State", "TEnumAsByte<SmokeState>", 3, 0, 2250887200)
 EXTERNAL = EnumSignature("ExternalSlot", "EAresItemSlot", 8, 0, 4096927958)
+MISSION = EnumSignature("Status", "EMissionStatus", 8, 1190129640, 2280432031)
+OBJECTIVE = EnumSignature("Status", "EObjectiveStatus", 8, 4138210737, 3401222917)
 STATISTIC = EnumSignature("Statistic_2", "ECharacterAbilityStatisticList", 7, 2611805390, 1046360960, True)
 BYTE_STATISTIC = STATISTIC._replace(cpp_type="TEnumAsByte<ECharacterAbilityStatisticList>", checksum=2902927578)
 
@@ -36,6 +39,25 @@ def _byte(raw, bits, width):
             or bits != width or raw[0] >= 1 << width):
         raise WireError("enum_width_or_padding")
     return raw[0]
+
+
+def status(row, build, declarations, *, saved):
+    """Return (descriptor, code) for a mission or objective, with its own counter seed."""
+    crc = row["compatible_checksum"]
+    if crc not in (MISSION.checksum, OBJECTIVE.checksum):
+        return None
+    binding = resolve("properties", row, build, declarations, saved=saved)
+    if binding is None:
+        return None
+    spec = MISSION if crc == MISSION.checksum else OBJECTIVE
+    counter = compatible_checksum("Counter", "uint32", parent=spec.parent)
+    fields = declarations.members[binding.receiver]
+    if (spec.classify(binding.name, crc) != "accepted"
+            or not declares(fields, binding.handle + 1, "Counter", counter)):
+        raise WireError("status_declaration")
+    value = _byte(row["raw_bits"], row["bit_count"], spec.width)
+    check_typed_column(row, "value_i64", "enum_projection", expected=value)
+    return spec, value
 
 
 def direct(row, build, members, *, saved):

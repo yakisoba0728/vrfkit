@@ -10,8 +10,10 @@ from __future__ import annotations
 from collections import defaultdict
 from functools import cache
 from pathlib import Path
+import re
 from typing import NamedTuple
 
+from checksum_model import compatible_checksum
 from export_scan import RELEASE_PREFIX, SAMPLED_29, is_u32
 from wire_bits import WireError
 
@@ -121,22 +123,45 @@ def declares(fields, h, name, crc):
     return pair == (name, crc) and is_u32(pair[1])
 
 
+def spelling(actual, name, fingerprint):
+    if fingerprint is None:
+        return actual == name
+    return (isinstance(actual, str) and name.endswith("*") and actual.startswith(name[:-1])
+            and re.fullmatch("[a-fA-F0-9]{32}", actual[len(name) - 1:]) is not None
+            and compatible_checksum(actual, "TArray") == fingerprint)
+
+
+@cache
+def _spellings():
+    return {int(crc): int(fp) for crc, fp in rows("spellings")}
+
+
+def parameter_name(actual, expected, crc):
+    if expected.endswith("*"):
+        fp = _spellings().get(crc)
+        return fp is not None and spelling(actual, expected, fp)
+    return actual == expected
+
+
 def _matches(b, row, declarations, saved):
-    if row["handle"] != b.handle or row["field_name"] != b.name or not owned(row, b.component):
+    label = row["field_name"]
+    if row["handle"] != b.handle or not isinstance(label, str) or not owned(row, b.component):
         return False
     fields = group_fields(declarations, b.receiver, b.slots, saved)
     if not fields:
         return False
     if b.argument is None:
-        return declares(fields, b.handle, b.name, b.checksum)
+        return label == b.name and declares(fields, b.handle, b.name, b.checksum)
     arg = b.argument
     function, name = b.name.split(".", 1)
-    if (not declares(fields, b.handle, function, arg.function_checksum)
+    f, dot, actual = label.partition(".")
+    if (not dot or f != function or not parameter_name(actual, name, b.checksum)
+            or not declares(fields, b.handle, function, arg.function_checksum)
             or parameter_group(declarations.members, b.receiver, function) != arg.group):
         return False
     params = group_fields(declarations, arg.group, arg.slots, saved)
-    expected = name, b.checksum
-    return bool(params and declares(params, arg.handle, name, b.checksum)
+    expected = actual, b.checksum
+    return bool(params and declares(params, arg.handle, actual, b.checksum)
                 and sum(pair == expected for pair in params.values()) == 1)
 
 

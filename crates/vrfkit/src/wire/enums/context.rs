@@ -54,6 +54,9 @@ impl Decoder<'_> {
                 );
         }
         match field.compatible_checksum {
+            2280432031 | 3401222917 => {
+                super::super::reflection::status_context(self.version, schema, row, field, scope)
+            }
             2250887200 => {
                 matches!(self.version, "13.10" | "13.11" | "china-13.11")
                     && scope == Scope::Main

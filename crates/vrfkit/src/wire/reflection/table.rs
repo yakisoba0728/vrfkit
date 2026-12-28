@@ -4,6 +4,7 @@
 
 use super::{Decoder, Error, Scope};
 use crate::{FieldDeclaration, FieldRecord, PacketSchema};
+use std::sync::LazyLock;
 use vrf_decode::replicated::{delta::Layout, delta::Resize, value::Kind};
 use vrf_schema::FxHashMap;
 
@@ -94,12 +95,16 @@ pub(super) fn kind(s: &str) -> Kind {
         "ref" => Kind::NetGuid,
         "packed" => Kind::Packed,
         "name" => Kind::Name,
+        "attribute_path" => Kind::AttributePath,
         "string" => Kind::String,
         "tagged" => Kind::TaggedString,
         "subject" => Kind::Subject,
         "unique_subject" => Kind::UniqueSubject,
         "text" => Kind::Text,
         "vector" => Kind::Vector,
+        "quant1" => Kind::Quantized(1),
+        "quant10" => Kind::Quantized(10),
+        "quant100" => Kind::Quantized(100),
         "triple" => Kind::Triple,
         "rotation" => Kind::Rotation,
         "normal" => Kind::Normal,
@@ -108,6 +113,35 @@ pub(super) fn kind(s: &str) -> Kind {
             assert!((1..=8).contains(&width));
             Kind::Code(width as u8)
         }
+    }
+}
+
+static SPELLINGS: LazyLock<FxHashMap<u32, u32>> = LazyLock::new(|| {
+    rows(include_str!("spellings.tsv"))
+        .map(|[crc, fingerprint]| (number(crc), number(fingerprint)))
+        .collect()
+});
+
+pub(super) fn spelling(actual: &str, name: &str, fingerprint: Option<u32>) -> bool {
+    match fingerprint {
+        None => actual == name,
+        Some(expected) => {
+            // This protects the full live spelling independently from the
+            // compatible checksum, without recording a generated identifier.
+            name.strip_suffix('*')
+                .is_some_and(|prefix| super::super::generated_name(actual, prefix))
+                && vrf_schema::property_checksum(actual, "TArray", 0) == Some(expected)
+        }
+    }
+}
+
+pub(super) fn parameter_name(actual: &str, name: &str, crc: u32) -> bool {
+    if name.ends_with('*') {
+        SPELLINGS
+            .get(&crc)
+            .is_some_and(|&fp| spelling(actual, name, Some(fp)))
+    } else {
+        name == actual
     }
 }
 
@@ -136,7 +170,8 @@ pub struct Argument {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Binding {
-    /// Bare property or qualified "function.parameter" label.
+    /// Bare property or qualified "function.parameter" label. A trailing
+    /// asterisk replaces a verified generated identifier for display.
     pub name: &'static str,
     pub compatible_checksum: u32,
     pub receiver: &'static str,
@@ -162,14 +197,23 @@ impl Binding {
         self.argument.map_or(self.receiver, |a| a.group)
     }
 
-    fn matches(
+    /// Representation for scalar bindings. Outer arrays return None.
+    #[must_use]
+    pub fn kind(&self) -> Option<Kind> {
+        if let Layout::Scalar(kind) = self.layout {
+            Some(kind)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn matches(
         &self,
         schema: PacketSchema<'_>,
         row: &FieldRecord,
         field: FieldDeclaration<'_>,
     ) -> bool {
         if row.handle != self.handle
-            || row.field_name.as_deref() != Some(self.name)
             || row.actor_net_guid == 0
             || !owns(row, self.component)
             || schema.slot_count(self.receiver) != Some(self.slots)
@@ -180,12 +224,14 @@ impl Binding {
             return false;
         }
         match self.argument {
-            None => field.name == self.name,
+            None => field.name == self.name && row.field_name.as_deref() == Some(self.name),
             Some(arg) => self
                 .name
                 .split_once('.')
                 .is_some_and(|(function, parameter)| {
-                    field.name == parameter
+                    parameter_name(field.name, parameter, self.compatible_checksum)
+                        && row.field_name.as_deref().and_then(|n| n.split_once('.'))
+                            == Some((function, field.name))
                         && schema.field(self.receiver, self.handle)
                             == Some((function, arg.function_checksum))
                         && schema.slot_count(arg.group) == Some(arg.slots)

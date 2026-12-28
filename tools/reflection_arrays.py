@@ -8,13 +8,12 @@ from __future__ import annotations
 
 from collections import defaultdict
 from functools import cache
-import re
 from typing import NamedTuple
 
-from checksum_model import compatible_checksum, repeated_array_element
+from checksum_model import repeated_array_element
 from continuous_values import check_values
 from export_scan import is_u32
-from reflection_schema import Binding, bindings, measured, resolve, rows
+from reflection_schema import Binding, bindings, measured, resolve, rows, spelling as _spelling
 from reflection_values import Delta, Field, Name, delta
 from wire_bits import WireError
 
@@ -149,14 +148,6 @@ def _resizes():
 def _resize(crc, build, saved):
     mask = _resizes().get(crc)
     return mask is not None and measured(mask, build, saved)
-
-
-def _spelling(actual, name, fingerprint):
-    if fingerprint is None:
-        return actual == name
-    return (isinstance(actual, str) and actual.startswith(name[:-1])
-            and re.fullmatch("[a-fA-F0-9]{32}", actual[len(name) - 1:]) is not None
-            and compatible_checksum(actual, "TArray") == fingerprint)
 
 
 def array_bindings(build, checksum, *, saved):

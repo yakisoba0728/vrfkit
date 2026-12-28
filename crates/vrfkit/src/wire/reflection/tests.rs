@@ -1,3 +1,6 @@
+#[path = "tests/properties.rs"]
+mod properties_tests;
+
 use super::*;
 use crate::gameplay::tests::{group_sized, set_field};
 use crate::wire::tests::field;

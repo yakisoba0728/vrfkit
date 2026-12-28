@@ -100,6 +100,8 @@ macro_rules! signatures {
 
 #[rustfmt::skip]
 signatures! {
+    (2280432031, "Status", "EMissionStatus", 1190129640, 8, false, 1..=2),
+    (3401222917, "Status", "EObjectiveStatus", 4138210737, 8, false, 1..=2),
     (2250887200, "State", "TEnumAsByte<SmokeState>", 0, 3, false, 1),
     (4096927958, "ExternalSlot", "EAresItemSlot", 0, 8, false, 4),
     (2902927578, "Statistic_2", "TEnumAsByte<ECharacterAbilityStatisticList>", 2611805390, 7, true, 0..=10 | 12..=19 | 25 | 27 | 35 | 36 | 50..=51 | 53 | 56..=57 | 62 | 65),

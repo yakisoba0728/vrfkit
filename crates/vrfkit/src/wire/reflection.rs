@@ -10,12 +10,15 @@
 //! transmitted children require a live export. A clear can precede them.
 
 mod arrays;
+mod properties;
 mod table;
 #[cfg(test)]
 mod tests;
 mod views;
 
 pub use arrays::ArrayUpdate;
+pub use properties::ScalarUpdate;
+pub(super) use properties::status_context;
 pub use table::{Argument, Binding};
 pub use views::{
     LevelStatus, Levitation, Path, Point, ProjectilePoint, RoundBalance, Rule, SlowTime,

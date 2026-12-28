@@ -56,23 +56,6 @@ static RESIZE: LazyLock<FxHashMap<u32, Coverage>> = LazyLock::new(|| {
         .collect()
 });
 
-impl Edge {
-    fn matches_name(&self, name: &str) -> bool {
-        match self.spelling {
-            None => self.name == name,
-            Some(expected) => {
-                // Keep a checksum of the complete spelling instead of
-                // embedding a generated identifier. This is a separate
-                // check from the live compatible checksum.
-                self.name
-                    .strip_suffix('*')
-                    .is_some_and(|prefix| super::super::generated_name(name, prefix))
-                    && vrf_schema::property_checksum(name, "TArray", 0) == Some(expected)
-            }
-        }
-    }
-}
-
 struct ArrayContext<'a> {
     decoder: Decoder,
     scope: Scope,
@@ -104,7 +87,7 @@ impl ArrayContext<'_> {
                 && edge.parent == parent.compatible_checksum
                 && edge.relative == relative
                 && edge.coverage.contains(self.decoder, self.scope)
-                && edge.matches_name(&field.name)
+                && super::table::spelling(&field.name, edge.name, edge.spelling)
         })?;
         if let Some((cpp, width)) = edge.repeated {
             let inner = self
