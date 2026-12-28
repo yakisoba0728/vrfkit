@@ -65,7 +65,7 @@ FRAGMENT_INFO = ("FragmentInfo", 2225407835)
 ACCEPTED_BUILDS = {
     ("bare_patch_volume", "fields"): SAMPLED_26 - release_builds("13.09"),
     ("bare_patch_volume", "checkpoint_fields"): frozenset(),
-    ("declared_class", "fields"): release_builds("12.09 13.01 13.02 13.04 13.05 13.10 china-13.11"),
+    ("declared_class", "fields"): release_builds("12.09 13.01 13.02 13.04 13.05 13.10 13.11 china-13.11"),
     ("declared_class", "checkpoint_fields"): frozenset(),
 }
 #: Larger arrays reject before any element is read (measured maximum: 8).

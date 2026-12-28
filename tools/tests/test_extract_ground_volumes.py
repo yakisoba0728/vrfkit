@@ -612,9 +612,9 @@ class LateBuildTests(unittest.TestCase):
     record = RouteTests.record
 
     BARE = ("13.08", "13.10", "13.11", "china-13.11")
-    DECLARED = ("13.10", "china-13.11")
+    DECLARED = ("13.10", "13.11", "china-13.11")
     UNMEASURED = (("bare_patch_volume", "13.09"), ("declared_class", "13.08"),
-                  ("declared_class", "13.09"), ("declared_class", "13.11"))
+                  ("declared_class", "13.09"))
 
     def window(self, route, version):
         extra = {"group_path": gv.CLASS_GROUP} if route == "declared_class" else {}

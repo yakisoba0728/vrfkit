@@ -1558,6 +1558,11 @@ python tools/minimap.py --export match-export --maps maps.json
 
 #### Observation reports and minimap checks
 
+| Tool | What it produces |
+|---|---|
+| `extract_ultimate_balance.py` | Use `--export-dir DIR --out-dir DIR [--with-checkpoints]` for point writes, balance steps, active spans, native uses and saved comparisons. The zero origin is conditional. |
+| `extract_wall_paths.py` | Use `--export DIR --out FILE [--with-directions]` for accepted wall points, rejected observations and optional yaw comparisons. |
+
 The section observations, section timeline, healing, player effects and
 `extract_input_events.py --include-events` commands stage large JSON arrays as
 they go. Each array spills beyond 1 MiB to Python's temporary directory.
@@ -1589,6 +1594,17 @@ place. Calls to the Python library functions still return lists in memory.
 | `minimap.py` | Minimap projection (`project`, crossed axes: u from `pos_y`, v from `pos_x`) and park-slot mask (`parked`, on both x and z), importable. As a command, `--export <dir> --maps <valorant-api /v1/maps JSON>` prints the share of live movement rows inside [0,1]^2 and the u/v range, exiting 1 for missing, conflicting or zeroed map constants, missing or nonfinite coordinates, no live row (the share prints as `?`), or a share below 99%. The constants file is the user's ([DATA.md](DATA.md#minimap-projection)) |
 
 #### Shared Python modules
+
+| Module | Role |
+|---|---|
+| `ability_checkpoints.py` | Compare saved casts with the preceding main update by index, identity and rank. |
+| `ability_classes.py` | Exact ability class, agent, slot and actor-category catalog. |
+| `gun_requests.py` | Compare ordered requests with purchase, ownership and money evidence. |
+| `match_results.py` | Check result layouts, score awards, resends and optional saved comparisons. |
+| `match_votes.py` | Compare surrender awards, draw thresholds and timed pauses to vote histories. |
+| `player_info.py` | Join RoundInfos to preceding PlayerState.PlayerInfo writes. |
+| `spike_clock.py` | Summarize bomb clocks and corroborate explicit terminal calls. |
+| `ultimate_points.py` | Compare counter pairs under two origins and follow active-flag spans. |
 
 `kill_state.py` validates complete KillData
 bases and finisher revisions (the ledger's engine). `wire_bits.py` holds the

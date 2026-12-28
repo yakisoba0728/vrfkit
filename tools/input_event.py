@@ -45,7 +45,9 @@ def _selection(word, build):
             return slot, index
     elif build in LATE_SELECTION:
         index, slot = divmod(word, 256)
-        if slot in (13, 14) and index in (1, 2):
+        if (slot in (13, 14) and index in (1, 2)) or (
+            build == "++Ares-Core+release-13.11" and slot == 14 and index == 3
+        ):
             return slot, index
     raise WireError("slot_range")
 

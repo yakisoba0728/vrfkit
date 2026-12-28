@@ -12,7 +12,7 @@ from wire_bits import WireError
 
 NAMES = ("ChangedComponent", "LifeResult", "DeltaLife", "bAliveAfterChange")
 BASE_BUILDS = {"13.01", "13.04", "13.05", "13.11"}
-TWO = {"11.11", "13.01", "13.02", "13.04", "13.05"}
+TWO = {"11.11", "13.01", "13.02", "13.04", "13.05", "13.11"}
 
 
 def _raw(row, slot):

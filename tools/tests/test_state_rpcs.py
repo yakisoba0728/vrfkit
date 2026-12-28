@@ -82,7 +82,7 @@ class EmptyBodyTests(unittest.TestCase):
                     with self.assertRaises(WireError):
                         routes.require_actor(leaf, build, "Other." + entry.actor.rsplit(".", 1)[-1], cmd.handle)
                     coverage[leaf, build, entry.actor, cmd.handle] += 1
-        self.assertEqual((len(routes.PROFILES), len(coverage), set(coverage.values())), (38, 525, {1}))
+        self.assertEqual((len(routes.PROFILES), len(coverage), set(coverage.values())), (38, 528, {1}))
 
 
 def actor(class_path, guid=22, channel=26, **kwargs):

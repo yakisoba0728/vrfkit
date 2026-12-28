@@ -2,7 +2,7 @@
 
 use super::{Classes, Counters, Event, Players, Timeline, count, motion::spatial};
 use crate::gameplay::{DeathIdentity, DeathLedger, DeathRound, IdentityStatus, scores};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct Pair {
@@ -134,7 +134,11 @@ impl Timeline {
                 target: Some(target),
                 ordinal: hit.fields.start,
                 t,
-                weapon: classes.weapon(d.equippable_used, t),
+                weapon: if hit.bomb_explosion {
+                    Some("Spike")
+                } else {
+                    classes.weapon(d.equippable_used, t)
+                },
                 amount: Some(d.damage_dealt.into()),
                 taken: (d.damage_taken >= 0.).then_some(d.damage_taken.into()),
                 zoomed: Some(d.equippable_used_zoomed),
@@ -148,6 +152,27 @@ impl Timeline {
                 ..Default::default()
             });
         }
+        let matched_credits: BTreeSet<usize> = score
+            .intervals
+            .iter()
+            .filter(|i| {
+                i.counter == scores::Counter::Kills && i.observed_delta.is_some_and(|d| d > 0)
+            })
+            .flat_map(|i| {
+                let source = i.player_state_net_guid();
+                i.terms.iter().filter_map(move |term| {
+                    let scores::Kind::Kill { .. } = term.kind else {
+                        return None;
+                    };
+                    let hit = score.hits.get(term.hit)?;
+                    (hit.damage.damager_player_state == source
+                        && hit.damage.kill_credit_player_state.unwrap_or(source) == source
+                        && i.write.position.source.time_ms == hit.position.source.time_ms)
+                        .then_some(term.hit)
+                })
+            })
+            .collect();
+        let first_kill = self.events.len();
         for d in &ledger.deaths {
             let p = players.participant(&d.killer, &mut self.diagnostics);
             let target = players.participant(&d.victim, &mut self.diagnostics);
@@ -183,6 +208,61 @@ impl Timeline {
                 ordinal: d.event_row_ordinal,
                 ..Default::default()
             });
+        }
+        for (index, d) in ledger.deaths.iter().enumerate() {
+            let event = &self.events[first_kill + index];
+            if event.target.is_none() || (event.p.is_some() && event.p != event.target) {
+                continue;
+            }
+            let Some(victim) = d.victim.player_state_net_guid else {
+                continue;
+            };
+            let DeathRound::Resolved(round) = d.round else {
+                continue;
+            };
+            if self.combat_round(d.time_ms) != Some(round.time_ms) {
+                continue;
+            }
+            let hits: Vec<_> = score
+                .hits
+                .iter()
+                .enumerate()
+                .filter(|(_, h)| {
+                    let stamp = h.position.source.time_ms;
+                    h.damage.killed_target
+                        && h.damage.character == d.victim.pawn.net_guid
+                        && h.victim_player_state == victim
+                        && stamp >= d.time_ms
+                        && stamp - d.time_ms <= 50
+                        && self.combat_round(stamp) == Some(round.time_ms)
+                })
+                .collect();
+            let &[(id, hit)] = hits.as_slice() else {
+                continue;
+            };
+            if !matched_credits.contains(&id) {
+                continue;
+            }
+            let stamp = hit.position.source.time_ms;
+            let deaths = ledger
+                .deaths
+                .iter()
+                .filter(|other| {
+                    other.round == d.round
+                        && other.victim.pawn.net_guid == d.victim.pawn.net_guid
+                        && other.time_ms <= stamp
+                        && stamp - other.time_ms <= 50
+                })
+                .count();
+            if deaths != 1 {
+                continue;
+            }
+            let Some(actor) = players.state(hit.damage.damager_player_state) else {
+                continue;
+            };
+            if Some(actor) != event.target {
+                self.events[first_kill + index].p = Some(actor);
+            }
         }
         let matched: usize = pairs.into_values().map(|c| c.attach(self)).sum();
         if matched < ledger.deaths.len() {

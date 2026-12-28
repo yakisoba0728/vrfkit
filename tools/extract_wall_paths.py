@@ -70,7 +70,7 @@ ROUTES = {
             "13.01 13.02 13.04 13.05 13.06 13.08 13.09 13.10 13.11 china-13.11"), VALVE),
     character_asset("Pandemic/S0/Ability_E/GameObject_Pandemic_E_SmokeScreenManager"):
         Route(SMOKE, 4206074434, release_builds(
-            "11.09 12.00 12.06 12.09 13.01 13.02 13.04 13.05 13.10 china-13.11"), VALVE + EXTRA),
+            "11.09 12.00 12.06 12.09 13.01 13.02 13.04 13.05 13.10 13.11 china-13.11"), VALVE + EXTRA),
 }
 PATHS = {p + CLASS_NET_CACHE for p in ROUTES}
 _OWNER_PATHS = pa.array(sorted(PATHS))

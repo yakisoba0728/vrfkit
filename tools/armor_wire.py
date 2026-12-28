@@ -270,7 +270,7 @@ class Decoder:
     def _plasma_reset(self, previous, i, flag):
         # These calls ended after bNewAlive, immediately following
         # a full-pool call on the item. Never fill in NewLife from the pool.
-        if (self.version not in ("13.01", "13.02", "13.05") or flag["group_path"] not in SECTION_CACHES
+        if (self.version not in ("13.01", "13.02", "13.05", "13.11") or flag["group_path"] not in SECTION_CACHES
                 or previous is None):
             return False
         j, row = previous

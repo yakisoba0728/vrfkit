@@ -97,8 +97,10 @@ class PayloadTests(unittest.TestCase):
         common = {i: (i, 0) for i in range(16)}
         early = common | {140: (12, 1), 268: (12, 2), 141: (13, 1), 269: (13, 2), 397: (13, 3)}
         shifted = common | {269: (13, 1), 525: (13, 2), 270: (14, 1), 526: (14, 2)}
+        shifted_1311 = shifted | {782: (14, 3)}
         for versions, expected in ((("12.08", "12.09", "13.01", "13.02", "13.04", "13.05", "13.06"), early),
-                                   (("13.10", "13.11"), shifted),
+                                   (("13.10",), shifted),
+                                   (("13.11",), shifted_1311),
                                    (("12.10", "12.11", "13.00", "13.08", "13.09", "china-13.11"), common)):
             for version in versions:
                 for edge in (0, 1):
