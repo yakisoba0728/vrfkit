@@ -374,7 +374,6 @@ pub(crate) mod tests {
             &["Sub", "a.uasset", "b.uasset"],
         );
         let idx = parse_directory_index(&bytes).unwrap();
-        // When walking the listing.
         let result = idx.files();
         // Then visiting file 0 twice cannot conceal unreachable file 1.
         assert!(result.is_err(), "{result:?}");
@@ -390,7 +389,6 @@ pub(crate) mod tests {
             &["Sub", "a.uasset"],
         );
         let idx = parse_directory_index(&bytes).unwrap();
-        // When walking the complete listing.
         let files = idx.files().unwrap();
         // Then identity is the file-table index, not its name or TOC entry.
         assert_eq!(
@@ -408,7 +406,6 @@ pub(crate) mod tests {
         ] {
             let bytes = build_index("/", &dirs, &[], &["Sub"]);
             let idx = parse_directory_index(&bytes).unwrap();
-            // When walking either directory graph.
             let result = idx.files();
             // Then traversal terminates with an error.
             assert!(result.is_err());
@@ -420,7 +417,6 @@ pub(crate) mod tests {
         // Given a file table with no directory from which to reach it.
         let bytes = build_index("/", &[], &[(0, NONE, 0)], &["a.uasset"]);
         let idx = parse_directory_index(&bytes).unwrap();
-        // When walking the listing.
         let result = idx.files();
         // Then the nonempty file table cannot produce a complete empty listing.
         assert!(result.is_err());
@@ -433,9 +429,7 @@ pub(crate) mod tests {
         // Given a genuinely empty index.
         let bytes = build_index("/", &[], &[], &[]);
         let idx = parse_directory_index(&bytes).unwrap();
-        // When walking the listing.
         let files = idx.files().unwrap();
-        // Then an empty listing is complete.
         assert!(files.is_empty());
     }
 }

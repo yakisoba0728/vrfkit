@@ -327,13 +327,11 @@ mod tests {
 
     #[test]
     fn rep_layout_checksum_only_requires_a_terminator() {
-        // Given: only the property checksum, with no encoded handle.
+        // The checksum alone cannot end the stream. Even an empty layout needs a terminator.
         let bits = [false];
 
-        // When: walking the exact one-bit window.
         let (result, sink) = walk_bits(&bits, None);
 
-        // Then: EOF is not a valid empty stream.
         assert!(matches!(result, Err(NetError::Bit(_))));
         assert!(sink.fields.is_empty());
     }

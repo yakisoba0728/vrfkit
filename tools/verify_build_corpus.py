@@ -188,8 +188,7 @@ def audit_one(entry, exe, work, specifications, strict_guid_case=False):
         except ExportMismatch as exc:
             result["counts"].update({f"guid_crosscheck_{key}": value for key, value in exc.counts.items()})
             raise
-        # Every count, zeros included, so the report shows how many entries
-        # each build actually compared rather than only that nothing failed.
+        # Zero counts distinguish absent comparisons from successful ones.
         result["counts"].update({f"guid_crosscheck_{key}": value
                                  for key, value in guid_counts.items()})
         if strict_guid_case and guid_counts["indexed_case_alias"]:

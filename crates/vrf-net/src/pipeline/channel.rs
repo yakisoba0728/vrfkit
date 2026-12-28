@@ -147,11 +147,9 @@ pub(super) fn handle_channel_open<S: ReplicationSink + ?Sized>(
 
     stats.actor_opens += 1;
     sink.on_actor_open(&state);
-    // The row already exists (its bunch counter was bumped): `entry`, since an
-    // `insert` would reset it.
+    // Preserve the bunch count already recorded for this channel.
     let slot = channels.get_or_insert_default(ch_index);
-    // A reopen over a live actor stands and is counted, with no close
-    // fabricated (see `NetStats::channel_reopens_while_open`).
+    // Count the reopen without fabricating a close (see `NetStats::channel_reopens_while_open`).
     let actor = OpenActor {
         actor_net_guid,
         archetype_net_guid: state.archetype_net_guid,

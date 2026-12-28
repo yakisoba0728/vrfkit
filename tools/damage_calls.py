@@ -92,8 +92,7 @@ def _vector(row, key):
         if width != 48:
             raise WireError("damage_normal_width")
         values = struct.unpack("<HHH", raw)
-        # Direction has a measured saturated form. Verify it against
-        # the entire Point call once the later impact fields are known.
+        # Verify saturated direction against the whole Point call once its impact fields arrive.
         if key == "DamageImpactNormal" and 0 in values:
             raise WireError("damage_normal_range")
         return payload.checked_vector(row, tuple((v - 32768) / 32767 for v in values))

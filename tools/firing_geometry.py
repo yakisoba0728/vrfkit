@@ -62,8 +62,7 @@ def interval(origin, vector, point, *, quantized=False):
 
 def _airburst(shot, data, registry):
     firing = shot["firing"]
-    # The validated container package and class can name a cosmetic variant.
-    # The firing state still belongs to the same weapon class.
+    # The cosmetic package and class can vary while the firing state keeps its weapon class.
     effect = shot["container_path"]
     if (firing["state_path"] != "FiringStateAirBurst" or firing["projectile_count"] != 1
             or firing["weapon_class"] != PUMP + "PumpShotgun.PumpShotgun_C"

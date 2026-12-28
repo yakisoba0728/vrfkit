@@ -233,9 +233,8 @@ fn decode_updates_array<const RAW: bool>(
             break;
         }
 
-        // An index (`encoded_index - 1`) past the declared count, or a failed
-        // framing read (a handle, a length, or a field longer than the window),
-        // after which the next index cannot be located: the rest is lost, counted.
+        // An out-of-range index or failed handle, length or field read hides the
+        // next index. Count the lost remainder once.
         let context = MovementContext {
             array_ordinal,
             update_ordinal,
@@ -273,10 +272,8 @@ fn decode_single_update<const RAW: bool>(
                 if payload_bits == 32 {
                     shooter_guid = Some(sub.read_u32()?);
                 } else {
-                    // Not a u32. The field is consumed, so the framing
-                    // survives, but the update has no character to attribute
-                    // later moves to, even if an earlier occurrence was
-                    // valid: a loss, not "no moves".
+                    // Consuming a malformed GUID preserves framing. Count the loss and
+                    // invalidate any earlier GUID for subsequent moves in this update.
                     shooter_guid = None;
                     result.error_count += 1;
                 }

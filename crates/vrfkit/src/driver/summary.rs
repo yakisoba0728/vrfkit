@@ -236,8 +236,7 @@ fn print_rows_and_movement(out: &mut dyn Write, totals: &RunTotals) {
         "  Event unread:     {} payload bytes",
         totals.event_trailing_bytes
     );
-    // Zero included: a moved struct handle (RoundResults 93 -> 81 in 13.02)
-    // shows only here.
+    // Include zero so a missed struct route stays visible.
     report_line!(out, "  Struct blobs:     {}", report::struct_blobs(sink));
     if let Some(err) = &sink.struct_blob_first_error {
         report_line!(out, "  Struct blob err:  {}", safe(err));

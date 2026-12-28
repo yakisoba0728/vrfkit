@@ -97,9 +97,8 @@ def _differences(e, change, shift):
 
 
 def _compare(entries, stats, shift):
-    # A cast report can precede the manager in the same packet group or
-    # arrive with a later batch. Compare the effect time at the hit phase,
-    # even for a cast that began before the phase changed.
+    # Reports can precede the manager in the packet group or arrive in a later batch.
+    # Use the hit phase even if the cast began in an earlier phase.
     nearby, timed = defaultdict(list), defaultdict(list)
     sources = {}
     for i, e in enumerate(entries):

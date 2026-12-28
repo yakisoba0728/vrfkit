@@ -225,8 +225,7 @@ ADDITIONS = pins([
     (("/Script/ShooterGame.FiniteSpeedMovementComponent", "/Script/ShooterGame.SplineMovementComponent",
       "/Script/ShooterGame.PrecalculatedProjectileMovementComponent",
       character_asset("Components/Comp_Projectile_FloatCurveMovement")), "Float", "ServerMovementTime"),
-    # ReplayLastTransformUpdateTimeStamp on nine pawn groups that lacked it; the
-    # evidence is at its /Game/Characters/ correction.
+    # See /Game/Characters/* above for the timestamp evidence on these nine pawn groups.
     ((
         character_asset("Cashew/S0/Ability_E/AIPawn_Cashew_E_SeekingTargetMissile"),
         character_asset("Clay/S0/Ability_E/Pawn_Clay_E_Boomba"),

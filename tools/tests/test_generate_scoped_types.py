@@ -156,8 +156,7 @@ class ScopedTypeGenerationTests(TempDirTestCase):
         self.assertIn(", 2749104612, FieldType::VectorNetQuantize { scale: 100 }),\n", plain)
 
     def test_quantization_is_part_of_the_scoped_identity_type(self):
-        # One group may not carry both quantizations for one checksum: the
-        # identity is exact, so the second entry is a duplicate, not a choice.
+        # A second quantization for the same group and checksum duplicates an exact identity.
         base = {"group": "/G.G_C", "field": "ReplicatedMovement", "checksum": 2749104612,
                 "observed_builds": ["b"], "evidence": "e",
                 "location_quantization": "RoundWholeNumber"}
