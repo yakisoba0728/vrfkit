@@ -5,6 +5,8 @@
 //! `observation.source(batch.fields)` is the complete source in that
 //! callback. Indices start over with each packet. Main-stream observations
 //! and each checkpoint have independent counters and NetGUID namespaces.
+//! For complete declared calls on methods that already expose individual
+//! argument routes, use [`Routes::grouped_rpcs`].
 //! No inferred item names, asset catalogue or audio playback are involved.
 
 pub mod aliases;
@@ -164,10 +166,16 @@ impl Route {
 /// Set of selected wire identities. Selection only affects companion values.
 /// The default set is empty. Raw fields and source indices are unchanged.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub struct Routes(u64);
+pub struct Routes {
+    selected: u64,
+    grouped: bool,
+}
 
 impl Routes {
-    pub const NONE: Self = Self(0);
+    pub const NONE: Self = Self {
+        selected: 0,
+        grouped: false,
+    };
     /// Includes every route in [`Route::SUPPORTED`].
     pub const ALL: Self = Self::only(Route::SUPPORTED);
 
@@ -180,28 +188,57 @@ impl Routes {
             bits |= 1 << routes[i] as usize;
             i += 1;
         }
-        Self(bits)
+        Self {
+            selected: bits,
+            grouped: false,
+        }
+    }
+
+    /// Select [`Route::DeclaredRpc`] with complete calls for voice, life
+    /// notifications and force cleanup, including their array arguments.
+    /// Ordinary selections retain the original individual routes for these
+    /// arguments. A call with no such argument is available in both modes.
+    ///
+    /// Assign this to [`crate::ReadOptions::wire_routes`]. When combining
+    /// selections, a requested individual route takes priority on its own
+    /// calls. No two observations can claim the same field.
+    #[must_use]
+    pub const fn grouped_rpcs() -> Self {
+        Self {
+            grouped: true,
+            ..Self::only(&[Route::DeclaredRpc])
+        }
+    }
+
+    /// Whether the selection also requests complete calls for methods
+    /// with individually routed arguments. This consumes no route bit.
+    #[must_use]
+    pub const fn groups_rpc_arguments(self) -> bool {
+        self.grouped
     }
 
     #[must_use]
     pub const fn contains(self, route: Route) -> bool {
-        self.0 & (1 << route as usize) != 0
+        self.selected & (1 << route as usize) != 0
     }
 
     /// Combine selections, retaining each identity once.
     #[must_use]
     pub const fn union(self, other: Self) -> Self {
-        Self(self.0 | other.0)
+        Self {
+            selected: self.selected | other.selected,
+            grouped: self.grouped || other.grouped,
+        }
     }
 
     #[must_use]
     pub const fn len(self) -> usize {
-        self.0.count_ones() as usize
+        self.selected.count_ones() as usize
     }
 
     #[must_use]
     pub const fn is_empty(self) -> bool {
-        self.0 == 0
+        self.selected == 0
     }
 
     /// Selected routes in the same order as [`Route::all`].
@@ -212,6 +249,9 @@ impl Routes {
 
 impl std::fmt::Debug for Routes {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.grouped {
+            f.write_str("grouped_rpcs ")?;
+        }
         f.debug_set().entries(self.iter()).finish()
     }
 }
@@ -762,7 +802,11 @@ impl Capture {
         let (earlier, rows) = fields.split_at(start);
         // A changed call may introduce a parameter already handled by an
         // individual route. Never claim its source rows a second time.
-        if matches!(call, Call::Declared(_)) && self.start > start {
+        if matches!(call, Call::Declared(_))
+            && (self.start > start
+                || (!self.counts.routes.groups_rpc_arguments()
+                    && rows.iter().any(|row| parameter(row).is_some())))
+        {
             return;
         }
         self.block(cache, earlier);

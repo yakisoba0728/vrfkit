@@ -44,7 +44,7 @@ fn marker(
     })
 }
 
-// Three existing exports can precede a parent with flattened child rows.
+// Existing exports can precede a parent with flattened child rows.
 // They have their own display labels, but repeat the parent's source bits.
 fn child_name(checksum: u32) -> Option<&'static str> {
     match checksum {
@@ -54,6 +54,10 @@ fn child_name(checksum: u32) -> Option<&'static str> {
         3164680651 => Some("Velocity"),
         2283422916 => Some("SpottedCharacter"),
         18986202 => Some("CharacterPosition"),
+        2985638132 => Some("ChangedComponent"),
+        2384793873 => Some("LifeResult"),
+        1890135745 => Some("DeltaLife"),
+        592661714 => Some("bAliveAfterChange"),
         _ => None,
     }
 }

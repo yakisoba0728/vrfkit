@@ -4,7 +4,9 @@
 //! the original row ordinal and never synthesize changes for omitted array
 //! indices. RPC argument rows describe only their own field. They cannot
 //! establish call boundaries. Use the opt-in DeclaredRpc route to retain
-//! original calls. Individual scalar and array queries require no route.
+//! original calls. For calls with individually routed arguments, select
+//! [`crate::wire::Routes::grouped_rpcs`]. Individual scalar and array
+//! queries require no route.
 //!
 //! The checked-in facts use one coverage character per measured build and
 //! keep the exact declaration, including enclosing group sizes. Only
@@ -26,8 +28,8 @@ pub use arrays::ArrayUpdate;
 pub(super) use arrays::array_context;
 pub use calls::{
     Alarm, AttributeChange, BombEvent, EffectCommand, EffectKey, EffectPose, ForceModule,
-    GunRequest, ItemPickup, KillNotice, NodeGrid, OrbPickup, Placement, PlacementProjectile,
-    Playspace, PredictionReset,
+    GunRequest, ItemPickup, KillNotice, LifeNotice, LifeParticipants, LifePoint, NodeGrid,
+    OrbPickup, Placement, PlacementProjectile, Playspace, PredictionReset, VoiceLine,
 };
 pub use ground::{Fragment, GroundEntry, fragment_status};
 pub use instances::{

@@ -80,6 +80,62 @@ def read(declarations, source, raw, build=CURRENT):
 
 
 class MethodLayouts(unittest.TestCase):
+    def test_notifications_preserve_omissions_and_distinct_equipment_references(self):
+        variants = set()
+        for choices in rpc._methods().values():
+            for m in choices:
+                if not m.name.startswith(("MulticastReceivePlayerTemporaryDeathEvent_",
+                                          "MulticastReceivePlayerDownedEvent_")):
+                    continue
+                build = BUILDS[m.coverage.index("M")]
+                decl, source, raw = fixture(m, build)
+                result = read(decl, source, raw, build)
+                notice = result.life_notification()
+                self.assertIsNone(result.voice_line())
+                variants.add((notice.participants.kind, notice.changes is not None))
+                self.assertEqual(notice.point is not None, m.name.endswith("_Point"))
+                self.assertEqual(notice.changes, result.array_named("LifeChangeEvents"))
+                self.assertEqual(notice.participants.kind == "characters",
+                                 result.unique_argument("DownedCharacter") is not None)
+                self.assertEqual(notice.equippable, result.scalar(9))
+                refs = result.named("EquippableUsed")
+                if len(refs) == 2:
+                    self.assertIsNone(result.unique_argument("EquippableUsed"))
+                    second = refs[1]
+                    index = second.row_index
+                    source[index] = dict(source[index], raw_bits=b"\x10", bit_count=8)
+                    changed = read(decl, source, frame(source, m.handles), build).life_notification()
+                    self.assertEqual((changed.equippable, changed.second_equippable), (0, 8))
+                    source[index]["compatible_checksum"] = refs[0].checksum
+                    with self.assertRaises(WireError):
+                        read(decl, source, frame(source, m.handles), build)
+                else:
+                    self.assertIsNone(notice.second_equippable)
+        self.assertEqual(variants, {("players", False), ("players", True), ("characters", True)})
+
+    def test_complete_voice_and_cleanup_requests_preserve_argument_spellings(self):
+        variants = set()
+        for choices in rpc._methods().values():
+            for m in choices:
+                if not m.name.startswith("TriggerVOLine"):
+                    continue
+                build = BUILDS[m.coverage.index("M")]
+                call = read(*fixture(m, build), build)
+                line = call.voice_line()
+                self.assertIsNone(call.life_notification())
+                self.assertIsNone(call.force_cleanup())
+                team = line.request == "team"
+                self.assertEqual(team, m.name.endswith("Team"))
+                self.assertEqual(line.to_enemies is None, team)
+                self.assertEqual(line.switches, call.array_named("AKSwitchArray" if team else "AkSwitchArray"))
+                self.assertEqual(line.must_be_in_range_to_start, call.scalar_named(
+                    "MustBeInRangeToStart" if team else "Must Be in Range to Start"))
+                variants.add((team, line.switches is not None))
+        self.assertEqual(len(variants), 4)
+        call = read(*fixture(pick("NetMulticastEnforceEndOfLifeCleanup")))
+        self.assertEqual(call.force_cleanup().delta.edits, ())
+        self.assertIsNone(call.voice_line())
+
     def test_effect_pose_identity_and_optional_clock_layouts(self):
         seen = set()
         for m in (m for choices in rpc._methods().values() for m in choices):
@@ -181,8 +237,8 @@ class MethodLayouts(unittest.TestCase):
                                      (arg.handle, arg.name, arg.checksum, arg.kind))
                 self.assertIsNone(rpc.parameter_binding(build, m, 64, saved=False))
                 self.assertIsNone(rpc.parameter_binding(build, m, 0, saved=True))
-        self.assertEqual((len(names), len(rpc._methods()), len(identities), count), (285, 896, 976, 1827))
-        self.assertEqual(sum(map(len, rpc._parameters().values())), 451)
+        self.assertEqual((len(names), len(rpc._methods()), len(identities), count), (291, 966, 1047, 2949))
+        self.assertEqual(sum(map(len, rpc._parameters().values())), 764)
         self.assertGreater(templates, 0)
 
     def test_modifier_handles_preserve_omission_and_require_matching_live_base_groups(self):

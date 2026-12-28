@@ -58,15 +58,6 @@ pub struct EffectCommand<'a> {
     pub timestamp: Option<f32>,
 }
 
-macro_rules! field {
-    ($call:expr, $name:literal, $variant:ident) => {
-        match $call.scalar_named($name) {
-            Some(Value::$variant(v)) => Some(*v),
-            _ => None,
-        }
-    };
-}
-
 impl MethodCall {
     /// Exactly one supplied argument with this label, and it is scalar.
     #[must_use]

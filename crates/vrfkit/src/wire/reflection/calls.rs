@@ -4,8 +4,18 @@
 use super::{ArrayUpdate, MethodCall, ParameterValue, Value};
 use vrf_decode::FVector;
 
+macro_rules! field {
+    ($call:expr, $name:expr, $variant:ident) => {
+        match $call.scalar_named($name) {
+            Some(Value::$variant(v)) => Some(*v),
+            _ => None,
+        }
+    };
+}
+
 mod effects;
 pub use effects::{EffectCommand, EffectKey, EffectPose};
+pub use notifications::{LifeNotice, LifeParticipants, LifePoint, VoiceLine};
 pub use objectives::{Alarm, BombEvent, OrbPickup};
 
 /// Translation, the three transmitted quaternion components and scale.
@@ -108,6 +118,7 @@ macro_rules! arg {
     };
 }
 
+mod notifications;
 mod objectives;
 
 impl MethodCall {

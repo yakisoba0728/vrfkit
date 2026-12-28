@@ -203,6 +203,73 @@ class OrbPickup(NamedTuple):
     orb: int
 
 
+class LifeParticipants(NamedTuple):
+    kind: str
+    damager: int | None
+    downed: int
+
+
+class LifePoint(NamedTuple):
+    component: int
+    bone: Name
+    wall_penetration: bool
+    falloff_multiplier: float
+    direction: tuple
+    impact_location: tuple
+    impact_normal: tuple
+    bone_relative_location: tuple
+
+
+class LifeNotice(NamedTuple):
+    method: str
+    participants: LifeParticipants
+    damage_taken: float
+    damage_dealt: float
+    killed_target: bool
+    alive_after_damage: bool
+    instigator: int
+    causer: int
+    origin: tuple
+    equippable: int
+    second_equippable: int | None
+    icon_override: int | None
+    damage_type: int
+    changes: ArrayUpdate | None
+    instigator_pawn: int
+    damager_player_state: int
+    kill_credit_player_state: int | None
+    regional_damage: int
+    character: int
+    net_timestamp: float
+    respawn_number: int
+    change_index: int
+    victim_respawn_number: int
+    zoomed: bool
+    in_focus_mode: bool
+    point: LifePoint | None
+    recovers_instantly: bool | None
+    kills_for_downer: int | None
+    kills_for_downed: int | None
+
+
+class VoiceLine(NamedTuple):
+    request: str
+    event: int
+    priority: int
+    to_self: bool | None
+    to_allies: bool | None
+    to_enemies: bool | None
+    to_specific_allies: bool | None
+    queue_timeout: float | None
+    must_be_in_range_to_start: float | None
+    switches: ArrayUpdate | None
+    waits_on_announcer: bool | None
+    initial_delay: float | None
+    random_seed: int
+    wait_on_character: int | None
+    specific_allies: ArrayUpdate | None
+
+
 class MethodCall(NamedTuple):
     method: Method
     payload_bits: int
@@ -253,6 +320,51 @@ class MethodCall(NamedTuple):
     def array(self, handle):
         arg = self.argument(handle)
         return arg.value if arg is not None and arg.kind == "array" else None
+
+    def force_cleanup(self):
+        if self.method.name == "NetMulticastEnforceEndOfLifeCleanup":
+            return self.array_named("ModulesCleanedUpByServer")
+        return None
+
+    def voice_line(self):
+        """The raw event reference and supplied request arguments. Playback is unknown."""
+        if self.method.name == "TriggerVOLineToAll":
+            target, distance, switches = "all", "Must Be in Range to Start", "AkSwitchArray"
+        elif self.method.name == "TriggerVOLineToTeam":
+            target, distance, switches = "team", "MustBeInRangeToStart", "AKSwitchArray"
+        else:
+            return None
+        get = self.scalar_named
+        return VoiceLine(target, get("Event"), get("Priority"), get("ToSelf"), get("ToAllies"),
+                         get("ToEnemies"), get("ToSpecificAllies"), get("QueueTimeout"), get(distance),
+                         self.array_named(switches), get("WaitsOnAnnouncer"), get("InitialDelay"),
+                         get("RandomSeed"), get("WaitOnCharacter"), self.array_named("SpecificAllies"))
+
+    def life_notification(self):
+        """Keep both equipment references, nulls, optional changes and participant kinds."""
+        name = self.method.name
+        get = self.scalar_named
+        point = None
+        if name in ("MulticastReceivePlayerTemporaryDeathEvent_Point", "MulticastReceivePlayerDownedEvent_Point"):
+            point = LifePoint(get("DamagedComponent"), get("DamagedBone"), get("bIsWallPenetration"),
+                              get("FalloffMultiplier"), get("DamageDirection"), get("DamageImpactLocation"),
+                              get("DamageImpactNormal"), get("DamageImpactBoneRelativeLocation"))
+        elif name not in ("MulticastReceivePlayerTemporaryDeathEvent_Base", "MulticastReceivePlayerDownedEvent_Base"):
+            return None
+        if get("DownedCharacter") is None:
+            pair = LifeParticipants("players", get("DamagerPlayer"), get("DownedPlayer"))
+        else:
+            pair = LifeParticipants("characters", get("DamagerCharacter"), get("DownedCharacter"))
+        equipment = self.named("EquippableUsed")
+        return LifeNotice(
+            name, pair, get("DamageTaken"), get("DamageDealt"), get("bDamageKilledTarget"),
+            get("bAliveAfterDamage"), get("EventInstigator"), get("DamageCauser"), get("DamageOrigin"),
+            self.scalar(9), equipment[1].value if len(equipment) == 2 else None, get("DamageIconOverride"),
+            get("DamageType"), self.array_named("LifeChangeEvents"), get("EventInstigatorPawn"),
+            get("DamagerPlayerState"), get("KillCreditPlayerState"), get("RegionalDamage"),
+            get("Character"), get("NetTimestamp"), get("RespawnNumber"), get("LifeChangeEventIndex"),
+            get("VictimRespawnNumber"), get("bEquippableUsedZoomed"), get("bEquippableUsedInFocusMode"),
+            point, get("bRecoversInstantly"), get("KillsForDowner"), get("KillsForDowned"))
 
     def effect(self):
         """Nine verified methods. Preserve FName representation, clocks and omitted arrays."""
@@ -419,6 +531,8 @@ def _marker(method, source, raw, bit_count):
 _CHILDREN = {
     3965480401: "WorldLocation", 428236735: "ElapsedSeconds", 3297288707: "Location",
     3164680651: "Velocity", 2283422916: "SpottedCharacter", 18986202: "CharacterPosition",
+    2985638132: "ChangedComponent", 2384793873: "LifeResult",
+    1890135745: "DeltaLife", 592661714: "bAliveAfterChange",
 }
 
 

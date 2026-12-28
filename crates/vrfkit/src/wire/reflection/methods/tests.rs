@@ -148,6 +148,23 @@ impl Fixture {
         )
     }
 
+    fn capture(&self, routes: Routes) -> Capture {
+        let mut capture = Capture::new("++Ares-Core+release-13.11", routes);
+        let (raw, bits) = self.bits.finish();
+        let window = BitReader::with_bit_len(&raw, bits.into()).unwrap();
+        let m = self.method;
+        let call = capture.capture_call(m.receiver, m.handle, Some(m.name), &window);
+        let group = m.parameters.unwrap().path;
+        for (i, h) in m.handles().enumerate() {
+            capture.rpc(&self.cache, &self.rows[..=i], group, h);
+        }
+        if let Some(call) = call {
+            capture.call(&self.cache, &self.rows, 0, Some(group), call);
+        }
+        capture.block(&self.cache, &self.rows);
+        capture
+    }
+
     fn current(name: &str, body: Body) -> Self {
         Self::new(pick(name, body), Decoder::for_version("13.11").unwrap())
     }
@@ -253,12 +270,58 @@ fn all_archived_method_shapes_are_unambiguous_in_their_measured_builds() {
             );
         }
     }
-    assert_eq!((names.len(), identities.len(), methods), (285, 976, 1827));
+    assert_eq!((names.len(), identities.len(), methods), (291, 1047, 2949));
     assert!(refused_templates > 0);
 }
 
 fn check_commands(version: &str, call: &MethodCall) {
     let n = call.method.name;
+    let voice = call.voice_line();
+    assert_eq!(
+        voice.is_some(),
+        matches!(n, "TriggerVOLineToAll" | "TriggerVOLineToTeam")
+    );
+    if let Some(v) = voice {
+        assert_eq!(v.priority, 1);
+        assert_eq!(v.to_enemies.is_some(), n == "TriggerVOLineToAll");
+        assert_eq!(
+            v.switches.is_some(),
+            call.arguments
+                .iter()
+                .any(|a| a.name.ends_with("SwitchArray"))
+        );
+    }
+    let life = call.life_notification();
+    assert_eq!(
+        life.is_some(),
+        matches!(
+            n,
+            "MulticastReceivePlayerTemporaryDeathEvent_Base"
+                | "MulticastReceivePlayerTemporaryDeathEvent_Point"
+                | "MulticastReceivePlayerDownedEvent_Base"
+                | "MulticastReceivePlayerDownedEvent_Point"
+        )
+    );
+    if let Some(v) = life {
+        assert_eq!(v.point.is_some(), n.ends_with("_Point"));
+        assert_eq!(v.equippable, 0);
+        assert_eq!(
+            v.second_equippable,
+            (call.named("EquippableUsed").count() == 2).then_some(0)
+        );
+        assert_eq!(v.changes, call.array_named("LifeChangeEvents"));
+        assert_eq!(
+            matches!(
+                v.participants,
+                crate::wire::reflection::LifeParticipants::Characters { .. }
+            ),
+            call.unique_argument("DownedCharacter").is_some()
+        );
+    }
+    assert_eq!(
+        call.force_cleanup().is_some(),
+        n == "NetMulticastEnforceEndOfLifeCleanup"
+    );
     let supplied = call
         .arguments
         .iter()
@@ -578,6 +641,89 @@ fn the_new_route_is_independent_and_counts_explicit_arguments_only() {
         (counts.leaves, counts.consumed_bits),
         (parameters, bits_consumed)
     );
+}
+
+#[test]
+fn grouped_requests_preserve_each_individual_route_and_never_overlap() {
+    let grouped = Routes::grouped_rpcs();
+    let ordinary = Routes::only(&[Route::DeclaredRpc]);
+    assert!(grouped.groups_rpc_arguments());
+    assert!(!ordinary.groups_rpc_arguments());
+    assert!(!Routes::ALL.groups_rpc_arguments());
+    assert_eq!(grouped.len(), 1);
+    assert!(grouped.iter().eq(ordinary.iter()));
+    for (name, individual) in [
+        ("TriggerVOLineToTeam", Route::VoicePriority),
+        ("TriggerVOLineToAll", Route::VoicePriority),
+        ("NetMulticastEnforceEndOfLifeCleanup", Route::ForceCleanup),
+        (
+            "MulticastReceivePlayerTemporaryDeathEvent_Point",
+            Route::TemporaryDeathPoint,
+        ),
+        (
+            "MulticastReceivePlayerDownedEvent_Point",
+            Route::DownedPoint,
+        ),
+    ] {
+        let f = Fixture::current(name, Body::Parameters);
+        assert!(f.capture(ordinary).rows.is_empty());
+        let whole = f.capture(grouped);
+        assert_eq!(whole.rows.len(), 1);
+        assert_eq!(whole.rows[0].fields, 0..f.rows.len());
+        assert_eq!(
+            whole.rows[0].value,
+            Ok(WireValue::DeclaredRpc(Box::new(f.read().unwrap())))
+        );
+        let single = Routes::only(&[individual]);
+        let base = f.capture(single);
+        assert_eq!(base.rows.len(), 1);
+        assert_eq!(base.rows[0].route, individual);
+        for routes in [
+            single.union(grouped),
+            grouped.union(single),
+            ordinary.union(single),
+        ] {
+            let combined = f.capture(routes);
+            assert_eq!(combined.rows, base.rows);
+            assert_eq!(combined.counts.get(Route::DeclaredRpc).observed, 0);
+        }
+    }
+}
+
+#[test]
+fn a_sparse_temporary_death_omits_the_section_route_but_keeps_the_original_call() {
+    let decoder = Decoder::for_version("13.11").unwrap();
+    let method = registry::all()
+        .find(|m| {
+            m.name == "MulticastReceivePlayerTemporaryDeathEvent_Base"
+                && m.receiver.contains("BombGameState")
+                && m.coverage.contains(decoder, Scope::Main)
+                && !m.handles().any(|h| h == 12)
+        })
+        .unwrap();
+    let mut f = Fixture::new(method, decoder);
+    let call = f.read().unwrap();
+    let notice = call.life_notification().unwrap();
+    assert!(notice.changes.is_none());
+    assert!(notice.second_equippable.is_none());
+    assert_eq!(notice.recovers_instantly, Some(false));
+    let all = f.capture(Routes::ALL);
+    assert_eq!(all.rows.len(), 1);
+    assert_eq!(all.rows[0].route, Route::DeclaredRpc);
+    assert_eq!(all.rows, f.capture(Routes::grouped_rpcs()).rows);
+    assert_eq!(
+        all.rows,
+        f.capture(Routes::only(&[Route::DeclaredRpc])).rows
+    );
+    let arg = call.unique_argument("DamageType").unwrap();
+    set_field(
+        &mut f.cache,
+        2,
+        arg.handle,
+        "DamageType",
+        arg.compatible_checksum ^ 1,
+    );
+    assert!(f.read().is_err());
 }
 
 #[test]
