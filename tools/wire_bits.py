@@ -413,13 +413,17 @@ class Bits:
         value = self.read(32)
         return value - (1 << 32) if value >= 1 << 31 else value
 
-    def fstring(self, *, terminator="FString lacks its terminator"):
+    def fstring(self, *, terminator="FString lacks its terminator", max_bytes=None):
         """Read one null-terminated archive string, including unaligned fields."""
+        if max_bytes is not None and (type(max_bytes) is not int or max_bytes < 0):
+            raise WireError("invalid_string_limit")
         length = self.i32()
         if not length:
             return ""
         unit = 1 if length > 0 else 2
         width = abs(length) * unit * 8
+        if max_bytes is not None and width > max_bytes * 8:
+            raise WireError("string_limit")
         if width > self.remaining():
             raise WireError(self.TRUNCATED)
         data = self.take_bytes(width)
