@@ -23,6 +23,22 @@ TRANSITION = EnumSignature("Transition", "EAresDoorTransition", 2, 1562472373, 3
 FRAGMENT = EnumSignature("Status", "EGroundVolumeFragmentStatus", 3, 1254803148, 2380676387)
 STATISTIC = EnumSignature("Statistic_2", "ECharacterAbilityStatisticList", 7, 2611805390, 1046360960, True)
 BYTE_STATISTIC = STATISTIC._replace(cpp_type="TEnumAsByte<ECharacterAbilityStatisticList>", checksum=2902927578)
+_PARTICLE = {
+    root: EnumSignature("TimeDilationOverrideBehaviour_91",
+                        "TEnumAsByte<EAres_ParticleTimeDilationOverrideBehaviour>", 2, parent, crc, True)
+    for root, parent, crc in [
+        (2128990497, 2477473199, 3109464256),
+        (641767524, 507684172, 1785262224),
+        (1307891182, 3233482759, 585227713),
+        (3082188509, 1658024473, 1747296000),
+        (1006746728, 2845895341, 384910933),
+    ]
+}
+
+
+def particle_time_dilation(root_checksum):
+    """Descriptor of the generated two-bit member at relative slot 27."""
+    return _PARTICLE.get(root_checksum) if type(root_checksum) is int else None
 
 
 def _byte(raw, bits, width):

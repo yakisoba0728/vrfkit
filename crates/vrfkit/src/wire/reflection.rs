@@ -15,6 +15,7 @@ mod calls;
 mod ground;
 mod instances;
 mod methods;
+mod particles;
 mod properties;
 mod table;
 #[cfg(test)]
@@ -22,6 +23,7 @@ mod tests;
 mod views;
 
 pub use arrays::ArrayUpdate;
+pub(super) use arrays::array_context;
 pub use calls::{
     Alarm, AttributeChange, BombEvent, EffectCommand, EffectKey, EffectPose, ForceModule,
     GunRequest, ItemPickup, KillNotice, NodeGrid, OrbPickup, Placement, PlacementProjectile,
@@ -36,6 +38,7 @@ pub use methods::{
     ArgumentSource, Body, Method, MethodCall, ModifierChange, Parameter, ParameterBinding,
     ParameterGroup, ParameterKind, ParameterValue,
 };
+pub use particles::Particle;
 pub use properties::ScalarUpdate;
 pub(super) use properties::scalar_context;
 pub use table::{Argument, Binding};

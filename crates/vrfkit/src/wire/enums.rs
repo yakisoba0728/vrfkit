@@ -33,7 +33,7 @@ use smallvec::SmallVec;
 use vrf_decode::structs::RoundResultLayout;
 
 pub use coverage::Coverage;
-pub use signatures::{Signature, signature};
+pub use signatures::{Signature, particle_time_dilation, signature};
 pub use vrf_decode::continuous_effects::SnapshotScope as Scope;
 
 /// All bits in one measured unsigned code, including any unseen value.

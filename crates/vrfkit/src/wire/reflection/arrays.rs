@@ -1,6 +1,6 @@
 use super::table::{Coverage, Index, layout, number, rows};
 use super::{Binding, Decoder, Delta, Error, Field, Scope};
-use crate::{FieldRecord, FieldValue, PacketSchema, ReplayRecords};
+use crate::{FieldDeclaration, FieldRecord, FieldValue, PacketSchema, ReplayRecords};
 use std::sync::LazyLock;
 use vrf_decode::replicated::delta::{self, Layout, Resize};
 use vrf_schema::{FxHashMap, NetFieldExportGroup};
@@ -56,6 +56,20 @@ static RESIZE: LazyLock<FxHashMap<u32, Coverage>> = LazyLock::new(|| {
         .collect()
 });
 
+pub(in crate::wire) fn array_context(
+    version: &str,
+    schema: PacketSchema<'_>,
+    row: &FieldRecord,
+    field: FieldDeclaration<'_>,
+    scope: Scope,
+) -> bool {
+    Decoder::for_version(version).is_some_and(|decoder| {
+        decoder
+            .array_bindings(field.compatible_checksum, scope)
+            .any(|b| b.receiver == row.group_path.as_ref() && b.matches(schema, row, field))
+    })
+}
+
 struct ArrayContext<'a> {
     decoder: Decoder,
     scope: Scope,
@@ -96,6 +110,9 @@ impl ArrayContext<'_> {
             if inner.handle != handle {
                 return None;
             }
+        }
+        if !super::particles::verifies(parent.compatible_checksum, relative, &field.name, crc) {
+            return None;
         }
         if let Some(sig) = super::super::enums::signature(crc) {
             if sig.nested && !sig.verifies(&field.name) {

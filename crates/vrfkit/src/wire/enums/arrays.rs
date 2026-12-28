@@ -21,6 +21,11 @@ macro_rules! roots {
 }
 
 roots! {
+    2128990497 => "Begin VFX Particle Info",
+    641767524 => "Duration VFX Particle Info",
+    1307891182 => "End Ground VFX Particle Info",
+    3082188509 => "End VFX Particle Info",
+    1006746728 => "Get Damage VFX Particle Info",
     3363157907 => "Rounds",
     1349268968 => "AllPlayersObfuscatedPlayerInformation",
     1493759848 => "KillData",
@@ -248,6 +253,8 @@ impl Decoder<'_> {
             (785905880, _) if h == slot + 1 => 3629164937,
             (3860219720, _) if h == slot + 2 => 3499119048,
             (3860219720, _) if h == slot + 3 => 1663795092,
+            (_, _) if h == slot + 27 => super::particle_time_dilation(parent)?.compatible_checksum,
+
             _ => return None,
         })
     }

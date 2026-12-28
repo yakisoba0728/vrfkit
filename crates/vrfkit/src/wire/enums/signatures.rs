@@ -74,7 +74,7 @@ macro_rules! signatures {
                 $($crc => Some(&Signature {
                     property: $name, cpp_type:$cpp, parent:$parent,
                     compatible_checksum:$crc, width:$width, nested:$nested,
-                    generated: const { matches!($crc as u32, 4228208913 | 2267879547 | 1046360960 | 2902927578) },
+                    generated: const { matches!($crc as u32, 4228208913 | 2267879547 | 1046360960 | 2902927578 | 3109464256 | 1785262224 | 585227713 | 1747296000 | 384910933) },
                 }),)+
                 _ => None,
             }
@@ -100,6 +100,11 @@ macro_rules! signatures {
 
 #[rustfmt::skip]
 signatures! {
+    (3109464256, "TimeDilationOverrideBehaviour_91", "TEnumAsByte<EAres_ParticleTimeDilationOverrideBehaviour>", 2477473199, 2, true, 0),
+    (1785262224, "TimeDilationOverrideBehaviour_91", "TEnumAsByte<EAres_ParticleTimeDilationOverrideBehaviour>", 507684172, 2, true, 0),
+    (585227713, "TimeDilationOverrideBehaviour_91", "TEnumAsByte<EAres_ParticleTimeDilationOverrideBehaviour>", 3233482759, 2, true, 0),
+    (1747296000, "TimeDilationOverrideBehaviour_91", "TEnumAsByte<EAres_ParticleTimeDilationOverrideBehaviour>", 1658024473, 2, true, 0),
+    (384910933, "TimeDilationOverrideBehaviour_91", "TEnumAsByte<EAres_ParticleTimeDilationOverrideBehaviour>", 2845895341, 2, true, 0),
     (1168757683, "DoorState", "EAresDoorState", 1562472373, 3, false, 0..=3),
     (3431642597, "Transition", "EAresDoorTransition", 1562472373, 2, false, 0..=1),
     (2380676387, "Status", "EGroundVolumeFragmentStatus", 1254803148, 3, true, 0..=3),
@@ -187,4 +192,19 @@ signatures! {
     (2303278884, "TeamRole", "EAresTeamRole", 317912611, 3, true, 1..=2),
     (1663795092, "TeamRole", "EAresTeamRole", 699197927, 3, true, 1..=2),
     (3499119048, "InitialRole", "EAresTeamRole", 699197927, 3, true, 1..=2),
+}
+
+/// Descriptor for the generated two-bit member at relative slot 27. Each
+/// particle array has its own struct seed. This lookup alone establishes
+/// neither the receiver nor the presence of a write.
+#[must_use]
+pub const fn particle_time_dilation(root_checksum: u32) -> Option<&'static Signature> {
+    signature(match root_checksum {
+        2128990497 => 3109464256,
+        641767524 => 1785262224,
+        1307891182 => 585227713,
+        3082188509 => 1747296000,
+        1006746728 => 384910933,
+        _ => return None,
+    })
 }

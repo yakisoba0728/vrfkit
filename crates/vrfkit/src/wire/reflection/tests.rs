@@ -407,3 +407,96 @@ fn sparse_round_writes_do_not_turn_omissions_into_zeroes() {
     assert!(u.projectile_path().is_none());
     assert!(u.levitations().is_none());
 }
+
+const PARTICLES: [u32; 5] = [2128990497, 641767524, 1307891182, 3082188509, 1006746728];
+
+#[test]
+fn particle_declarations_bind_five_distinct_structs_and_refuse_suffix_drift() {
+    use crate::wire::enums;
+    let d = decoder("13.11");
+    let codes = enums::Decoder::for_branch("++Ares-Core+release-13.11").unwrap();
+    let mut seeds = BTreeSet::new();
+    for root in PARTICLES {
+        let b = binding("13.11", Scope::Main, root);
+        let sig = enums::particle_time_dilation(root).unwrap();
+        assert!(sig.nested && sig.generated && seeds.insert(sig.parent));
+        let (cache, row) = source(b, &[0, 0], &[]);
+        let schema = PacketSchema(&cache);
+        assert_eq!(
+            codes.decode(schema, &row, Scope::Main),
+            Some(Ok(enums::Update::Array(vec![])))
+        );
+        let update = d.array(schema, &row, Scope::Main).unwrap().unwrap();
+        assert_eq!(update.particles().unwrap().count(), 0);
+        let earlier = enums::Decoder::for_branch("++Ares-Core+release-13.00").unwrap();
+        assert_eq!(
+            earlier.decode(schema, &row, Scope::Main),
+            Some(Err(enums::Error::Scope))
+        );
+        let bad = format!("{}_{}", sig.property, "01".repeat(16));
+        let (cache, row) = source(
+            b,
+            &one(b.handle + 27, &[0]),
+            &[(27, &bad, sig.compatible_checksum)],
+        );
+        assert_eq!(
+            d.array(PacketSchema(&cache), &row, Scope::Main),
+            Some(Err(Error::Declaration))
+        );
+        assert_eq!(
+            codes.decode(PacketSchema(&cache), &row, Scope::Main),
+            Some(Err(enums::Error::Declaration))
+        );
+        for (h, cpp) in [
+            (1, "TSoftObjectPtr<UParticleSystem>"),
+            (3, "FString"),
+            (9, "int32"),
+            (25, "float"),
+        ] {
+            let name = "Synthetic";
+            let crc = vrf_schema::property_checksum(name, cpp, sig.parent).unwrap();
+            assert!(particles::verifies(root, h, name, crc));
+            assert!(!particles::verifies(root, h, name, crc ^ 1));
+            assert!(!particles::verifies(root, h, "Changed", crc));
+        }
+    }
+    assert!(enums::particle_time_dilation(0).is_none());
+}
+
+#[test]
+fn particle_offsets_keep_an_empty_slot_negative_priority_and_unseen_code() {
+    let b = binding("13.11", Scope::Main, PARTICLES[0]);
+    let sig = crate::wire::enums::particle_time_dilation(PARTICLES[0]).unwrap();
+    let member = |rel, crc, bits, value| Member {
+        field: Field {
+            handle: b.handle + rel,
+            compatible_checksum: crc,
+        },
+        bit_offset: 0,
+        bit_count: bits,
+        value: MemberValue::Scalar(value),
+    };
+    let edit = Edit {
+        index: 2,
+        members: vec![
+            member(3, 1082532516, 32, Value::String(String::new())),
+            member(9, 3660196024, 32, Value::I32(-1)),
+            member(27, sig.compatible_checksum, 2, Value::Code(1)),
+        ],
+    };
+    let update = ArrayUpdate {
+        binding: b,
+        delta: Delta {
+            capacity: 4,
+            edits: vec![edit],
+        },
+    };
+    let item = update.particles().unwrap().next().unwrap();
+    assert_eq!(item.index, 2);
+    assert_eq!(item.attachment_slot, Some(""));
+    assert_eq!(item.sort_priority, Some(-1));
+    assert_eq!(item.first_person, None);
+    assert_eq!(item.variant, None);
+    assert_eq!(item.time_dilation.unwrap().value, 1);
+    assert!(!item.time_dilation.unwrap().observed());
+}

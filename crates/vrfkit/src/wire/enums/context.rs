@@ -48,6 +48,9 @@ impl Decoder<'_> {
             2280432031 | 3401222917 | 2250887200 | 4096927958 => {
                 super::super::reflection::scalar_context(self.version, schema, row, field, scope)
             }
+            crc if super::particle_time_dilation(crc).is_some() => {
+                super::super::reflection::array_context(self.version, schema, row, field, scope)
+            }
             _ => self.property(field),
         }
     }

@@ -53,7 +53,7 @@ fn descriptor_widths_and_negative_controls_cover_every_signature() {
             );
         }
     }
-    assert_eq!((ids.len(), nested), (86, 30));
+    assert_eq!((ids.len(), nested), (91, 35));
     for (crc, expected) in [
         (965928656, &[0, 1][..]),
         (1266963872, &[1, 2, 3, 4]),

@@ -10,9 +10,10 @@ from collections import defaultdict
 from functools import cache
 from typing import NamedTuple
 
-from checksum_model import repeated_array_element
+from checksum_model import compatible_checksum, repeated_array_element
 from continuous_values import check_values
 from export_scan import is_u32
+from reflection_enums import particle_time_dilation
 from reflection_schema import Binding, bindings, measured, resolve, rows, spelling as _spelling
 from reflection_values import Delta, Field, Name, delta
 from wire_bits import WireError
@@ -83,9 +84,62 @@ class Levitation(NamedTuple):
     floor: tuple | None
 
 
+class Particle(NamedTuple):
+    """One sparse finisher edit. A soft reference establishes no playback lifetime."""
+    index: int
+    asset: str | None
+    equippable_attachment: bool | None
+    attachment_slot: str | None
+    attach_point: Name | None
+    location_offset: tuple | None
+    rotation_offset: tuple | None
+    mirroring_ignore_type: int | None
+    first_person: bool | None
+    sort_priority: int | None
+    attach_to_camera: bool | None
+    hide_on_fire: bool | None
+    hide_on_equip: bool | None
+    hide_on_reload: bool | None
+    hide_on_idle: bool | None
+    hide_on_ads: bool | None
+    hide_on_inspect: bool | None
+    hide_time_after_fire: float | None
+    variant: int | None
+    time_dilation: int | None
+
+
+_PARTICLE_TYPES = {
+    1: "TSoftObjectPtr<UParticleSystem>", 2: "bool", 3: "FString", 4: "FName", 5: "FVector",
+    6: "FRotator", 7: None, 8: "bool", 9: "int32", 10: "bool", 19: "bool", 20: "bool",
+    21: "bool", 22: "bool", 23: "bool", 24: "bool", 25: "float", 26: None, 27: None,
+}
+
+
+def _particle_member(root, rel, label, crc):
+    sig = particle_time_dilation(root)
+    if sig is None:
+        return True
+    if rel == 27:
+        return sig.classify(label, crc) == "accepted"
+    if rel not in _PARTICLE_TYPES:
+        return False
+    cpp = _PARTICLE_TYPES[rel]
+    return cpp is None or compatible_checksum(label, cpp, parent=sig.parent) == crc
+
+
 class ArrayUpdate(NamedTuple):
     binding: Binding
     delta: Delta
+
+    def particles(self):
+        """Begin, duration, end, ground-end or damage array in wire order."""
+        if particle_time_dilation(self.binding.checksum) is None:
+            return None
+        out = []
+        for edit in self.delta.edits:
+            values = {m.field.handle - self.binding.field_handle: m.value for m in edit.members}
+            out.append(Particle(edit.index, *(values.get(h) for h in _PARTICLE_TYPES)))
+        return tuple(out)
 
     def effect_floats(self):
         return self._project(1776347100, EffectWrite, (2145146086, 3654548506))
@@ -191,6 +245,8 @@ def _member(fields, root, build, saved, parent, handle):
             continue
         if cpp != "-" and (handle != parent.handle + 1 or
                            repeated_array_element(fields, parent.handle, cpp, width) is None):
+            return None
+        if not _particle_member(parent.checksum, handle - parent.handle, label, crc):
             return None
         if kind == "array" and _resize(crc, build, saved):
             kind = "resize"

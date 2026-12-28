@@ -191,3 +191,42 @@ class ArrayDeclarations(unittest.TestCase):
                             [(1, "TimeSlowGoal_3_" + "0" * 32, 3168352887)])
         with self.assertRaises(WireError):
             arrays.array(row, CURRENT, decl, saved=False)
+
+    def test_particle_group_seeds_and_generated_name_controls(self):
+        seeds = set()
+        for root in (2128990497, 641767524, 1307891182, 3082188509, 1006746728):
+            b = binding(root)
+            sig = arrays.particle_time_dilation(root)
+            self.assertTrue(sig.generated)
+            seeds.add(sig.parent)
+            row, decl = fixture(b)
+            self.assertEqual(arrays.array(row, CURRENT, decl, saved=False).particles(), ())
+            with self.assertRaises(WireError):
+                arrays.array(row, EARLY, decl, saved=False)
+            for h, cpp in [(1, "TSoftObjectPtr<UParticleSystem>"), (3, "FString"), (9, "int32"), (25, "float")]:
+                crc = compatible_checksum("Synthetic", cpp, parent=sig.parent)
+                self.assertTrue(arrays._particle_member(root, h, "Synthetic", crc))
+                self.assertFalse(arrays._particle_member(root, h, "Changed", crc))
+                self.assertFalse(arrays._particle_member(root, h, "Synthetic", crc ^ 1))
+            label = sig.name + "_" + "01" * 16
+            value = array([(0, [(b.handle + 27, 2, bytes(1))])])
+            row, decl = fixture(b, value, [(27, label, sig.checksum)])
+            with self.assertRaises(WireError):
+                arrays.array(row, CURRENT, decl, saved=False)
+        self.assertEqual(len(seeds), 5)
+        self.assertIsNone(arrays.particle_time_dilation(0))
+        self.assertIsNone(arrays.particle_time_dilation(2128990497.0))
+
+    def test_particle_view_preserves_omissions_and_empty_attachment_slot(self):
+        from reflection_values import Delta, Edit, Field, Member
+        b = binding(2128990497)
+        members = (
+            Member(Field(b.handle + 3, 1082532516), 0, 32, "string", ""),
+            Member(Field(b.handle + 9, 3660196024), 0, 32, "i32", -1),
+            Member(Field(b.handle + 27, 3109464256), 0, 2, "code2", 1),
+        )
+        value = arrays.ArrayUpdate(b, Delta(4, (Edit(2, members),)))
+        item, = value.particles()
+        self.assertEqual((item.index, item.attachment_slot, item.sort_priority, item.time_dilation), (2, "", -1, 1))
+        self.assertIsNone(item.first_person)
+        self.assertIsNone(item.variant)
