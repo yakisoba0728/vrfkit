@@ -48,6 +48,9 @@ fn convert(size: JsValue, read_at: &Function, progress: &Function) -> Result<Uin
     let memory = wasm_bindgen::memory().unchecked_into::<Memory>();
     let mut window = Window::new(size, |at: u32, dst: &mut [u8]| -> io::Result<()> {
         check_memory().map_err(|_| ErrorKind::OutOfMemory)?;
+        if !read_at.is_function() {
+            return Err(ErrorKind::InvalidData.into());
+        }
         let want = dst.len() as u32;
         let bytes = read_at
             .call2(&JsValue::UNDEFINED, &at.into(), &want.into())
@@ -69,6 +72,9 @@ fn convert(size: JsValue, read_at: &Function, progress: &Function) -> Result<Uin
     })?;
     let bundle = browser::read(&mut window, |phase, done, total| {
         check_memory()?;
+        if !progress.is_function() {
+            return Err(Failure::Callback);
+        }
         let response = progress
             .call3(
                 &JsValue::UNDEFINED,
