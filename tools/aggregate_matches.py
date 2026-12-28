@@ -532,6 +532,11 @@ def gameplay(path, snapshot, secret):
 # closed source_sha256 map from domain_report.source_files("match_report.py").
 # Review the producer and its projections before registering any new digest.
 REPORT_SOURCE = "eb31097e4fd1e903d3c6579993a4c8b14c60853b2c9810eaf176a73744622fdd"
+REPORT_SOURCES = frozenset((
+    REPORT_SOURCE,
+    # Identical 70-module closure under Windows Git CRLF checkout.
+    "538958211bdb7fd07e676034716bc29f80f3fa3bdcdeb0fa4990074bd24947a1",
+))
 INPUTS = ("manifest.json", "fields.parquet", "net_guids.parquet", "actors.parquet", "events.parquet")
 STREAMS = ("rounds", "contacts", "trades", "signals", "scoreboard", "ultimate_events", "rejections")
 TABLES = ("rounds.parquet", "players.parquet", "player_rounds.parquet")
@@ -641,7 +646,8 @@ def receipt_info(receipt):
     before = digests(receipt["input_sha256_before"], INPUTS)
     require(before == receipt["input_sha256_after"])
     digests(receipt["output_sha256"], OUTPUTS)
-    require(hashlib.sha256(canonical(receipt["source_sha256"])).hexdigest() == REPORT_SOURCE)
+    allowed = REPORT_SOURCES if REPORT_SOURCE in REPORT_SOURCES else (REPORT_SOURCE,)
+    require(hashlib.sha256(canonical(receipt["source_sha256"])).hexdigest() in allowed)
     c, source, participants = receipt["counts"], receipt["source_counts"], receipt["participant_counts"]
     counts(c, REPORT_COUNTS)
     counts(receipt["coverage"], COVERAGE)
