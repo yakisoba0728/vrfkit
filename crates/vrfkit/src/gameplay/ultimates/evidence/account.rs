@@ -17,26 +17,15 @@ fn delta(c: Change) -> i64 {
 }
 
 impl Entry {
-    fn new(player: u32, step: Step, first_pair: bool) -> Option<Self> {
+    fn new(player: u32, step: Step, chain: &mut arithmetic::Chain) -> Option<Self> {
         let first = step.held.or(step.acquired)?.position;
-        let conditional = if !step.consistent() {
-            None
-        } else if first_pair {
-            step.balance
-                .held
-                .zip(step.balance.acquired)
-                .filter(|(h, a)| h == a)
-                .map(|(_, a)| Change {
-                    grant: i64::from(a),
-                    removed: 0,
-                })
-        } else {
-            step.change
-        };
+        let (status, conditional_status, conditional) = chain.observe(step, first);
         Some(Self {
             player,
             step,
             first,
+            status,
+            conditional_status,
             conditional,
             phase: None,
             round_number: None,
@@ -70,7 +59,7 @@ fn compare(
     let prior = n
         .checked_sub(1)
         .map(|index| series[index])
-        .filter(|&i| rows[i].step.consistent());
+        .filter(|&i| rows[i].status.valid());
     let at_cap = prior
         .and_then(|i| rows[i].step.balance.held)
         .zip(cost)
@@ -235,12 +224,12 @@ impl History {
         };
         if let Ok(balances) = &self.balances {
             for (&player, state) in &balances.players {
+                let mut chain = arithmetic::Chain::default();
                 self.steps.extend(
                     state
                         .steps()
                         .iter()
-                        .enumerate()
-                        .filter_map(|(i, &s)| Entry::new(player, s, i == 0)),
+                        .filter_map(|&s| Entry::new(player, s, &mut chain)),
                 );
             }
             self.steps
@@ -794,7 +783,7 @@ mod tests {
                     removed: 0,
                 }),
             },
-            false,
+            &mut arithmetic::Chain::known(at(0, 0)),
         )
         .unwrap()
     }
@@ -992,7 +981,7 @@ mod tests {
             position: at(10, 41),
             value: 4,
         });
-        let first = Entry::new(2, step, true).unwrap();
+        let first = Entry::new(2, step, &mut arithmetic::Chain::default()).unwrap();
         assert!(first.measured().is_none());
         assert_eq!(
             first.conditional,
@@ -1003,7 +992,106 @@ mod tests {
         );
         step.acquired = None;
         step.balance.acquired = None;
-        assert_eq!(Entry::new(2, step, true).unwrap().conditional, None);
+        assert_eq!(
+            Entry::new(2, step, &mut arithmetic::Chain::default())
+                .unwrap()
+                .conditional,
+            None
+        );
+    }
+
+    fn checked(rows: &[(Option<i32>, Option<i32>)]) -> Vec<Entry> {
+        let mut player = crate::gameplay::ultimates::Player::default();
+        for (i, &(held, acquired)) in rows.iter().enumerate() {
+            for (is_held, operand) in [(true, held), (false, acquired)] {
+                if let Some(value) = operand {
+                    let position = at((i + 1) as u32, i as u64 * 2 + u64::from(!is_held));
+                    player.record(Write { position, value }, is_held).unwrap();
+                }
+            }
+        }
+        player.finish(Origin::FirstWrite);
+        let mut chain = arithmetic::Chain::default();
+        player
+            .steps()
+            .iter()
+            .filter_map(|&s| Entry::new(2, s, &mut chain))
+            .collect()
+    }
+
+    #[test]
+    fn each_origin_requires_its_own_previous_valid_pair() {
+        let s = checked(&[
+            (Some(2), Some(4)),
+            (Some(0), None),
+            (Some(1), Some(7)),
+            (Some(0), None),
+        ]);
+        assert_eq!(s[0].status, Check::Baseline);
+        assert_eq!(s[0].conditional_status, Check::InitialMismatch);
+        assert_eq!(s[1].measured().unwrap().removed, 2);
+        assert_eq!(s[1].conditional_status, Check::MissingPair);
+        assert_eq!(s[2].conditional_status, Check::Baseline);
+        assert_eq!(s[3].conditional.unwrap().removed, 1);
+        let zero = Totals::from_entries(&s, Origin::Zero);
+        assert_eq!(
+            (
+                zero.observations,
+                zero.changes,
+                zero.baselines,
+                zero.invalid
+            ),
+            (4, 1, 1, 2)
+        );
+        assert_eq!(zero.net(), -1);
+    }
+
+    #[test]
+    fn bad_residuals_do_not_resurface_as_inherited_operands() {
+        let s = checked(&[
+            (Some(1), None),
+            (None, Some(3)),
+            (Some(2), Some(3)),
+            (Some(3), None),
+            (Some(1), None),
+            (Some(1), Some(5)),
+            (Some(10), None),
+        ]);
+        assert_eq!(s[0].status, Check::MissingPair);
+        assert_eq!(s[1].status, Check::MissingPair);
+        assert_eq!(s[2].status, Check::Baseline);
+        assert_eq!(s[3].status, Check::NegativeResidual);
+        assert_eq!(s[4].status, Check::MissingPair);
+        // The original history still has its literal comparison.
+        assert_eq!(s[4].step.change.unwrap().removed, 2);
+        assert!(s[4].measured().is_none());
+        assert_eq!(s[5].status, Check::Baseline);
+        assert_eq!(s[6].status, Check::OutOfRange);
+        assert_eq!(Totals::from_entries(&s, Origin::FirstWrite).changes, 0);
+    }
+
+    #[test]
+    fn accounting_keeps_both_sides_of_a_flat_change_and_rejects_missing_coverage() {
+        let mut h = fixture();
+        h.balances = Ok(crate::gameplay::ultimates::History::default());
+        h.steps = checked(&[
+            (Some(4), Some(4)),
+            (None, Some(12)),
+            (Some(0), None),
+            (Some(1), Some(13)),
+        ]);
+        let t = h.totals(Origin::FirstWrite).unwrap();
+        assert_eq!(
+            (t.granted, t.removed, t.mixed, t.flat_mixed, t.net()),
+            (9, 12, 1, 1, -3)
+        );
+        assert_eq!(h.totals(Origin::Zero).unwrap().net(), 1);
+        assert_eq!(
+            Totals::from_entries(h.for_player(4), Origin::Zero).observations,
+            0
+        );
+        h.balances = Err(crate::gameplay::ultimates::Error::Incomplete);
+        assert!(h.totals(Origin::Zero).is_err());
     }
 
     #[test]

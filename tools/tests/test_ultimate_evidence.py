@@ -4,7 +4,9 @@ from dataclasses import replace
 import unittest
 
 import support  # noqa: F401
-from ultimate_evidence import (History, Change, Observation, Pulse, _debit, _grant, _reset, compare, gate, modeled_cost)
+from ultimate_evidence import (History, Change, Observation, Pulse, Totals, _debit, _grant, _reset,
+                               compare, gate, modeled_cost)
+import ultimate_points as points
 import ultimate_orbs as orbs
 import ultimate_signals as signals
 from ultimate_rewards import Binding, Fold, Position, Reader, STREAK, TEAM
@@ -25,6 +27,46 @@ def reward(fold, i, patch, ms=200):
 def pulse(step, amount=1):
     edit = reward(Fold(), 50, {6: amount, 10: "Kill", 12: 0, 13: 0, 14: 1})
     return Pulse(edit, compare([step], 200, amount, 8))
+
+
+class Accounting(unittest.TestCase):
+    @staticmethod
+    def series(pairs):
+        writes = [dict(actor_net_guid=6, time_ms=i, packet_id=i, channel_index=10,
+                       field_name=key, value=value, status="decoded", physical_row_ordinal=2*i + j)
+                  for i, pair in enumerate(pairs, 1)
+                  for j, (key, value) in enumerate(zip((points.HELD, points.ACQUIRED), pair, strict=True))
+                  if value is not None]
+        return [SimpleNamespace(observation=Observation.read(m, c), round_number=i//2)
+                for i, (m, c) in enumerate(zip(points.steps(writes, basis="first_write"),
+                                                points.steps(writes), strict=True))]
+
+    def test_equal_sided_changes_preserve_both_legs(self):
+        s = self.series([(4, 4), (None, 12), (0, None), (1, 13)])
+        h = SimpleNamespace(steps=s)
+        t = History.totals(h)
+        self.assertEqual((t.granted, t.removed, t.mixed, t.flat_mixed, t.net), (9, 12, 1, 1, -3))
+        self.assertEqual(History.totals(h, conditional_zero=True).net, 1)
+        self.assertEqual(Totals.from_entries(History.for_round(h, 1)).net, -3)
+        self.assertEqual(Totals.from_entries(History.for_round(h, 2)).observations, 0)
+
+    def test_origins_have_independent_baselines_and_recover_after_rejection(self):
+        s = self.series([(2, 4), (0, None), (1, 7), (0, None)])
+        self.assertEqual(s[0].observation.status, "decoded")
+        self.assertEqual(s[0].observation.conditional_status, "unseen_first_pair")
+        self.assertEqual(s[1].observation.measured.removed, 2)
+        self.assertIsNone(s[1].observation.conditional)
+        zero = Totals.from_entries(s, conditional_zero=True)
+        self.assertEqual((zero.observations, zero.changes, zero.baselines, zero.invalid), (4, 1, 1, 2))
+        self.assertEqual(zero.net, -1)
+
+    def test_bad_residuals_cannot_supply_a_later_operand(self):
+        s = self.series([(1, None), (None, 3), (2, 3), (3, None), (1, None), (1, 5), (10, None)])
+        self.assertEqual([v.observation.status for v in s], [
+            "unseen_first_pair", "unseen_first_pair", "decoded", "negative_residual",
+            "unseen_first_pair", "decoded", "point_range"])
+        t = Totals.from_entries(s)
+        self.assertEqual((t.changes, t.invalid, t.baselines), (0, 5, 2))
 
 
 class Rewards(unittest.TestCase):
@@ -92,6 +134,10 @@ class Rewards(unittest.TestCase):
         self.assertEqual((first.color, first.team_present, first.streak_present), ("Red", True, True))
         self.assertEqual((clear.team, clear.streak, clear.streak_present), (0, 2, False))
         self.assertEqual((count.team_row, count.streak, count.team_present), (2, 0, False))
+        self.assertEqual(list(History.streaks_for(reader, 4)), [first, clear, count])
+        self.assertEqual(list(History.streaks_for(reader, 0)), [])
+        self.assertEqual(list(History.streak_writes(reader)), [first, count])
+        self.assertEqual(list(History.recipient_writes(reader)), [first, clear])
         with self.assertRaises(WireError):
             send(3, STREAK, 9)
 

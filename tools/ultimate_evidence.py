@@ -71,13 +71,14 @@ class Observation(NamedTuple):
     measured: Change | None
     conditional: Change | None
     status: str
+    conditional_status: str | None = None
 
     @classmethod
     def read(cls, measured, conditional):
         m = measured
         return cls(m["actor_net_guid"], m["time_ms"], m["first_row_ordinal"], m["last_row_ordinal"],
                    m["first_packet_id"], m["held"], m["acquired"], m["held_present"], m["acquired_present"],
-                   Change.read(m), Change.read(conditional), m["status"])
+                   Change.read(m), Change.read(conditional), m["status"], conditional["status"])
 
 
 class Match(NamedTuple):
@@ -148,6 +149,46 @@ class Step:
         return self.action_gate if self.measured else None
 
 
+class Totals(NamedTuple):
+    """Arithmetic over the selected point observations, independent of any attribution."""
+    conditional_zero: bool
+    observations: int
+    baselines: int
+    invalid: int
+    changes: int
+    granted: int
+    removed: int
+    mixed: int
+    flat_mixed: int
+
+    @property
+    def net(self) -> int:
+        return self.granted - self.removed
+
+    @classmethod
+    def from_entries(cls, entries, *, conditional_zero=False) -> Totals:
+        """Keep each original baseline, including one from a previous round."""
+        observations = baselines = invalid = changes = 0
+        granted = removed = mixed = flat_mixed = 0
+        for step in entries:
+            observations += 1
+            o = step.observation
+            status = (o.conditional_status or o.status) if conditional_zero else o.status
+            change = o.conditional if conditional_zero else o.measured
+            if status != "decoded":
+                invalid += 1
+            elif change is None:
+                baselines += 1
+            else:
+                changes += 1
+                granted += change.acquired
+                removed += change.removed
+                mixed += int(change.mixed)
+                flat_mixed += int(change.mixed and change.delta == 0)
+        return cls(conditional_zero, observations, baselines, invalid, changes,
+                   granted, removed, mixed, flat_mixed)
+
+
 class RespawnEvidence(NamedTuple):
     """One rise with a reset and a respawn increment. A prior death alone is not a grant."""
     reset: signals.Life
@@ -213,6 +254,23 @@ class History:
 
     def for_player(self, player):
         return (s for s in self.steps if s.observation.player == player)
+
+    def for_round(self, number: int):
+        return (s for s in self.steps if s.round_number == number)
+
+    def totals(self, *, conditional_zero=False) -> Totals:
+        return Totals.from_entries(self.steps, conditional_zero=conditional_zero)
+
+    def streaks_for(self, game: int):
+        """One observation per packet with either loss-streak property."""
+        return (s for s in self.streaks if s.game == game)
+
+    def streak_writes(self):
+        return (s for s in self.streaks if s.streak_present and s.streak is not None)
+
+    def recipient_writes(self):
+        """Includes explicit clears. A carried team is never a new recipient write."""
+        return (s for s in self.streaks if s.team_present and s.team is not None)
 
     def changes(self, *, conditional_zero=False):
         """Yield each arithmetic change with the observation that supports it."""

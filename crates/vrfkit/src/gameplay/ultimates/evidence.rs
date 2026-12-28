@@ -6,9 +6,11 @@
 //! `combat` selected. The combat projection enables K and D associations.
 
 mod account;
+mod arithmetic;
 mod signals;
 mod witnesses;
 
+pub use arithmetic::{Check, Totals};
 pub use witnesses::{AbilityRule, RespawnEvidence};
 
 use super::{
@@ -240,6 +242,11 @@ pub struct Entry {
     pub first: Position,
     /// The ordinary first-write step, including independent H and A omissions.
     pub step: Step,
+    /// Whether a measured comparison can be made from verified operands.
+    pub status: Check,
+    /// Evaluated independently because an initial unequal pair cannot
+    /// establish a zero-origin change.
+    pub conditional_status: Check,
     /// Explicitly separate assumed-zero arithmetic for a complete baseline.
     pub conditional: Option<Change>,
     pub phase: Option<RoundPhase>,
@@ -265,11 +272,11 @@ pub struct Entry {
 impl Entry {
     #[must_use]
     pub fn measured(&self) -> Option<Change> {
-        self.step.change
+        self.step.change.filter(|_| self.status == Check::Compared)
     }
     #[must_use]
     pub fn measured_gate(&self) -> Option<Gate> {
-        self.step.change.and(self.action_gate)
+        self.measured().and(self.action_gate)
     }
 }
 
