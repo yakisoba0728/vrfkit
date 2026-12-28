@@ -190,6 +190,7 @@ class Gates(TempDirTestCase):
 
     def test_ready_and_mutate_each_critical_route(self):
         for name in ("movement", "input", "inventory_slots", "armor_rpc", "wall_phoenix", "projectile",
+                     "money_management", "purchases", "before_rewards", "bomb_participants", "bomb_spawn",
                      "ActiveBlinds", "TrackedRewards", "round_economy", "temporary_point", "temporary_base",
                      "swiftplay_resurrection", "swiftplay_reset", "bomb_reset", "bomb_economy", "bomb_results"):
             with self.subTest(route=name):
@@ -266,6 +267,26 @@ class Gates(TempDirTestCase):
         self.assertEqual(p.metadata({"header": header}).protocols, {(19, 32, 0)})
         with self.assertRaises(ValueError):
             p.metadata({"header": header, "replay_build": p.PREFIX + "china-13.11"})
+
+    def test_money_management_is_independent_of_round_infos(self):
+        old = manifest(group(p.MONEY, (2, "Money", 2437143533), (3, "TotalMoneyGranted", 3974878511)),
+                       release="11.11")
+        new = manifest(group(p.MONEY, (2, "Money", 2437143533), (3, "StartOfRoundMoney", 920301311),
+                             (4, "TotalMoneyGranted", 3974878511)), release="12.00")
+        result = report(old, new)
+        self.assert_fields(result["routes"]["money_management"], verdict="HANDLE_SHIFTED", profile_changed=True)
+        self.assertFalse(result["routes"]["round_economy"]["profile_changed"])
+        self.assertFalse(result["routes"]["inventory_slots"]["profile_changed"])
+        self.assertEqual(report(new, new)["routes"]["money_management"]["verdict"], "READY")
+
+    def test_participant_parent_moves_with_stable_result_parent(self):
+        def doc(release, slot):
+            return manifest(group(p.team_state.GAME[0], (81, "RoundResults", 1690573007),
+                                  (slot, "RoundParticipantsInfos", 200612341)), release=release)
+
+        routes = report(doc("13.06", 124), doc("13.08", 105))["routes"]
+        self.assert_fields(routes["bomb_participants"], verdict="HANDLE_SHIFTED", profile_changed=True)
+        self.assertFalse(routes["bomb_results"]["profile_changed"])
 
     def test_actual_result_siblings_have_independent_checksums(self):
         # WinningTeam at 50 is a match result. The other is a nested round result.

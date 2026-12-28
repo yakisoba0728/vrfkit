@@ -124,9 +124,11 @@ def evidence(sample):
     for stream, f in sample.fields:
         if stream != "main" or (f.name == "TeamStates" and f.crc != 929598027):
             continue
-        if ((f.group == patch.OWNER and f.name in {"TrackedRewards", "RoundInfos"})
+        if ((f.group == patch.MONEY and f.name == "TotalMoneyGranted")
+                or (f.group == patch.OWNER and f.name in {"TrackedRewards", "RoundInfos"})
                 or (f.group == patch.slots.INVENTORY and f.name in {"ItemSlots", "SlotModifiers"})
-                or (f.group in patch.team_state.GAME and f.name in {"TeamEconomy", "TeamStates", "RoundResults"})
+                or (f.group in patch.team_state.GAME and f.name in {
+                    "TeamEconomy", "TeamStates", "RoundResults", "RoundParticipantsInfos"})
                 or (f.group.endswith(patch.CNC) and f.name == patch.MOVE)):
             observed["movement" if f.name == patch.MOVE else f.name].add(f.handle)
     return {name: sorted(handles) for name, handles in sorted(observed.items())}
@@ -193,13 +195,14 @@ def markdown(report):
     lines.extend(["", "## Observed main handles", "",
                   "Counts refer to distinct populated ItemSlots handles. A dash means no observation. "
                   "SlotModifiers includes the legacy same-name child.", "",
-                  "| Release | Movement | ItemSlots count | SlotModifiers | TrackedRewards | RoundInfos "
-                  "| TeamEconomy | TeamStates | RoundResults |",
-                  "|---|---|---|---|---|---|---|---|---|"])
+                  "| Release | Movement | ItemSlots count | SlotModifiers | TotalMoneyGranted "
+                  "| TrackedRewards | RoundInfos "
+                  "| TeamEconomy | TeamStates | RoundResults | RoundParticipantsInfos |",
+                  "|---|---|---|---|---|---|---|---|---|---|---|"])
     for item in report["builds"]:
         cells = [label(item["branch"])]
-        for key in ("movement", "ItemSlots", "SlotModifiers", "TrackedRewards", "RoundInfos",
-                    "TeamEconomy", "TeamStates", "RoundResults"):
+        for key in ("movement", "ItemSlots", "SlotModifiers", "TotalMoneyGranted", "TrackedRewards",
+                    "RoundInfos", "TeamEconomy", "TeamStates", "RoundResults", "RoundParticipantsInfos"):
             values = item["main_handles"].get(key, [])
             cells.append(str(len(values)) if key == "ItemSlots" and values else ", ".join(map(str, values)) or "—")
         lines.append("| " + " | ".join(cells) + " |")

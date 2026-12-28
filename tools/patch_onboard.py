@@ -38,6 +38,7 @@ import continuous_effects
 import equippable_table
 import export_scan as scan
 import extract_ground_volumes as ground
+import extract_round_participants as participants
 import extract_wall_paths as walls
 import input_event
 import inventory_slots as slots
@@ -54,6 +55,8 @@ STREAMS = ("main", "checkpoint")
 CRATES = Path(__file__).resolve().parents[1] / "crates"
 CNC = "_ClassNetCache"
 OWNER = "/Script/ShooterGame.OwnerExclusivePlayerInfo"
+MONEY = "/Script/ShooterGame.MoneyManagementComponent"
+PURCHASE = "/Script/ShooterGame.PurchasedItemComponent"
 MOVE = "ReplaysClientReceiveRemoteCharacterUpdatesSingleArrayNoAutonomous"
 MOVE_PARAMS = "/Script/ShooterGame.ReplayPlayerController:" + MOVE
 MAPS = {f"/Game/Maps/{name}/{name}" for name in
@@ -727,6 +730,27 @@ def player_routes(build):
     return specs
 
 
+def economy_routes(build):
+    """Independent grants, purchase and pre-reward layouts from gameplay/economy/source."""
+    eleven = build.startswith(PREFIX + "11.")
+    early = build in slots.LEGACY
+    money = [("Money", 2437143533)]
+    if not eleven:
+        money.append(("StartOfRoundMoney", 920301311))
+    money.append(("TotalMoneyGranted", 3974878511))
+    purchases = [("Purchaseable", 1335589074), ("bIsCurrentSessionPurchase", 813917227),
+                 ("PurchasingPlayerState", 1171100612)]
+    if not early:
+        purchases.append(("PurchasableTransactionSource", 2048697847))
+    before = 37 if early else 34
+    return {
+        "money_management": Route(True, "grant_3" if eleven else "grant_4", members(MONEY, money, 2), (MONEY,)),
+        "purchases": Route(True, "legacy" if early else "source", members(PURCHASE, purchases, 2), (PURCHASE,)),
+        "before_rewards": Route(True, f"slot_{before}", (
+            Decl(OWNER, "EndOfRoundBeforeRewardsMoney", before, 3193971073),)),
+    }
+
+
 def game_routes(build):
     version = build.removeprefix(PREFIX)
     character = build in scan.SAMPLED_26
@@ -737,6 +761,15 @@ def game_routes(build):
     for mode, path in zip(("bomb", "swiftplay"), team_state.GAME):
         bomb = mode == "bomb"
         supported = version != "13.09" if bomb else swift_raise or version in {"11.06", "china-13.11"}
+        # These parents have independent slots even when RoundResults is unchanged.
+        participant = participants.HANDLES[build]
+        specs[mode + "_participants"] = Route(supported, f"slot_{participant}",
+            members(path, participants.MEMBERS, participant))
+        state = team_state.PLAYER_STATE_GROUPS[0 if bomb else 1]
+        spawn = 210 if version in {"11.06", "11.07", "11.08", "11.09", "11.10"} else (
+            195 if build in team_state.EARLY else 198)
+        specs[mode + "_spawn"] = Route(supported and character, f"slot_{spawn}", (
+            Decl(state, "SpawnedCharacter", spawn, 1413303948),))
         specs[mode + "_reset"] = Route(supported, f"slot_{reset}", (
             Decl(path + CNC, "MulticastResetForRespawn", reset, 3355081948),
             *members("/Script/ShooterGame.AresGameStateBase:MulticastResetForRespawn",
@@ -773,7 +806,8 @@ def profiles(build):
     if build not in scan.SAMPLED_29:
         return {k: Route(False, "unregistered") for k in profiles(PREFIX + "13.11")}
     return (controller_routes(build) | armor_routes(build) | inventory_routes(build)
-            | temporary_routes(build) | world_routes(build) | player_routes(build) | game_routes(build))
+            | temporary_routes(build) | world_routes(build) | player_routes(build)
+            | economy_routes(build) | game_routes(build))
 
 
 def verdicts(a, b, delta):
