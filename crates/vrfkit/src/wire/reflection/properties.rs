@@ -4,6 +4,11 @@ use crate::{FieldDeclaration, FieldRecord, FieldValue, PacketSchema, ReplayRecor
 use std::sync::LazyLock;
 use vrf_decode::replicated::value;
 
+mod views;
+pub use views::{
+    AbilityReference, Channel, ChannelValue, ColorWrite, LossStreakWrite, TeamScoreWrite,
+};
+
 pub(super) const PROPERTIES: &str = include_str!("properties.tsv");
 static SCALARS: LazyLock<Index> = LazyLock::new(|| Index::parse(PROPERTIES));
 

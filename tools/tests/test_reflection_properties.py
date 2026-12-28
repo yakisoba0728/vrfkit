@@ -3,6 +3,7 @@ import struct
 import unittest
 
 import support
+from checksum_model import compatible_checksum, compatible_enum_checksum
 import reflection_enums as enums
 import reflection_properties as prop
 import reflection_schema as schema
@@ -58,8 +59,73 @@ class ScalarDeclarations(unittest.TestCase):
                         self.assertEqual(prop.scalar(row, build, decl, saved=saved).binding, b)
                     with self.assertRaises(WireError):
                         prop.scalar(dict(row, actor_net_guid=0), build, decl, saved=saved)
-        self.assertEqual((len(table), count), (356, 1819))
+        self.assertEqual((len(table), count), (381, 1913))
         self.assertGreaterEqual(generated, 8)
+
+    def test_static_float_slot_score_and_loss_streak_are_independent(self):
+        crc = compatible_checksum("GameFeatureFloatConfigValues", "float", 30)
+        self.assertEqual(crc, 413142538)
+        for build in schema.BUILDS:
+            b = binding(crc, build=build)
+            row, decl = fixture(b, (struct.pack("<f", -2.5), 32))
+            hit = prop.scalar(row, build, decl, saved=False)
+            self.assertEqual((b.handle, hit.feature_float()), (38, (30, -2.5)))
+            self.assertIsNone(hit.team_score())
+            with self.assertRaises(WireError):
+                prop.scalar(dict(row, handle=30), build, decl, saved=False)
+        for name in ["Wins", "Points"]:
+            b = binding(compatible_checksum(name, "int32", parent=3706871991))
+            row, decl = fixture(b, (struct.pack("<i", -1), 32))
+            hit = prop.scalar(row, CURRENT, decl, saved=False)
+            self.assertEqual(hit.team_score(), (name.lower(), -1))
+            self.assertIsNone(hit.loss_streak())
+        for crc, member, size in [(1863385026, "count", 4), (22256526, "team", 1)]:
+            row, decl = fixture(binding(crc), (bytes(size), size * 8))
+            hit = prop.scalar(row, CURRENT, decl, saved=False)
+            self.assertEqual(hit.loss_streak(), (member, 0))
+            self.assertIsNone(hit.ability_reference())
+
+    def test_two_projectile_receivers_share_a_crc_and_keep_explicit_nulls(self):
+        links = set()
+        for b in prop.scalar_bindings(CURRENT, 1148466504, saved=False):
+            row, decl = fixture(b, (packed(0), 8))
+            hit = prop.scalar(row, CURRENT, decl, saved=False)
+            links.add(hit.ability_reference())
+            self.assertIsNone(hit.color_channel())
+        self.assertEqual(links, {("redirect_pull_projectile", 0), ("redirect_flash_projectile", 0)})
+        for c, name in prop._LINKS.items():
+            row, decl = fixture(binding(c), (packed(6), 8))
+            self.assertEqual(prop.scalar(row, CURRENT, decl, saved=False).ability_reference(), (name, 6))
+
+    def test_color_channel_groups_use_their_own_order_and_wire_type(self):
+        parents = (1194480697, 2427963893, 4195601840, 424267891, 3839142182,
+                   993952823, 4115705036, 1344357598, 2279799518)
+        seen = set()
+        for crc, groups in schema._index("properties").items():
+            for b in (v for entries in groups.values() for v in entries):
+                if b.name not in ("A", "B", "G", "R"):
+                    continue
+                seen.add(crc)
+                i = next(i for i, s in enumerate(b.coverage) if s != "-")
+                saved, build = b.coverage[i] == "C", schema.BUILDS[i]
+                row, decl = fixture(b, payload(b.kind))
+                hit = prop.scalar(row, build, decl, saved=saved).color_channel()
+                if b.kind == "code8":
+                    self.assertIs(type(hit.value), int)
+                    self.assertEqual(sum(compatible_enum_checksum(b.name, "uint8", 8, p) == crc
+                                         for p in parents), 1)
+                    order = "BGRA"
+                else:
+                    self.assertIs(type(hit.value), float)
+                    self.assertEqual(compatible_checksum(b.name, "float", parent=2205387389), crc)
+                    order = "RGBA"
+                self.assertEqual(hit.first_handle + order.index(b.name), b.handle)
+                self.assertEqual(hit.channel[0].upper(), b.name)
+        self.assertEqual(len(seen), 32)
+        row, decl = fixture(binding(237478091), (bytes(1), 8))
+        self.assertEqual(prop.scalar(row, CURRENT, decl, saved=False).color_channel(), (43, "alpha", 0))
+        with self.assertRaises(WireError):
+            prop.scalar(dict(row, handle=42), CURRENT, decl, saved=False)
 
     def test_counter_seed_is_bound_to_status_class_and_stream(self):
         for spec, counter in [(enums.MISSION, 3423010364), (enums.OBJECTIVE, 1827127373)]:

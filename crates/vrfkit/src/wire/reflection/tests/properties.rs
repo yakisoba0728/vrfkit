@@ -123,7 +123,127 @@ fn every_scalar_binding_checks_the_live_slot_and_wire_layout() {
                 .is_err()
         );
     }
-    assert_eq!((checksums.len(), count), (356, 1819));
+    assert_eq!((checksums.len(), count), (381, 1913));
+}
+
+fn projection(build: &str, b: &Binding, raw: &[u8]) -> ScalarUpdate {
+    let (cache, row) = source(b, raw, &[]);
+    decoder(build)
+        .scalar(PacketSchema(&cache), &row, Scope::Main)
+        .unwrap()
+        .unwrap()
+}
+
+#[test]
+fn fixed_feature_slot_and_team_counters_keep_their_indices_and_types() {
+    for &build in &table::VERSIONS {
+        let b = decoder(build)
+            .scalar_bindings(413142538, Scope::Main)
+            .next()
+            .unwrap();
+        let row = projection(build, b, &(-2.5f32).to_le_bytes());
+        assert_eq!(b.handle, 38);
+        assert_eq!(row.feature_float(), Some((30, -2.5)));
+        assert!(row.team_score().is_none());
+    }
+    for (crc, kind) in [
+        (1645329855, TeamScoreWrite::Wins(-1)),
+        (438473869, TeamScoreWrite::Points(-1)),
+    ] {
+        let b = scalar(crc, Scope::Main);
+        assert_eq!(
+            vrf_schema::property_checksum(b.name, "int32", 3706871991),
+            Some(crc)
+        );
+        let update = projection("13.11", b, &(-1i32).to_le_bytes());
+        assert_eq!(update.team_score(), Some(kind));
+        assert!(update.loss_streak().is_none());
+    }
+    for (crc, bytes, expected) in [
+        (1863385026, &[0u8; 4][..], LossStreakWrite::Count(0)),
+        (22256526, &[0u8][..], LossStreakWrite::Team(0)),
+    ] {
+        let b = scalar(crc, Scope::Main);
+        let update = projection("13.11", b, bytes);
+        assert_eq!(update.loss_streak(), Some(expected));
+        assert!(update.ability_reference().is_none());
+    }
+}
+
+#[test]
+fn one_projectile_checksum_has_two_receiver_specific_views() {
+    let mut refs = Vec::new();
+    for b in decoder("13.11").scalar_bindings(1148466504, Scope::Main) {
+        refs.push(projection("13.11", b, &[0]).ability_reference().unwrap());
+    }
+    assert_eq!(
+        refs,
+        [
+            AbilityReference::RedirectPullProjectile(0),
+            AbilityReference::RedirectFlashProjectile(0)
+        ]
+    );
+    let link = projection("13.11", scalar(3530381729, Scope::Main), &[12]);
+    assert_eq!(
+        link.ability_reference(),
+        Some(AbilityReference::PulledEquippable(6))
+    );
+}
+
+#[test]
+fn color_blocks_keep_repeated_channel_names_and_both_orders_distinct() {
+    let mut channels = BTreeSet::new();
+    for [crc, name, kind, _, _, _, _, _, _, _, _, mask] in table::rows(properties::PROPERTIES) {
+        if !matches!(name, "A" | "B" | "G" | "R") {
+            continue;
+        }
+        let crc = table::number(crc);
+        if !channels.insert(crc) {
+            continue;
+        }
+        let i = mask.bytes().position(|x| x != b'-').unwrap();
+        let scope = if mask.as_bytes()[i] == b'C' {
+            Scope::Checkpoint
+        } else {
+            Scope::Main
+        };
+        let d = decoder(table::VERSIONS[i]);
+        let b = d.scalar_bindings(crc, scope).next().unwrap();
+        let (raw, _) = payload(table::kind(kind));
+        let (cache, row) = source(b, &raw, &[]);
+        let update = d
+            .scalar(PacketSchema(&cache), &row, scope)
+            .unwrap()
+            .unwrap();
+        let v = update.color_channel().unwrap();
+        let order = if kind == "code8" {
+            assert_eq!(v.value, ChannelValue::Byte(1));
+            "BGRA"
+        } else {
+            assert_eq!(v.value, ChannelValue::Float(f32::from_bits(1)));
+            assert_eq!(
+                vrf_schema::property_checksum(name, "float", 2205387389),
+                Some(crc)
+            );
+            "RGBA"
+        };
+        assert_eq!(v.first_handle + order.find(name).unwrap() as u32, b.handle);
+    }
+    assert_eq!(channels.len(), 32);
+    let b = scalar(237478091, Scope::Main);
+    let a = projection("13.11", b, &[0]).color_channel().unwrap();
+    assert_eq!(
+        (a.first_handle, a.channel, a.value),
+        (43, Channel::Alpha, ChannelValue::Byte(0))
+    );
+    let (cache, mut row) = source(b, &[0], &[]);
+    row.handle = 42;
+    assert!(
+        decoder("13.11")
+            .scalar(PacketSchema(&cache), &row, Scope::Main)
+            .unwrap()
+            .is_err()
+    );
 }
 
 #[test]

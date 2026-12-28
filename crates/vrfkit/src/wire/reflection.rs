@@ -41,6 +41,9 @@ pub use methods::{
 pub use particles::Particle;
 pub use properties::ScalarUpdate;
 pub(super) use properties::scalar_context;
+pub use properties::{
+    AbilityReference, Channel, ChannelValue, ColorWrite, LossStreakWrite, TeamScoreWrite,
+};
 pub use table::{Argument, Binding};
 pub(crate) use table::{Coverage, rows};
 pub use views::{
