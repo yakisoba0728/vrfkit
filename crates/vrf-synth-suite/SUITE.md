@@ -21,7 +21,7 @@ cargo +1.86.0 clippy --locked --manifest-path "$manifest" --all-targets -- -D wa
 cargo +1.86.0 test --locked --manifest-path "$manifest"
 ```
 
-The standalone manifest uses its own workspace and lockfile. A parent workspace that matches `crates/*` must exclude `crates/vrf-synth-suite` for root-level Cargo commands. The actual testkit is in `dev/vrf-testkit`. The `synth-consumer` target compiles the shipping dispatcher at `../vrfkit/src/main.rs` against the same local library.
+The standalone manifest uses its own workspace and lockfile. A parent workspace that matches `crates/*` must exclude `crates/vrf-synth-suite` for root-level Cargo commands. The repository documentation guard also needs a `vrf-synth-suite` row in the layer table of `docs/USAGE.md`, even when the crate is excluded. The actual testkit is in `dev/vrf-testkit`. The `synth-consumer` target compiles the shipping dispatcher at `../vrfkit/src/main.rs` against the same local library.
 
 To inspect the generated set locally, run these commands in the same shell. Destinations must be new directories.
 
