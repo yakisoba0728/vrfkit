@@ -16,12 +16,13 @@ import cellular_grid as grid
 from cellular_neighbors import analyze
 import cellular_stream as stream
 from effect_links import witness
+from export_scan import read_actor_rows
 import extract_gameplay_effects as gas
 from extract_patch_effects import effects
 from inventory_slots import BUILDS
 from movement_evidence import Actors, Movement
 from replication_schema import main_declarations
-from wire_bits import WireError, column_records, load_net_guids, read_parquet
+from wire_bits import WireError, load_net_guids
 
 PENDING_LIMIT = 16 << 20  # Per population.
 INPUTS = (*gas.INPUTS, "movement.parquet")
@@ -108,7 +109,7 @@ def write(export, stage):
         raise WireError("unvalidated_build")
     declared = main_declarations(manifest)
     registry = load_net_guids(export, "path", "outer_net_guid")
-    actors = Actors(column_records(read_parquet(export / "actors.parquet", columns=ACTORS)))
+    actors = read_actor_rows(export, ACTORS, Actors)
     targets = {None: {n for n, (path, _) in registry.items() if path == steps.FOOT}}
     reports = {k: [] for k in CALLS}
     pending = {name: gas._pending(name, PENDING_LIMIT) for name in gas.STREAMS}

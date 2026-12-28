@@ -10,6 +10,9 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from support import TempDirTestCase, dictionary_columns
+from export_scan import read_actor_rows
+from extract_ground_volumes import owner_classes
+import patch_effects
 from movement_evidence import Actors, Movement, _point_positions, checkpoint_registries
 import movement_timeline as timeline
 from wire_bits import InputError, WireError
@@ -216,6 +219,40 @@ class ActorBatches(TempDirTestCase):
         self.assertEqual(actors.closes[8]["physical_row_ordinal"], 8193)
         self.assertEqual(actors.at(8, moment(5))["channel_index"], 9)
         self.assertIsNone(actors.at(8, moment(9)))
+
+    def test_patch_wake_and_owner_history_span_record_batches(self):
+        name = min(patch_effects.CLASSES)
+        ignore = dict(lifecycle("open", 1, 1), actor_net_guid=10)
+        rows = [ignore] * 8190 + [lifecycle("open", 4, 2, name), lifecycle("dormant", 4, 3, name),
+                                  lifecycle("open", 8, 5, name), lifecycle("close", 8, 6, name),
+                                  dict(ignore, class_path=None)]
+        root = self.tmp()
+        table = dictionary_columns(pa.Table.from_pylist(rows), "event", "class_path")
+        pq.write_table(table, root / "actors.parquet", row_group_size=8191)
+        with mock.patch.object(pq.ParquetFile, "read", side_effect=AssertionError("full read")):
+            self.assertEqual(owner_classes(root), {8: {name}, 10: {"/A", None}})
+            patches = read_actor_rows(root, table.column_names, patch_effects.actors)
+        self.assertEqual(patches[8].woken, (rows[8192],))
+        self.assertEqual(patches[8].close_packet, 6)
+
+    def test_owner_errors_follow_complete_read_even_on_bad_column_types(self):
+        root = self.tmp()
+        path = root / "actors.parquet"
+        iterate = pq.ParquetFile.iter_batches
+
+        def broken(source, **options):
+            yield from iterate(source, **options)
+            raise OSError("late actor read")
+
+        for rows, message in (([dict(lifecycle("open", 2, 1), actor_net_guid=-1)], "row 0"),
+                              ([lifecycle("open", 2, 1, b"invalid")], "string column for class_path")):
+            pq.write_table(pa.Table.from_pylist(rows), path)
+            with (mock.patch.object(pq.ParquetFile, "iter_batches", broken),
+                  self.assertRaisesRegex(OSError, "late actor read")):
+                owner_classes(root)
+            with self.assertRaisesRegex(InputError, message):
+                owner_classes(root)
+            path.unlink()
 
     def test_read_failure_in_later_batch_precedes_invalid_coordinates(self):
         root = self.tmp()

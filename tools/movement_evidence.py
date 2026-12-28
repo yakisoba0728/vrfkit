@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from bisect import bisect_left
-from contextlib import ExitStack, closing, contextmanager
+from contextlib import ExitStack, contextmanager
 import math
 from tempfile import TemporaryFile
 
@@ -12,7 +12,7 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from domain_lifetimes import LIFETIME_COLUMNS, Dormancy, channel_opening, class_changed
-from export_scan import is_u32, projected_batches
+from export_scan import is_u32, read_actor_rows
 from replication_schema import read_declarations, snapshot_index
 from wire_bits import (CP_FIELDS, InputError, checkpoint_labels, column_records, movement_key,
                        projected_file, require_checkpoint_keys, require_projection, require_u32_keys,
@@ -74,15 +74,7 @@ class Actors:
 
     @classmethod
     def read(cls, export, *, include_static=False):
-        with closing(projected_batches(export / "actors.parquet", LIFETIME_COLUMNS)) as batches:
-            rows = (row for batch in batches for row in column_records(batch, LIFETIME_COLUMNS))
-            try:
-                return cls(rows, include_static=include_static)
-            except InputError:
-                # A late Parquet error used to precede per-row validation.
-                for _ in batches:
-                    pass
-                raise
+        return read_actor_rows(export, LIFETIME_COLUMNS, lambda rows: cls(rows, include_static=include_static))
 
     @property
     def dormant_guids(self):
