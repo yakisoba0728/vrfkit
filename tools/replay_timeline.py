@@ -9,11 +9,13 @@ from __future__ import annotations
 import argparse
 from bisect import bisect_right
 from collections import defaultdict
-from contextlib import closing
+from contextlib import ExitStack, closing
+from itertools import chain
 import math
 from operator import itemgetter
 from pathlib import Path
 import sys
+from tempfile import TemporaryDirectory
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -84,37 +86,164 @@ def _samples(export, start, end, pawn):
             yield pa.RecordBatch.from_arrays([*hits.columns, indices], names=[*hits.column_names, "source_index"])
 
 
-def _movement(export, start, end, pawn, number, stream):
+# Bound the sort, each merge input, and the number of live input streams.
+_RUN_ROWS = 65536
+_RUN_BATCHES = 256
+_MERGE_ROWS = 4096
+_FAN_IN = 16
+_KEYS = ("time_ms", "packet_id", "source_index")
+_ORDER = [(key, "ascending") for key in _KEYS]
+
+
+def _sorted(batches):
+    return pa.Table.from_batches(batches).sort_by(_ORDER)
+
+
+def _write_run(path, schema, batches):
+    with path.open("xb") as sink, pa.ipc.new_stream(sink, schema) as writer:
+        for batch in batches:
+            writer.write_batch(batch)
+
+
+def _key(batch, index):
+    return tuple(batch[name][index].as_py() for name in _KEYS)
+
+
+def _merge(paths):
+    """Merge one batch per run. A physical ordinal makes every key unique."""
+    with ExitStack() as files:
+        readers, heads, ends = {}, {}, {}
+
+        def advance(path):
+            batch = next(readers[path], None)
+            if batch is None:
+                del heads[path], ends[path]
+            else:
+                heads[path] = batch
+                ends[path] = _key(batch, -1)
+
+        for path in paths:
+            source = files.enter_context(path.open("rb"))
+            readers[path] = files.enter_context(pa.ipc.open_stream(source))
+            advance(path)
+        parts, size = [], 0
+        while heads:
+            # No unseen batch can precede the smallest final key. Emit all
+            # prefixes through it together, advancing at least one reader.
+            first = min(ends, key=ends.get)
+            limit = ends[first]
+            for path, head in heads.items():
+                if path == first:
+                    parts.append(head)
+                    size += len(head)
+                    continue
+                if _key(head, 0) <= limit:
+                    keys = [head[name].to_numpy() for name in _KEYS]
+                    n = bisect_right(range(len(head)), limit, key=lambda j: tuple(k[j] for k in keys))
+                    parts.append(head.slice(0, n))
+                    size += n
+                    heads[path] = head.slice(n)
+            advance(first)
+            if heads and size < _MERGE_ROWS:
+                continue
+            if len(parts) == 1:
+                yield parts[0]
+            else:
+                yield from _sorted(parts).to_batches(max_chunksize=_MERGE_ROWS)
+            parts, size = [], 0
+
+
+def _ordered(source, resources):
+    """Keep small windows in Arrow, spill wide windows into private sorted runs."""
+    directory = None
+    pending = []
+    size = total = runs = 0
+
+    def paths(level, start=0):
+        return [directory / f"{level}-{i}" for i in range(start, min(start + _FAN_IN, runs))]
+
+    def spill():
+        nonlocal directory, runs
+        if directory is None:
+            directory = Path(resources.enter_context(TemporaryDirectory()))
+        ordered = _sorted(pending)
+        _write_run(directory / f"0-{runs}", ordered.schema, ordered.to_batches(max_chunksize=_MERGE_ROWS))
+        runs += 1
+        pending.clear()
+
+    for batch in source:
+        if pending and (size + len(batch) > _RUN_ROWS or len(pending) == _RUN_BATCHES):
+            spill()
+            size = 0
+        pending.append(batch)
+        size += len(batch)
+        total += len(batch)
+    if not runs:
+        ordered = _sorted(pending)
+        return total, lambda: ordered.to_batches(max_chunksize=1024)
+    schema = pending[0].schema
+    spill()
+
+    # Limit open files even for much larger than match-sized inputs.
+    level = 0
+    while runs > _FAN_IN:
+        merged = 0
+        for start in range(0, runs, _FAN_IN):
+            inputs = paths(level, start)
+            path = directory / f"{level + 1}-{merged}"
+            with closing(_merge(inputs)) as batches:
+                _write_run(path, schema, batches)
+            merged += 1
+            for old in inputs:
+                old.unlink()
+        runs = merged
+        level += 1
+
+    # Own the final reader outside the JSON generator. On a failed write
+    # Windows needs every handle closed before removing the run directory.
+    return total, lambda: resources.enter_context(closing(_merge(paths(level))))
+
+
+def _movement(export, start, end, pawn, number, resources):
     def records(batch):
         for row in column_records(batch):
             row["round_number"] = number(row["time_ms"])
             yield row
 
-    keys = ("time_ms", "packet_id", "source_index")
-
     def materialize(batches):
-        return sorted((row for batch in batches for row in records(batch)), key=itemgetter(*keys))
+        return sorted((row for batch in batches for row in records(batch)), key=itemgetter(*_KEYS))
 
     with closing(_samples(export, start, end, pawn)) as source:
-        if not stream:
+        if resources is None:
             return materialize(source)
-        batches = list(source)
-    if not batches:
-        return []
-    table = pa.Table.from_batches(batches)
-    # Retain Python's ordering and errors for nonstandard or nullable keys.
-    if "packet_id" not in table.column_names or any(
-            table[k].null_count or not pa.types.is_integer(table[k].type) for k in keys):
-        return materialize(batches)
-    ordered = table.sort_by([(k, "ascending") for k in keys])
-    return JsonRows(len(ordered), lambda: (list(records(b)) for b in ordered.to_batches(max_chunksize=1024)))
+        first = next(source, None)
+        if first is None:
+            return []
+        batches = chain((first,), source)
+        # A Parquet projection has a fixed schema. _samples checks every
+        # selected integer key for nulls before it can enter a run.
+        if "packet_id" not in first.column_names or any(
+                first[k].null_count or not pa.types.is_integer(first[k].type) for k in _KEYS):
+            return materialize(batches)
+        del first
+        count, ordered = _ordered(batches, resources)
+
+    def chunks():
+        for batch in ordered():
+            for start in range(0, len(batch), 1024):
+                yield list(records(batch.slice(start, 1024)))
+        # Surface a cleanup failure while the JSON is still staged. The
+        # caller's ExitStack also covers a writer stopped between batches.
+        resources.close()
+
+    return JsonRows(count, chunks)
 
 
 def build(export, start=0, end=None, pawn=None, abilities=False, effects=False):
-    return _build(export, start, end, pawn, abilities, effects, stream=False)
+    return _build(export, start, end, pawn, abilities, effects, resources=None)
 
 
-def _build(export, start, end, pawn, abilities, effects, *, stream):
+def _build(export, start, end, pawn, abilities, effects, *, resources):
     if not is_u32(start) or (end is not None and (type(end) is not int or not start < end <= 1 << 32)):
         raise ValueError("expected a nonempty [from-ms, to-ms) interval")
     if pawn is not None and (not is_u32(pawn) or pawn == 0):
@@ -167,7 +296,7 @@ def _build(export, start, end, pawn, abilities, effects, *, stream):
                 effect=item["effect_container_path"], packet_id=item["packet_id"], **evidence)
     # Stable for ties within each source. Table order is not cross-stream causality.
     rows.sort(key=lambda r: r["time_ms"])
-    movement = [] if pawn is None else _movement(export, start, end, pawn, number, stream)
+    movement = [] if pawn is None else _movement(export, start, end, pawn, number, resources)
     return dict(schema_version=1, from_ms=start, to_ms=end, pawn=pawn,
                 abilities=abilities, effects=effects, effect_coverage=coverage,
                 timeline=rows, movement=movement)
@@ -185,8 +314,10 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         refuse_input_path(args.out, [Path(__file__), *protected_tables(args.export)])
-        result = _build(args.export, args.from_ms, args.to_ms, args.pawn, args.abilities, args.effects, stream=True)
-        atomic_write_json(args.out, result, indent=None, ensure_ascii=True, allow_nan=False)
+        with ExitStack() as resources:
+            result = _build(args.export, args.from_ms, args.to_ms, args.pawn, args.abilities, args.effects,
+                            resources=resources)
+            atomic_write_json(args.out, result, indent=None, ensure_ascii=True, allow_nan=False)
     except (OSError, ValueError, KeyError, TypeError, pa.ArrowException) as exc:
         console(f"FAILED: {exc}", file=sys.stderr)
         return 1
