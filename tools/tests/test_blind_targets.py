@@ -3,9 +3,6 @@ from __future__ import annotations
 
 import unittest
 
-import pyarrow as pa
-import pyarrow.parquet as pq
-
 import support
 from ability_stream import Stream
 from blind_targets import compare, departure
@@ -110,7 +107,7 @@ class ParticipantStream(support.TempDirTestCase):
                 f.row(60, f.PS, 20, 32), team.cell(team.BASE, 20, 120, team.number(3)),
                 team.cell(team.INFO, 14, 130, team.guid(120)),
                 team.cell(team.STATE, 26, 20, team.guid(120))]
-        pq.write_table(pa.Table.from_pylist(rows, schema=FIELD_SCHEMA), export / "fields.parquet", row_group_size=2)
+        support.write_rows(export / "fields.parquet", rows, FIELD_SCHEMA, row_group_size=2)
         got = list(stream.records(export))
         self.assertEqual([(name, r["physical_row_ordinal"]) for name, r in got],
                          [("teams", 1)] + [("references", i) for i in range(2, 9)]

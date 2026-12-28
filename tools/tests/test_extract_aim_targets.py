@@ -4,10 +4,10 @@ from __future__ import annotations
 import hashlib
 import json
 
-import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, expected_source_hashes, read_parquet, run_cli
+from support import (TempDirTestCase, declaration_groups, expected_source_hashes, read_parquet, run_cli,
+                     write_manifest, write_rows)
 from test_aim_targets import BODY, BUILD, GUIDS, declarations, expanded, fields, opens
 from wire_fixtures import FIELD_SCHEMA, CHECKPOINT_FIELD_SCHEMA, field_row, packed
 import extract_aim_targets as tool
@@ -18,7 +18,7 @@ def rows():
 
 
 def write(src, name, data, schema=None):
-    pq.write_table(pa.Table.from_pylist(data, schema=schema), src / (name + ".parquet"), row_group_size=2)
+    write_rows(src / (name + ".parquet"), data, schema, row_group_size=2)
 
 
 def guids(cp=None):
@@ -28,10 +28,8 @@ def guids(cp=None):
 def fixture(root, main=None, build=BUILD):
     src = root / "export"
     src.mkdir()
-    groups = [dict(path=k, fields=[dict(handle=i, name=n, compatible_checksum=c) for i, (n, c) in v.items()])
-              for k, v in declarations().items()]
-    (src / "manifest.json").write_text(json.dumps(dict(replay_build=build, net_field_export_groups=groups)),
-                                       encoding="utf-8")
+    groups = declaration_groups(declarations())
+    write_manifest(src, dict(replay_build=build, net_field_export_groups=groups))
     gap = field_row(field_name="Unrelated")
     write(src, "fields", [gap, gap, *(main if main is not None else rows())], FIELD_SCHEMA)
     write(src, "actors", opens())
@@ -178,7 +176,7 @@ class ToolTests(TempDirTestCase):
         src = fixture(self.tmp())
         write(src, "actors", actors)
         write(src, "net_guids", registry)
-        pq.write_table(pa.Table.from_pylist(samples, schema=FIELD_SCHEMA), src / "fields.parquet")
+        write_rows(src / "fields.parquet", samples, FIELD_SCHEMA)
         out, c = self.run_tool(src)
         self.assertEqual((c["allocations"], c["matches"], c["without_skips_match"]), (256, 256, 255))
         self.assertEqual((c["skipped"], c["reuses"], c["closed_before_reuse"]), (1, 1, 1))

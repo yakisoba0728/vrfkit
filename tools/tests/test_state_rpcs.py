@@ -3,10 +3,7 @@ from collections import Counter
 import json
 import unittest
 
-import pyarrow as pa
-import pyarrow.parquet as pq
-
-from support import TempDirTestCase
+from support import TempDirTestCase, write_rows
 import extract_recovered_rpcs as app
 import rpc_signatures as sig
 import state_rpc_signatures as routes
@@ -113,7 +110,7 @@ def run(root, rows, actors, registry, declarations, slots, build=BUILD):
                        for i, (p, owner) in registry.items()]),
         ("checkpoint_export_groups", [dict(group_path=path, declared_slots=n) for path, n in slots.items()]),
     ]:
-        pq.write_table(pa.Table.from_pylist(items), src / f"{name}.parquet")
+        write_rows(src / f"{name}.parquet", items)
     dest = root / "events"
     receipt = app.extract(src, dest)
     result = calls(dest)

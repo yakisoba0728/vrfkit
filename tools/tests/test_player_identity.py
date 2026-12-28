@@ -2,14 +2,12 @@
 only the manifest's last one, and never a pawn merely carrying the player's
 `PlayerState` (Astra's targeting form).
 """
-import json
 import re
 import unittest
 
 import pyarrow as pa
-import pyarrow.parquet as pq
 
-from support import TOOLS, TempDirTestCase
+from support import TOOLS, TempDirTestCase, write_manifest, write_rows
 import player_identity as identity
 
 BOMB, SWIFT = identity.PLAYER_STATE_GROUPS
@@ -239,13 +237,12 @@ class LoadTests(TempDirTestCase):
         player, is not a body: the Rift_TargetingForm case, 1,236 pawns in the
         audit corpus."""
         root = self.tmp()
-        (root / "manifest.json").write_text(json.dumps(MANIFEST), encoding="utf-8")
+        write_manifest(root, MANIFEST)
         rows = RECONNECT + [
             spawned(256, 777, 90, name="PossessedCharacter"),
             spawned(777, 256, 91, group="/Game/Characters/Rift/Rift_TargetingForm_PC.Rift_TargetingForm_PC_C",
                     name="PlayerState")]
-        pq.write_table(pa.Table.from_pylist(rows, schema=FIELD_SCHEMA),
-                       root / "fields.parquet")
+        write_rows(root / "fields.parquet", rows, FIELD_SCHEMA)
         bodies = identity.load_player_bodies(root)
         # 990 has no history row here; the manifest alone still admits it.
         self.assertEqual(bodies.subjects,

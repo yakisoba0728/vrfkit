@@ -5,7 +5,7 @@ import struct
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, run_cli
+from support import TempDirTestCase, declaration_groups, run_cli, write_manifest, write_rows
 from wire_fixtures import BitWriter, CHECKPOINT_FIELD_SCHEMA, FIELD_SCHEMA, field_row
 import test_continuous_effects as fx
 import test_force_damage as damage
@@ -56,17 +56,14 @@ def fixture(root, fields, *, corrupt=None, tag=False):
     export.mkdir()
 
     def save(name, rows, schema=None):
-        pq.write_table(pa.Table.from_pylist(rows, schema=schema), export / (name + ".parquet"))
+        write_rows(export / (name + ".parquet"), rows, schema)
 
     decl, _ = damage.notification()
     full = {**force.MEMBERS, **fx.declarations(), **decl, gas.GROUP: gas.DECLARED,
             gas.CNC: {1: ("ActiveGameplayEffects", 1607966964)}, USER: {4: ("ChangeId", 3631242266)},
             inputs.tool.CONTROLLER: {0: (inputs.legacy.RPC, 1158893449)},
             inputs.tool.ARGUMENTS: {0: ("PlayerID", 2396673102), 1: ("InputEventData", 2690731358)}}
-    groups = [dict(path=p, fields=[dict(handle=h, name=n, compatible_checksum=ck) for h, (n, ck) in d.items()])
-              for p, d in full.items()]
-    doc = {"replay_build": force.BUILD, "net_field_export_groups": groups}
-    (export / "manifest.json").write_text(json.dumps(doc), encoding="utf-8")
+    write_manifest(export, {"replay_build": force.BUILD, "net_field_export_groups": declaration_groups(full)})
     save("fields", fields, FIELD_SCHEMA)
     save("actors", force.actor_rows())
     registry = {**force.REGISTRY, **damage.REGISTRY, 28: ("EffectManager", 20),

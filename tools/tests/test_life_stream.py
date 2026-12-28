@@ -1,9 +1,6 @@
 """Physical call boundaries, header candidates and independent checkpoint state."""
 from __future__ import annotations
 
-import pyarrow as pa
-import pyarrow.parquet as pq
-
 import support
 from life_fixtures import PS, edit, reset, revive, roster
 import life_stream as stream
@@ -13,7 +10,7 @@ from wire_fixtures import FIELD_SCHEMA, field_row, packed
 
 
 def write(root, rows):
-    pq.write_table(pa.Table.from_pylist(rows, schema=FIELD_SCHEMA), root/"fields.parquet", row_group_size=3)
+    support.write_rows(root / "fields.parquet", rows, FIELD_SCHEMA, row_group_size=3)
 
 
 def body_calls():

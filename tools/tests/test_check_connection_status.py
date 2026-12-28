@@ -7,7 +7,7 @@ import unittest
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, read_parquet, run_cli
+from support import TempDirTestCase, declaration_groups, read_parquet, run_cli, write_manifest, write_rows
 import check_connection_status as checker
 from test_connection_events import event, ROUND_GROUP, SWITCH_GROUP
 from test_connection_history import owned
@@ -42,8 +42,7 @@ def main_rows(controller=14):
 
 
 def write_table(root, name, rows, layout=None):
-    pq.write_table(pa.Table.from_pylist(rows, schema=layout), root / (name + ".parquet"),
-                   row_group_size=3)
+    write_rows(root / (name + ".parquet"), rows, layout, row_group_size=3)
 
 
 class CheckTests(TempDirTestCase):
@@ -61,10 +60,9 @@ class CheckTests(TempDirTestCase):
     def fixture(self, *, main=None, saved=None, build=BUILD, events=None, players=PLAYERS, invalid_decl=False):
         root = self.tmp()
         declared = {**schema(), TEAM: {2: ("241", 965928656)}}
-        groups = [dict(path=g, fields=[dict(handle=h, name=n, compatible_checksum=c)
-                                       for h, (n, c) in declared[g].items()]) for g in declared]
+        groups = declaration_groups(declared)
         manifest = dict(replay_build=build, players=players, net_field_export_groups=groups)
-        (root / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        write_manifest(root, manifest)
         write_table(root, "fields", main_rows() if main is None else main, FIELD_SCHEMA)
         write_table(root, "actors", actors())
         write_table(root, "net_guids", [dict(net_guid=obj, outer_net_guid=a, path="BombTeam")

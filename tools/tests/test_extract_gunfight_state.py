@@ -1,14 +1,13 @@
 """`extract_gunfight_state.py`: ammo, zoom and state-machine writes joined to the holder."""
 from __future__ import annotations
 
-import json
 import struct
 from unittest import mock
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import ExportTestCase, run_cli
+from support import ExportTestCase, run_cli, write_manifest, write_rows
 from wire_fixtures import FIELD_SCHEMA, field_row, packed
 from atomic_io import strict_json_loads
 import extract_gunfight_state as gunfight
@@ -52,8 +51,8 @@ class GunfightFixture(ExportTestCase):
                 for p in (A, B)] + [owner(1, 2, A["pawn"])]
 
     def write(self, rows, *, actors=None, rounds=ROUNDS):
-        pq.write_table(pa.Table.from_pylist(sorted(rows, key=lambda r: (r["time_ms"], r["packet_id"])),
-                                            schema=FIELD_SCHEMA), self.export / "fields.parquet")
+        write_rows(self.export / "fields.parquet",
+                   sorted(rows, key=lambda r: (r["time_ms"], r["packet_id"])), FIELD_SCHEMA)
         pq.write_table(pa.table({"net_guid": pa.array(list(NAMES), pa.uint32()),
                                  "path": list(NAMES.values())}), self.export / "net_guids.parquet")
         actors = {GUN: [VANDAL]} if actors is None else actors
@@ -67,7 +66,7 @@ class GunfightFixture(ExportTestCase):
                     "players": [{"actor_net_guid": p["ps"], "subject": p["subject"],
                                  "character_net_guid": p["pawn"], "character_net_guids": [p["pawn"]]}
                                 for p in (A, B)]}
-        (self.export / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        write_manifest(self.export, manifest)
         return self.export
 
     def build(self, rows, **kw):
@@ -246,8 +245,7 @@ class HolderTests(GunfightFixture):
         rows = [ammo(1100, 9, MAG, 25), ammo(1200, 5, MAG, 24)]
         self.write(self.base_rows())
         # The writer sorts; the table is rewritten unsorted over it.
-        pq.write_table(pa.Table.from_pylist([*self.base_rows(), *rows], schema=FIELD_SCHEMA),
-                       self.export / "fields.parquet")
+        write_rows(self.export / "fields.parquet", [*self.base_rows(), *rows], FIELD_SCHEMA)
         self.assertEqual(gunfight.build(self.export)["counts"]["rows out of packet order"], 1)
 
 

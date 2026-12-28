@@ -5,7 +5,7 @@ import unittest
 
 import pyarrow as pa
 
-from support import TempDirTestCase, run_cli, write_rows
+from support import TempDirTestCase, declaration_groups, run_cli, write_manifest, write_rows
 from test_armor_sections import LIVE, call, scope
 from test_armor_wire import (BASIC, BUILD, CNC, NATIVE, PLASMA, REGISTRY, body, command, direct,
                              full_pool, lives, opening, pool, preserved, source)
@@ -33,10 +33,7 @@ def fixture(root, fields=None, corrupt=None):
         write_rows(src / (key + ".parquet"), rows, schema, row_group_size=3)
 
     decl, sizes = scope()
-    groups = [dict(path=g, fields=[dict(handle=h, name=n, compatible_checksum=c)
-                                  for h, (n, c) in data.items()]) for g, data in decl.items()]
-    doc = {"replay_build": BUILD, "net_field_export_groups": groups}
-    (src / "manifest.json").write_text(json.dumps(doc), encoding="utf-8")
+    write_manifest(src, {"replay_build": BUILD, "net_field_export_groups": declaration_groups(decl)})
     phoenix = opening("/Game/Characters/Phoenix/Phoenix_PC.Phoenix_PC_C", 28)
     actors = [*LIVE, phoenix]
     registry = {**REGISTRY, 204: ("PreventDeathDamageSection", 28)}
