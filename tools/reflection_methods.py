@@ -18,7 +18,7 @@ from reflection_arrays import ArrayUpdate, array
 from reflection_properties import _projection
 from reflection_schema import (declares, group_fields, measured, owned, parameter_group,
                                parameter_name, rows)
-from reflection_values import decode, window
+from reflection_values import Name, decode, window
 from wire_bits import WireError, check_typed_column, field_scope, same_coordinates, valid_window
 
 
@@ -147,6 +147,62 @@ class NodeGrid(NamedTuple):
     line_size: int
 
 
+class EffectKey(NamedTuple):
+    effect_id: int
+    source_id: Name
+    local: bool
+    transient: bool
+
+
+class EffectLocation(NamedTuple):
+    position: tuple
+    rotation: tuple
+
+
+class EffectTransform(NamedTuple):
+    rotation_xyz: tuple
+    translation: tuple
+    scale: tuple
+    socket: Name | None
+
+
+class EffectCommand(NamedTuple):
+    method: str
+    manager: int | None
+    container: int | None
+    wait_on_actor: int
+    id: EffectKey | None
+    pose: EffectLocation | EffectTransform | None
+    floats: ArrayUpdate | None
+    vectors: ArrayUpdate | None
+    objects: ArrayUpdate | None
+    local_only: bool | None
+    triggering_controller: int | None
+    alliance_filter: int | None
+    start_movement_time: float | None
+    timestamp: float | None
+
+
+class BombEvent(NamedTuple):
+    method: str
+    role: str | None
+    participant: int | None
+    site: int | None
+    location: tuple | None
+    checkpoint: int | None
+    progress: float | None
+
+
+class Alarm(NamedTuple):
+    calling_character: int
+    spotted: ArrayUpdate | None
+
+
+class OrbPickup(NamedTuple):
+    gatherer: int
+    orb: int
+
+
 class MethodCall(NamedTuple):
     method: Method
     payload_bits: int
@@ -170,6 +226,18 @@ class MethodCall(NamedTuple):
         """Keep all occurrences, including the two X and Y fields in a node grid."""
         return tuple(a for a in self.arguments if a.name == name)
 
+    def unique_argument(self, name):
+        hits = self.named(name)
+        return hits[0] if len(hits) == 1 else None
+
+    def scalar_named(self, name):
+        arg = self.unique_argument(name)
+        return arg.value if arg is not None and arg.kind != "array" else None
+
+    def array_named(self, name):
+        arg = self.unique_argument(name)
+        return arg.value if arg is not None and arg.kind == "array" else None
+
     def scalar(self, handle):
         arg = self.argument(handle)
         return arg.value if arg is not None and arg.kind != "array" else None
@@ -177,6 +245,55 @@ class MethodCall(NamedTuple):
     def array(self, handle):
         arg = self.argument(handle)
         return arg.value if arg is not None and arg.kind == "array" else None
+
+    def effect(self):
+        """Nine verified methods. Preserve FName representation, clocks and omitted arrays."""
+        name, scalar = self.method.name, self.scalar_named
+        if name in ("MulticastPlayContinuousEffect", "MulticastPlayContinuousEffectFromClient",
+                    "MulticastPlayOneShotEffect", "MulticastPlayOneShotEffectFromClient"):
+            pose = EffectTransform(scalar("249"), scalar("Translation"), scalar("Scale3D"),
+                                   scalar("AttachSocket"))
+        elif name in ("ClientPlayOneShotEffectAtLocation", "ReplayPlayOneShotEffectAtLocation",
+                      "ReplayRecordContinuousEffect", "ReplayRecordOneShotEffect"):
+            pose = EffectLocation(scalar("248"), scalar("249"))
+        elif name == "MulticastUpdateContinuousEffect":
+            pose = None
+        else:
+            return None
+        identity = None
+        if name in ("MulticastPlayContinuousEffect", "MulticastPlayContinuousEffectFromClient",
+                    "MulticastUpdateContinuousEffect"):
+            identity = EffectKey(scalar("EffectID"), scalar("SourceID"), scalar("bLocalEffect"),
+                                 scalar("bTransient"))
+        return EffectCommand(name, scalar("EffectManagerComponent"), scalar("EffectContainer"),
+                             scalar("WaitOnReplicationActor"), identity, pose,
+                             self.array_named("FloatValues"), self.array_named("VectorValues"),
+                             self.array_named("ObjectValues"), scalar("bLocalOnly"),
+                             scalar("ClientControllerThatTriggered"), scalar("AllianceFilter"),
+                             scalar("StartMovementTime"), scalar("TimeStamp"))
+
+    def bomb_event(self):
+        """The raw participant reference has the role named by this method's argument."""
+        if self.method.receiver == "/Game/GameModes/Components/Comp_BombEvents.Comp_BombEvents_C_ClassNetCache":
+            participant = next((a for a in self.arguments if a.kind == "ref"), None)
+            return BombEvent(self.method.name, participant.name if participant else None,
+                             participant.value if participant else None, self.scalar_named("PlantSite"),
+                             self.scalar_named("PlantLocation"), self.scalar_named("CheckpointNumber"),
+                             self.scalar_named("Progress"))
+
+    def orb_pickup(self):
+        if self.method.name == "OrbPickedUpRPC":
+            return OrbPickup(self.scalar(0), self.scalar(1))
+
+    def alarm(self):
+        if self.method.name == "SoundTheAlarm":
+            return Alarm(self.scalar(4), self.array(0))
+
+    def map_locations(self):
+        if self.method.name == "MulticastRespondToValidSingleMapClick":
+            return (self.scalar(0),)
+        if self.method.name == "MulticastRespondToValidMapClick":
+            return tuple(p.coordinates for p in self.array(0).points())
 
     def placement(self):
         """Keep the three transmitted quaternion components without deriving a fourth."""

@@ -88,6 +88,59 @@ fn binding(v: &str, scope: Scope, crc: u32) -> &'static Binding {
 }
 
 #[test]
+fn effect_parameters_retain_sparse_tags_and_explicit_zero_values() {
+    let d = decoder("13.11");
+    for (root, tag, data, label, width) in [
+        (1776347100, 2145146086, 3654548506, "Float", 4),
+        (303434240, 359220249, 364538706, "59", 24),
+        (2603685570, 1012937640, 2873024973, "100", 1),
+    ] {
+        let b = binding("13.11", Scope::Main, root);
+        let h = b.field_handle();
+        let raw = one(h + 2, &vec![0; width]);
+        let (cache, row) = source(b, &raw, &[(1, "58", tag), (2, label, data)]);
+        let a = d
+            .array(PacketSchema(&cache), &row, Scope::Main)
+            .unwrap()
+            .unwrap();
+        let (index, name, zero) = match root {
+            1776347100 => {
+                let m = a.effect_floats().unwrap().next().unwrap();
+                (m.index, m.tag_index, m.value == Some(0.0))
+            }
+            303434240 => {
+                let m = a.effect_vectors().unwrap().next().unwrap();
+                (
+                    m.index,
+                    m.tag_index,
+                    m.value.unwrap().to_array() == [0.0; 3],
+                )
+            }
+            _ => {
+                let m = a.effect_objects().unwrap().next().unwrap();
+                (m.index, m.tag_index, m.value == Some(0))
+            }
+        };
+        assert_eq!((index, name, zero), (2, None, true));
+        assert!(a.spotted_characters().is_none());
+        let (cache, row) = source(b, &raw, &[(1, "58", tag), (2, label, data ^ 1)]);
+        assert!(
+            d.array(PacketSchema(&cache), &row, Scope::Main)
+                .unwrap()
+                .is_err()
+        );
+    }
+    let b = binding("13.11", Scope::Main, 3592556648);
+    let (cache, row) = source(b, &[0, 0], &[]);
+    let empty = d
+        .array(PacketSchema(&cache), &row, Scope::Main)
+        .unwrap()
+        .unwrap();
+    assert_eq!(empty.spotted_characters().unwrap().len(), 0);
+    assert!(empty.effect_vectors().is_none());
+}
+
+#[test]
 fn every_registered_source_resolves_against_its_own_declarations() {
     assert!(Decoder::for_branch("13.11").is_none());
     assert!(Decoder::for_branch("++Ares-Core+release-13.03").is_none());

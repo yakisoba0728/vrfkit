@@ -41,6 +41,27 @@ def fixture(spec, value=(b"\0\0", 16), children=()):
 
 
 class ArrayDeclarations(unittest.TestCase):
+    def test_sparse_tagged_writes_do_not_infer_names_or_drop_nulls(self):
+        for crc, tag, label, child, raw, key, expected in (
+            (1776347100, 2145146086, "Float", 3654548506, bytes(4), "effect_floats", 0.0),
+            (2603685570, 1012937640, "100", 2873024973, bytes(1), "effect_objects", 0),
+            (303434240, 359220249, "59", 364538706, bytes(24), "effect_vectors", (0.0, 0.0, 0.0)),
+        ):
+            b = binding(crc)
+            children = [(1, "58", tag), (2, label, child)]
+            value = array([(2, [(b.field_handle + 2, 8 * len(raw), raw)])])
+            row, decl = fixture(b, value, children)
+            result = arrays.array(row, CURRENT, decl, saved=False)
+            self.assertEqual(getattr(result, key)(), ((2, None, expected),))
+            self.assertIsNone(result.spotted_characters())
+            decl.members[b.field_group][b.field_handle + 2] = label, child ^ 1
+            with self.assertRaises(WireError):
+                arrays.array(row, CURRENT, decl, saved=False)
+        row, decl = fixture(binding(3592556648))
+        result = arrays.array(row, CURRENT, decl, saved=False)
+        self.assertEqual(result.spotted_characters(), ())
+        self.assertIsNone(result.effect_floats())
+
     def test_every_signature_round_trips_with_its_own_live_slots(self):
         roots = set()
         paths = set()

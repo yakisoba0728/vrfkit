@@ -25,6 +25,23 @@ pub struct Point {
     pub coordinates: Option<FVector>,
 }
 
+/// A supplied float, vector or object parameter. The tag is an index in
+/// the current stream. Resolve it with the packet's gameplay tag table.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EffectWrite<T> {
+    pub index: u32,
+    pub tag_index: Option<u32>,
+    pub value: Option<T>,
+}
+
+/// Position and reference in an explicit death-alarm edit.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SpottedCharacter {
+    pub index: u32,
+    pub character: Option<u32>,
+    pub position: Option<FVector>,
+}
+
 /// Game rule storage uses bytes, including the array named GameRuleBoolValues.
 /// No rule names or truth values are inferred from the array indices.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,6 +117,50 @@ macro_rules! member {
 }
 
 impl ArrayUpdate {
+    pub fn effect_floats(&self) -> Option<impl ExactSizeIterator<Item = EffectWrite<f32>> + '_> {
+        (self.binding.compatible_checksum == 1776347100).then(|| {
+            self.delta.edits.iter().map(|e| EffectWrite {
+                index: e.index,
+                tag_index: member!(e, 2145146086, Packed),
+                value: member!(e, 3654548506, F32),
+            })
+        })
+    }
+
+    pub fn effect_vectors(
+        &self,
+    ) -> Option<impl ExactSizeIterator<Item = EffectWrite<FVector>> + '_> {
+        (self.binding.compatible_checksum == 303434240).then(|| {
+            self.delta.edits.iter().map(|e| EffectWrite {
+                index: e.index,
+                tag_index: member!(e, 359220249, Packed),
+                value: member!(e, 364538706, Vector),
+            })
+        })
+    }
+
+    pub fn effect_objects(&self) -> Option<impl ExactSizeIterator<Item = EffectWrite<u32>> + '_> {
+        (self.binding.compatible_checksum == 2603685570).then(|| {
+            self.delta.edits.iter().map(|e| EffectWrite {
+                index: e.index,
+                tag_index: member!(e, 1012937640, Packed),
+                value: member!(e, 2873024973, NetGuid),
+            })
+        })
+    }
+
+    pub fn spotted_characters(
+        &self,
+    ) -> Option<impl ExactSizeIterator<Item = SpottedCharacter> + '_> {
+        (self.binding.compatible_checksum == 3592556648).then(|| {
+            self.delta.edits.iter().map(|e| SpottedCharacter {
+                index: e.index,
+                character: member!(e, 2283422916, NetGuid),
+                position: member!(e, 18986202, Vector),
+            })
+        })
+    }
+
     /// All immediate scalar writes in wire order, including object references.
     /// Each tuple carries the element index, declaration and decoded value.
     pub fn scalar_writes(&self) -> impl Iterator<Item = (u32, Field, &Value)> {

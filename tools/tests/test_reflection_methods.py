@@ -80,6 +80,71 @@ def read(declarations, source, raw, build=CURRENT):
 
 
 class MethodLayouts(unittest.TestCase):
+    def test_effect_pose_identity_and_optional_clock_layouts(self):
+        seen = set()
+        for m in (m for choices in rpc._methods().values() for m in choices):
+            if "ContinuousEffect" not in m.name and "OneShotEffect" not in m.name:
+                continue
+            for build in (EARLY, CURRENT, BUILDS[m.coverage.index("M")]):
+                if not measured(m.coverage, build, False):
+                    continue
+                result = read(*fixture(m, build), build)
+                effect = result.effect()
+                if effect is None:
+                    continue
+                seen.add(m.name)
+                self.assertEqual(effect.method, m.name)
+                self.assertEqual(effect.manager is not None, m.name.endswith("FromClient"))
+                self.assertEqual(effect.timestamp is not None, m.name.startswith("ReplayRecord"))
+                self.assertEqual(effect.pose is None, m.name == "MulticastUpdateContinuousEffect")
+                self.assertEqual(effect.container is None, effect.pose is None)
+                self.assertEqual(isinstance(effect.pose, rpc.EffectTransform), m.name.startswith("MulticastPlay"))
+                self.assertEqual(effect.id is not None,
+                                 m.name.startswith("Multicast") and "Continuous" in m.name)
+                if effect.id:
+                    self.assertEqual(effect.id.source_id, rpc.Name(11, None, None))
+                    self.assertEqual(effect.id.effect_id, 0)
+                    self.assertIs(effect.id.local, False)
+                    self.assertIs(effect.id.transient, False)
+                    before = result.unique_argument("SourceID").handle < result.unique_argument("EffectID").handle
+                    self.assertEqual(before, build < rpc.RELEASE_PREFIX + "12.05")
+                for arg, accessor in ((effect.objects, "effect_objects"), (effect.floats, "effect_floats"),
+                                      (effect.vectors, "effect_vectors")):
+                    if arg is not None:
+                        self.assertEqual(getattr(arg, accessor)(), ())
+                self.assertIsNone(result.bomb_event())
+        self.assertEqual(len(seen), 9)
+
+    def test_bomb_notifications_clicks_and_ambiguous_names(self):
+        seen = set()
+        for m in (m for choices in rpc._methods().values() for m in choices):
+            if not (m.name.startswith("Bomb") and m.name.endswith("RPC")):
+                continue
+            build = BUILDS[m.coverage.index("M")]
+            result = read(*fixture(m, build), build)
+            event = result.bomb_event()
+            self.assertEqual(event.method, m.name)
+            self.assertEqual(event.site is not None, bool(result.named("PlantSite")))
+            self.assertEqual(event.location is not None, m.name == "BombPlantedRPC")
+            self.assertEqual(event.checkpoint is not None, m.name == "BombDefuseCheckpointReachedRPC")
+            self.assertEqual(event.progress is not None, event.checkpoint is not None)
+            self.assertEqual(event.role is None, event.participant is None)
+            self.assertIsNone(result.effect())
+            seen.add(m.name)
+        self.assertEqual(len(seen), 13)
+        self.assertIsNone(read(*fixture(pick("BombPlantCancelRPC", "omitted"))).bomb_event().site)
+        self.assertEqual(read(*fixture(pick("BombPlantCancelRPC"))).bomb_event().site, 1)
+        self.assertEqual(read(*fixture(pick("OrbPickedUpRPC"))).orb_pickup(), (0, 0))
+        self.assertEqual(read(*fixture(pick("MulticastRespondToValidMapClick"))).map_locations(), ())
+        self.assertEqual(read(*fixture(pick("MulticastRespondToValidSingleMapClick"))).map_locations(),
+                         ((0.0, 0.0, 0.0),))
+        grid = read(*fixture(pick("NetMulticastUpdateNodeGrid")))
+        for key in ("X", "Y"):
+            self.assertEqual(len(grid.named(key)), 2)
+            self.assertIsNone(grid.unique_argument(key))
+            self.assertIsNone(grid.scalar_named(key))
+            self.assertIsNone(grid.array_named(key))
+
     def test_every_layout_and_argument_slot_is_unique_in_measured_releases(self):
         signatures = set()
         names = set()

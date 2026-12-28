@@ -2,6 +2,7 @@ use super::super::{table, tests::payload};
 use super::*;
 use crate::FieldValue;
 use crate::gameplay::tests::{group_sized, set_field};
+use crate::wire::reflection::{BombEvent, EffectPose, Name};
 use crate::wire::tests::field;
 use crate::wire::{Capture, Route, Routes, Value as WireValue};
 use std::collections::BTreeSet;
@@ -184,6 +185,7 @@ fn all_archived_method_shapes_are_unambiguous_in_their_measured_builds() {
                 .read()
                 .unwrap_or_else(|e| panic!("{version} {} {} {e}", m.receiver, m.name));
             assert_eq!(call.method, m);
+            check_commands(version, &call);
             for arg in &call.arguments {
                 let spec = d.parameter_binding(m, arg.handle, Scope::Main).unwrap();
                 assert_eq!(spec.name, arg.name);
@@ -253,6 +255,109 @@ fn all_archived_method_shapes_are_unambiguous_in_their_measured_builds() {
     }
     assert_eq!((names.len(), identities.len(), methods), (285, 976, 1827));
     assert!(refused_templates > 0);
+}
+
+fn check_commands(version: &str, call: &MethodCall) {
+    let n = call.method.name;
+    let effect = call.effect();
+    let selected = matches!(
+        n,
+        "MulticastPlayContinuousEffect"
+            | "MulticastPlayContinuousEffectFromClient"
+            | "MulticastPlayOneShotEffect"
+            | "MulticastPlayOneShotEffectFromClient"
+            | "ReplayPlayOneShotEffectAtLocation"
+            | "ClientPlayOneShotEffectAtLocation"
+            | "ReplayRecordContinuousEffect"
+            | "ReplayRecordOneShotEffect"
+            | "MulticastUpdateContinuousEffect"
+    );
+    assert_eq!(effect.is_some(), selected);
+    if let Some(e) = effect {
+        assert_eq!(e.method, n);
+        assert_eq!(e.manager.is_some(), n.ends_with("FromClient"));
+        assert_eq!(e.timestamp.is_some(), n.starts_with("ReplayRecord"));
+        assert_eq!(e.container.is_some(), e.pose.is_some());
+        assert_eq!(e.pose.is_none(), n == "MulticastUpdateContinuousEffect");
+        assert_eq!(
+            matches!(e.pose, Some(EffectPose::Transform { .. })),
+            n.starts_with("MulticastPlay")
+        );
+        assert_eq!(
+            e.id.is_some(),
+            n.starts_with("Multicast") && n.contains("Continuous")
+        );
+        if let Some(key) = e.id {
+            assert_eq!(key.source_id, &Name::Index(11));
+            assert_eq!(key.effect_id, 1);
+            assert!(!key.local && !key.transient);
+            let source = call.unique_argument("SourceID").unwrap();
+            let effect = call.unique_argument("EffectID").unwrap();
+            assert_eq!(source.handle < effect.handle, version < "12.05");
+        }
+        assert_eq!(
+            e.floats.is_some(),
+            call.unique_argument("FloatValues").is_some()
+        );
+        assert!(
+            e.floats
+                .is_none_or(|a| a.effect_floats().unwrap().len() == 0)
+        );
+        assert!(
+            e.vectors
+                .is_none_or(|a| a.effect_vectors().unwrap().len() == 0)
+        );
+        assert!(
+            e.objects
+                .is_none_or(|a| a.effect_objects().unwrap().len() == 0)
+        );
+    }
+    assert_eq!(call.alarm().is_some(), n == "SoundTheAlarm");
+    assert_eq!(call.orb_pickup().is_some(), n == "OrbPickedUpRPC");
+    assert_eq!(
+        call.map_locations().is_some(),
+        matches!(
+            n,
+            "MulticastRespondToValidMapClick" | "MulticastRespondToValidSingleMapClick"
+        )
+    );
+    assert_eq!(
+        call.bomb_event().is_some(),
+        n.starts_with("Bomb") && n.ends_with("RPC")
+    );
+}
+
+#[test]
+fn ambiguous_coordinates_and_absent_sites_have_no_default() {
+    let grid = Fixture::current("NetMulticastUpdateNodeGrid", Body::Parameters)
+        .read()
+        .unwrap();
+    for name in ["X", "Y"] {
+        assert_eq!(grid.named(name).count(), 2);
+        assert!(grid.unique_argument(name).is_none());
+        assert!(grid.scalar_named(name).is_none());
+        assert!(grid.array_named(name).is_none());
+    }
+    let cancel = Fixture::current("BombPlantCancelRPC", Body::Omitted)
+        .read()
+        .unwrap();
+    assert_eq!(
+        cancel.bomb_event(),
+        Some(BombEvent::PlantCancel { site: None })
+    );
+    let cancel = Fixture::current("BombPlantCancelRPC", Body::Parameters)
+        .read()
+        .unwrap();
+    assert_eq!(
+        cancel.bomb_event(),
+        Some(BombEvent::PlantCancel { site: Some(1) })
+    );
+    let stop = Fixture::current("BombDefuseStopRPC", Body::ZeroBits)
+        .read()
+        .unwrap();
+    assert_eq!(stop.bomb_event(), Some(BombEvent::DefuseStop));
+    assert!(stop.effect().is_none());
+    assert!(stop.orb_pickup().is_none());
 }
 
 #[test]

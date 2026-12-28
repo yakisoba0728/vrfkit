@@ -30,6 +30,18 @@ class Point(NamedTuple):
     coordinates: tuple[float, float, float] | None
 
 
+class EffectWrite(NamedTuple):
+    index: int
+    tag_index: int | None
+    value: float | int | tuple | None
+
+
+class SpottedCharacter(NamedTuple):
+    index: int
+    character: int | None
+    position: tuple | None
+
+
 class SlowTime(NamedTuple):
     index: int
     goal: float | None
@@ -74,6 +86,18 @@ class Levitation(NamedTuple):
 class ArrayUpdate(NamedTuple):
     binding: Binding
     delta: Delta
+
+    def effect_floats(self):
+        return self._project(1776347100, EffectWrite, (2145146086, 3654548506))
+
+    def effect_vectors(self):
+        return self._project(303434240, EffectWrite, (359220249, 364538706))
+
+    def effect_objects(self):
+        return self._project(2603685570, EffectWrite, (1012937640, 2873024973))
+
+    def spotted_characters(self):
+        return self._project(3592556648, SpottedCharacter, (2283422916, 18986202))
 
     def scalar_writes(self):
         for edit in self.delta.edits:

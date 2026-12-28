@@ -4,6 +4,10 @@
 use super::{ArrayUpdate, MethodCall, ParameterValue, Value};
 use vrf_decode::FVector;
 
+mod effects;
+pub use effects::{EffectCommand, EffectKey, EffectPose};
+pub use objectives::{Alarm, BombEvent, OrbPickup};
+
 /// Translation, the three transmitted quaternion components and scale.
 /// No fourth component or agent-facing orientation is inferred.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -104,7 +108,18 @@ macro_rules! arg {
     };
 }
 
+mod objectives;
+
 impl MethodCall {
+    /// Require exactly one argument with this name. For repeated names
+    /// (such as node grid coordinates) select by handle instead.
+    #[must_use]
+    pub fn unique_argument(&self, name: &str) -> Option<&super::Parameter> {
+        let mut matches = self.arguments.iter().filter(|p| p.name == name);
+        let found = matches.next()?;
+        matches.next().is_none().then_some(found)
+    }
+
     #[must_use]
     pub fn scalar(&self, handle: u32) -> Option<&Value> {
         match &self.argument(handle)?.value {

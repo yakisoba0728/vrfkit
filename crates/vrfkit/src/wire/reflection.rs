@@ -23,8 +23,9 @@ mod views;
 
 pub use arrays::ArrayUpdate;
 pub use calls::{
-    AttributeChange, ForceModule, GunRequest, ItemPickup, KillNotice, NodeGrid, Placement,
-    PlacementProjectile, Playspace, PredictionReset,
+    Alarm, AttributeChange, BombEvent, EffectCommand, EffectKey, EffectPose, ForceModule,
+    GunRequest, ItemPickup, KillNotice, NodeGrid, OrbPickup, Placement, PlacementProjectile,
+    Playspace, PredictionReset,
 };
 pub use ground::{Fragment, GroundEntry, fragment_status};
 pub use instances::{
@@ -40,7 +41,8 @@ pub(super) use properties::status_context;
 pub use table::{Argument, Binding};
 pub(crate) use table::{Coverage, rows};
 pub use views::{
-    LevelStatus, Levitation, Path, Point, ProjectilePoint, RoundBalance, Rule, SlowTime,
+    EffectWrite, LevelStatus, Levitation, Path, Point, ProjectilePoint, RoundBalance, Rule,
+    SlowTime, SpottedCharacter,
 };
 pub use vrf_decode::continuous_effects::SnapshotScope as Scope;
 pub use vrf_decode::replicated::delta::{Delta, Edit, Field, Member, Value as MemberValue};
