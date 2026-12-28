@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from bisect import bisect_right
 from collections import Counter, defaultdict
+from functools import partial
 from itertools import zip_longest
 from operator import itemgetter
 
@@ -29,7 +30,6 @@ IDENTITY = itemgetter(3, 5, 4, 7, 8)
 KEY = itemgetter("actor_net_guid", "object_net_guid")
 SAVED_KEY = itemgetter("checkpoint_index", "time_ms", "actor_net_guid", "object_net_guid")
 ID_HANDLE = FIELDS["UniqueId"][0]
-_STATE_GROUPS = pa.array(sorted(PLAYER_STATE_GROUPS))
 
 
 def _casts(batch):
@@ -38,28 +38,36 @@ def _casts(batch):
     return pc.fill_null(pc.or_kleene(names, group), False)
 
 
-def _mask(batch):
+def _mask(states, batch):
     casts = _casts(batch)
     identity = pc.or_kleene(text_mask(batch, "field_name", pc.equal, "UniqueId"),
                             pc.equal(batch.column("handle"), ID_HANDLE))
-    actor = text_mask(batch, "group_path", pc.is_in, _STATE_GROUPS)
+    actor = text_mask(batch, "group_path", pc.is_in, states)
     return pc.or_kleene(casts, pc.and_kleene(actor, identity))
 
 
 class _SavedRoster(Roster):
-    def resolve(self, subject, row, i):
-        """Identity rows may follow the cast in this frame. Require a unique state in both directions."""
-        found = None
+    def index_identities(self):
+        """Require one write at that time per state and one state per subject."""
+        self.identities = {}
         for (state, _), history in self.history.items():
-            same = [(j, value) for j, t, _, value in history if t == row["time_ms"]]
-            if not any(value == subject for _, value in same):
-                continue
-            if len(same) != 1 or found is not None:
-                raise WireError("cast_snapshot_ambiguous_player")
-            found = {"player_state_net_guid": state, "identity_row_ordinal": same[0][0]}
-        if found is None:
+            # Invalidations count too. Cast clocks have already passed the u32 check.
+            counts = Counter(t for _, t, _, _ in history if type(t) is int)
+            for j, t, _, value in history:
+                if value is not None:
+                    key = t, value
+                    unique = counts[t] == 1 and key not in self.identities
+                    self.identities[key] = (state, j) if unique else None
+        self.history.clear()
+
+    def resolve(self, subject, row, i):
+        key = row["time_ms"], subject
+        if key not in self.identities:
             raise WireError("cast_snapshot_missing_player")
-        return found
+        match = self.identities[key]
+        if match is None:
+            raise WireError("cast_snapshot_ambiguous_player")
+        return {"player_state_net_guid": match[0], "identity_row_ordinal": match[1]}
 
 
 def _populations(export, manifest, read):
@@ -74,6 +82,8 @@ def _populations(export, manifest, read):
     # Even the last identity in a snapshot can resolve its first cast.
     for i, row in read(select=lambda batch: pc.invert(_casts(batch))):
         decoders[row["checkpoint_index"]].roster.observe(i, row)
+    for decoder in decoders.values():
+        decoder.roster.index_identities()
 
     def windows(columns=None):
         return grouped(read(columns, select=_casts), ARRAY)
@@ -161,7 +171,8 @@ class Snapshots:
                 "later_main_update": position < len(series), "slots": slots}
 
     def records(self, export, manifest, counts):
-        with checkpoint_rows(export, _mask, ("field_name", "group_path", "handle")) as read:
+        mask = partial(_mask, pa.array(sorted(PLAYER_STATE_GROUPS)))
+        with checkpoint_rows(export, mask, ("field_name", "group_path", "handle")) as read:
             multiplicity, windows = _populations(export, manifest, read)
             yield from self._records(windows, multiplicity, counts)
 

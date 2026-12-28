@@ -195,27 +195,40 @@ def _complete(events):
             and values[6:] == [0, -1.0, 0])
 
 
-def _timeouts(rows, votes, build):
-    measured = build in TIMEOUT_BUILDS
-    windows, pending = [], []
+def _windows(rows):
+    pending = []
     for row in rows:
         if row["field"] == CALLER and row["value"] and pending:
-            windows.append(pending)
+            yield pending
             pending = []
         pending.append(row)
         if row["field"] == STATE and row["value"] == 0:
-            windows.append(pending)
+            yield pending
             pending = []
     if pending:
-        windows.append(pending)
-    for events in windows:
-        first = events[0]
+        yield pending
+
+
+def _timeout_decisions(votes):
+    decisions = {}
+    for vote in votes:
+        if (vote["kind"] == "timeout" and vote["threshold_met"] and vote["valid_roster"]
+                and vote["tallies_within_roster"] and vote["decision"]):
+            key = vote["requester"], vote["decision"]["time_ms"]
+            decisions[key] = vote["actor_net_guid"] if key not in decisions else None
+    return decisions
+
+
+def _timeouts(rows, votes, build):
+    measured = build in TIMEOUT_BUILDS
+    decisions = None
+    for events in _windows(rows):
         complete = _complete(events)
-        candidates = [v for v in votes if v["kind"] == "timeout" and v["threshold_met"] and v["valid_roster"]
-                      and v["tallies_within_roster"]
-                      and v["requester"] == first["value"] and v["decision"]
-                      and v["decision"]["time_ms"] == first["time_ms"]] if complete and measured else []
-        match = candidates[0]["actor_net_guid"] if len(candidates) == 1 else None
+        match = None
+        if complete and measured:
+            if decisions is None:
+                decisions = _timeout_decisions(votes)
+            match = decisions.get((events[0]["value"], events[0]["time_ms"]))
         yield {"events": events, "complete": complete, "measured_build": measured, "vote_actor_net_guid": match}
 
 

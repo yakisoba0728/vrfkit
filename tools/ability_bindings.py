@@ -18,7 +18,7 @@ class Rounds:
 
     @classmethod
     def read(cls, export):
-        return cls(read_candidates(export, "roundStarted"), indexed=True)
+        return read_candidates(export, "roundStarted", consume=lambda rows: cls(rows, indexed=True))
 
     def __init__(self, events, *, indexed=False):
         self.starts = []

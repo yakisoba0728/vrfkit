@@ -369,11 +369,11 @@ _EVENT_PAYLOAD = ("group", "word0", "word1", "payload_tag", "payload_size", "pay
 EVENT_BATCH_SIZE = 8192
 
 
-def read_events(path, groups, columns=("group", "time1"), *, layouts=None, all_columns=False):
-    """Return (physical ordinal, row) pairs, including contradictory payload labels.
+def read_events(path, groups, columns=("group", "time1"), *, layouts=None, all_columns=False, consume=list):
+    """Feed (physical ordinal, row) pairs, including contradictory labels, to a synchronous consumer.
 
-    Scan the complete projection before consumers validate individual rows.
-    This keeps a read failure ahead of a bad candidate from an earlier batch.
+    Retain a list only when the caller needs multiple passes over the candidates.
+    A source failure must still precede a bad candidate from an earlier batch.
     """
     import pyarrow as pa
     import pyarrow.compute as pc
@@ -414,17 +414,23 @@ def read_events(path, groups, columns=("group", "time1"), *, layouts=None, all_c
                 for _ in source.iter_batches(columns=projection, batch_size=EVENT_BATCH_SIZE, use_threads=False):
                     pass
                 raise
-        result = []
-        for base, batch, mask in selected_batches(source, projection, selected, batch_size=EVENT_BATCH_SIZE):
-            result.extend(rows_at(batch.select(projection), pc.indices_nonzero(mask), base))
-            del batch, mask
-    return result
+        batches = selected_batches(source, projection, selected, batch_size=EVENT_BATCH_SIZE)
+        rows = (pair for base, batch, mask in batches
+                for pair in rows_at(batch.select(projection), pc.indices_nonzero(mask), base))
+        try:
+            return consume(rows)
+        except (ValueError, TypeError, KeyError):
+            for _ in batches:
+                pass
+            raise
 
 
 def read_round_starts(export: Path):
     """Return parallel start times and round numbers for time-based joins."""
-    starts = read_events(export / "events.parquet", ("roundStarted",), ("group", "time1", "word0"))
-    rows = ordered_round_starts((r["time1"], r["word0"]) for _, r in starts)
+    def starts(pairs):
+        return ordered_round_starts((r["time1"], r["word0"]) for _, r in pairs)
+
+    rows = read_events(export / "events.parquet", ("roundStarted",), ("group", "time1", "word0"), consume=starts)
     return [t for t, _ in rows], [n for _, n in rows]
 
 

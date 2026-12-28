@@ -12,13 +12,14 @@ from pathlib import Path
 import struct
 
 import pyarrow.compute as pc
+import pyarrow.parquet as pq
 
 import extract_kill_observations as observation_extractor, kill_state
 from atomic_io import count_lines, run_json_cli, sha256_file as file_sha, source_hashes
-from domain_lifetimes import Dormancy
+from domain_lifetimes import LIFETIME_COLUMNS, Dormancy
 from domain_report import source_files
 from export_scan import is_u32, read_events
-from wire_bits import (InputError, column_records, exact_ref, iter_selected, raw_hex, read_parquet,
+from wire_bits import (InputError, column_records, exact_ref, iter_selected, raw_hex, require_projection,
                        require_u32_keys, text_mask, valid_window)
 
 MAX_REPLICATION_LAG_MS = 50
@@ -87,6 +88,30 @@ class ActorIdentityIndex:
             previous.append({'coordinate': coordinate,
                              'event': event, 'class_path': row['class_path'],
                              'source_row': ordinal, 'channels': [channel]})
+        self._mappings_from(player_states)
+
+    @classmethod
+    def read(cls, export):
+        fields = export / "fields.parquet"
+        with pq.ParquetFile(export / "actors.parquet", pre_buffer=False) as source:
+            # Read every column as before, converting only lifecycle values.
+            # A missing channel remains different from a present null.
+            require_projection(source, None)
+            names = [k for k in LIFETIME_COLUMNS if k in source.schema_arrow.names]
+            batches = source.iter_batches(batch_size=8192, use_threads=False)
+            rows = (row for batch in batches for row in column_records(batch.select(names)))
+            try:
+                index = cls(rows, ())
+            except (KeyError, InputError, TypeError):
+                # Both source scans used to finish before actor validation.
+                for _ in batches:
+                    pass
+                player_state_rows(fields)
+                raise
+        index._mappings_from(player_state_rows(fields))
+        return index
+
+    def _mappings_from(self, player_states):
         for ordinal, row in player_states:
             if row['field_name'] != 'PlayerState' or row['object_net_guid'] is not None:
                 continue
@@ -190,8 +215,9 @@ def event_candidate(row, *groups):
     return None
 
 
-def read_candidates(export, *groups, all_columns=False):
-    return read_events(export / "events.parquet", groups, layouts=EVENT_LAYOUTS, all_columns=all_columns)
+def read_candidates(export, *groups, all_columns=False, consume=list):
+    return read_events(export / "events.parquet", groups, layouts=EVENT_LAYOUTS, all_columns=all_columns,
+                       consume=consume)
 
 
 def event_issue(row, group, mismatch="payload_group"):
@@ -377,9 +403,7 @@ def extract(export):
     inputs, manifest_hash = observation_extractor.input_hashes(export, file_sha, 'events')
     observations = observation_extractor.extract(export, hashes=(inputs, manifest_hash))
     projection = kill_state.project_kill_state(observations)
-    actor_rows = list(column_records(read_parquet(export / 'actors.parquet', use_threads=False)))
-    identity = ActorIdentityIndex(actor_rows, player_state_rows(export / 'fields.parquet'))
-    del actor_rows
+    identity = ActorIdentityIndex.read(export)
     identity_counts = Counter({side+':'+status: 0 for side in ('killer', 'victim')
                                for status in IDENTITY_STATUSES})
     rounds, deaths = _read_events(export, identity, identity_counts)

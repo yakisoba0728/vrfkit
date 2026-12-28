@@ -253,6 +253,18 @@ class ReportTests(TempDirTestCase):
                     self.assertEqual(list(Snapshots().records(src, manifest, actual)), expected)
                     self.assertEqual(actual, counts)
 
+    def test_a_second_write_or_tombstone_on_the_same_state_invalidates_the_identity(self):
+        for damage in (False, True):
+            src = saved_export(self.tmp(), identities=(30, 30))
+            path = src / "checkpoint_fields.parquet"
+            rows = read_parquet(path).to_pylist()
+            if damage:
+                rows[-1]["field_name"] = "damaged"
+                write(src, "checkpoint_fields", rows, CHECKPOINT_FIELD_SCHEMA)
+            with self.subTest(damage=damage):
+                result, = Snapshots().records(src, load_manifest(src), Counter())
+                self.assertEqual(result["status"], "cast_snapshot_ambiguous_player")
+
     def test_spill_closes_on_consumer_stop_and_checks_labels_before_registries(self):
         src = saved_export(self.tmp(), copies=2)
         manifest = load_manifest(src)

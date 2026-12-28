@@ -136,6 +136,20 @@ class MatchVoteTests(unittest.TestCase):
                 self.assertTrue(window["measured_build"])
                 self.assertEqual(window["vote_actor_net_guid"], expected)
 
+    def test_repeated_timeout_keys_never_recover_uniqueness_on_a_third_claim(self):
+        result = summary(ballot(TIMEOUT, finish=True) + timed(), TIMEOUT)
+        vote, = result["histories"]
+        first = result["timeouts"][0]["events"]
+        second = [dict(row, time_ms=row["time_ms"] + 100) for row in first]
+        rows = first + second + first[:2]
+        options = [vote, dict(vote, actor_net_guid=70), dict(vote, actor_net_guid=80),
+                   dict(vote, decision=dict(vote["decision"], time_ms=200)),
+                   dict(vote, requester=24, actor_net_guid=90, decision=dict(vote["decision"], time_ms=200))]
+        windows = list(votes._timeouts(rows, options, team.P + "13.05"))
+        self.assertEqual([r["events"] for r in windows], [first, second, first[:2]])
+        self.assertEqual([r["complete"] for r in windows], [True, True, False])
+        self.assertEqual([r["vote_actor_net_guid"] for r in windows], [None, 60, None])
+
     def test_counts_following_the_decision_are_labeled_and_later_ticks_cannot_confirm_it(self):
         rows = ballot(needed=None)
         rows.append(row(YES[SURRENDER], 3, team.number(2), 100))

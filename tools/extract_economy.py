@@ -335,7 +335,8 @@ def _info_players(reads, positions, subjects, counts, bindings):
 
 
 def _switch_times(export: Path) -> list:
-    times = [r["time1"] for _, r in read_events(export / "events.parquet", ("switchTeams",))]
+    times = read_events(export / "events.parquet", ("switchTeams",),
+                        consume=lambda rows: [r["time1"] for _, r in rows])
     for time in times:
         if not is_u32(time):
             raise ValueError(f"switchTeams event has no usable time: {time!r}")

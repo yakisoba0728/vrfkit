@@ -281,6 +281,16 @@ class DeliveryTests(unittest.TestCase):
                 for reason in sorted(set().union(*reasons.values())):
                     self.assertEqual(counts[reason], int(reason in expected), reason)
 
+    def test_ambiguous_delivery_still_claims_another_calls_only_candidate(self):
+        ledger = prepared()
+        sequence(ledger)
+        delivery(ledger, 30, item=402, component=412)
+        sequence(ledger, 32)
+        delivery(ledger, 50)
+        rows = [r for r in ledger.results()["calls"] if r["function"] == FULFILL]
+        self.assertEqual([r["purchase_status"] for r in rows], ["ambiguous_purchase", "used_purchase"])
+        self.assertEqual([r["purchase"] for r in rows], [None, None])
+
     def test_multiple_candidates_and_multiple_claims_preserve_ambiguity(self):
         for repeated in (True, False):
             ledger = prepared()

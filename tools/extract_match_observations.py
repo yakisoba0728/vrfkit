@@ -181,10 +181,14 @@ def _value_at(timeline, time_ms: int, packet_id: int):
 
 def _event_times(path):
     times = {"roundStarted": [], "spikeDefused": [], "switchTeams": []}
-    for ordinal, row in read_events(path, times):
-        if not is_u32(row["time1"]):
-            raise InputError(f"events row {ordinal} has invalid time1")
-        times[row["group"]].append(row["time1"])
+
+    def collect(pairs):
+        for ordinal, row in pairs:
+            if not is_u32(row["time1"]):
+                raise InputError(f"events row {ordinal} has invalid time1")
+            times[row["group"]].append(row["time1"])
+
+    read_events(path, times, consume=collect)
     for values in times.values():
         values.sort()
     return times
