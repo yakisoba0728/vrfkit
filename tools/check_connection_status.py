@@ -22,9 +22,10 @@ from extract_kill_ledger import read_candidates
 from movement_evidence import Actors
 from replication_schema import read_declarations
 import team_state
-from wire_bits import (FIELD_LABELS, WireError, checkpoint_labels, iter_selected, load_net_guids,
+from wire_bits import (FIELD_LABELS, InputError, WireError, checkpoint_labels, iter_selected, load_net_guids,
                        projected_file, remember_checkpoint, rows_at, text_mask)
 
+ACTOR_BATCH_ROWS = 16_384
 PROBE = ["group_path", "field_name", "compatible_checksum", "handle"]
 COORDS = ["actor_net_guid", "channel_index", "time_ms", "packet_id"]
 COLUMNS = [*PROBE, *COORDS, "object_net_guid", "raw_bits", "bit_count",
@@ -59,22 +60,70 @@ def _rows(export, build, saved):
                          require_columns=True, text_columns=FIELD_LABELS)
 
 
+def _actor_rows(source, columns, labels):
+    """Select opens and all earlier and later activity of the same GUID."""
+    paths = pa.array(GROUPS)
+    schema = source.schema_arrow
+    guid = "actor_net_guid"
+
+    def relevant(batch):
+        return pc.filter(batch[guid], pc.is_in(batch["class_path"], paths))
+
+    # Legacy checkpoint coordinates need the full-column type, range and
+    # null checks in that order before any checkpoint label is examined.
+    if (source.metadata.num_rows <= ACTOR_BATCH_ROWS or schema.field(guid).type != pa.uint32()
+            or (labels is not None and (schema.field("checkpoint_index").nullable
+                                        or schema.field("checkpoint_index").type != pa.uint32()))):
+        table = source.read(columns=columns, use_threads=False)
+        if labels is not None:
+            checkpoint_labels(table, labels)
+        positions = pc.indices_nonzero(pc.is_in(table[guid], pc.unique(relevant(table))))
+        yield from rows_at(table, positions, 0)
+        return
+
+    # Discover actors across all snapshots. A later matching open also
+    # selects earlier closes and conflicting opens, regardless of class.
+    wanted = set()
+    for batch in source.iter_batches(columns=[guid, "class_path"], batch_size=ACTOR_BATCH_ROWS, use_threads=False):
+        wanted.update(pc.unique(relevant(batch)).to_pylist())
+    targets = pa.array(list(wanted), type=pa.uint32())
+    del wanted
+    base = 0
+    checked = None if labels is None else labels.copy()
+    pending = None
+    for batch in source.iter_batches(columns=columns, batch_size=ACTOR_BATCH_ROWS, use_threads=False):
+        if checked is not None and pending is None:
+            try:
+                checkpoint_labels(batch, checked)
+            except InputError as exc:
+                pending = exc
+        if pending is None and len(targets):
+            yield from rows_at(batch, pc.indices_nonzero(pc.is_in(batch[guid], targets)), base)
+        base += len(batch)
+    if checked is not None:
+        labels.update(checked)
+        if pending is not None:
+            raise pending
+
+
 def _actors(export, saved, labels=None):
     path = export / ("checkpoint_actors.parquet" if saved else "actors.parquet")
     columns = [*COORDS, "class_path", "event"] + (["checkpoint_index"] if saved else [])
+    buckets = defaultdict(Actors)
     with projected_file(path, columns, text_columns=("class_path", "event")) as source:
         if saved:
             columns.append("checkpoint_id")
-        table = source.read(columns=columns, use_threads=False)
-    if saved:
-        checkpoint_labels(table, {} if labels is None else labels)
-    # Restrict materialization to actors with a relevant open. Include
-    # their closes and any conflicting opens, regardless of class.
-    selected = table.filter(pc.is_in(table["class_path"], pa.array(GROUPS)))
-    positions = pc.indices_nonzero(pc.is_in(table["actor_net_guid"], pc.unique(selected["actor_net_guid"])))
-    buckets = defaultdict(Actors)
-    for ordinal, row in rows_at(table, positions, 0):
-        buckets[row.get("checkpoint_index")].add(ordinal, row)
+            if labels is None:
+                labels = {}
+        rows = _actor_rows(source, columns, labels if saved else None)
+        try:
+            for ordinal, row in rows:
+                buckets[row.get("checkpoint_index")].add(ordinal, row)
+        except InputError:
+            # Read errors and conflicting labels precede lifetime validation.
+            for _ in rows:
+                pass
+            raise
     return dict(buckets)
 
 

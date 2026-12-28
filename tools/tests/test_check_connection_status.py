@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import unittest
+from unittest import mock
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -14,7 +15,7 @@ from test_connection_history import owned
 from test_connection_scope import (ARRAY, BUILD, ONE, OWNER, PLAYER, PLAYERS, TWO,
                                    actors, identities, parent, row, schema)
 from test_connection_windows import entry
-from wire_bits import WireError
+from wire_bits import InputError, WireError
 from wire_fixtures import CHECKPOINT_FIELD_SCHEMA, FIELD_SCHEMA, field_row, packed
 
 TEAM = "/Script/ShooterGame.BombTeamComponent"
@@ -46,6 +47,63 @@ def write_table(root, name, rows, layout=None):
 
 
 class CheckTests(TempDirTestCase):
+    def actor_source(self, root, rows):
+        schema = pa.schema([*(pa.field(k, pa.uint32()) for k in checker.COORDS),
+                            ("class_path", pa.string()), ("event", pa.string()),
+                            pa.field("checkpoint_index", pa.uint32(), nullable=False),
+                            ("checkpoint_id", pa.string())])
+        write_rows(root / "checkpoint_actors.parquet", rows, schema, row_group_size=2)
+
+    @mock.patch.object(checker, "ACTOR_BATCH_ROWS", 2)
+    def test_last_batch_identifies_an_earlier_close_in_its_own_snapshot(self):
+        root = self.tmp()
+        row = dict(actors()[0], checkpoint_index=1, checkpoint_id="shared")
+        other = dict(row, actor_net_guid=700, class_path="Other")
+        self.actor_source(root, [other, dict(row, event="close", class_path=None),
+                                 dict(other, checkpoint_index=3), dict(row, class_path="Other", checkpoint_index=2),
+                                 dict(row, checkpoint_index=2)])
+        labels = {}
+        buckets = checker._actors(root, True, labels)
+        self.assertEqual(labels, {1: "shared", 2: "shared", 3: "shared"})
+        self.assertEqual(list(buckets), [1, 2])
+        self.assertEqual(buckets[1].closes[8]["physical_row_ordinal"], 1)
+        self.assertEqual(buckets[2].opens[8]["physical_row_ordinal"], 4)
+        self.assertEqual(buckets[2].conflicts, {8})
+        self.assertNotIn(700, buckets[1].opens)
+
+    @mock.patch.object(checker, "ACTOR_BATCH_ROWS", 1)
+    def test_late_unselected_label_error_precedes_bad_actor_coordinates(self):
+        root = self.tmp()
+        row = dict(actors()[0], checkpoint_index=1, checkpoint_id="one")
+        bad = dict(row, packet_id=None)
+        other = dict(row, actor_net_guid=700, class_path="Other")
+        self.actor_source(root, [bad, other, dict(other, checkpoint_id="different")])
+        with self.assertRaisesRegex(InputError, "invalid or conflicting checkpoint_id"):
+            checker._actors(root, True)
+        self.actor_source(root, [other, bad, other])
+        with self.assertRaisesRegex(InputError, "actors row 1 has invalid packet_id"):
+            checker._actors(root, True)
+
+    @mock.patch.object(checker, "ACTOR_BATCH_ROWS", 1)
+    def test_late_actor_read_failure_leaves_the_shared_labels_untouched(self):
+        root = self.tmp()
+        row = dict(actors()[0], checkpoint_index=1, checkpoint_id="one")
+        self.actor_source(root, [dict(row, packet_id=None), dict(row, checkpoint_id="other"), row])
+        scan = pq.ParquetFile.iter_batches
+
+        def fail_last(reader, **options):
+            for index, batch in enumerate(scan(reader, **options)):
+                if index == 2 and "checkpoint_index" in options["columns"]:
+                    raise OSError("truncated actors")
+                yield batch
+
+        labels = {2: "original"}
+        with mock.patch.object(pq.ParquetFile, "iter_batches", fail_last):
+            with self.assertRaisesRegex(OSError, "truncated actors"):
+                checker._actors(root, True, labels)
+        self.assertEqual(labels, {2: "original"})
+        (root / "checkpoint_actors.parquet").unlink()
+
     def test_filtering_unrelated_actors_keeps_their_place_in_physical_order(self):
         root = self.tmp()
         opening = actors()[0]
