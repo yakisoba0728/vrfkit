@@ -31,6 +31,8 @@ pub struct Selection {
     pub item_inputs: bool,
     /// Ordered ability role and infrastructure observations.
     pub lineage: bool,
+    /// Ordered transforms, Tidal Wave chunks, rewind and missile paths.
+    pub walls: bool,
 }
 
 impl Selection {
@@ -47,6 +49,7 @@ impl Selection {
             items: true,
             item_inputs: true,
             lineage: true,
+            walls: true,
         }
     }
 
@@ -109,6 +112,7 @@ pub struct History {
     pub streaks: Option<economy::streaks::History>,
     pub items: Option<items::History>,
     pub lineage: Option<abilities::lineage::History>,
+    pub walls: Option<abilities::walls::History>,
 }
 
 /// One physical record scan shared by the selected projections.
@@ -126,6 +130,7 @@ pub struct Builder {
     streaks: Option<economy::streaks::Builder>,
     items: Option<items::Builder>,
     lineage: Option<abilities::lineage::Builder>,
+    walls: Option<abilities::walls::Builder>,
 }
 
 impl Default for Builder {
@@ -159,6 +164,7 @@ impl Builder {
                 .then(ultimates::rewards::Builder::default),
             streaks: selection.streaks.then(economy::streaks::Builder::default),
             lineage: selection.lineage.then(abilities::lineage::Builder::default),
+            walls: selection.walls.then(abilities::walls::Builder::default),
             items: (selection.items || selection.item_inputs)
                 .then(|| items::Builder::new(selection.item_inputs)),
         }
@@ -213,6 +219,9 @@ impl Builder {
                 .as_deref()
                 .and_then(vrf_decode::measured_version)
                 .ok_or(Error::Unsupported)?;
+            if let Some(b) = &mut self.walls {
+                b.observe(self.context.actors(), *batch, row, version);
+            }
             if let Some(b) = &mut self.lineage {
                 b.observe(self.context.actors(), *batch, row, version);
             }
@@ -292,6 +301,7 @@ impl Builder {
             )
         });
         Ok(History {
+            walls: self.walls.map(|b| b.finish(self.context.actors())),
             lineage: self
                 .lineage
                 .map(|b| b.finish(&self.context, roster.as_ref().map_err(|e| *e))),

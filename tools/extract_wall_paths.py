@@ -8,6 +8,7 @@ component. Absolute alignment cannot establish which way the wall faces.
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
 from collections import Counter
 from contextlib import closing
 from pathlib import Path
@@ -17,17 +18,18 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from ability_classes import ABILITY_CLASSES
+from ability_lineage import Lifetime, Position
 from atomic_io import count_lines, load_manifest, run_json_cli
 from checksum_model import CLASS_NET_CACHE, chain_checksum
 from continuous_effects import split_calls
-from continuous_values import scalar, transform
+from continuous_values import scalar, transform, vector
 from domain_report import closed_counts, source_files
 from export_scan import character_asset, release_builds
-from inventory_slots import row_reference
+from inventory_slots import BUILDS, row_reference
 from movement_evidence import Actors
 from replication_schema import main_declarations
-from wire_bits import (FIELDS, FIELD_LABELS, WireError, check_typed_column, field_scope, iter_selected,
-                       require_field_keys, same_coordinates, text_mask)
+from wire_bits import (FIELDS, FIELD_LABELS, InputError, WireError, array_window, check_typed_column,
+                       exact_ref, field_scope, iter_selected, require_field_keys, same_coordinates, text_mask)
 
 SCHEMA_VERSION = 1
 COUNT_KEYS = ("candidates", "transform_triple", "rejected", "actors", "projectile_links",
@@ -197,6 +199,215 @@ def build(export, *, with_directions=False, array=list):
     counts["actors"] = len(clocks)
     return dict(schema_version=SCHEMA_VERSION, counts=closed_counts(counts, COUNT_KEYS),
                 with_directions=with_directions, points=points, rejected=rejected)
+
+
+# The optional query keeps the v1 point columns and counts stable. Tidal Wave
+# is a different actor and array from the Mage Q wall anchor RPC.
+WAVE = character_asset("Mage/S0/Ability_X/GameObject_Mage_X_TidalWave")
+CHUNK = character_asset("Mage/S0/Ability_X/GameObject_Mage_X_TidalWave_Chunk")
+REWIND = character_asset("Terra/S0/Ability_E/Ability_Terra_E_RewindTime")
+MISSILE = character_asset("Cashew/S0/Ability_E/AIPawn_Cashew_E_SeekingTargetMissile")
+LISTS = {
+    WAVE: (15, "AliveChunks", 2654240405, 2056926411),
+    REWIND: (63, "RewindPath", 2339181609, 4092020915),
+    MISSILE: (62, "CurrentPathPoints", 1988749543, 2806934028),
+}
+PATH_BUILDS = {
+    WAVE: release_builds("12.00 13.01 13.02 13.04 13.05 13.10 13.11 china-13.11"),
+    REWIND: release_builds("11.07 11.09 12.01 12.02 12.04 12.09 13.01 13.02 13.04 13.05 13.06 13.10 13.11 china-13.11"),
+    MISSILE: release_builds("12.05 12.08 13.01 13.02 13.04 13.05 13.10 13.11"),
+}
+
+
+def _slot(group, build):
+    if group == REWIND:
+        if build == "++Ares-Core+release-11.09":
+            return 64
+        if build == "++Ares-Core+release-12.09":
+            return 62
+    return LISTS[group][0]
+
+
+Vec3 = tuple[float, float, float]
+
+
+class Projectile(NamedTuple):
+    reference: int
+    location: Vec3
+    valve_distance: float
+    target: Lifetime | None
+
+
+@dataclass(frozen=True, slots=True)
+class Point:
+    lifetime: Lifetime
+    first: Position
+    last_row: int
+    function: str
+    rotation_xyz: Vec3
+    translation: Vec3
+    scale: Vec3
+    projectile: Projectile | None
+    previous_row: int | None
+
+    @property
+    def direction_xy(self):
+        """The positive omitted-component branch only. A facing is unproved."""
+        return _direction(self.rotation_xyz)
+
+
+class Sample(NamedTuple):
+    index: int
+    at: Position
+    location: Vec3 | None
+    reference: int | None
+    # Only a live chunk on the correct class at the write. An unresolved
+    # future target cannot become a link retroactively on the next resize.
+    target: Lifetime | None
+
+
+@dataclass(frozen=True, slots=True)
+class Window:
+    lifetime: Lifetime
+    at: Position
+    edits: tuple[Sample, ...]
+    slots: tuple[Sample | None, ...]
+
+    def live_chunks(self):
+        return (s for s in self.slots if s and s.target and s.target.includes(self.at))
+
+
+class Refusal(NamedTuple):
+    first_row: int
+    last_row: int
+    reason: str
+
+
+@dataclass(frozen=True, slots=True)
+class History:
+    points: tuple[Point, ...]
+    windows: tuple[Window, ...]
+    rejected: tuple[Refusal, ...]
+
+    def for_actor(self, actor):
+        return (p for p in self.points if p.lifetime.actor == actor)
+
+    def paths(self, actor):
+        return (p for p in self.windows if p.lifetime.actor == actor)
+
+    def segments(self):
+        """Successive, uninterrupted calls with nonzero horizontal displacement."""
+        by_row = {p.first.row: p for p in self.points}
+        for point in self.points:
+            prev = by_row.get(point.previous_row)
+            if (prev and prev.lifetime == point.lifetime and
+                    prev.translation[:2] != point.translation[:2]):
+                yield prev, point
+
+
+def _target(actors, actor, at, path):
+    opened = actors.at(actor, at.clock())
+    if opened and opened["class_path"] == path and actor and not actor & 1:
+        return Lifetime.read(actors, actor)
+    return None
+
+
+def _point(actors, row):
+    actor = row["actor_net_guid"]
+    at = Position.read(row["first_row_ordinal"], dict(row, object_net_guid=None))
+    tail = row["projectile"]
+    projectile = None
+    if tail:
+        target = _target(actors, tail["net_guid"], at, PROJECTILE)
+        projectile = Projectile(tail["net_guid"], tail["location"], tail["valve_distance"], target)
+    return Point(Lifetime.read(actors, actor), at, row["last_row_ordinal"], row["function"],
+                 row["rotation_xyz"], row["translation"], row["scale"], projectile,
+                 row["previous_row_ordinal"])
+
+
+def _list_mask(batch):
+    paths = text_mask(batch, "group_path", pc.is_in, pa.array(tuple(LISTS)))
+    names = text_mask(batch, "field_name", pc.is_in, pa.array([m[1] for m in LISTS.values()]))
+    return pc.and_(pc.is_null(batch["object_net_guid"]), pc.or_kleene(paths, names))
+
+
+def _path(row, i, actors, declared, prior, build):
+    group = row["group_path"]
+    if build not in PATH_BUILDS[group]:
+        raise WireError("path_build")
+    h = _slot(group, build)
+    _, key, crc, child = LISTS[group]
+    schema = declared.get(group, {})
+    op = actors.on_channel(row)
+    if (not op or op["class_path"] != group or row["object_net_guid"] is not None
+            or not same_coordinates(row, row) or row["actor_net_guid"] & 1
+            or row["field_name"] != key or row["handle"] != h or row["compatible_checksum"] != crc
+            or schema.get(h) != (key, crc) or schema.get(h + 1) != (key, child)):
+        raise WireError("path_identity")
+    check_typed_column(row, None, "path_projection")
+    at = Position.read(i, row)
+    if prior and (prior.at.packet_id > at.packet_id or prior.at.time_ms > at.time_ms
+                  or prior.at.row >= i or prior.lifetime != Lifetime.read(actors, at.actor)):
+        raise WireError("path_clock")
+    (size, edits, leaves), trailer = array_window(row["raw_bits"], row["bit_count"], {h + 1}, canonical=True)
+    if trailer or edits != len(leaves):
+        raise WireError("path_window")
+    slots = list(prior.slots[:size]) if prior else []
+    slots += [None] * (size - len(slots))
+    changed = []
+    for index, _, width, raw in leaves:
+        if group == WAVE:
+            actor = exact_ref(raw, width)
+            if actor & 1:
+                raise WireError("chunk_static")
+            entry = Sample(index, at, None, actor, _target(actors, actor, at, CHUNK))
+        else:
+            entry = Sample(index, at, vector(raw, width), None, None)
+        changed.append(entry)
+        slots[index] = entry
+    refs = [s.reference for s in slots if s and s.reference]
+    if len(set(refs)) != len(refs):
+        raise WireError("chunk_duplicate")
+    return Window(Lifetime.read(actors, at.actor), at, tuple(changed), tuple(slots))
+
+
+def evidence(export: Path | str) -> History:
+    """Return checked transforms and separate chunk or path updates in source order."""
+    export = Path(export)
+    manifest = load_manifest(export)
+    if manifest["replay_build"] not in BUILDS:
+        raise WireError("path_build")
+    data = build(export)
+    actors = Actors.read(export)
+    points = tuple(_point(actors, row) for row in data["points"])
+    refused = [Refusal(r["first_row_ordinal"], r["last_row_ordinal"], r["reason"])
+               for r in data["rejected"]]
+    declared = main_declarations(manifest, paths=set(LISTS))
+    windows, latest = [], {}
+    for i, row in iter_selected(export / "fields.parquet", FIELDS, _list_mask):
+        path, actor = row["group_path"], row["actor_net_guid"]
+        kind = LISTS.get(path)
+        require_field_keys(i, row)
+        if not kind:
+            # A changed label on a known receiver breaks its inherited snapshot.
+            opened = actors.on_channel(row)
+            if not opened or opened["class_path"] not in LISTS:
+                continue
+            path = opened["class_path"]
+            kind = LISTS[path]
+        if row["handle"] != _slot(path, manifest["replay_build"]) and row["field_name"] != kind[1]:
+            continue
+        try:
+            if row["group_path"] != path:
+                raise WireError("path_identity")
+            window = _path(row, i, actors, declared, latest.get(actor), manifest["replay_build"])
+        except InputError as error:
+            latest.pop(actor, None)
+            refused.append(Refusal(i, i, str(error)))
+            continue
+        windows.append(window)
+        latest[actor] = window
+    return History(points, tuple(windows), tuple(sorted(refused)))
 
 
 def summarize(document, out):

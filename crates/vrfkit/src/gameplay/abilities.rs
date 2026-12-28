@@ -34,6 +34,7 @@ mod tests;
 #[cfg(all(test, feature = "export"))]
 pub(crate) use tests::example_cast;
 mod timing;
+pub mod walls;
 mod window;
 
 pub use healing::{Binding, Comparison, Counter, Heal, Prefix, Proof, Reason};
