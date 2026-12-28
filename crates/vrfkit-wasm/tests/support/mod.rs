@@ -132,7 +132,7 @@ fn content_block(input_body: &[bool]) -> BitWriter {
     actor_block(&plain, ACTOR)
 }
 
-fn movement() -> Vec<u8> {
+fn movement(repeats: usize) -> Vec<u8> {
     let block = content_block(&[]);
     let mut opened = BitWriter::new();
     opened.int_packed(ACTOR).extend_bits(&block);
@@ -146,7 +146,8 @@ fn movement() -> Vec<u8> {
         reliable_packet(2, &opened[16..], false, Some((false, true))),
         reliable_packet(2, &block, false, None),
     ];
-    let refs: Vec<_> = packets.iter().map(Vec::as_slice).collect();
+    let mut refs: Vec<_> = packets.iter().map(Vec::as_slice).collect();
+    refs.extend(std::iter::repeat_n(packets[6].as_slice(), repeats));
     // The optional one-bit fast-forward flag is absent in this schema.
     actor_frame(
         1.25,
@@ -213,6 +214,10 @@ pub fn subject() -> String {
 }
 
 pub fn replay(compressed: bool, bound: bool) -> Vec<u8> {
+    with_corrections(compressed, bound, 0)
+}
+
+pub fn with_corrections(compressed: bool, bound: bool, repeats: usize) -> Vec<u8> {
     let info = Info {
         compressed,
         friendly_name: PRIVATE,
@@ -227,7 +232,7 @@ pub fn replay(compressed: bool, bound: bool) -> Vec<u8> {
             replay_data(frames, frames.len())
         }
     };
-    let frames = movement();
+    let frames = movement(repeats);
     data.extend(chunk(1, &payload(&frames)));
     for index in 0..2 {
         data.extend(chunk(2, &checkpoint(index, &checkpoint_tables(&frames), 0)));

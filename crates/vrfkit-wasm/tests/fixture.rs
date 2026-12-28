@@ -93,3 +93,22 @@ fn unbound_body_corruption_and_callbacks_only_return_categories() {
         Err(Failure::Container)
     ));
 }
+
+#[test]
+fn equal_time_queue_accepts_the_limit_and_refuses_the_next_packet() {
+    // Each full packet adds two updates at the common frame timestamp.
+    let mut data = support::with_corrections(false, true, 4094);
+    let at_limit = browser::read(&mut Cursor::new(&data), |_, _, _| Ok(())).unwrap();
+    assert_eq!(at_limit.counts()["movement"], 1);
+    assert_eq!(at_limit.diagnostics()["duplicateTimes"], 8191);
+    data = support::with_corrections(false, true, 4095);
+    let (native, _) = Options::default().read(&data).unwrap();
+    assert_eq!(native.diagnostics()["duplicateTimes"], 8193);
+    assert!(matches!(
+        browser::read(&mut Cursor::new(&data), |_, _, _| Ok(())),
+        Err(Failure::OrderLimit)
+    ));
+    if let Some(dir) = std::env::var_os("VRFKIT_SYNTH_DIR") {
+        fs::write(PathBuf::from(dir).join("order-limit.bin"), data).unwrap();
+    }
+}

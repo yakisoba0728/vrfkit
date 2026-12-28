@@ -134,6 +134,8 @@ def archive(pkg, dest):
 def build(out):
     if capture("git", "status", "--porcelain", "--untracked-files=normal"):
         raise ValueError("Build from a clean tree to bind the manifest to a single revision")
+    if out.resolve().is_relative_to(ROOT):
+        raise ValueError("Choose a package destination outside the source tree")
     if capture("wasm-bindgen", "--version") != "wasm-bindgen " + BINDGEN:
         raise ValueError("Use wasm-bindgen-cli " + BINDGEN)
     if capture("wasm-opt", "--version").split()[:3] != ["wasm-opt", "version", BINARYEN]:
@@ -175,6 +177,13 @@ def build(out):
         if {p.relative_to(pkg).as_posix() for p in pkg.rglob("*") if p.is_file()} != FILES:
             raise ValueError("Unexpected binding output")
         run("node", HERE / "tests/module.mjs", pkg)
+        # Compare the shipping binding against freshly generated native bytes.
+        # No test input or golden belongs in the package or the checkout.
+        fixtures = stage / "fixtures"
+        fixtures.mkdir(mode=0o700)
+        run(*CARGO, "test", "--locked", "-p", "vrfkit-wasm", "--test", "fixture",
+            env=dict(os.environ, VRFKIT_SYNTH_DIR=str(fixtures)))
+        run("node", HERE / "tests/abi.mjs", pkg, fixtures)
         archive(pkg, stage / tarname)
         if capture("git", "rev-parse", "HEAD") != commit or capture("git", "status", "--porcelain"):
             raise ValueError("Source changed during the build")

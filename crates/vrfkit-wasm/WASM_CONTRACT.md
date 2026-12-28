@@ -66,6 +66,23 @@ pending mapped moves, 384,000 retained samples, 64 players, 256 rounds, 4,096
 mapped resets, 128,000 states, 65,536 events and 16,384 loadouts. JSON is
 capped at 33,554,432 bytes. Never truncate or publish a partial result.
 
+Each traversal also checks the following limits.
+
+| Resource | Inclusive maximum |
+| --- | --- |
+| Header payload and following chunk count | 1 MiB and 65,536 chunks |
+| ReplayData payload, declared plain size, total plain size | 32 MiB, 32 MiB, 512 MiB |
+| Event payload and total Event bytes | 1 MiB and 16 MiB |
+| Schema groups, slots, rebuilds, GUIDs and retained strings | 2,048, 262,144, 128, 131,072 and 16 MiB |
+| Packets, fields, actors and raw moves | 2,000,000, 8,000,000, 1,000,000 and 4,194,304 |
+| Borrowed fields and other packet rows with variable bytes | 8 MiB and 4 MiB per batch |
+
+Pass A also allows 16,384 body bindings and 65,536 boundary inputs. Pass B
+checks block minima and compatible summary counters. These checks assume an
+immutable Blob. They cannot establish that two arbitrary callbacks return
+identical content. Parser staging and projection count checks operate on
+decoded data. The module memory maximum is the allocation backstop.
+
 The JS binding throws a number on an application failure. Match only the
 exact integers below, without coercion. Discard the worker on a trap, an
 exception of another type, protocol failure, timeout, stale job or cancellation.
@@ -90,11 +107,45 @@ Keep the previous match and offer local native CLI conversion on failure.
 | 14 | CALLBACK | Invalid progress response or progress exception |
 | 15 | SERIALIZE | Serialization failure or second-write length mismatch |
 
-## Synthetic inputs
+## Building and verifying the package
+
+Build from a clean checkout. Use Python 3.11 or later, Rust 1.86.0 including
+its standard library notices and the `wasm32-unknown-unknown` target,
+`wasm-bindgen-cli` 0.2.126, Binaryen 123 (`wasm-opt`) and Node 26. The CLI
+can be installed using a newer host compiler. The library uses Rust 1.86.0.
+Set `OUT` to a private directory outside the source tree. Both the package
+directory and the adjacent tarball and digest must be new.
+
+```sh
+rustup target add --toolchain 1.86.0 wasm32-unknown-unknown
+cargo +stable install --locked --version 0.2.126 wasm-bindgen-cli
+python3 crates/vrfkit-wasm/build.py --out-dir "$OUT/pkg"
+(cd "$OUT" && sha256sum -c vrfkit-browser-*.tgz.sha256)
+```
+
+The script audits the locked target graph, verifies the linked imports and
+memory limits, instantiates the optimized ES module and exercises the actual
+binding against native synthetic fixtures. It generates a private, script-free
+`@vrfkit/browser` package, a deterministic npm-format tarball and a SHA-256
+sidecar covering the tarball and every file. Check the digest against the
+trusted pin before extracting. Require the exact source revision and version
+in `build.json`. An untagged local handoff has `tag: null`. Preserve the
+licenses and notices when distributing the JS and Wasm assets.
+
+## Independent ABI check
 
 Set `VRFKIT_SYNTH_DIR` to an empty private directory outside the source tree.
-Run `cargo +1.86.0 test --locked -p vrfkit-wasm --test fixture emit_browser_fixture -- --exact`.
-One test produces `plain.bin`, `stored.bin` and the matching native JSON
-goldens `plain.json` and `stored.json`. These exercise a split packet, two
-skipped checkpoints, a late roster and a final correction. Pass only the bytes
-to the worker. Remove all four files after the test.
+
+```sh
+export VRFKIT_SYNTH_DIR
+cargo +1.86.0 test --locked -p vrfkit-wasm --test fixture
+node crates/vrfkit-wasm/tests/module.mjs "$OUT/pkg"
+node crates/vrfkit-wasm/tests/abi.mjs "$OUT/pkg" "$VRFKIT_SYNTH_DIR"
+```
+
+The `emit_browser_fixture` test produces `plain.bin`, `stored.bin` and the
+matching native goldens `plain.json` and `stored.json`. These exercise a split
+packet, two skipped checkpoints, a late roster and a final correction. A
+separate test writes `order-limit.bin` for error 11. Pass only bytes to the
+worker. Remove all five files after the test. The build script runs these
+checks in a temporary directory and removes it automatically.
