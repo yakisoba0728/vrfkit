@@ -5,8 +5,8 @@ borrowed main records and optional snapshots in Rust, and the Python tools for d
 analysis or JSONL conversion. These paths share the existing decoder and
 preservation policy; they expose different output and ownership contracts.
 
-The current release is **0.9.0**. The examples below use `main`, including
-[changes since the tag](../CHANGELOG.md#unreleased). The crates are available
+The current release is **0.9.0**. These examples cover
+[the changes planned for v0.10.0](../CHANGELOG.md#unreleased). The crates are available
 from source. [Record a revision](#select-and-record-the-source) before you
 [add a dependency](#rust-without-parquet).
 
@@ -14,6 +14,7 @@ from source. [Record a revision](#select-and-record-the-source) before you
 | --- | --- | --- |
 | Inspect metadata or check ReplayData framing | `vrfkit inspect` / `validate` | [CLI and verdict scope](USAGE.md#2-cli) |
 | Summarize a match without Parquet (`main`) | `vrfkit gameplay --json` | [Match summary](GAMEPLAY_API.md#read-a-match) |
+| Watch a recording | `vrfkit vrfview` | [Convert and open a bundle](#open-a-replay-in-vrfview) |
 | Read a specific checkpoint (`main`) | `CheckpointReader` | [Checkpoint index](RUST_API.md#direct-checkpoint-reads) |
 | Analyze main and checkpoint tables | `vrfkit export --checkpoints` | [Output schemas](USAGE.md#3-output) |
 | Receive optional snapshot callbacks | `ReplayReader` with `ReadOptions` | [Rust API](RUST_API.md) |
@@ -70,6 +71,56 @@ later successful export replaces that directory as a unit. Publication is
 staged until decoding and every writer succeed; see
 [interrupted exports](USAGE.md#if-an-export-is-interrupted).
 
+## Open a replay in vrfview
+
+If you already have a v1 viewer bundle, open it directly in a trusted
+[vrfview](https://github.com/yakisoba0728/vrfview) instance. Otherwise
+check the **same executable** for `vrfview`, `--sample-hz` and `--gzip`.
+The tagged 0.9.0 binary and builds with default features disabled lack
+this converter. The default source build needs no Python installation.
+
+Use an authorized, unchanged recording and a new output name. In Bash,
+use a private directory and keep the output only after a successful exit.
+
+```bash
+set -eu
+kit=./target/release/vrfkit
+"$kit" --help
+"$kit" inspect match.vrf --json --redact-identifiers
+"$kit" validate match.vrf
+work=$(mktemp -d)
+"$kit" vrfview match.vrf --sample-hz 4 --gzip > "$work/viewer.json.gz"
+printf 'Open %s\n' "$work/viewer.json.gz"
+```
+
+PowerShell 7.4 or later preserves native stdout bytes on redirection.
+Run these commands from the checkout on Windows.
+
+```powershell
+$kit = ".\target\release\vrfkit.exe"
+& $kit --help
+if ($LASTEXITCODE -ne 0) { throw "Check the executable" }
+& $kit validate match.vrf
+if ($LASTEXITCODE -ne 0) { throw "Review validation locally" }
+$work = New-Item -ItemType Directory -Path (Join-Path $env:TEMP ([guid]::NewGuid().ToString()))
+$out = Join-Path $work.FullName "viewer.json.gz"
+& $kit vrfview match.vrf --sample-hz 4 --gzip > $out
+if ($LASTEXITCODE -ne 0) { throw "Discard the incomplete bundle" }
+$out
+```
+
+Use **Open replay** with the resulting file. Check **More → Replay details**
+for the native projection, sample rate and missing layers. For plain JSON,
+omit `--gzip` and use a `.json` filename. A successful validation checks
+framing. Conversion also needs a usable roster, movement and coherent round
+boundaries. See [rates and coverage](USAGE.md#vrfview).
+
+To add checkpoint-based analysis, export with `--checkpoints` and follow
+the viewer project's bridge instructions with its matching Python tools.
+Use Python 3.11+ for this repository's tools. Verify individual report
+outcomes even if conversion succeeds. Keep raw exports private. Redacted
+bundles can still reveal distinctive play patterns.
+
 ## Rust without Parquet
 
 For an application next to the pinned checkout, add:
@@ -97,7 +148,7 @@ revisions; review migration notes when changing the pin. Registry packaging
 and a registry compatibility policy remain separate work, described in
 [release maintenance](../CONTRIBUTING.md#tagged-windows-releases).
 
-Disabling default features removes Arrow, Parquet and Zstd from the Reader's
+Disabling default features removes the viewer, Arrow, Parquet and Zstd from the Reader's
 dependency graph. It keeps the main-stream decoder, typed overlay, raw
 preservation and quality counters. From the vrfkit checkout, these examples
 require no Python packages:

@@ -2,13 +2,25 @@
 
 ## [Unreleased]
 
+**Planned for v0.10.0**
+
 Build from source for these changes. The tagged 0.9.0 CLI and the current
 checkout report the same version. Record the source revision, re-export to
 populate new typed cells and child rows, and check any Rust code that
-constructs records or matches enums. The Parquet columns are unchanged.
+constructs records or matches enums. The Rust export keeps its Parquet
+columns. Python match reports append confirmed-result fields while
+preserving the v1 prefixes.
 
 ### CLI and Rust API
 
+- [Native viewer conversion](docs/USAGE.md#vrfview) writes a redacted
+  v1 JSON bundle or a single gzip member. Sampling defaults to 12 Hz,
+  accepts 0 for distinct timestamps and supports rates through 1000 Hz.
+  Default builds expose six commands. Core-only builds omit both
+  `export` and `vrfview` from help.
+- Redacted inspection, gameplay JSON and viewer failures suppress input
+  paths and surplus arguments. The plain gameplay summary labels players
+  with a resolved team separately from the JSON pair counts.
 - `vrfkit gameplay match.vrf --json` produces a main-stream match summary
   without an export. It omits account IDs and player names and reports
   coverage, rounds, teams, spike custody, deaths and rewards. The
@@ -16,8 +28,12 @@ constructs records or matches enums. The Parquet columns are unchanged.
   economy, connections, abilities, effects, targets and health.
 - [`CheckpointReader`](docs/RUST_API.md#direct-checkpoint-reads) indexes
   snapshots for direct reads. `ReadOptions` can select individual wire
-  routes, all 31 routes, raw movement inputs or movement counts without
-  sample rows. Field declaration observers preserve declaration order.
+  routes, all 55 reader routes, raw movement inputs or movement counts
+  without sample rows. Use `Route::all()` or `Route::SUPPORTED` in place of
+  deprecated `Route::ALL` (31). `MatchBuilder::WIRE_ROUTES` requests
+  rewards and round results. `PacketSchema::field` requires an exact path,
+  while `field_by_key` supports aliases. Checkpoint comparisons and actor
+  lists expose snapshot differences and observed frame ranges.
 - `inspect --redact-identifiers` also removes the session GUID and timestamp
   ticks. Terminal output escapes control characters. Path options reject
   missing or empty values. `--` ends option parsing.
@@ -25,10 +41,12 @@ constructs records or matches enums. The Parquet columns are unchanged.
   manifest. It syncs tables and the manifest, preserves Unix directory
   permissions and retries transient Windows rename failures. See
   [recovery after an interrupted export](docs/USAGE.md#if-an-export-is-interrupted).
-- **Source compatibility.** `NetGuidRecord.path` uses `Arc<str>`,
+- **Source compatibility.** The optional actor class and archetype paths
+  and partial checkpoint ID share `Arc<str>`. `NetGuidRecord.path` uses `Arc<str>`,
   `NetGuidEntry.path` borrows that type and `FlattenedField.raw_bits` uses
   `SmallVec<[u8; 16]>`. `FieldType` gained `UniqueNetIdRepl` and
   `StationaryRepMovement`. `DecodeError` gained `UnsupportedStationaryMovement`.
+  Cache setters are fallible and movement RPC results add three fields.
   Several low-level helpers and error variants were removed. See the
   [migration table](docs/RUST_API.md#additions-after-090) for replacements.
 
@@ -55,6 +73,14 @@ constructs records or matches enums. The Parquet columns are unchanged.
 
 ### Analysis and verification
 
+- [Match reports](docs/USAGE.md#tactical-engagements-and-match-reports)
+  separate round starts, awards and unknown outcomes. Use
+  `confirmed_played_rounds` and `confirmed_teams` for completed results.
+- The release guard audits tracked files, the registry inventory and
+  vendored notices. Binary notices include the `simd-adler32` MIT text.
+  The Windows package consumer checks help, redaction and viewer output
+  on a pinned public fixture. [Linux packaging](docs/USAGE.md#optional-linux-packaging)
+  is available locally as tar.gz or ZIP. Published binaries remain Windows x64.
 - [Tactical reports](docs/USAGE.md#tactical-engagements-and-match-reports)
   join damage, alerts, deaths, assists and round evidence. Reports include
   opening pairs, trade windows, retake denominators and observations at
@@ -68,7 +94,7 @@ constructs records or matches enums. The Parquet columns are unchanged.
   sites. Reward comparisons handle both serialization orders at the same
   timestamp. Readers check checkpoint scope, declaration keys, typed/raw
   agreement, complete arrays and unambiguous Parquet projections.
-- Bundle conversion streams complete packets and keeps schema version 2.
+- `to_valplay_bundle.py` streams complete packets and keeps schema version 2.
   Shared report writers stage output and check destinations. The bundle
   publisher rechecks source files before replacement.
 - `verify_build_corpus.py` checks the printed oracle rate, reuses one

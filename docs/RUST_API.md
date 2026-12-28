@@ -18,7 +18,10 @@ vrfkit = { path = "../vrfkit/crates/vrfkit", default-features = false }
 
 Disabling default features removes Arrow, Parquet and Zstd. It does not turn
 off the main-stream decoder or omit rows. Enabling the default `export`
-feature also builds the CLI's Parquet writers.
+feature builds the CLI's Parquet writers and the native viewer converter.
+The converter uses the Rust backend of `flate2`. There is no separate
+`vrfview` feature. The [v0.10.0 migration](#additions-after-090) covers
+the reader and the lower-level crates.
 
 ## Read a replay
 
@@ -88,7 +91,7 @@ bounded info prefix and the declared Header payload, then releases them.
 If you already have the bytes, `reader.read(&bytes, callback)` borrows them
 without another whole-file copy. Both input paths use the same decode pass,
 callback ordering and quality counters. The CLI commands (`inspect`,
-`validate`, `gameplay`, `diag` and `export`) share the file input source.
+`validate`, `gameplay`, `vrfview`, `diag` and `export`) share the file input source.
 `export --checkpoints` adds an independent checkpoint cursor. See
 [CLI file input](CLI_INPUT_STREAMING.md).
 
@@ -106,6 +109,35 @@ Use `read(&bytes, ...)` on an owned snapshot if that isolation is required.
 
 The [input-streaming measurements](PERFORMANCE_NOTES.md#reader-file-input) record the
 memory comparison, rejected scheduling experiment and exact evidence scope.
+
+### Write a viewer bundle
+
+With the default features enabled, use a single pass over a seekable file.
+Here `bytes` contains the v1 viewer document. Keep the separate replay
+summary private because it retains input metadata and GUID paths.
+
+```rust
+use vrfkit::vrfview::Options;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let options = Options::default().with_sample_hz(4)?;
+    let (bundle, _private_summary) = options.read_path("match.vrf")?;
+    let mut bytes = Vec::new();
+    bundle.write_json(&mut bytes)?;
+    assert!(!bytes.is_empty());
+    let mut compressed = Vec::new();
+    bundle.write_gzip(&mut compressed)?;
+    assert!(compressed.starts_with(&[0x1f, 0x8b]));
+    Ok(())
+}
+```
+
+`write_json` emits compact JSON without a newline. `write_gzip` includes
+a final LF in the compressed document. The [CLI](USAGE.md#vrfview) adds
+the same LF to plain stdout, so the two CLI streams agree after inflation.
+Use `counts()`, `layers()` and `diagnostics()` to check completeness.
+Sampling defaults to 12 Hz, accepts 0 for distinct timestamps and rejects
+rates above 1000. Memory includes movement rows and gameplay histories.
 
 ## Nonseekable input with an explicit byte cap
 
@@ -194,6 +226,13 @@ view cannot distinguish two changes within one packet.
 * `field(path, handle)` looks up the exact case-sensitive group and
   zero-based slot. It returns the rendered name and compatible checksum,
   including zero. Missing groups and undeclared slots return `None`.
+* `PacketSchema::field_by_key(path, handle)` permits the cache's
+  case-sensitive `Default__` and character `_Core` aliases. Choose
+  `PacketSchema::field` when the full path itself is evidence.
+* `slot_count(path)` requires an exact path and includes holes. Use this
+  declared bound for a ClassNetCache function index. `declaration(row)`
+  can recover an RPC argument's own handle. Ambiguous, changed or
+  synthetic declarations can return `None`.
 * `gameplay_tag(index)` looks up the network tag name.
 * `guid(net_guid)` returns the registered path and optional outer GUID.
   An unknown GUID returns `None`. A top-level path has no outer.
@@ -371,17 +410,23 @@ It makes no claim about the payload layout.
 
 Use `ReadOptions::with_wire_routes(&[Route::MultiContents])` to select
 the observations you need alongside the original field rows. Pass
-`with_wire_values(true)` to request all 31 identities in `wire::Route::ALL`.
-These optional Reader values are separate from the exporter's
-[measured array routes](DATA.md#structured-array-children).
-The last selection
-replaces earlier choices for both the main stream and any enabled
-checkpoints. Repeating a route is harmless. An empty slice or
+`with_wire_values(true)` to select `wire::Routes::ALL`. There are three
+counts with different meanings.
+
+| API | Scope at this revision |
+|---|---|
+| `wire::Route::ALL` | Deprecated fixed array of the original 31 routes. Code denying deprecations must migrate. |
+| `wire::Route::SUPPORTED` or `Route::all()` | Slice or iterator over all 55 supported reader routes. `Routes::ALL` is the corresponding selection. |
+| [Measured array routes](DATA.md#structured-array-children) | 18 export expansions with [build-specific admission](LEGACY_BUILD_SUPPORT.md#measured-array-routes). Reader selection leaves them unchanged. |
+
+`with_wire_routes` replaces the earlier selection for both the main stream
+and enabled checkpoints. `with_additional_wire_routes` unions it with the
+new slice. Repeating a route is harmless. An empty slice or
 `with_wire_values(false)` disables capture, the default.
 
 `batch.wire_routes` and `counts.routes` identify the selected routes even
 in an empty packet or snapshot. `counts.iter()` still reports every
-route in `Route::ALL` order. Use `counts.routes.contains(route)` to
+route in `Route::SUPPORTED` order. Use `counts.routes.contains(route)` to
 distinguish an unselected route from a selected route with zero
 observations. `counts.routes.iter()` visits just the selected identities.
 
@@ -447,6 +492,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `DamageBase`, `DamagePoint` | A complete main-stream damage notification including optional credit, icon, assist and section fields. Point adds two impact positions, a direction, a normal and bone and penetration evidence. |
 | `Heal`, `OverhealDecay` | The amount and the transmitted section result and signed delta. Each omitted heal source stays absent. |
 | `SectionLifeChange` | A complete ordered section broadcast with server status, character, clock, respawn number and event index. |
+| `ActiveBlinds`, `SelectedV2` | Sparse BlindManager updates and the complete selection table respectively. |
+| `RoundResults` | Round entries including explicit eliminated-team lists where transmitted. |
+| `TripWire`, `EntranceResults`, `ExitResults` | Paired marker hits and directional trace results. A hit alone does not establish damage. |
+| `ActorList`, `RequestedIgnoreActors` | Transition slots and ordered projectile ignore references, including unresolved IDs. |
+| `TemporaryDeathBase`, `TemporaryDeathPoint`, `DownedBase`, `DownedPoint` | Life changes on notifications. A damage call may repeat them. |
+| `RiftReplenishTimes`, `RiftStartTimer` | Replenishment updates and the two timer arguments. |
+| `DebuffRevealedCharacters`, `DebuffRevealedActors`, `LastRevealSource` | Team reveal deltas and source actor, including an explicit clear. |
+| `ArmorClearOwner`, `ArmorSetOwner`, `ArmorSetLife` | Attached armor ownership and life calls. |
+| `LocationPlay`, `LocationStop` | Replay effect playback and stops. Some play calls have no shot. |
+| `ResetForRespawn`, `Resurrect` | Reset pose and paired player states with any transmitted kill counters. |
+
+`wire::aliases` and `wire::enums` are independent projections outside these
+route totals. `ReplayRecords::wire_at` looks up a companion by packet-local
+field index. Keep `Observation::source` paired with that packet.
 
 An enabled batch with no matches has `Some(&[])`. Disabled capture uses
 `None` for both `wire_values` and `wire_counts`. Observation ranges index the
@@ -973,6 +1032,40 @@ custom schemas use multiple Arrow dictionaries.
 
 ## Additions after 0.9.0
 
+### Migrate from v0.9.0 to v0.10.0
+
+Pin the same revision for all path or Git dependencies. The tagged v0.9.0
+and development builds can report the same version before tagging.
+Re-export recordings for new typed cells and child rows. Preserve raw
+parents and continue checking decode refusals. Output structs can grow
+between source revisions. Prefer reader-produced values and `..` patterns,
+especially for `wire::Observation` and gameplay ability payloads.
+
+For a pass that feeds two builders, request their combined dependencies.
+`MatchBuilder::WIRE_ROUTES` includes `TrackedRewards` and `RoundResults`.
+A hand-written rewards-only list loses explicit eliminated-team evidence.
+
+```rust
+use vrfkit::{ReadOptions, gameplay::{InputTimeline, MatchBuilder}, wire::{Route, Routes}};
+
+fn main() {
+    let _options = ReadOptions::default()
+        .with_wire_routes(MatchBuilder::WIRE_ROUTES)
+        .with_additional_wire_routes(InputTimeline::WIRE_ROUTES);
+    assert!(Route::all().eq(Route::SUPPORTED.iter().copied()));
+    assert!(Routes::ALL.iter().eq(Route::all()));
+    assert!(MatchBuilder::WIRE_ROUTES.contains(&Route::RoundResults));
+}
+```
+
+Choose exact `PacketSchema::field` or alias-aware `field_by_key`
+[when reading declarations](#callback-and-ownership-contract).
+`CheckpointReader::at_or_after` and `in_window` use the checkpoint
+header's `time1`. `FrameTimeRange` describes actual observed frame times.
+A `CheckpointComparator` needs every callback with checkpoints enabled.
+Use `ActorListHistory::read_path` for a pass that selects `Route::ActorList`.
+Handle incomplete inputs and non-finite clocks before publishing.
+
 Existing `ReplayReader` calls still compile. Check any code that constructs
 records, matches enums or uses the lower-level crates directly. The examples
 below use `vrf-schema` and `vrf-decode` as direct dependencies from the same
@@ -980,6 +1073,9 @@ checkout, alongside `vrfkit`.
 
 | Field | 0.9.0 | Now |
 |---|---|---|
+| `ActorRecord.class_path` | `Option<String>` | `Option<Arc<str>>` |
+| `ActorRecord.archetype_path` | `Option<String>` | `Option<Arc<str>>` |
+| `PartialRecord.checkpoint_id` | `Option<String>` | `Option<Arc<str>>` |
 | `NetGuidRecord.path` (`vrfkit`, `vrf-export`), as in `ReplaySummary.net_guids` and `CheckpointSummary.net_guids` | `String` | `Arc<str>` |
 | `vrf_schema::NetGuidEntry.path` | `&str` | `&Arc<str>` |
 | `vrf_decode::FlattenedField.raw_bits` | `Vec<u8>` | `SmallVec<[u8; 16]>` |
@@ -999,6 +1095,8 @@ pub fn take_bytes(field: vrf_decode::FlattenedField) -> Vec<u8> {
 }
 ```
 
+For optional shared paths, borrow with `as_deref()` and construct with
+`Some(text.into())`. Borrow `raw_bits.as_slice()` to avoid allocation.
 Use `row.path.to_string()` for an owned `String` and `field.raw_bits = bytes.into()`
 to assign a `Vec<u8>`. Both decoder enums allow exhaustive matching. Update
 any matches to account for the new variants.
@@ -1014,6 +1112,13 @@ pub fn outside_stationary_layout(error: &DecodeError) -> bool {
     matches!(error, DecodeError::UnsupportedStationaryMovement)
 }
 ```
+
+`vrf_movement::RpcDecodeResult` adds `skipped_properties`,
+`skipped_property_bits` and `fast_forward_flags`. Update literals or
+destructure with `..` and use `RpcDecodeReport::requires_raw` to decide
+when to retain raw data. `CHECKSUM_TYPES` grew from 466 to 720 entries
+and `OVERLAY_TABLE` from 1,133 to 1,219. Accept slices instead of
+requiring the previous array lengths.
 
 `StationaryRepMovement { location }` accepts only the measured flags, absent
 rotation axes and zero velocity; anything else is rejected with
@@ -1048,6 +1153,19 @@ and text in each cache. `NetGuidCache::set_net_guid_path` now returns
 `Result<(), SchemaError>` and `set_field_on_group` returns `Result<bool, SchemaError>`.
 Propagate resource refusals with `?`. `Ok(false)` means a missing group or
 slot. `retained_string_bytes()` exposes the logical text charge.
+`set_net_guid_path` accepts `impl AsRef<str>`. For example, propagate
+both setter errors and return whether the declared field was installed.
+
+```rust
+use vrf_schema::{NetFieldExport, NetGuidCache, SchemaError};
+
+pub fn apply(cache: &mut NetGuidCache, guid: u32, path: &str,
+             group: u32, field: NetFieldExport) -> Result<bool, SchemaError> {
+    cache.set_net_guid_path(guid, path, None)?;
+    let installed = cache.set_field_on_group(group, field)?;
+    Ok(installed)
+}
+```
 
 When merging overlay diagnostics, `OverlayErrorReport::merge_from` keeps
 existing buckets. If the 4,096-bucket cap leaves room for only some new

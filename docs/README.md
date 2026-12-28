@@ -15,6 +15,8 @@ Measurements refer to the builds, inputs and revisions named beside them.
 | Run the CLI, read a table schema, or find the right `tools/` script | [`USAGE.md`](USAGE.md) |
 | Know what a replay can yield and whether each value is typed | [`DATA.md`](DATA.md) |
 
+- [Convert a recording into a redacted viewer bundle](ADOPTION.md#open-a-replay-in-vrfview)
+- [Migrate a Rust application from v0.9.0](RUST_API.md#additions-after-090)
 - [Read a match in Rust or from the CLI](GAMEPLAY_API.md#read-a-match)
 - [Produce a tactical report from Parquet](USAGE.md#tactical-engagements-and-match-reports)
 - [Read one checkpoint](RUST_API.md#direct-checkpoint-reads)
@@ -27,7 +29,7 @@ Measurements refer to the builds, inputs and revisions named beside them.
 | [`RUST_API.md`](RUST_API.md) | Borrowed callbacks, limits, wire routes, movement, indexed checkpoints and source migrations |
 | [`GAMEPLAY_API.md`](GAMEPLAY_API.md) | Native match summary and gameplay histories for teams, rounds, spike, deaths, rewards, inputs, connections, abilities, health and targets |
 | [`JSONL.md`](JSONL.md) | `tools/export_jsonl.py`: schema header, exact integer tokens, binary and null encodings |
-| [`CLI_INPUT_STREAMING.md`](CLI_INPUT_STREAMING.md) | How `inspect`, `validate`, `gameplay`, `export` and `diag` read a replay file |
+| [`CLI_INPUT_STREAMING.md`](CLI_INPUT_STREAMING.md) | How `inspect`, `validate`, `gameplay`, `vrfview`, `export` and `diag` read a replay file |
 | [`SCHEMA_LIMITS.md`](SCHEMA_LIMITS.md) | Group, field, GUID, string and lookup budgets |
 | [`MOVEMENT_PROVENANCE.md`](MOVEMENT_PROVENANCE.md) | Per-sample wire and transport context returned with decoded movement |
 | [`MOVEMENT_INPUTS.md`](MOVEMENT_INPUTS.md) | Wire movement controls, mode and posture evidence per sample |

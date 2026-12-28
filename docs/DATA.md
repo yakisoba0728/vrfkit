@@ -667,7 +667,7 @@ otherwise reports a 999-round reserve.
 
 | Data | Source | Status |
 |---|---|---|
-| One row per played round (phases, `buy_end_ms`, result, plant site and location, planter, defuser, ceremony, ultimates) | `tools/extract_rounds.py` -> `rounds.parquet` | ✅ derived view; a surrender pads `RoundResults` with awarded rounds nobody played (12 on each public fixture), which make no row |
+| One row per observed round start (phases, `buy_end_ms`, result, plant site and location, planter, defuser, ceremony, ultimates) | `tools/extract_rounds.py` -> `rounds.parquet` | ✅ A surrender award can share the final start. Awards without starts add no row. Use `has_played_result` and `score_award` to [separate confirmed rounds from awards](USAGE.md#tactical-engagements-and-match-reports). |
 | Round result (winning team) | `RoundResults` struct blob | ✅ name-based (survives handle shifts) |
 | Per-team round results (13.09) | `RoundResults[round].TeamResults[index].{TeamName,TeamNumber,TeamRole,TeamOutcome}` | ✅ additive, sparse and declaration-driven; the enum outcome is kept numeric, and the raw parent blob is preserved |
 | Team score | derived / `BaseTeamState.Wins`/`Points` | ◐ Distinguish played rounds from awarded results |

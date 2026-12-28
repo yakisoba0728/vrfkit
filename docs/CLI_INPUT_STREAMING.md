@@ -1,6 +1,6 @@
 # CLI file input
 
-All five commands use read-only file handles and share the file source of
+All six commands use read-only file handles and share the file source of
 [`ReplayReader::read_path`](RUST_API.md#read-a-replay). They can read a
 large file without retaining a complete copy. Individual chunks, parser
 state and output buffers still need memory.
@@ -15,7 +15,8 @@ differ in how they use those cursors.
 |---|---|---|
 | `inspect` | One cursor counts chunk headers and seeks past the bodies | Counts headers only |
 | `validate` | Checks ReplayData framing through field and RPC boundaries, ignoring Event contents | Counts and skips snapshots |
-| `gameplay` | Reads native Events and main records, selects the `TrackedRewards` wire route and retains match evidence | Skips snapshots |
+| `gameplay` | Reads native Events and main records, selects `TrackedRewards` and `RoundResults` and retains match evidence | Skips snapshots |
+| `vrfview` | Collects main-stream roster, gameplay histories and movement before writing a redacted bundle | Skips snapshots |
 | `diag` | Runs value decoders and counts Event chunks | Decodes snapshots in file order on the main cursor |
 | `export` | Writes main records and native Events | Skips snapshots unless `--checkpoints` opens a separate cursor |
 

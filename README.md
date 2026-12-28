@@ -46,9 +46,15 @@ For compatibility changes, see the [changelog](CHANGELOG.md) and the
 
 The current release is [**0.9.0**](https://github.com/yakisoba0728/vrfkit/releases/tag/v0.9.0).
 Use the tagged Windows CLI for inspection, validation, diagnostics and export.
-Build from `main` for [changes since the tag](CHANGELOG.md#unreleased), including
-`gameplay`, indexed checkpoint reads and the tactical reports. Both revisions
-print `vrfkit 0.9.0`. Record the commit when sharing results.
+The [v0.10.0 changes](CHANGELOG.md#unreleased) are in development. Build
+from source for `gameplay`, native `vrfview` conversion, indexed checkpoints
+and tactical reports. Until the version bump both builds print `vrfkit 0.9.0`.
+Check `--help` on the executable you will run and record its source commit.
+
+**Opening a replay in [vrfview](https://github.com/yakisoba0728/vrfview)?**
+Convert the replay first. Open the resulting v1 bundle in the viewer.
+Raw recordings, gameplay summaries and Parquet directories are different
+inputs. See the [conversion walkthrough](docs/ADOPTION.md#open-a-replay-in-vrfview).
 
 ### Download
 
@@ -79,9 +85,11 @@ git rev-parse HEAD
 rustup toolchain install 1.86.0 --profile minimal
 cargo +1.86.0 build --release -p vrfkit --locked
 
+./target/release/vrfkit --help
 ./target/release/vrfkit inspect match.vrf --json --redact-identifiers
 ./target/release/vrfkit validate match.vrf --diagnostics
 ./target/release/vrfkit gameplay match.vrf --json > match.json
+./target/release/vrfkit vrfview match.vrf --sample-hz 4 --gzip > viewer.json.gz
 ./target/release/vrfkit diag match.vrf --json diagnostics.json
 ./target/release/vrfkit export match.vrf --out match-export --checkpoints
 ```
@@ -101,6 +109,7 @@ A later export can replace the whole directory. Check the
 | [`inspect`](docs/USAGE.md#inspect) | Header, branch and chunk inventory. On `main`, redaction hides the friendly name, session GUID and timestamp. On `v0.9.0` it hides only the friendly name. |
 | [`validate`](docs/USAGE.md#validate) | ReplayData framing. Exit 0 means the scored blocks passed, 1 indicates failure and 2 indicates no blocks to score. Checkpoints and value accuracy need separate checks. |
 | [`gameplay`](docs/USAGE.md#gameplay) | Main-stream roster, rounds, spike custody, deaths and rewards. Check `coverage.block_verdict`, decode errors and support flags even on exit 0. JSON retains replay-local references and omits account IDs and player names. |
+| [`vrfview`](docs/USAGE.md#vrfview) | Redacted main-stream v1 bundle. Check player tracks, sampling rate and layer coverage before interpreting gaps. |
 | [`diag`](docs/USAGE.md#diag) | Main and checkpoint diagnostics. `--json` takes an output path here. Without it the command prints JSON to stdout. |
 | [`export`](docs/USAGE.md#export) | Parquet tables and a manifest. Use `--checkpoints` for independent snapshots and `--low-resource` for serial processing. |
 
@@ -197,8 +206,9 @@ A route also requires the matching layout in the input. For instance, an
 unexpanded array. Check [blind coverage](docs/BLINDS.md) before counting
 observations.
 
-The Rust reader separately offers [31 opt-in wire routes](docs/RUST_API.md#declaration-checked-wire-values)
-through `ReadOptions::with_wire_routes` or `with_wire_values(true)`. These
+The Rust reader separately offers [55 opt-in wire routes](docs/RUST_API.md#declaration-checked-wire-values)
+through `ReadOptions::with_wire_routes` or `with_wire_values(true)`. Iterate
+`Route::all()` for the current set. Deprecated `Route::ALL` retains 31. These
 observations accompany field rows and have their own counters.
 
 ## Output
@@ -212,6 +222,9 @@ and the [data catalogue](docs/DATA.md).
 For [tactical reports](docs/USAGE.md#tactical-engagements-and-match-reports),
 run `match_report.py` on an export. It includes the engagement evidence,
 team and player totals, opening kills, trade windows and retake denominators.
+Use `confirmed_teams` and `confirmed_played_rounds` when comparing completed
+results. The v1 `played_rounds` field counts starts, including awards and
+unknown outcomes.
 Use [`extract_round_participants.py`](docs/DATA.md#round-participation-evidence)
 to inspect penalty lists and [`extract_respawn_counts.py`](docs/LIVES.md#compare-the-character-counter-at-a-checkpoint)
 to compare checkpoint counters with reset calls. The
