@@ -4,24 +4,23 @@ from unittest.mock import patch
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, read_parquet, run_cli
+from support import TempDirTestCase, declaration_groups, read_parquet, run_cli, write_manifest, write_rows
+import blind_fixtures as blind
 import extract_player_effects as effects
-from wire_fixtures import FIELD_SCHEMA, array
+from wire_fixtures import FIELD_SCHEMA, array, field_schema
 
 
 class PlayerEffectTests(TempDirTestCase):
     def setUp(self):
         self.root = self.tmp()
 
-    def export(self, fields, players=None, *, legacy=False):
+    def export(self, fields, players=None, *, legacy=False, build=None):
         if players is None:
             players = [{"character_net_guid": 20, "subject": "target",
                         "possessed_character": 412}]
-        (self.root / "manifest.json").write_text(json.dumps({"players": players}),
-                                                 encoding="utf-8")
-        schema = (pa.schema([FIELD_SCHEMA.field(name) for name in effects.COLUMNS])
-                  if legacy else FIELD_SCHEMA)
-        pq.write_table(pa.Table.from_pylist(fields, schema=schema), self.root / "fields.parquet")
+        write_manifest(self.root, {"players": players, **({"replay_build": build} if build else {})})
+        schema = field_schema(effects.COLUMNS) if legacy else FIELD_SCHEMA
+        write_rows(self.root / "fields.parquet", fields, schema)
         pq.write_table(pa.table({"net_guid": [99],
                                 "path": ["FXC_Wraith_Q_NearsightMissile_Nearsight_C"]}),
                        self.root / "net_guids.parquet")
@@ -76,8 +75,19 @@ class PlayerEffectTests(TempDirTestCase):
                           "unsupported_build": 0})
         self.assertEqual(sum(totals["blind_coverage_counts"].values()), totals["blind_parent_rows"])
         self.assertEqual(totals["blind_orphan_child_rows"], 0)
+        self.assertEqual((totals["verified_blind_updates"], totals["unverified_blind_updates"]), (1, 1))
+        self.assertEqual([(r["blind_evidence"], r["blind_parent_row_ordinal"]) for r in doc["records"]],
+                         [("verified", 2), ("missing_or_partial", 4)])
         self.assertEqual([r["values"] for r in doc["records"]],
                          [{"EffectID": -1, "CausingActor": 0}, {"EffectID": -1}])
+
+    def cli_totals(self):
+        out = self.root / "effects.json"
+        code, stdout, stderr = run_cli(effects.main, "--export", self.root, "--out", out)
+        self.assertEqual(code, 0, stderr)
+        totals = json.loads(stdout)
+        self.assertEqual(totals, json.loads(out.read_bytes())["totals"])
+        return totals, stderr
 
     def test_cli_preserves_the_record_indices_and_document_across_batches(self):
         rows = [dict(row, packet_id=packet) for packet in range(1, 74) for row in self.wire_blind()]
@@ -103,6 +113,8 @@ class PlayerEffectTests(TempDirTestCase):
                            parent, effect])
         self.assertEqual(doc["totals"]["blind_coverage_counts"]["missing_or_partial"], 2)
         self.assertEqual(doc["totals"]["blind_orphan_child_rows"], 3)
+        self.assertEqual([(r["blind_evidence"], r["blind_parent_row_ordinal"]) for r in doc["records"]],
+                         [("missing_or_partial", 2), ("orphan", None), ("orphan", None)])
         self.assertEqual([r["target_subject"] for r in doc["records"]], ["target", None, "target"])
 
     def test_legacy_parent_only_builds_point_to_the_raw_blind_reader_even_without_parents(self):
@@ -113,11 +125,8 @@ class PlayerEffectTests(TempDirTestCase):
                 path = self.root / "manifest.json"
                 manifest = json.loads(path.read_bytes())
                 manifest["replay_build"] = "++Ares-Core+release-" + build
-                path.write_text(json.dumps(manifest), encoding="utf-8")
-                code, stdout, stderr = run_cli(effects.main, "--export", self.root,
-                                               "--out", self.root / "effects.json")
-                self.assertEqual(code, 0)
-                totals = json.loads(stdout)
+                write_manifest(self.root, manifest)
+                totals, stderr = self.cli_totals()
                 self.assertEqual(totals["blind_coverage"], "unsupported_build")
                 counts = totals["blind_coverage_counts"]
                 self.assertEqual(counts["unsupported_build"], len(parents))
@@ -125,14 +134,97 @@ class PlayerEffectTests(TempDirTestCase):
                 self.assertIn("extract_blinds.py", stderr)
                 self.assertNotIn("Re-export", stderr)
 
+    def indexed(self, build, rows, *, owner=200):
+        player = {"character_net_guid": 200, "subject": "target"}
+        self.export(rows, [player])
+        write_manifest(self.root, {"players": [player], "replay_build": build,
+                                   "net_field_export_groups": declaration_groups(blind.declarations(build))})
+        write_rows(self.root / "actors.parquet", [blind.actor()])
+        pq.write_table(pa.table({"net_guid": [208], "path": ["BlindManagerComponent"],
+                                 "outer_net_guid": [owner]}), self.root / "net_guids.parquet")
+        return effects.build(self.root)
+
+    def test_both_indexed_orders_keep_the_sparse_mask_and_explicit_zero_causer(self):
+        for build in (blind.OLD, blind.MIDDLE):
+            item = blind.item(build=build, source=0)
+            sparse = {h: item[h] for h in (3, 4, 9)}
+            rows = [blind.delta(build=build, updates=[(0, patch)])[-1][1] for patch in (item, sparse)]
+            rows.append(blind.delta(0, [], build=build)[0][1])
+            doc = self.indexed(build, rows)
+            first, second = doc["records"]
+            self.assertEqual(first["values"]["CausingActor"], 0)
+            self.assertEqual(first["values"]["SourceID"], "0")
+            self.assertEqual(first["target_subject"], "target")
+            self.assertEqual(second["blind_parent_row_ordinal"], 1)
+            self.assertEqual(first["blind_evidence"], "raw_parent")
+            self.assertEqual(set(second["values"]), {"BlindId", "StartNetMovementTime",
+                                                    "SourceID" if build == blind.OLD else "EffectID"})
+            self.assertEqual(doc["totals"]["blind_updates_from_parent"], 2)
+            self.assertEqual(doc["totals"]["blind_coverage_counts"]["empty_delta"], 1)
+
+    def test_manifest_build_controls_fourth_append_coverage(self):
+        rows = [r for _, r in blind.delta(4, [(3, blind.item())])]
+        for release, expected in (("13.11", "verified"), ("china-13.11", "blind_profile_capacity")):
+            with self.subTest(release=release):
+                doc = self.export(rows, build=blind.PREFIX + release)
+                self.assertEqual(doc["totals"]["blind_coverage_counts"][expected], 1)
+                self.assertEqual(doc["totals"]["verified_blind_updates"], int(expected == "verified"))
+                self.assertEqual([r["blind_evidence"] for r in doc["records"]], [expected])
+
+    def test_unmeasured_blind_layouts_preserve_only_observed_updates(self):
+        for build in (blind.OLD, blind.MODERN):
+            with self.subTest(build=build):
+                rows = [r for _, r in blind.delta(4, build=build)]
+                doc = self.indexed(build, rows) if build == blind.OLD else self.export(rows)
+                totals = doc["totals"]
+                self.assertEqual(totals["blind_coverage_counts"]["blind_profile_capacity"], 1)
+                self.assertEqual(totals["verified_blind_updates"], 0)
+                self.assertEqual(totals["unverified_blind_updates"], int(build == blind.MODERN))
+                self.assertEqual([r["blind_evidence"] for r in doc["records"]],
+                                 ["blind_profile_capacity"] if build == blind.MODERN else [])
+                actual, stderr = self.cli_totals()
+                self.assertEqual(actual, totals)
+                self.assertIn("unmeasured ActiveBlinds", stderr)
+
+    def test_indexed_children_are_checked_once_and_never_patched_over(self):
+        for build in (blind.OLD, blind.MIDDLE):
+            values = blind.item(build=build)
+            names = blind.declarations(build)[blind.GROUP]
+            children = [blind.parent(field_name=f"ActiveBlinds[0].{names[h][0]}", handle=h,
+                                     compatible_checksum=None, bit_count=width, raw_bits=raw, **{key: value})
+                        for h, (raw, width, key, value) in values.items()]
+            parent = blind.delta(build=build)[0][1]
+            gap = {"group_path": "Other", "field_name": "Other"}
+            for rows, outcome in ((children, "verified"), (children[:-1], "missing_or_partial"),
+                                  ([*children, gap], "missing_or_partial")):
+                doc = self.indexed(build, [*rows, parent])
+                self.assertEqual(doc["totals"]["blind_coverage_counts"][outcome], 1)
+                self.assertEqual(doc["totals"]["blind_updates_from_parent"], 0)
+                self.assertEqual(len(doc["records"]), 1)
+                self.assertEqual(doc["records"][0]["blind_evidence"], outcome)
+
+    def test_indexed_parent_requires_the_manager_outer_and_source_form(self):
+        old = blind.delta(build=blind.OLD)[0][1]
+        for build, owner in ((blind.OLD, 202), (blind.MIDDLE, 200)):
+            doc = self.indexed(build, [old], owner=owner)
+            self.assertEqual(doc["totals"]["blind_parent_decode_rejections"], 1)
+            self.assertEqual(doc["records"], [])
+
+    def test_indexed_parent_needs_both_lifetime_and_outer_columns(self):
+        for table, columns in (("actors", {"actor_net_guid": [200]}),
+                               ("net_guids", {"net_guid": [208], "path": ["BlindManagerComponent"]})):
+            self.indexed(blind.OLD, [blind.delta(build=blind.OLD)[0][1]])
+            pq.write_table(pa.table(columns), self.root / f"{table}.parquet")
+            doc = effects.build(self.root)
+            self.assertEqual(doc["totals"]["blind_coverage"], "unsupported_build")
+            self.assertEqual(doc["records"], [])
+
     def test_cli_warns_on_missing_children_and_preserves_json_stdout(self):
         parent = self.wire_blind()[-1]
         for row, warn in ((parent, True), (dict(parent, raw_bits=b"\x02\0", bit_count=16), False)):
             totals = self.export([row])["totals"]
-            code, stdout, stderr = run_cli(effects.main, "--export", self.root,
-                                           "--out", self.root / "effects.json")
-            self.assertEqual(code, 0)
-            self.assertEqual(json.loads(stdout), totals)
+            actual, stderr = self.cli_totals()
+            self.assertEqual(actual, totals)
             self.assertEqual("Re-export" in stderr, warn)
 
     def test_possessed_devices_keep_evidence_without_player_hits(self):

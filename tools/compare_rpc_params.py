@@ -1,32 +1,15 @@
-"""Compare RPC parameter values between our Rust Parquet and the C# NDJSON export.
+"""Compare RPC parameter values and complete records in Parquet and C# NDJSON.
 
-For the parameters in `RPCS_TO_CHECK`, a run passes only if both checks do:
+Check multiplicities for each parameter and for the full record keyed by
+packet, actor, subobject, channel and function. The second comparison catches
+values moved between calls. Keep the reference and its adjacent manifest
+local. See docs/USAGE.md for export instructions.
 
-  - per parameter, the multiset of values -- the table this prints; and
-  - per record, its identity (packet, actor, subobject, channel, function)
-    together with every value above, as a multiset of records. Only this one
-    tells a missing record from one the other side has at another packet with
-    the same values, and an expected difference is keyed on it.
+Apply expected differences only when the manifest digest, record identity
+and values match. Exit 1 for a mismatch or stale exception. Exit 2 for an
+incomplete comparison, including an unknown replay or a parameter absent
+from both sources.
 
-The C# side is the C# reference parser's `export` of the 13.01 reference
-replay, kept machine-local because it carries per-player values; docs/USAGE.md
-section 6 has the commands that produce it.
-
-`EXPECTED_DIFFERENCES` lists records whose absence from the C# export is
-explained, keyed by the replay's SHA-256 (from the `manifest.json` the export
-writes beside the reference, which must stay there), the record's identity and
-its values; an entry is excluded from both checks only when all of that holds
-exactly. On its replay, an entry that does not occur exactly as listed is
-STALE and fails the run. Without a readable manifest the replay is unknown:
-nothing is applied or checked for staleness, and the run is incomplete.
-
-Exit status:
-  0  every parameter and every record matched, after the expected differences
-  1  a value or a record differs, or an expected difference is STALE
-  2  an input is missing, a parameter carried no value on either side, or the
-     replay is unknown so the expected differences could not be checked
-
-Usage:
     python tools/compare_rpc_params.py [--reference EVENTS] [--ours PARQUET]
 """
 
@@ -47,9 +30,7 @@ from bundle_payloads import REGIONAL_DAMAGE_MAP as REGIONAL_DAMAGE_NAMES  # noqa
 from export_scan import is_u32  # noqa: E402
 from wire_bits import check_typed_column, iter_selected, text_mask  # noqa: E402
 
-#: The export's rpc_received lines for `RPCS_TO_CHECK` (the whole events.ndjson
-#: works too); its manifest.json must stay beside it, for the replay's SHA-256.
-DEFAULT_REFERENCE = REFERENCE_DIR + r"\rpc_params.ndjson"
+DEFAULT_REFERENCE = str(REFERENCE_DIR / "rpc_params.ndjson")
 
 # (param_name, value_type) per function, value_type being how the C# JSON
 # stores it; 'enum_byte' is a C# string that vrfkit stores as i64.
@@ -139,7 +120,7 @@ EXPECTED_DIFFERENCES = (
     ExpectedDifference(
         replay_sha256=("266644d3c74157ee222bb98f561ba75f7d0289516cf9d5a1"
                        "59221fcaa2d0d07b"),
-        replay="02d4d478-1dfb-4412-9a77-29ca29105a9d",
+        replay="Dizzy damage reference",
         packet_id=391880,
         actor_net_guid=27232,
         object_net_guid=27244,
@@ -294,12 +275,12 @@ def reference_replay_sha256(reference):
     try:
         data = load_manifest(manifest.parent)
     except (OSError, ValueError) as e:
-        return None, f"{manifest} could not be read ({e.__class__.__name__})"
+        return None, f"manifest.json could not be read ({e.__class__.__name__})"
     sha = data.get("source_sha256")
     if not (isinstance(sha, str) and len(sha) == 64
             and all(c in "0123456789abcdefABCDEF" for c in sha)):
-        return None, f"{manifest} has no SHA-256 source_sha256"
-    return sha.lower(), f"source_sha256 in {manifest}"
+        return None, "manifest.json has no SHA-256 source_sha256"
+    return sha.lower(), "source_sha256 in manifest.json"
 
 
 def compare(cs, rust, rpcs=None):
@@ -339,8 +320,6 @@ def _load_inputs(argv, cs_records, rust_records):
     if missing_input(reference if cs_records is None else None,
                      parquet if rust_records is None else None):
         return 2
-    console(f"C# source: {reference}")
-    console(f"Rust source: {parquet}")
     replay_sha256, source = reference_replay_sha256(reference)
     try:
         cs_records = load_cs_records(reference) if cs_records is None else cs_records
@@ -405,7 +384,7 @@ def main(argv=None, *, cs_records=None, rust_records=None, rpcs=None,
     else:
         source = "given by the caller" if replay_sha256 else "not given"
 
-    console(f"Replay: {replay_sha256 or 'UNKNOWN'} ({source})")
+    console(f"Replay: {'KNOWN' if replay_sha256 else 'UNKNOWN'} ({source})")
     rust_kept, applied, stale, unchecked = _report_expected(cs_records, rust_records, replay_sha256, expected)
 
     checked_rpcs = rpcs or RPCS_TO_CHECK

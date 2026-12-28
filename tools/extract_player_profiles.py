@@ -1,27 +1,14 @@
 #!/usr/bin/env python3
-"""Derive player_profiles.json from an export: who each player is and how the match felt.
+"""Build player profiles, loadouts, callout visits, force modules and server frame times.
 
-Per player (manifest `players`, so a player with nothing replicated still
-appears with nulls): the cosmetic loadout from the manifest's
-`game_specific_data.playerLoadouts` (opaque asset ids; no names are invented),
-and from BombPlayerState the competitive tier, the crosshair profile (last
-replicated value per member), ultimate points and activations, ping and the
-players they spectated. Also: callout regions visited (CalloutRegionTrackingComponent
-`CurrentRegion` references; the null one is no region, counted and not a visit), every
-ForceModuleManagerComponent apply/remove RPC with its module and source resolved
-through net_guids (the end-of-life cleanup lists are only counted), and the server frame-time
-distribution from BombGameState (and Swiftplay's game state)
-`MulticastUpdateServerPerformanceInfo`.
+Keep every manifest player, including those with no replicated values.
+Each run of readable true bUltimateActive flags counts once, including
+an initial true. An unreadable flag leaves the run open.
 
-Missing values are null. An ultimate activation is a True that follows a False,
-ignoring writes that could not be read. A typed value must occupy its expected column alone
-and agree with any independently decodable raw window. Missing or malformed
-raw evidence leaves a valid typed value usable. Untyped frame times use a
-32-bit little-endian float and untyped flags such as `bUseCustomColor` use a
-single bit. Force apply members with no typed value require a complete raw
-window. Only an absent row is an omitted member. The report counts all
-fallbacks and unreadable writes. A failed last write clears the current
-measurement but leaves earlier readings in historical summaries.
+A typed value must be the sole projection and match any readable wire
+value. Raw fallbacks require a complete window. A failed last write
+clears the current measurement but preserves earlier readings, fallback
+counts and unreadable counts. A null CurrentRegion records no visit.
 """
 
 from __future__ import annotations

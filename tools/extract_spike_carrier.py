@@ -1,27 +1,14 @@
 #!/usr/bin/env python3
-"""Derive a spike (bomb) custody timeline from an export.
+"""Reconstruct spike custody from typed Owner and Instigator updates.
 
-`BombEquippable_C.Owner` is re-replicated on every custody change, so a round
-reads as a sequence of owner intervals (ground pickup, player, dropped
-projectile, ...). This pairs consecutive `Owner` writes into intervals,
-splitting proxy custody when its replicated Instigator changes or clears,
-resolves each owner NetGUID to a class and joins players to their manifest
-`subject`, from fields.parquet, actors.parquet and manifest.json alone. The
-export must type `Owner`/`Instigator` (value_i64); older ones do not.
+Only the measured Wingman class can transfer credit via Instigator.
+Require exact pickup paths for loose items. The default view accepts legacy
+candidate intervals. --strict also verifies live channels, declarations,
+inventory registry entries and complete references on a single bomb lifetime.
 
-A player is every pawn a `SpawnedCharacter` value names (player_identity.py),
-including one from before a reconnect; `carrier_identity_provenance` says which.
-
-`Owner` includes backpack custody. `in_hand` requires a matching inventory
-selection during custody or one still set from earlier in its opening frame.
-The pickup RPC `MulticastPlayBombPickedUpAudio` agreed with `Owner` in
-the measured sample and is not read.
-
-An EquippableGroundPickup_C (on the floor) or EquippablePickupProjectile_C
-(mid-air after a drop) owner means loose. Any other non-player owner, such as
-Gekko's Wingman (Pawn_Aggrobot_SeekerNade_C, which really carries and plants
-it), is asked for its own `Instigator`, with no allowlist, and reported as
-`carrier_pawn_guid` with `via_proxy_class`; otherwise it stays `unknown`.
+Ownership includes backpack custody. Require a matching inventory selection
+during custody or one still active from earlier in the opening frame for
+in_hand. Pickup audio alone supplies no custody evidence.
 """
 
 from __future__ import annotations
@@ -42,19 +29,23 @@ import pyarrow.parquet as pq
 from atomic_io import (atomic_write_file, console, export_inputs, load_manifest, path_exists,
                        refuse_input_path, run_file_cli)
 from domain_lifetimes import actor_boundaries, lifetime_index
+from effect_custody import BOMB
+from effect_links import actor_ref
 from export_scan import is_u32, ordered_round_starts
+from inventory_slots import BUILDS, INLINE, INVENTORY, LEGACY, row_reference
+from movement_evidence import Actors
 from player_identity import EARLIER_PROVENANCE, actor_references, player_bodies
-from wire_bits import (InputError, column_values, event_table, optional_scalar, owner_reference,
-                       remember_component, require_field_keys)
-
-BOMB_CLASS = "BombEquippable.BombEquippable_C"
+from replication_schema import main_declarations
+from spike_calls import BOT
+from wire_bits import (InputError, column_values, event_table, load_net_guids, optional_scalar, owner_reference,
+                       remember_component, require_field_keys, same_coordinates)
 
 #: Holder kinds that mean somebody is actually carrying the spike.
 HELD_KINDS = ("player", "proxy")
 HOLDER_KINDS = ("player", "proxy", "loose", "unknown")
 
-#: Owner classes that mean nobody carries it, matched on the leaf name.
-LOOSE_CLASSES = ("EquippableGroundPickup_C", "EquippablePickupProjectile_C")
+LOOSE_CLASSES = ("/Game/Weapons/WeaponPickups/EquippableGroundPickup.EquippableGroundPickup_C",
+                 "/Game/Weapons/WeaponPickups/EquippablePickupProjectile.EquippablePickupProjectile_C")
 
 
 def leaf(class_path: str | None) -> str:
@@ -68,12 +59,11 @@ def classify_owner(owner: int, owner_class: str | None,
     the rules in the module docstring; anything else stays `unknown`."""
     if owner in pawn_subject:
         return "player", owner, ""
-    name = leaf(owner_class)
-    if name.rsplit(".", 1)[-1] in LOOSE_CLASSES:
+    if owner_class in LOOSE_CLASSES:
         return "loose", None, ""
     source = instigator.get(owner)
-    if source in pawn_subject:
-        return "proxy", source, name
+    if owner_class == BOT and source in pawn_subject:
+        return "proxy", source, leaf(BOT)
     return "unknown", None, ""
 
 
@@ -123,12 +113,12 @@ def _read_events(path: Path):
     return events
 
 
-def load(out_dir: Path):
+def load(out_dir: Path, *, strict=False):
     for name in ("fields.parquet", "actors.parquet", "manifest.json"):
         if not path_exists(out_dir / name):
             raise ValueError(f"no {name} in {out_dir} -- run `vrfkit export` first")
 
-    fields = actor_references(out_dir, "CurrentEquippable", "NewCurrentEquippable")
+    fields = actor_references(out_dir, "CurrentEquippable", "NewCurrentEquippable", full=strict)
     actors = actor_boundaries(out_dir / "actors.parquet")
     manifest = load_manifest(out_dir)
 
@@ -139,7 +129,7 @@ def load(out_dir: Path):
     return fields, actors, manifest, events
 
 
-def _custody_changes(log, histories, close, actors, players):
+def _custody_changes(log, histories, close, actors, players, evidence=None):
     """Merge proxy changes into the bomb lifetime in field order."""
     def classify(position, owner, source):
         events = actors.get(owner, ())
@@ -155,9 +145,12 @@ def _custody_changes(log, histories, close, actors, players):
             # The class can name that loose object. No future write names a player.
             first, event, path = events[0]
             if (event == "open" and first[0] == position[0] and (len(events) == 1 or events[1][0][0] > first[0])
-                    and leaf(path).rsplit(".", 1)[-1] in LOOSE_CLASSES):
+                    and path in LOOSE_CLASSES):
                 name = path
-        return (*classify_owner(owner, name, players, {owner: source}), leaf(name) or None)
+        result = classify_owner(owner, name, players, {owner: source})
+        if evidence and (owner in evidence.actors.conflicts or result[1] and not evidence.body(result[1], position)):
+            result = "unknown", None, ""
+        return (*result, leaf(name) or None)
 
     log.sort(key=itemgetter(0))
     for n, (position, owner) in enumerate(log):
@@ -206,7 +199,45 @@ class _Custody(NamedTuple):
     error: str | None  # the first unusable custody row
 
 
-def _read_custody(fields) -> _Custody:
+class _Evidence:
+    def __init__(self, export, manifest):
+        build = manifest.get("replay_build")
+        if build not in BUILDS:
+            raise InputError("unmeasured spike inventory layout")
+        shift = 0 if build in LEGACY else 1 if build in INLINE else 2
+        self.slots = {"CurrentEquippable": (28 + shift, 1729235497),
+                      "NewCurrentEquippable": (21 + int(shift == 2), 3387035138)}
+        self.actors = Actors.read(export)
+        self.registry = load_net_guids(export, "path", "outer_net_guid")
+        self.declared = main_declarations(manifest, paths=(BOMB, BOT, INVENTORY))
+
+    def body(self, pawn, position):
+        opened = self.actors.at(pawn, {"time_ms": position[0], "packet_id": position[1]})
+        return opened and opened["class_path"].endswith("_PC_C")
+
+    def actor_group(self, actor, path):
+        return self.actors.opens.get(actor, {}).get("class_path") == path
+
+    def check(self, row):
+        actor, obj, name = row["actor_net_guid"], row["object_net_guid"], row["field_name"]
+        opened = self.actors.on_channel(row)
+        if not opened or not same_coordinates(row, row) or row["value_i64"] is None:
+            raise InputError("unscoped spike custody write")
+        if name in ("Owner", "Instigator"):
+            if opened["class_path"] != row["group_path"]:
+                raise InputError("incorrect spike custody actor")
+            actor_ref(row, self.declared)
+            return
+        handle, checksum = self.slots[name]
+        if (row["group_path"] != INVENTORY or not obj or obj & 1 or obj in self.actors.opens
+                or self.registry.get(obj) != ("InventoryComponent", actor)
+                or (row["handle"], row["compatible_checksum"]) != (handle, checksum)
+                or self.declared.get(INVENTORY, {}).get(handle) != (name, checksum)):
+            raise InputError("incorrect spike inventory member or component")
+        row_reference(row)
+
+
+def _read_custody(fields, evidence=None) -> _Custody:
     owner_log, histories, inventory = defaultdict(list), defaultdict(list), defaultdict(list)
     spawned_rows, components, error = [], {}, None
     with closing(fields):
@@ -221,18 +252,30 @@ def _read_custody(fields) -> _Custody:
             try:
                 require_field_keys(ordinal, row)
                 position = row["time_ms"], row["packet_id"], ordinal
-                if name == "Instigator" and obj is not None:
-                    continue
                 if not isinstance(grp, str):
                     raise InputError(f"{name} at row {ordinal} has no group_path")
                 if name == "Owner":
-                    if obj is not None or leaf(grp) != BOMB_CLASS:
+                    if grp != BOMB:
+                        if evidence and obj is None and evidence.actor_group(actor, BOMB):
+                            raise InputError("incorrect spike Owner group")
+                        continue
+                    if obj is not None and not evidence:
                         continue
                     owner_reference(row)
-                elif name == "Instigator" or grp.rsplit(".", 1)[-1] == "AresInventory":
+                elif name == "Instigator":
+                    if obj is not None and (not evidence or grp != BOT):
+                        continue
+                    optional_scalar(row, "ref")
+                    if grp != BOT:
+                        if evidence and evidence.actor_group(actor, BOT):
+                            raise InputError("incorrect spike Instigator group")
+                        continue
+                elif grp.rsplit(".", 1)[-1] == "AresInventory":
                     optional_scalar(row, "ref")
                 else:
                     continue
+                if evidence:
+                    evidence.check(row)
                 if name in ("Owner", "Instigator"):
                     if value is None:
                         raise InputError(f"{name} row at {position[0]} ms has no typed value; re-export")
@@ -256,7 +299,7 @@ def _bomb_lifetimes(log, events):
         index = lifetime_index(events, position)
         if index and events[index - 1][1] == "close":
             raise ValueError(f"bomb Owner at {position[:2]} follows actor close at {events[index - 1][0][:2]}")
-        if index and leaf(events[index - 1][2]) not in ("", BOMB_CLASS):
+        if index and events[index - 1][2] not in (None, "", BOMB):
             raise ValueError("bomb Owner on an actor of a different class")
         lifetimes[index].append((position, owner))
     for index, entries in lifetimes.items():
@@ -300,11 +343,12 @@ def _bomb_intervals(bomb: int, changes: list, close: tuple | None, bodies, inven
     return rows
 
 
-def build(out_dir: Path):
-    fields, actors, manifest, events = load(out_dir)
+def build(out_dir: Path, *, strict=False):
+    fields, actors, manifest, events = load(out_dir, strict=strict)
     round_starts, malformed_round_meta = _round_starts(events)
     round_ts = [t for t, _ in round_starts]
-    custody = _read_custody(fields)
+    evidence = _Evidence(out_dir, manifest) if strict else None
+    custody = _read_custody(fields, evidence)
 
     # A SpawnedCharacter error still wins over a custody-row error.
     bodies = player_bodies(manifest, custody.spawned_rows)
@@ -320,11 +364,14 @@ def build(out_dir: Path):
     rows = []
     for bomb, log in sorted(custody.owner_log.items()):
         for entries, close in _bomb_lifetimes(log, actors.get(bomb, ())):
-            changes = list(_custody_changes(entries, custody.histories, close, actors, bodies.subjects))
+            if strict and any(owner in custody.owner_log for _, owner in entries):
+                raise InputError("a spike cannot own another spike")
+            changes = list(_custody_changes(entries, custody.histories, close, actors, bodies.subjects, evidence))
             rows.extend(_bomb_intervals(bomb, changes, close, bodies, custody.inventory))
     for row in rows:
         index = bisect.bisect_right(round_ts, row["from_ms"]) - 1
         row["round_number"] = round_starts[index][1] if index >= 0 else None
+        row["custody_evidence"] = "measured" if strict else "candidate"
 
     rows.sort(key=lambda r: (r["from_ms"], r["bomb_net_guid"]))
     return rows, events, malformed_round_meta, bodies.counts
@@ -336,6 +383,7 @@ SCHEMA = pa.schema([
     ("owner_net_guid", pa.int64()), ("owner_class", pa.string()), ("holder_kind", pa.string()),
     ("carrier_pawn_guid", pa.int64()), ("carrier_subject", pa.string()),
     ("carrier_identity_provenance", pa.string()), ("via_proxy_class", pa.string()), ("in_hand", pa.bool_()),
+    ("custody_evidence", pa.string()),
 ])
 
 
@@ -385,11 +433,12 @@ def main() -> int:
                     help="output spike_carrier.parquet path")
     ap.add_argument("--print", dest="show", action="store_true",
                     help="also print the timeline, carried intervals only")
+    ap.add_argument("--strict", action="store_true", help="require measured actor and inventory evidence")
     args = ap.parse_args()
 
     try:
         refuse_input_path(args.out, [*export_inputs(args.export), Path(__file__)])
-        rows, events, malformed_round_meta, identity = build(args.export)
+        rows, events, malformed_round_meta, identity = build(args.export, strict=args.strict)
         table = pa.Table.from_pylist(rows, schema=SCHEMA)
     except (OSError, ValueError, KeyError, TypeError, OverflowError, pa.ArrowException) as exc:
         console(f"FAILED: {exc}", file=sys.stderr)

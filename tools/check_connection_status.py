@@ -13,7 +13,6 @@ from itertools import groupby
 
 import pyarrow as pa
 import pyarrow.compute as pc
-import pyarrow.parquet as pq
 
 from atomic_io import load_manifest, run_export_check
 import connection_events
@@ -23,8 +22,7 @@ from movement_evidence import Actors
 from replication_schema import read_declarations
 import team_state
 from wire_bits import (FIELD_LABELS, WireError, checkpoint_labels, event_rows, iter_selected, load_net_guids,
-                       remember_checkpoint, require_projection, require_text_columns,
-                       rows_at, text_mask)
+                       projected_file, remember_checkpoint, rows_at, text_mask)
 
 PROBE = ["group_path", "field_name", "compatible_checksum", "handle"]
 COORDS = ["actor_net_guid", "channel_index", "time_ms", "packet_id"]
@@ -63,9 +61,7 @@ def _rows(export, build, saved):
 def _actors(export, saved, labels=None):
     path = export / ("checkpoint_actors.parquet" if saved else "actors.parquet")
     columns = [*COORDS, "class_path", "event"] + (["checkpoint_index"] if saved else [])
-    with pq.ParquetFile(path, pre_buffer=False) as source:
-        require_projection(source, columns)
-        require_text_columns(source.schema_arrow, "class_path", "event")
+    with projected_file(path, columns, text_columns=("class_path", "event")) as source:
         if saved:
             columns.append("checkpoint_id")
         table = source.read(columns=columns, use_threads=False)

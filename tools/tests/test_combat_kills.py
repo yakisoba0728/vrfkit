@@ -121,7 +121,19 @@ class LinkTests(unittest.TestCase):
         kill, = result["kill_data"]
         for key in ("after_call", "amount_agrees", "region_agrees", "assister_order_agrees"):
             self.assertFalse(kill[key])
+        self.assertTrue(kill["assister_members_agree"])
         self.assertEqual(kill["assisters"], [202, 200])
+
+    def test_assister_multiplicity_and_explicit_zero_credit_remain_visible(self):
+        event = damage(players=(200, 200, 202))
+        result = create([killdata(players=(202, 200, 202))]).observe(event)
+        self.assertFalse(result["kill_data"][0]["assister_members_agree"])
+        absent = create().observe(damage(credit=None))
+        self.assertEqual(absent["credit_player_state_net_guid"], 30)
+        self.assertIsNone(absent["credit_matches_damager"])
+        zero = create().observe(damage(credit=0))
+        self.assertEqual(zero["credit_player_state_net_guid"], 0)
+        self.assertFalse(zero["credit_matches_damager"])
 
     def test_credit_scope_and_duplicate_or_partial_updates(self):
         t = create([killdata(), killdata(name=1), killdata(partial=True), killdata(tm=2100),

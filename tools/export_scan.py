@@ -1,19 +1,8 @@
-"""Shared export discovery for the tools that read a directory of exports.
+"""Discover exports, listing skipped staging directories and prior copies.
 
-`vrfkit export` builds in `.{out}.vrfkit-staging-{pid}-{nonce}` and renames
-it over `--out` once complete, moving a prior `--out` to
-`.{out}.vrfkit-previous-{pid}-{nonce}` for one rename; a killed run or an
-undeletable backup leaves them behind. A staging directory can hold a
-footerless `fields.parquet` and no manifest, and a `previous` one is a
-complete export that doubles every count read beside its successor, so
-neither is an export.
-
-`is_generated_sibling` is the one definition of those names, matched exactly
-as crates/vrfkit/src/driver/publish.rs builds them (test_export_scan.py reads
-its constants back). Discovery skips them and lists them under
-`skipped_generated_dirs`, always present, so "nothing skipped" reads apart
-from "never ran". A path named explicitly is never filtered. Nothing here
-deletes; the export warns about leftovers when it next writes there.
+The publisher reserves .{out}.vrfkit-{staging|previous}-{pid}-{nonce}.
+For long names it uses "." as out and prefixes the nonce with a decimal tag.
+Explicit paths bypass discovery. Discovery never deletes leftovers.
 """
 from __future__ import annotations
 
@@ -49,9 +38,7 @@ SAMPLED_29 = SAMPLED_26 | SAMPLED_12_10_TO_13_00
 GENERATED_INFIX = ".vrfkit-"
 GENERATED_KINDS = ("staging", "previous")
 
-#: The names in the module docstring. The destination may hold any character,
-#: newlines included; pid and nonce are ASCII digits only: [0-9], since `\d`
-#: also accepts other scripts' digits, which Rust never writes.
+# Destinations may contain newlines. The publisher uses only ASCII digits.
 GENERATED_SIBLING = re.compile(
     r"\A\..+" + re.escape(GENERATED_INFIX)
     + "(?:" + "|".join(map(re.escape, GENERATED_KINDS)) + ")"
@@ -82,10 +69,7 @@ def unfinished_exports(root: Path) -> list[Path]:
 
 def child_exports(parent: Path, marker: str = "fields.parquet", *,
                   include_manifest: bool = False) -> tuple[list[Path], list[Path]]:
-    """Split `parent`'s direct child directories into candidates
-    and generated siblings, the latter listed even when empty (a
-    staging directory killed early may hold nothing yet). Both sorted and
-    unresolved."""
+    """Sorted candidates and generated siblings, including empty staging directories."""
     candidates: list[Path] = []
     skipped: list[Path] = []
     for child in sorted(parent.iterdir()):
@@ -210,6 +194,16 @@ def scan_field_exports(scan, jobs, exports, *extra):
 CHECKPOINT_KEYS = ["checkpoint_index", "group_ordinal"]
 
 
+def checkpoint_pair(directory, incomplete, *, present=is_file):
+    """Return the declaration table pair or None. A single table is never a source."""
+    groups = directory / "checkpoint_export_groups.parquet"
+    fields = directory / "checkpoint_export_fields.parquet"
+    found = present(groups)
+    if found != present(fields):
+        raise incomplete
+    return (groups, fields) if found else None
+
+
 def read_checkpoint_declarations(groups_pq: Path, fields_pq: Path, *, path_index: bool = False):
     """`(groups, fields)` Arrow tables of the two checkpoint declaration files,
     with the group's `ordinal` renamed `group_ordinal` so both join on
@@ -317,6 +311,14 @@ def declaration_groups(manifest: dict, *, allow_missing_fields: bool = False):
         yield path, fields
 
 
+def property_groups(manifest, path):
+    """Yield raw identities for one optional path, preserving empty and repeated groups."""
+    if "net_field_export_groups" in manifest:
+        for group, fields in declaration_groups(manifest):
+            if group == path:
+                yield ((f.get("handle"), f.get("name"), f.get("compatible_checksum")) for f in fields)
+
+
 def character_asset(package: str) -> str:
     """Expand an exact character package whose class repeats its case-sensitive leaf."""
     return f"/Game/Characters/{package}.{package.rsplit('/', 1)[-1]}_C"
@@ -373,6 +375,7 @@ def named_guids(export, file, column, mask, counts, key, *, optional=True):
 
 
 _SITE_NAME = re.compile(r"^BombDestination_([A-Z])")
+SITE_LETTERS = {0: "A", 1: "B", 2: "C"}
 
 
 def bomb_destinations(export, counts, key, *, optional=False):
@@ -384,6 +387,29 @@ def bomb_destinations(export, counts, key, *, optional=False):
                         counts, key, optional=optional)
     return {guid: (match[1] if (match := _SITE_NAME.match(path)) else None, path)
             for guid, path in names.items() if path}
+
+
+def plant_site_evidence(prop, rpc, destination, *, planted, complete, unreadable, ambiguous=False):
+    """Keep omission distinct from an observed zero. Destination names are diagnostic."""
+    observed = None
+    if ambiguous:
+        source = "ambiguous"
+    elif prop is not None and rpc is not None and prop != rpc:
+        source = "conflict"
+    elif prop is not None:
+        observed, source = prop, "both" if rpc is not None else "property"
+    elif rpc is not None:
+        observed, source = rpc, "rpc"
+    elif unreadable:
+        source = "unreadable"
+    elif complete:
+        source = "omitted"
+    else:
+        source = "incomplete" if planted else None
+    index = 0 if source == "omitted" else observed
+    agreement = SITE_LETTERS[index] == destination if index is not None and destination else None
+    return index, {"observed_site_index": observed, "site_source": source,
+                   "destination_site": destination, "site_agrees_with_destination": agreement}
 
 
 def grouped_declarations(manifest):

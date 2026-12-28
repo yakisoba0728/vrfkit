@@ -4,7 +4,7 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from math import dist
 
-from tactical_rounds import body, live, side
+from tactical_rounds import live, side
 from tactical_signals import ALARM, KILL
 
 COUNTS = ("damage_calls", "non_body_damage", "body_damage", "unplaced_damage", "positive_enemy_damage",
@@ -50,7 +50,8 @@ def _assist(entry, counts):
             label = {"Assist.Blind": "blind", "Assist.Smoke": "smoke"}.get(tag, "other_tagged")
             counts["confirmed_" + label + "_assists"] += 1
     return {"player_state_net_guid": entry["Assister"], "assist_type": entry["AssistType"], "tag": tag,
-            "confirmed": confirmed, "report_row_ordinals": [r["parent_row_ordinal"] for r in found],
+            "confirmed": confirmed, "opposes_victim": entry["opposes_victim"],
+            "report_row_ordinals": [r["parent_row_ordinal"] for r in found],
             "prior_damage_row_ordinals": entry["prior_damage_row_ordinals"]}
 
 
@@ -158,7 +159,7 @@ class Evidence:
         i = record["damage_row_ordinal"]
         links = self.match.combat.links_by_hit[i]
         killer = links["credit_player_state_net_guid"] or None
-        pawn = body(self.match.roster, killer, hit, i) if killer else None
+        pawn = self.match.roster.current_body(killer, hit, i) if killer else None
         team = _team(self.match, killer, hit, i)
         enemy = _enemy(killer, record["victim"], team, record["victim_team"])
         counts["unresolved_killer_body"] += pawn is None
@@ -168,6 +169,8 @@ class Evidence:
             counts["enemy_kills" if enemy else "self_kills" if own else "team_kills"] += 1
         record.update(killer=killer, killer_character=pawn["character_net_guid"] if pawn else None,
                       killer_team=team, enemy_kill=enemy, explicit_credit=links["has_kill_credit_parameter"],
+                      credit_matches_damager=links["credit_matches_damager"],
+                      damager_opposes_victim=links["damager_opposes_victim"],
                       kill_data_rows=[k["parent_row_ordinal"] for k in links["kill_data"]],
                       assists=[_assist(a, counts) for a in links["assists"]])
         self._join(record, links)

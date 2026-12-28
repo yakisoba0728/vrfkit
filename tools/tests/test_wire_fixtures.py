@@ -35,6 +35,13 @@ class FixtureTests(unittest.TestCase):
         self.assertRegex(source, r"fn checkpoint_fields_schema\(\) -> Schema\s*\{\s*checkpoint_schema\(fields_schema\(\)\)")
         self.assertEqual(fixtures.CHECKPOINT_FIELD_SCHEMA, pa.schema([*fields("CheckpointIdentity"), *main]))
 
+    def test_field_projection_retains_order_types_and_required_columns(self):
+        schema = fixtures.field_schema(iter(["raw_bits", "bit_count"]), required=iter(["bit_count"]))
+        self.assertEqual(schema, pa.schema([pa.field("raw_bits", pa.binary()),
+                                            pa.field("bit_count", pa.uint32(), nullable=False)]))
+        with self.assertRaisesRegex(ValueError, "time_ms"):
+            fixtures.field_schema(["raw_bits"], required=["time_ms"])
+
     def test_packed_is_bounded_even_for_a_negative_value(self):
         class Limited(bytearray):
             def append(self, value):

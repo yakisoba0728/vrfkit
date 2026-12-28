@@ -151,8 +151,7 @@ class Report(StreamReport):
         resources, signals = resource_stream.Resources(roster), Signals(roster)
         fields = PendingRows(resources.mask)
         respawns = PendingRows(signals.life_mask())
-        for name, record in stream.records(export, fields, respawns, *collect):
-            self.emit(name, record)
+        stream.publish(export, self.emit, fields, respawns, *collect)
         casts, game = self._casts(context)
         history = History(resources.records(fields, context, self.emit), roster.actors)
         for row in history.rows:

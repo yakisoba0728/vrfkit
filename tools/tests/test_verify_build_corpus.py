@@ -261,9 +261,7 @@ class ManifestTests(unittest.TestCase):
                              if scope == "main" else [], scope)
 
     def test_sink_event_tallies_must_equal_the_framing_counts(self):
-        """The sink counts RPCs, actor opens and closes and content blocks in
-        callbacks vrf-net invokes beside its own counters, so the two must be
-        equal; a difference means the sink's bookkeeping is broken."""
+        """The callbacks and the framing layer count the same events independently."""
         counts, failures = audit.manifest_counts(manifest())
         self.assertEqual(failures, [])
         self.assertEqual(counts["checkpoint_sink_content_blocks"], 100)
@@ -525,9 +523,7 @@ class AuditExecutionTests(TempDirTestCase):
         self.assertIn(repr(str(self.replay)), (self.work / self.digest / "error.txt").read_text(encoding="utf-8"))
 
     def test_an_unexpected_exception_is_this_replays_failure_not_the_audits(self):
-        """An error nobody listed (here a RuntimeError) must still leave a
-        recorded failure and result.json, or one replay aborts the whole audit
-        before --output is written."""
+        """Unexpected worker failures must still publish a per-replay result."""
         result, _ = self.run_audit(error=RuntimeError("secret " + str(self.replay)))
         self.assertEqual(result["failures"], ["RuntimeError: see private error.txt"])
         assert_no_private_root(self, result, self.root)
@@ -721,10 +717,8 @@ class AuditCommandTests(TempDirTestCase):
     def test_explicit_empty_parser_commit_is_not_a_valid_provenance_value(self):
         with patch.object(audit, "audit_one", return_value={"sha256": "test", "branch": None,
                                                         "failures": [], "counts": {}}) as worker, \
-                redirect_stderr(StringIO()), \
-                self.assertRaises(SystemExit) as stopped:
+                self.assert_cli_rejected():
             audit.main([*self.args, "--parser-commit", ""])
-        self.assertEqual(stopped.exception.code, 2)
         worker.assert_not_called()
         self.assertFalse(self.output.exists())
 
@@ -751,10 +745,8 @@ class AuditCommandTests(TempDirTestCase):
                          ["verification worker stopped unexpectedly"])
 
     def test_process_mode_has_explicit_windows_limits_before_creating_work(self):
-        with patch.object(audit.sys, "platform", "win32"), redirect_stderr(StringIO()), \
-                self.assertRaises(SystemExit) as stopped:
+        with patch.object(audit.sys, "platform", "win32"), self.assert_cli_rejected():
             audit.main([*self.args, "--executor", "process", "--jobs", "62"])
-        self.assertEqual(stopped.exception.code, 2)
         self.assertFalse(self.output.exists())
         self.assertFalse((self.root / "work").exists())
 
@@ -797,11 +789,8 @@ class AuditCommandTests(TempDirTestCase):
         with (patch.object(audit, "REPO", repo),
               patch.object(audit, "checkout_commit", return_value=None),
               denied_listing(blocked),
-              redirect_stderr(StringIO()) as errors,
-              self.assertRaises(SystemExit) as raised):
+              self.assert_cli_rejected()):
             self.run_command()
-        self.assertEqual(raised.exception.code, 2)
-        self.assertNotIn("Traceback", errors.getvalue())
         self.assertFalse(self.output.exists())
         self.assertFalse((self.root / "work").exists())
 
@@ -816,9 +805,8 @@ class AuditCommandTests(TempDirTestCase):
 
     def test_private_work_write_error_never_echoes_an_input_path(self):
         with (patch.object(audit, "atomic_write_text", side_effect=OSError(str(self.root))),
-              redirect_stderr(StringIO()) as errors, self.assertRaises(SystemExit) as raised):
+              self.assert_cli_rejected() as errors):
             audit.main(self.args)
-        self.assertEqual(raised.exception.code, 2)
         assert_no_private_root(self, errors.getvalue(), self.root)
         self.assertFalse(self.output.exists())
 
@@ -847,18 +835,16 @@ class AuditCommandTests(TempDirTestCase):
         self.assertTrue(report["executable_changed"])
 
     def test_executable_lost_during_final_provenance_hash_is_controlled(self):
-        with redirect_stderr(StringIO()) as errors, self.assertRaises(SystemExit) as raised:
+        with self.assert_cli_rejected() as errors:
             self.run_command(remove_exe=True)
-        self.assertEqual(raised.exception.code, 2)
         self.assertFalse(self.exe.exists())
         assert_no_private_root(self, errors.getvalue(), self.root)
         self.assertFalse(self.output.exists())
 
     def test_existing_output_is_never_overwritten(self):
         self.output.write_text("keep me", encoding="utf-8")
-        with self.assertRaises(SystemExit) as raised:
+        with self.assert_cli_rejected():
             audit.main(self.args)
-        self.assertEqual(raised.exception.code, 2)
         self.assertEqual(self.output.read_text(encoding="utf-8"), "keep me")
 
     def test_reserved_paths_are_rejected_before_hashing_or_writing(self):
@@ -869,14 +855,13 @@ class AuditCommandTests(TempDirTestCase):
                      work / digest, work / digest.upper() / "export" / "manifest.json"):
             with self.subTest(path=path), patch.object(audit, "sha256_file") as hash_file:
                 self.args[-1] = str(path)
-                with self.assertRaises(SystemExit) as raised:
+                with self.assert_cli_rejected():
                     audit.main(self.args)
-                self.assertEqual(raised.exception.code, 2)
                 hash_file.assert_not_called()
                 self.assertFalse(work.exists())
         self.args[-1] = str(work)
         self.args[self.args.index("--work-dir") + 1] = str(work / "nested")
-        with self.assertRaises(SystemExit):
+        with self.assert_cli_rejected():
             audit.main(self.args)
         self.assertFalse(work.exists())
 
@@ -887,9 +872,8 @@ class AuditCommandTests(TempDirTestCase):
             with self.subTest(path=path):
                 before = path.read_bytes()
                 self.args[-1] = str(path.parent / "missing" / ".." / path.name)
-                with self.assertRaises(SystemExit) as raised:
+                with self.assert_cli_rejected():
                     audit.main(self.args + ["--evidence", str(evidence)])
-                self.assertEqual(raised.exception.code, 2)
                 self.assertEqual(path.read_bytes(), before)
                 self.assertFalse((self.root / "work").exists())
 
@@ -911,18 +895,14 @@ class AuditCommandTests(TempDirTestCase):
                 self.output.write_bytes(b"keep")
             real_write(path, text)
 
-        with patch.object(audit, "atomic_write_text", side_effect=write), self.assertRaises(SystemExit):
+        with patch.object(audit, "atomic_write_text", side_effect=write), self.assert_cli_rejected():
             self.run_command()
         self.assertEqual(self.output.read_bytes(), b"keep")
 
     def test_denied_stat_on_existing_report_is_refused_without_overwrite(self):
         self.output.write_bytes(b"keep me")
-        with (denied_stat(self.output),
-              redirect_stderr(StringIO()) as errors,
-              self.assertRaises(SystemExit) as raised):
+        with denied_stat(self.output), self.assert_cli_rejected():
             self.run_command()
-        self.assertEqual(raised.exception.code, 2)
-        self.assertNotIn("Traceback", errors.getvalue())
         self.assertEqual(self.output.read_bytes(), b"keep me")
         self.assertFalse((self.root / "work").exists())
 
@@ -931,12 +911,8 @@ class AuditCommandTests(TempDirTestCase):
         work.mkdir()
         keep = work / "inputs.json"
         keep.write_bytes(b"keep work")
-        with (denied_stat(work),
-              redirect_stderr(StringIO()) as errors,
-              self.assertRaises(SystemExit) as raised):
+        with denied_stat(work), self.assert_cli_rejected():
             self.run_command()
-        self.assertEqual(raised.exception.code, 2)
-        self.assertNotIn("Traceback", errors.getvalue())
         self.assertEqual(keep.read_bytes(), b"keep work")
         self.assertEqual(list(work.iterdir()), [keep])
         self.assertFalse(self.output.exists())
@@ -1053,18 +1029,14 @@ class AuditCommandTests(TempDirTestCase):
         empty = self.root / "empty"
         empty.mkdir()
         self.args[self.args.index("--corpus") + 1] = str(empty)
-        with self.assertRaises(SystemExit) as raised:
+        with self.assert_cli_rejected():
             audit.main(self.args)
-        self.assertEqual(raised.exception.code, 2)
         self.assertFalse(self.output.exists())
 
     def test_unreadable_replay_before_hashing_is_refused_without_a_fabricated_identity(self):
         with (patch.object(audit, "sha256_file", side_effect=OSError("denied " + str(self.root))),
-              redirect_stderr(StringIO()) as errors,
-              self.assertRaises(SystemExit) as raised):
+              self.assert_cli_rejected() as errors):
             audit.main(self.args)
-        self.assertEqual(raised.exception.code, 2)
-        self.assertNotIn("Traceback", errors.getvalue())
         assert_no_private_root(self, errors.getvalue(), self.root)
         self.assertFalse((self.root / "work").exists())
         self.assertFalse(self.output.exists())
@@ -1088,13 +1060,10 @@ class AuditCommandTests(TempDirTestCase):
                         "--evidence", str(evidence)]
                 with (patch.object(audit, "audit_one") as audit_one,
                       patch.object(audit, "sha256_file") as hash_file,
-                      redirect_stderr(StringIO()) as errors,
-                      self.assertRaises(SystemExit) as raised):
+                      self.assert_cli_rejected() as errors):
                     audit.main(args)
-                self.assertEqual(raised.exception.code, 2)
                 audit_one.assert_not_called()
                 hash_file.assert_not_called()
                 self.assertFalse(work.exists())
                 self.assertFalse(output.exists())
-                self.assertNotIn("Traceback", errors.getvalue())
                 assert_no_private_root(self, errors.getvalue(), self.root)

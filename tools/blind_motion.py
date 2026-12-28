@@ -17,7 +17,7 @@ from movement_evidence import Movement
 import movement_timeline as controls
 from smoke_geometry import height
 from wire_bits import (WireError, finite_measurements, iter_selected, movement_key, pack_u32_keys,
-                       require_u32_keys, text_mask)
+                       require_u32_keys, sorted_u32, text_mask)
 
 POSE = ("pos_x", "pos_y", "pos_z", "yaw", "pitch")
 SHIFT = 16
@@ -54,7 +54,7 @@ def _selected(export, entries, pending):
             n = _tick(entry) + offset
             if 0 <= n <= 0xFFFFFFFF:
                 keys.add((a << 32) | n)
-    ids, requests = pa.array(sorted(actors), pa.uint32()), pa.array(sorted(keys), pa.uint64())
+    ids, requests = sorted_u32(actors), pa.array(sorted(keys), pa.uint64())
 
     def holds(batch):
         return pc.and_kleene(pc.is_in(batch.column("actor_net_guid"), ids), hold_mask(batch))

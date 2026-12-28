@@ -1,7 +1,4 @@
-"""Guards for the export baseline pinner: the Parquet cross-checks, the
-manifest agreement checks, the checkpoint GUID cross-check, and the refusal to
-pin an unmeasured counter or a machine path. The summary patterns are
-test_summary_counters.py's."""
+"""Check export baselines, manifest agreement and publication on failure."""
 import contextlib
 import errno
 import io
@@ -18,7 +15,8 @@ from pathlib import Path
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, denied_stat, malformed_manifests, read_parquet, run_cli
+from support import TempDirTestCase, denied_stat, malformed_manifests, read_parquet, run_cli, write_manifest
+from summary_fixtures import NO_ROUTES, trailers
 import summary_counters as sc
 import check_export_baseline as guard
 
@@ -38,32 +36,23 @@ def write_parquet_tables(out, names):
     return out
 
 
-def measurement(**overrides):
-    counters = {key: 1 for key in guard.COUNTERS}
-    counters.update(overrides)
-    return {
-        "counters": counters,
-        "parquet": {name: {"rows": 1, "bytes": 100, "sha256": "a" * 64}
-                    for name in guard.PARQUET_FILES},
-    }
+def measurement(*, checkpoint_tables=False, **overrides):
+    tables = list(guard.PARQUET_FILES)
+    counters = dict.fromkeys(guard.COUNTERS, 1)
+    if checkpoint_tables:
+        tables.extend(guard.CHECKPOINT_PARQUET_FILES)
+        counters.update(dict.fromkeys(guard.CHECKPOINT_COUNTERS, 1))
+        counters["cp_literal_paths"] = 0
+    return {"counters": {**counters, **overrides},
+            "parquet": {name: {"rows": 1, "bytes": 100, "sha256": "a" * 64} for name in tables}}
 
 
 def checkpoint_measurement(**overrides):
-    current = measurement()
-    current["counters"].update({key: 1 for key in guard.CHECKPOINT_COUNTERS})
-    current["counters"]["cp_literal_paths"] = 0
-    current["parquet"].update({
-        name: {"rows": 1, "bytes": 100, "sha256": "a" * 64}
-        for name in guard.CHECKPOINT_PARQUET_FILES
-    })
-    current["counters"].update(overrides)
-    return current
+    return measurement(checkpoint_tables=True, **overrides)
 
 
 def obsolete_copy(name: str, prefixes: tuple[str, ...] = ("",)) -> dict:
-    """A committed baseline rewritten to the obsolete tail/trailer contract:
-    the native component counters replaced by the legacy names, in each pass
-    `prefixes` names ("" main, "cp_" checkpoint)."""
+    """Return a fresh measurement using the legacy movement counters."""
     data = json.loads((guard.REPO / "tools/baselines" / name).read_text(encoding="utf-8"))
     for prefix in prefixes:
         for key in guard.sc.MOVEMENT_COUNTERS:
@@ -274,13 +263,6 @@ GUID_ENTRY_SCHEMA = pa.schema([
 
 
 def encode_guid_entries(rule="zero_based", declarations=DECLARATIONS):
-    """Raw `checkpoint_guid_entries` rows as a serializer following `rule` writes them.
-
-    `zero_based` is the rule the checkpoint reader implements. The others are
-    the wrong rules the doc's negative controls measure: one-based positions,
-    references appended to the table, and one table shared by every
-    checkpoint instead of one per checkpoint.
-    """
     rows, current, earlier_literals = [], None, 0
     table, literal_slots = [], []
     for checkpoint, guid, outer, target in declarations:
@@ -305,8 +287,6 @@ def encode_guid_entries(rule="zero_based", declarations=DECLARATIONS):
 
 
 def write_guid_tables(out, entries, main=MAIN_GUIDS, duplicate=None, *, extra=(), group_size=None):
-    """Write the two tables the cross-check joins; `net_guids.path` is
-    dictionary-encoded, as the exporter writes it."""
     pq.write_table(pa.Table.from_pylist(entries, schema=GUID_ENTRY_SCHEMA),
                    out / "checkpoint_guid_entries.parquet", row_group_size=group_size)
     keys = sorted(main) + ([duplicate] if duplicate is not None else [])
@@ -320,8 +300,6 @@ def write_guid_tables(out, entries, main=MAIN_GUIDS, duplicate=None, *, extra=()
 
 
 class CheckpointGuidCrossCheckTests(TempDirTestCase):
-    """The main stream is the independent side of the path-index rule's check."""
-
     def crosscheck(self, entries, main=MAIN_GUIDS, duplicate=None):
         out = self.tmp()
         write_guid_tables(out, entries, main, duplicate)
@@ -599,12 +577,12 @@ class CheckpointGuidCrossCheckTests(TempDirTestCase):
         self.assertIn("indexed path differs 0,", line)
 
     def test_checkpoint_measurement_runs_every_export_check_and_prints_the_crosscheck(self):
-        """`measure` fails on a path the main stream does not declare, on a
-        checkpoint-only manifest count (`Trailing bytes`) the summary
-        misreports, and on dropped checkpoint actor rows."""
         literals = sum(isinstance(d[3], str) for d in DECLARATIONS)
         indices = len(DECLARATIONS) - literals
-        summary = (f"Reward opaque: 0 empty variants\nCheckpoint reward opaque: 0 empty variants\n"
+        summary = ("Decoded OK: 0\nDecode errors: 0\nRaw/Skip: 0\nNot in table: 0\nNo field name: 0\n"
+                   "Overlay: 0 decoded / 0 errors / 0 raw-skip / 0 not-in-table / 0 unnamed / "
+                   "0 conflicts / 0 effect blobs\n"
+                   "Reward opaque: 0 empty variants\nCheckpoint reward opaque: 0 empty variants\n"
                    f"Target locations: 0 array children\nCheckpoint targets: 0 array children\n"
                    "  Frame skips:      0 external blobs / 0 external bytes / 0 game-specific bytes\n"
                    "  Checkpoint frame skips: 0 external blobs / 0 external bytes"
@@ -616,39 +594,13 @@ class CheckpointGuidCrossCheckTests(TempDirTestCase):
                    "  Checkpoint component envelopes: 0 validated / 0 payload bytes / 0 unused bits\n"
                    "  Component headers: 0 input / 0 discrepancy\n"
                    "  Checkpoint component headers: 0 input / 0 discrepancy\n"
-                   "  ActiveBlinds trailers: 0 empty deltas\n"
-                   "  VisibleOverrides trailers: 0 empty deltas\n"
-                   "  FocusProjectiles trailers: 0 empty deltas\n"
-                   "  EffectLocations trailers: 0 empty deltas\n"
-                   "  FocusProjectiles refused: 0 parent updates with a mismatched declaration\n"
-                   "  ActorListActors trailers: 0 empty deltas\n"
-                   "  PlayspaceAuthPlayspaces trailers: 0 empty deltas\n"
-                   "  ActorListActors refused: 0 parent updates with a mismatched declaration\n"
-                   "  PlayspaceAuthPlayspaces refused: 0 parent updates with a mismatched declaration\n"
-                   "  AttachChildren trailers: 0 empty deltas\n"
-                   "  AttachmentDataAssets trailers: 0 empty deltas\n"
-                   "  AttachChildren refused: 0 parent updates with a mismatched declaration\n"
-                   "  AttachmentDataAssets refused: 0 parent updates with a mismatched declaration\n"
-                   "  Route children: 0 player info / 0 rewards / 0 selected / 0 kills / 0 active effects / 0 ignore actors / 0 blinds / 0 projectile path / 0 focus projectiles / 0 visible overrides / 0 using characters / 0 spawned attributes / 0 spotted characters / 0 effect locations / 0 actor list actors / 0 playspace auth playspaces / 0 attach children / 0 attachment data assets\n"
-                   "  Checkpoint ActiveBlinds trailers: 0 empty deltas\n"
-                   "  Checkpoint VisibleOverrides trailers: 0 empty deltas\n"
-                   "  Checkpoint FocusProjectiles trailers: 0 empty deltas\n"
-                   "  Checkpoint EffectLocations trailers: 0 empty deltas\n"
-                   "  Checkpoint FocusProjectiles refused: 0 parent updates with a mismatched declaration\n"
-                   "  Checkpoint ActorListActors trailers: 0 empty deltas\n"
-                   "  Checkpoint PlayspaceAuthPlayspaces trailers: 0 empty deltas\n"
-                   "  Checkpoint ActorListActors refused: 0 parent updates with a mismatched declaration\n"
-                   "  Checkpoint PlayspaceAuthPlayspaces refused: 0 parent updates with a mismatched declaration\n"
-                   "  Checkpoint AttachChildren trailers: 0 empty deltas\n"
-                   "  Checkpoint AttachmentDataAssets trailers: 0 empty deltas\n"
-                   "  Checkpoint AttachChildren refused: 0 parent updates with a mismatched declaration\n"
-                   "  Checkpoint AttachmentDataAssets refused: 0 parent updates with a mismatched declaration\n"
-                   "  Checkpoint route children: 0 player info / 0 rewards / 0 selected / 0 kills / 0 active effects / 0 ignore actors / 0 blinds / 0 projectile path / 0 focus projectiles / 0 visible overrides / 0 using characters / 0 spawned attributes / 0 spotted characters / 0 effect locations / 0 actor list actors / 0 playspace auth playspaces / 0 attach children / 0 attachment data assets\n"
+                   f"{trailers('  ')}  Route children: {NO_ROUTES}"
+                   f"{trailers('  Checkpoint ')}  Checkpoint route children: {NO_ROUTES}"
                    "  Trailing bytes:   {trailing}\n"
                    f"GUID entries: {len(DECLARATIONS)}\n"
                    f"GUID paths: {literals} literals / {indices} indices / {indices} resolved\n")
         sink = {"tracked_rewards_opaque_empty_variants": 0, "targeting_world_locations_decoded": 0,
-                "movement_rpc_errors": 0, **dict.fromkeys(guard.SINK_TALLY_KEYS, 0)}
+                "movement_rpc_errors": 0, **dict.fromkeys((*guard.SINK_TALLY_KEYS, *OVERLAYS), 0)}
         frames = {f"frame_{key}": 0 for key in guard.FRAME_SKIP_KEYS}
         manifest = {"quality": {"sink": sink, **frames, "checkpoints": dict(
             sink=sink, checkpoint_actor_rows_dropped=0, checkpoint_trailing_bytes=0,
@@ -668,7 +620,7 @@ class CheckpointGuidCrossCheckTests(TempDirTestCase):
                     Path(temp), (*guard.PARQUET_FILES, *guard.CHECKPOINT_PARQUET_FILES))
                 write_guid_tables(out, encode_guid_entries(), main)
                 manifest["quality"]["checkpoints"]["checkpoint_actor_rows_dropped"] = dropped
-                (out / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+                write_manifest(out, manifest)
                 printed = io.StringIO()
                 with patch.object(guard.sc.subprocess, "run", return_value=SimpleNamespace(
                         returncode=0, stdout=summary.replace("{trailing}", str(trailing)),
@@ -731,24 +683,45 @@ CP_FRAMES = {"external_data_blobs": 1, "external_data_bytes": 4, "game_specific_
              "non_finite_times": 8}
 
 
+OVERLAYS = ("overlay_decoded_ok", "overlay_decoded_err", "overlay_raw_or_skip",
+            "overlay_not_in_table", "overlay_no_field_name")
+PRINTED = ("overlay_decoded_ok", "overlay_decode_errors", "overlay_raw_skip",
+           "overlay_not_in_table", "overlay_no_field_name")
+
+
 def manifest_quality():
-    return {"sink": dict(MAIN_SINK, movement_rpc_errors=0),
+    return {"sink": dict(MAIN_SINK, **dict(zip(OVERLAYS, (70, 0, 3, 18, 9))), movement_rpc_errors=0),
             **{f"frame_{k}": v for k, v in MAIN_FRAMES.items()},
-            "checkpoints": {"sink": dict(CP_SINK, movement_rpc_errors=0),
+            "checkpoints": {"sink": dict(CP_SINK, **dict(zip(OVERLAYS, (11, 1, 8, 5, 0))), movement_rpc_errors=0),
                             **checkpoint_quality(),
                             "checkpoint_trailing_bytes": 14,
                             **{f"checkpoint_frame_{k}": v for k, v in CP_FRAMES.items()}}}
 
 
 AGREEING_COUNTERS = {**MAIN_SINK, **{"cp_" + k: v for k, v in CP_SINK.items()},
+                     **dict(zip(PRINTED, (70, 0, 3, 18, 9))),
+                     **{"cp_" + k: n for k, n in zip(PRINTED, (11, 1, 8, 5, 0))},
                      **{f"frame_{k}": v for k, v in MAIN_FRAMES.items()},
                      **{f"cp_frame_{k}": v for k, v in CP_FRAMES.items()},
                      "cp_trailing_bytes": 14}
 
 
 class ManifestCheckTests(TempDirTestCase):
-    """Each MANIFEST_CHECKS count must equal the summary's in both passes,
-    zeros included, and be a count the manifest actually holds."""
+    def test_each_overlay_bucket_is_checked_even_when_the_total_agrees(self):
+        for prefix in ("", "cp_"):
+            for key, printed in zip(OVERLAYS, PRINTED, strict=True):
+                with self.subTest(scope=prefix, key=key):
+                    quality = manifest_quality()
+                    scope = quality["checkpoints"] if prefix else quality
+                    scope["sink"][key] += 1
+                    self.assertIn(f"manifest {prefix}{printed}=", self.errors(quality, AGREEING_COUNTERS))
+            quality = manifest_quality()
+            sink = (quality["checkpoints"] if prefix else quality)["sink"]
+            sink["overlay_not_in_table"] -= 1
+            sink["overlay_raw_or_skip"] += 1
+            errors = self.errors(quality, AGREEING_COUNTERS)
+            self.assertIn(f"manifest {prefix}overlay_not_in_table=", errors)
+            self.assertIn(f"manifest {prefix}overlay_raw_skip=", errors)
 
     def test_focus_manifest_counts_cannot_be_missing_or_disagree_with_the_summary(self):
         for checkpoint in (False, True):
@@ -798,8 +771,7 @@ class ManifestCheckTests(TempDirTestCase):
 
     def errors(self, quality, counters, checkpoints=True):
         root = self.tmp()
-        (root / "manifest.json").write_text(json.dumps({"quality": quality}),
-                                            encoding="utf-8")
+        write_manifest(root, {"quality": quality})
         return " ".join(guard.manifest_errors(root, counters, checkpoints))
 
     def test_every_count_must_match_the_summary_in_its_pass(self):
@@ -818,8 +790,6 @@ class ManifestCheckTests(TempDirTestCase):
         self.assertEqual(self.errors(quality, main_only, checkpoints=False), "")
 
     def test_manifest_movement_accounting_is_checked_in_each_pass(self):
-        """Summary and manifest agree on every count, but the components do
-        not add up: only the manifest movement contract can see it."""
         for scope_name, prefix in (("main", ""), ("checkpoint", "cp_")):
             with self.subTest(scope=scope_name):
                 quality = manifest_quality()
@@ -845,6 +815,8 @@ class ManifestCheckTests(TempDirTestCase):
                  ("checkpoints", "sink", "targeting_world_locations_decoded")),
                 ("sink component/opaque tally",
                  ("checkpoints", "sink", "movement_component_unused_bits")),
+                ("overlay bucket", ("sink", "overlay_decoded_err")),
+                ("overlay bucket", ("checkpoints", "sink", "overlay_no_field_name")),
                 ("frame-skip", ("frame_external_data_bytes",)),
                 ("checkpoint trailing-bytes", ("checkpoints", "checkpoint_trailing_bytes"))):
             for value in (None, True, -1, "0", 0.0, "absent", guard.sc.U64_MAX + 1):
@@ -905,10 +877,6 @@ class ManifestCheckTests(TempDirTestCase):
 
 
 class MainTests(TempDirTestCase):
-    """`main`'s input handling: a machine path is never pinned, a bare name
-    resolves against VRFKIT_CORPUS_DIR, and a missing replay is fatal only
-    when required."""
-
     def run_main(self, root: Path, *extra: str, corpus_dir: str | None = None,
                  require: str | None = None, encoding=None, current=None):
         if current is None:
@@ -1257,6 +1225,11 @@ Event rows: 1
 NetGUID rows: 1
 Actor opens: 1
 Actor closes: 0
+Decoded OK: 0
+Decode errors: 0
+Raw/Skip: 0
+Not in table: 0
+No field name: 0
 Reward opaque: 0 empty variants
 Target locations: 0 array children
 Frame skips: 0 external blobs / 0 external bytes / 0 game-specific bytes
@@ -1264,21 +1237,7 @@ Frame times: 0 non-finite
 Movement components: 0 attempted / 0 complete / 0 errors / 0 empty
 Component envelopes: 0 validated / 0 payload bytes / 0 unused bits
 Component headers: 0 input / 0 discrepancy
-ActiveBlinds trailers: 0 empty deltas
-VisibleOverrides trailers: 0 empty deltas
-FocusProjectiles trailers: 0 empty deltas
-EffectLocations trailers: 0 empty deltas
-FocusProjectiles refused: 0 parent updates with a mismatched declaration
-ActorListActors trailers: 0 empty deltas
-PlayspaceAuthPlayspaces trailers: 0 empty deltas
-ActorListActors refused: 0 parent updates with a mismatched declaration
-PlayspaceAuthPlayspaces refused: 0 parent updates with a mismatched declaration
-AttachChildren trailers: 0 empty deltas
-AttachmentDataAssets trailers: 0 empty deltas
-AttachChildren refused: 0 parent updates with a mismatched declaration
-AttachmentDataAssets refused: 0 parent updates with a mismatched declaration
-Route children: 0 player info / 0 rewards / 0 selected / 0 kills / 0 active effects / 0 ignore actors / 0 blinds / 0 projectile path / 0 focus projectiles / 0 visible overrides / 0 using characters / 0 spawned attributes / 0 spotted characters / 0 effect locations / 0 actor list actors / 0 playspace auth playspaces / 0 attach children / 0 attachment data assets
-"""
+""" + trailers() + "Route children: " + NO_ROUTES
 
     def run_fake_export(self, *, fail: bool):
         root = self.tmp()
@@ -1309,7 +1268,7 @@ Route children: 0 player info / 0 rewards / 0 selected / 0 kills / 0 active effe
                 "stage.mkdir()\n"
                 "for name in ('actors', 'fields', 'movement', 'net_guids', 'events', 'partials'):\n"
                 "    pq.write_table(pa.table({'value': [1]}), stage / (name + '.parquet'))\n"
-                f"sink = {dict.fromkeys(guard.SINK_TALLY_KEYS, 0)!r}\n"
+                f"sink = {dict.fromkeys((*guard.SINK_TALLY_KEYS, *OVERLAYS), 0)!r}\n"
                 "sink.update(tracked_rewards_opaque_empty_variants=0, targeting_world_locations_decoded=0, movement_rpc_errors=0)\n"
                 f"quality = {dict.fromkeys(('frame_' + k for k in guard.FRAME_SKIP_KEYS), 0)!r}\n"
                 "quality['sink'] = sink\n"

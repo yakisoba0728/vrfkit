@@ -32,18 +32,12 @@ def side(teams, state, row, i):
     return None
 
 
-def body(roster, state, row, ordinal):
-    pawn, _ = roster._prior(state, SPAWN, row, ordinal)
-    link = roster.body(pawn, row, ordinal) if pawn else None
-    return link if link and link["player_state_net_guid"] == state else None
-
-
 def lineup(match, phase):
     if phase is None:
         return []
     i = phase["first_row_ordinal"]
     return [{"player_state_net_guid": state, "team": side(match.teams, state, phase, i),
-             "body": body(match.roster, state, phase, i)}
+             "body": match.roster.current_body(state, phase, i)}
             for state in sorted(match.roster.states)]
 
 

@@ -1,62 +1,18 @@
 #!/usr/bin/env python3
-"""Derive economy.json from an export: per-player per-round money and loadout
-value, and the purchase log.
+"""Read round snapshots, balance changes and purchased-item components.
 
-`round_snapshots` come from `OwnerExclusivePlayerInfo.RoundInfos`, an array of
-(RoundNumber, StartOfRoundMoney, StartOfRoundLoadoutValue, EndOfRoundMoney,
-EndOfRoundLoadoutValue). The exporter writes each changed member as a child row
-`RoundInfos[i].<member>` next to the raw window; when a window has no child rows
-(an export made without them) it is decoded from its bits with the member
-handles the export declares (manifest net_field_export_groups, or
-checkpoint_export_fields.parquet). Where a window has both they must agree, or
-the run fails.
+Keep all five RoundInfos members, including explicit zeroes. Start columns
+zero throughout an export remain unavailable for analysis. Component money
+is separate. An unchanged balance can carry into a later round. Side-switch
+and evidenced overtime resets are excluded from the preceding buy minimum.
 
-The `Start*` members were populated on 11.06-12.03 and zero on every observed
-row from 12.04 through 13.11. Once any element of an export carries a non-zero value
-for one, every value of that member is reported as `round_infos_start_money` /
-`_loadout_value`, explicit zeros included; a member that is zero everywhere stays
-null. `start_money` is the `MoneyManagementComponent.StartOfRoundMoney` write of
-the round and `start_loadout_value` is null. The two start columns are not
-interchangeable: on 12.03 they differ on 194 of the 200 snapshots, all of which
-have both.
-A round whose component write was not sent (an unchanged value is never resent)
-takes the last earlier write and is counted.
+Compare each update's timed controller join with the earlier PlayerInfo
+binding. A conflict leaves the player unresolved. EndOfRoundMoney can differ
+from the last component write and from EndOfRoundBeforeRewardsMoney.
 
-For each RoundInfos update, join the info actor to the PlayerState that
-shares its nonzero `Owner` at that time and packet. A clear ends that link.
-The match must be unique in both directions and agree across all updates to
-the element. Count and leave unassigned any snapshot that fails those checks.
-
-`money_low` is the minimum of the component's `start_money`, the last
-`Money` value before the round's roundStarted (the carry-in) and every
-write in [roundStarted, next
-roundStarted), except the writes in [switchTeams, next roundStarted), which are
-the side switch's credit reset and are counted. An overtime reset without
-`switchTeams` requires a zero start and 5000 grant in one packet and a
-5000 start in the next round. The reset value is the next
-round's carry-in. A carry-in or a write without a value is never guessed: the
-first is left out, the second keeps `money_low` null.
-`start_money` and `total_money_granted` leave the reset out in the same way: 8 ms
-after the switch the replay writes 0 and 800 to them, which describe the next half.
-
-`purchases` are the equippable actors that carry a `PurchasedItemComponent`
-(`Purchaseable` resolved through net_guids.parquet, `PurchasingPlayerState`
-joined to the manifest). `purchased_for_other` compares the buyer with the
-subject the actor's first `Owner` names. `PurchasableTransactionSource` is null
-when it was not replicated (0 is the default, so it is never sent): 2 is a
-teammate's purchase (17 of 17 on 13.01/13.11 had buyer != owner), 12 and 14 are
-the buyer's own.
-
-`end_money` is the money `RoundInfos` closes the round with: after the round's
-rewards on 13.01/13.05/13.10/13.11 and one china-13.11 export (equal to the
-round's last `Money` write on every snapshot, the credit reset included, which
-the replay also writes to the half's `EndOfRoundMoney`) but not on another china-13.11
-export (0 of 50) or all of 13.08 (109 of 160), so it is reported with
-`end_money_before_rewards` (the scalar `EndOfRoundBeforeRewardsMoney`) and never
-summed or compared across builds; the tally of `Money` agreement is in the counts.
-
-Rounds are the `roundStarted` events; the buy phase follows the event, so a
-purchase belongs to the round whose event precedes it.
+Purchased-item components can belong to ability actors without a buyer or
+a catalog entry. Keep their rows and distinguish them from identified items.
+The actor's first owner and the player who paid are independent observations.
 """
 
 from __future__ import annotations
@@ -69,18 +25,20 @@ from typing import NamedTuple
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from atomic_io import count_lines, non_null_line, load_manifest, path_exists, run_json_cli
+from ability_classes import ABILITY_CLASSES
+from atomic_io import count_lines, non_null_line, load_manifest, run_json_cli
 from domain_report import closed_counts
-from equippable_table import EQUIPPABLE_BY_PATH
-from export_scan import declaration_groups, is_u32, read_round_starts
+from equippable_table import ARMOR_BY_PATH, EQUIPPABLE_BY_PATH
+from export_scan import is_u32, read_round_starts
+import player_info
 from player_identity import PLAYER_STATE_GROUPS, load_player_bodies, manifest_subjects, pending_bodies
-from wire_bits import (PROPERTY_SUFFIX, PROPERTY_COLUMNS as _COLUMNS, InputError, check_typed_column,
-                       checkpoint_groups, event_table, indexed_member, iter_selected, optional_scalar,
-                       owner_reference, parse_array, remember_component, require_field_keys, selected_guid_names,
-                       text_mask, unique_names)
+from replication_schema import resolved_members
+from wire_bits import (PROPERTY_COLUMNS as _COLUMNS, InputError, check_typed_column, event_table,
+                       indexed_member, iter_selected, optional_scalar, owner_reference, parse_array,
+                       remember_component, require_field_keys, selected_guid_names, text_mask, unique_names)
 
 SCHEMA_VERSION = 1
-OEPI_GROUP = "/Script/ShooterGame.OwnerExclusivePlayerInfo"
+OEPI_GROUP = player_info.GROUP
 MONEY_GROUP = "/Script/ShooterGame.MoneyManagementComponent"
 PURCHASED_GROUP = "/Script/ShooterGame.PurchasedItemComponent"
 ROUND_INFOS = "RoundInfos"
@@ -103,6 +61,8 @@ COUNT_KEYS = (
     "RoundInfos start members non-zero", "RoundInfos elements without a RoundNumber",
     "RoundInfos actors without a player", "RoundInfos actors whose controller names two players",
     "RoundInfos actors with more than one owner",
+    "RoundInfos elements without a controller match", "RoundInfos elements recovered by PlayerInfo",
+    "RoundInfos elements with both player links", "RoundInfos elements with conflicting player links",
     "RoundInfos elements without a current player", "ambiguous Owner updates",
     "untyped Owner updates", "overtime credit resets without switchTeams",
     "RoundInfos actors sharing a player with another info actor",
@@ -117,6 +77,7 @@ COUNT_KEYS = (
     "end money equals the last Money write",
     "end money differs from the last Money write", "end money without a Money write",
     "end money with an untyped last Money write",
+    "unattributed ability components", "buyer and item identified",
     "purchase actors", "purchases without a buyer", "purchases with an unknown buyer",
     "purchases without a resolvable item", "purchases for another player",
     "purchase source 2 with buyer == owner", "purchases before the first round",
@@ -124,48 +85,11 @@ COUNT_KEYS = (
 )
 
 
-def declared_members(export: Path, manifest: dict, group_suffix: str, names=None) -> dict:
-    """{handle: member name} the export declares for the group whose path ends
-    with `group_suffix`, from the manifest's export groups and, when the export
-    has checkpoint tables, from checkpoint_export_fields.parquet. A handle
-    named two ways fails the run. `names` limits the result to those names; a
-    suffix of `_<number>_<32 hex>` (the game's property GUID suffix) is
-    removed first."""
-    found: dict = {}
-
-    def add(handle, name):
-        if not isinstance(name, str):
-            raise ValueError(f"{group_suffix} declaration has no name")
-        name = PROPERTY_SUFFIX.sub("", name)
-        if names is not None and name not in names:
-            return
-        if not is_u32(handle):
-            raise ValueError(f"{group_suffix} declaration has an invalid handle")
-        if found.setdefault(handle, name) != name:
-            raise ValueError(f"{group_suffix} handle {handle} is declared as {found[handle]} "
-                             f"and {name}")
-
-    if "net_field_export_groups" in manifest:
-        for path, fields in declaration_groups(manifest):
-            if path.endswith(group_suffix):
-                for field in fields:
-                    add(field.get("handle"), field.get("name"))
-    groups_path, fields_path = (export / "checkpoint_export_groups.parquet",
-                                export / "checkpoint_export_fields.parquet")
-    has_groups = path_exists(groups_path)
-    if has_groups != path_exists(fields_path):
-        raise ValueError(f"{group_suffix} checkpoint declaration tables are incomplete: "
-                         "checkpoint_export_groups.parquet and "
-                         "checkpoint_export_fields.parquet must exist together")
-    if has_groups:
-        groups, conflicts = checkpoint_groups(export, lambda path: path.endswith(group_suffix),
-                                               checksum=False, optional_key="path_name_index")
-        if conflicts:
-            raise InputError(f"{group_suffix} checkpoint declarations conflict")
-        for group in groups:
-            for handle, name in group.fields:
-                add(handle, name)
-    return found
+def declared_members(export: Path, manifest: dict, group_suffix: str, names=None, *, fallback=None) -> dict:
+    """Use one exact group. A checkpoint can supply a missing declaration, never rename a handle."""
+    path = OEPI_GROUP if group_suffix == "OwnerExclusivePlayerInfo" else group_suffix
+    labels, _ = resolved_members(export, manifest, path, names=names, fallback=fallback)
+    return labels
 
 
 def decode_round_infos(raw: bytes, bit_count: int, members: dict) -> dict:
@@ -183,7 +107,7 @@ def decode_round_infos(raw: bytes, bit_count: int, members: dict) -> dict:
     return writes
 
 
-_FIELDS = pa.array([ROUND_INFOS, "Owner", BEFORE_REWARDS, *MONEY_FIELDS, *PURCHASE_FIELDS])
+_FIELDS = pa.array([player_info.FIELD, ROUND_INFOS, "Owner", BEFORE_REWARDS, *MONEY_FIELDS, *PURCHASE_FIELDS])
 
 
 def _mask(batch):
@@ -215,6 +139,7 @@ class _Reads(NamedTuple):
     windows: defaultdict  # (info actor, time, packet) -> {"child": {}, "raw": []}, in wire order
     money: defaultdict  # money actor -> [(time_ms, packet_id, field, value)]
     before_rewards: defaultdict  # info actor -> [(time_ms, packet_id, value)]
+    links: list
     purchase: dict  # equippable actor -> {field: value, "time_ms", "component"}
 
 
@@ -222,14 +147,17 @@ def _read(export: Path, counts: Counter, pending) -> _Reads:
     owners = {}
     reads = _Reads(defaultdict(dict), defaultdict(dict), {},
                    defaultdict(lambda: {"child": {}, "raw": []}), defaultdict(list),
-                   defaultdict(list), {})
-    for ordinal, row in iter_selected(export / "fields.parquet", _COLUMNS, _mask,
-                                      require_columns=True, collect=(pending,)):
+                   defaultdict(list), [], {})
+    columns = [*_COLUMNS, *player_info.EXTRAS]
+    for ordinal, row in iter_selected(export / "fields.parquet", columns, _mask, require_columns=_COLUMNS,
+                                      fill_missing=player_info.EXTRAS, collect=(pending,)):
         name, actor, group = row["field_name"], row["actor_net_guid"], row["group_path"]
         require_field_keys(ordinal, row, optional_clocks=True)
         # Require the projection to agree with any raw evidence. Missing typed
         # values remain missing, including writes that interrupt a money history.
-        if name == "Owner" or group == OEPI_GROUP:
+        if name == player_info.FIELD and group in PLAYER_STATE_GROUPS:
+            reads.links.append((ordinal, row))
+        elif name == "Owner" or group == OEPI_GROUP:
             if row["object_net_guid"] is not None:
                 raise InputError(f"{name} must be an actor property")
             if name == "Owner":
@@ -242,7 +170,9 @@ def _read(export: Path, counts: Counter, pending) -> _Reads:
                     reads.before_rewards[actor].append(
                         (row["time_ms"], row["packet_id"], row["value_i64"]))
             elif name == ROUND_INFOS or name.startswith(ROUND_INFOS + "["):
-                _add_round_infos(reads.windows[(actor, *_coordinate(row))], row, counts)
+                window = reads.windows[actor, *_coordinate(row)]
+                window.setdefault("first", (ordinal, row))
+                _add_round_infos(window, row, counts)
         elif group == MONEY_GROUP and name in MONEY_FIELDS:
             remember_component(owners, row)
             optional_scalar(row, "int")
@@ -341,7 +271,7 @@ def _round_state(windows: dict, members: dict, counts: Counter) -> tuple[dict, d
     return state, positions
 
 
-def _info_players(reads: _Reads, positions: dict, subjects: dict, counts: Counter) -> dict:
+def _info_players(reads, positions, subjects, counts, bindings):
     """Match each element at its own updates, including clears and reconnects."""
     changes = []
     for side, histories in enumerate((reads.info_owners, reads.state_owners)):
@@ -351,7 +281,7 @@ def _info_players(reads: _Reads, positions: dict, subjects: dict, counts: Counte
                 counts["RoundInfos actors with more than one owner"] += len(owners) > 1
             for point, values in history.items():
                 counts["ambiguous Owner updates"] += len(values) > 1
-                changes.append((point, side, actor, next(iter(values)) if len(values) == 1 else None))
+                changes.append((point, side, actor, values))
     changes.sort(key=lambda item: item[0])
     current = {}
     linked = (defaultdict(set), defaultdict(set))
@@ -360,23 +290,28 @@ def _info_players(reads: _Reads, positions: dict, subjects: dict, counts: Counte
     cursor = 0
     for point, key in sorted((point, key) for key, points in positions.items() for point in points):
         while cursor < len(changes) and changes[cursor][0] <= point:
-            _, side, actor, controller = changes[cursor]
+            _, side, actor, values = changes[cursor]
             cursor += 1
-            if previous := current.get((side, actor)):
-                linked[side][previous].discard(actor)
-            current[(side, actor)] = controller
-            if controller:
-                linked[side][controller].add(actor)
+            for previous in current.get((side, actor), ()):
+                if previous:
+                    linked[side][previous].discard(actor)
+            current[side, actor] = values
+            for controller in values:
+                if controller:
+                    linked[side][controller].add(actor)
         info = key[0]
-        controller = current.get((0, info))
-        states = linked[1].get(controller, ())
+        owners = current.get((0, info), ())
+        states = {state for owner in owners if owner for state in linked[1].get(owner, ())}
+        candidates[key].update(states)
         player = None
         if len(states) > 1:
             multiple.add(info)
-        elif states:
+        elif states and len(owners) == 1:
+            controller, = owners
+            state, = states
             if len(linked[0][controller]) > 1:
                 shared.add(info)
-            elif (state := next(iter(states))) in subjects:
+            elif state in subjects and len(current[1, state]) == 1:
                 player = state
         candidates[key].add(player)
 
@@ -384,10 +319,19 @@ def _info_players(reads: _Reads, positions: dict, subjects: dict, counts: Counte
     counts["RoundInfos actors sharing a player with another info actor"] += len(shared)
     players = {key: next(iter(states)) for key, states in candidates.items()
                if len(states) == 1 and None not in states}
-    unassigned = positions.keys() - players.keys()
+    counts["RoundInfos elements without a controller match"] = len(positions) - len(players)
+    result = {}
+    for key, points in positions.items():
+        matches = [bindings.prior(*reads.windows[key[0], *point]["first"]) for point in points]
+        link = player_info.reconcile(players.get(key), matches, witnesses=candidates[key] - {None})
+        counts["RoundInfos elements recovered by PlayerInfo"] += link.source == "player_info" and link.player in subjects
+        counts["RoundInfos elements with both player links"] += link.source == "both"
+        counts["RoundInfos elements with conflicting player links"] += link.source == "conflict"
+        result[key] = link
+    unassigned = [key for key, link in result.items() if link.player not in subjects]
     counts["RoundInfos elements without a current player"] += len(unassigned)
     counts["RoundInfos actors without a player"] += len({actor for actor, _ in unassigned})
-    return players
+    return result
 
 
 def _switch_times(export: Path) -> list:
@@ -514,11 +458,16 @@ def _snapshots(state: dict, players: dict, subjects: dict, reads: _Reads, rounds
               if any(values.get(member) for values in state.values())}
     snapshots = []
     for (actor, index), values in sorted(state.items()):
-        player = players.get((actor, index))
+        link = players[actor, index]
+        player = link.player if link.player in subjects else None
         number = values.get("RoundNumber")
         if number is None:
             counts["RoundInfos elements without a RoundNumber"] += 1
         row = {"subject": subjects.get(player), "player_state_net_guid": player,
+               "player_join_source": link.source, "controller_player_state_net_guid": link.controller,
+               "controller_player_state_candidates": link.controller_candidates,
+               "direct_player_state_net_guid": link.direct, "player_info_row_ordinals": link.ordinals,
+               "round_infos_values": {member: values.get(member) for member in ROUND_INFO_MEMBERS},
                "owner_info_net_guid": actor, "round_index": index, "round_number": number,
                "start_money": None, "start_loadout_value": None,
                "end_money": values.get("EndOfRoundMoney"),
@@ -547,8 +496,8 @@ def _snapshots(state: dict, players: dict, subjects: dict, reads: _Reads, rounds
 def build(export: Path) -> dict:
     manifest = load_manifest(export)
     counts = Counter(dict.fromkeys(COUNT_KEYS, 0))
-    members = declared_members(export, manifest, "OwnerExclusivePlayerInfo",
-                               names=set(ROUND_INFO_MEMBERS))
+    fallback = []
+    members = declared_members(export, manifest, OEPI_GROUP, names=ROUND_INFO_MEMBERS, fallback=fallback)
     subjects = manifest_subjects(manifest)
     rounds = read_round_starts(export)
     counts["roundStarted events without a round number"] = rounds[1].count(None)
@@ -556,12 +505,14 @@ def build(export: Path) -> dict:
     pending = pending_bodies()
     reads = _read(export, counts, pending)
     state, positions = _round_state(reads.windows, members, counts)
-    players = _info_players(reads, positions, subjects, counts)
+    bindings = player_info.Bindings.read(export, reads.links, manifest)
+    players = _info_players(reads, positions, subjects, counts, bindings)
     snapshots = _snapshots(state, players, subjects, reads, rounds, _switch_times(export), counts)
     bodies = load_player_bodies(export, manifest, pending=pending).subjects
     purchases = _purchases(export, bodies, subjects, reads, rounds, counts)
-    summary = {"round_snapshots": len(snapshots), "purchases": len(purchases),
+    summary = {"checkpoint_only_member_handles": fallback, "round_snapshots": len(snapshots), "purchases": len(purchases),
                "players": len({r["subject"] for r in snapshots if r["subject"]}),
+               "components_by_evidence": dict(sorted(Counter(p["evidence"] for p in purchases).items())),
                "purchases_by_transaction_source": dict(sorted(Counter(
                    "not replicated" if p["transaction_source"] is None else str(p["transaction_source"])
                    for p in purchases).items())),
@@ -622,9 +573,26 @@ def _purchases(export, bodies, subjects, reads: _Reads, rounds: tuple, counts) -
                 number = round_numbers[index]
         path = classes.get(actor)
         hit = EQUIPPABLE_BY_PATH.get(path)
+        label = ABILITY_CLASSES.get(path)
+        category = hit[1] if hit else None
+        if path in ARMOR_BY_PATH:
+            category = "armor"
+        elif label and label.actor_category == "ability":
+            category = "ability"
+        evidence = "incomplete"
+        if buyer and item:
+            evidence = "buyer_and_item"
+            counts["buyer and item identified"] += 1
+        elif (category == "ability" and buyer_guid is None and item is None
+              and purchaseable and not purchaseable & 1):
+            evidence = "unattributed_ability"
+            counts["unattributed ability components"] += 1
         rows.append({
+            "evidence": evidence, "ability_name": label.ability_name if label else None,
+            "ability_slot": label.ability_slot if label else None,
             "time_ms": time_ms, "round_number": number, "equippable_net_guid": actor,
-            "equippable_class_path": path, "equippable_name": hit[0] if hit else None,
+            "equippable_class_path": path, "equippable_category": category,
+            "equippable_name": hit[0] if hit else ARMOR_BY_PATH.get(path),
             "purchaseable_net_guid": purchaseable, "purchaseable": item,
             "buyer_subject": buyer, "buyer_player_state_net_guid": buyer_guid,
             "owner_subject": owner_subject, "purchased_for_other": other,

@@ -13,7 +13,7 @@ from movement_evidence import Movement
 from smoke_fields import (MACHINE, MACHINES, MOVING, PAWNS, POSE, PROJECTILES, RPC, STATES,
                           ZONES, Decoder, pose_slot)
 from smoke_links import SHIFT
-from wire_bits import FIELDS, PendingTuples, WireError, finite_measurements, iter_selected, text_mask
+from wire_bits import FIELDS, PendingTuples, WireError, finite_measurements, iter_selected, sorted_u32, text_mask
 
 PROBE = ["actor_net_guid", "object_net_guid", "group_path", "field_name", "handle"]
 MOBILE = set(PROJECTILES.values()) | set(ZONES.values())
@@ -45,13 +45,10 @@ def _mask(roster):
     items = {a for a, g in paths.items() if g in PAWNS}
     objects = {o for o, (path, outer) in roster.registry.items() if outer in items and path in MACHINES}
 
-    def guids(keys):
-        return pa.array(sorted(keys), type=pa.uint32())
-
-    machines = guids(objects)
-    item_set = guids(items)
-    pawns = guids(a for a, g in paths.items() if g in PAWNS.values())
-    moving = guids(a for a, g in paths.items() if g in MOBILE)
+    machines = sorted_u32(objects)
+    item_set = sorted_u32(items)
+    pawns = sorted_u32(a for a, g in paths.items() if g in PAWNS.values())
+    moving = sorted_u32(a for a, g in paths.items() if g in MOBILE)
     motion_paths = pa.array(sorted(MOBILE))
     marked = pa.array(sorted(RPC))
     pawn_paths = pa.array(sorted(PAWNS.values()))

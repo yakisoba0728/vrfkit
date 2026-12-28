@@ -1,35 +1,18 @@
 #!/usr/bin/env python3
-"""Derive the original input_events.json framing report from an export.
+"""Produce the version-one input_events.json framing report.
 
-For input variants, timestamps, item references and state associations see
-extract_input_actions.py. This tool keeps the version-one bit slices, names
-and counters for reproducibility. In particular its fifth-bit "flag" is a
-packed-reference continuation bit on tags 4 and 8, and part of an interaction
-code on tag 10.
+Pair adjacent PlayerID and InputEventData parameters by actor, object,
+channel, packet, time, group and function handle. Repeated parameters start
+a new invocation. PlayerID is an index and can coincide with an actor GUID.
 
-Each invocation has two parameters, `PlayerID` (a 32-bit integer) and
-`InputEventData` (a bit window). They are paired by invocation (the rows of
-one actor, object, channel, packet, time, group and function handle must be
-adjacent). A parameter that repeats opens a new invocation.
-`PlayerID` is a small player index (256..265 on the three
-ten-player exports measured, 256 on the one-player 12.10 export), not a
-net GUID, so it is reported as the integer on the wire and never joined to a
-player: on a 13.01 export 5 of its 10 values coincide with manifest actor GUIDs
-by chance.
+Preserve the original four-bit tag, fifth-bit flag and LSB-first payload
+after a one-byte IntPacked length. Count bad frames and leave them null.
+The flag is a reference continuation bit on tags 4 and 8 and part of the
+interaction code on tag 10. The tag 0 sequence combines a four-bit button
+code and an f32 clock, so its step counts describe that combined value.
 
-The window framing holds on every measured row (71,628 of 71,628 on one 13.11
-export, 0 mismatches; 13.01, 12.10 and china-13.11 the same): a one-byte
-`IntPacked` length `n`, then exactly `ceil((n + 8) / 8) * 8` bits, the first four
-of which are a subtype tag and the fifth a flag; every bit after that is
-`payload`, kept as the integer it spells (LSB first). A window that breaks this
-is counted by reason and kept with null framing, never decoded on a guess.
-
-For tag 0 the old 36-bit `sequence` slice combines a four-bit button code
-and an f32 movement clock. Its historical step, jump, repeat and decrease
-tallies describe that concatenation. See docs/INPUT_EVENTS.md.
-
-By default the document holds distributions and per-player counts only.
-`--include-events` adds every event (a 13.11 export has 71,628).
+Use --include-events for individual records and extract_input_actions.py
+for variant semantics, times and state links. See docs/INPUT_EVENTS.md.
 """
 
 from __future__ import annotations

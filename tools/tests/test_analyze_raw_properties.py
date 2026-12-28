@@ -14,64 +14,29 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 
-from support import TempDirTestCase, malformed_manifests, run_cli, write_rows
+from support import TempDirTestCase, malformed_manifests, run_cli, write_manifest, write_rows
+from wire_fixtures import field_row, field_schema
 import analyze_raw_properties as raw_inventory
 
 
-SCHEMA = pa.schema(
-    [
-        pa.field("packet_id", pa.uint32(), nullable=False),
-        pa.field("channel_index", pa.uint32(), nullable=False),
-        pa.field("actor_net_guid", pa.uint32(), nullable=False),
-        pa.field("object_net_guid", pa.uint32(), nullable=True),
-        pa.field("group_path", pa.string(), nullable=False),
-        pa.field("handle", pa.uint32(), nullable=False),
-        pa.field("field_name", pa.string(), nullable=True),
-        pa.field("compatible_checksum", pa.uint32(), nullable=True),
-        pa.field("bit_count", pa.uint32(), nullable=False),
-        pa.field("raw_bits", pa.binary(), nullable=True),
-        pa.field("value_i64", pa.int64(), nullable=True),
-        pa.field("value_f64", pa.float64(), nullable=True),
-        pa.field("value_bool", pa.bool_(), nullable=True),
-        pa.field("value_str", pa.string(), nullable=True),
-    ]
+SCHEMA = field_schema(
+    ("packet_id", "channel_index", "actor_net_guid", "object_net_guid", "group_path",
+     "handle", "field_name", "compatible_checksum", "bit_count", "raw_bits",
+     "value_i64", "value_f64", "value_bool", "value_str"),
+    required=("packet_id", "channel_index", "actor_net_guid", "group_path", "handle", "bit_count"),
 )
 
 
-def row(
-    *,
-    packet: int,
-    group: str | None,
-    handle: int,
-    name: str | None,
-    bits: int,
-    raw: bytes | None,
-    value_i64: int | None = None,
-) -> dict:
-    return {
-        "packet_id": packet,
-        "channel_index": 2,
-        "actor_net_guid": 3,
-        "object_net_guid": 4,
-        "group_path": group,
-        "handle": handle,
-        "field_name": name,
-        "compatible_checksum": None,
-        "bit_count": bits,
-        "raw_bits": raw,
-        "value_i64": value_i64,
-        "value_f64": None,
-        "value_bool": None,
-        "value_str": None,
-    }
+def row(*, packet: int, group: str | None, handle: int, name: str | None, bits: int,
+        raw: bytes | None, value_i64: int | None = None) -> dict:
+    return field_row(packet_id=packet, channel_index=2, actor_net_guid=3, object_net_guid=4,
+                     group_path=group, handle=handle, field_name=name, bit_count=bits,
+                     raw_bits=raw, value_i64=value_i64)
 
 
 class AnalyzeExportTests(TempDirTestCase):
     def _write_export(self, root: Path, rows: list[dict], *, schema=SCHEMA, dictionary=False) -> None:
-        (root / "manifest.json").write_text(
-            json.dumps({"replay_build": "++Ares-Core+release-13.04"}),
-            encoding="utf-8",
-        )
+        write_manifest(root, {"replay_build": "++Ares-Core+release-13.04"})
         write_rows(root / "fields.parquet", rows, schema,
                    dictionary=("group_path", "field_name", "value_str", "value_i64", "handle", "bit_count")
                    if dictionary else ())
@@ -278,13 +243,7 @@ class AnalyzeExportTests(TempDirTestCase):
         self.assertIn("24:1", report)
 
     def test_report_text_is_pinned(self):
-        """Every line of the text report, from three exports over two builds.
-
-        The fixture reaches each counter with a nonzero value, ties in the
-        width and layout rankings (so their order is pinned too), an
-        eligible build with nothing analyzed and an integrity failure; the
-        empty report pins the other branch of every conditional line.
-        """
+        """Exercise all counters, ranking ties, empty builds and integrity failures."""
         group, rpc = "/private/group", "/private/Rpc_ClassNetCache"
         exports = [
             ("13.04", [

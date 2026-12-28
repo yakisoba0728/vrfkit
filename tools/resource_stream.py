@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from contextlib import closing
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -14,11 +13,10 @@ from effect_links import REFERENCES
 from movement_evidence import checkpoint_registries
 from replication_schema import read_declarations
 from resource_links import KILLS
-from wire_bits import (CP_FIELDS, FIELDS, InputError, WireError, checkpoint_labels, iter_selected,
-                       read_parquet, text_mask)
+from wire_bits import (CP_FIELDS, InputError, WireError, checkpoint_labels, iter_selected,
+                       read_parquet, sorted_u32, text_mask)
 
 NAMES = {p for paths in COMPONENTS.values() for p in paths}
-PROBE = ("group_path", "actor_net_guid", "object_net_guid", "field_name", "handle")
 
 
 def _components(registry):
@@ -26,8 +24,8 @@ def _components(registry):
 
 
 def _mask(objects, items=None):
-    guids = pa.array(sorted(objects), type=pa.uint32())
-    actors = pa.array(sorted(items or ()), type=pa.uint32())
+    guids = sorted_u32(objects)
+    actors = sorted_u32(items or ())
     groups = pa.array(sorted(COMPONENTS))
 
     def select(batch):
@@ -71,13 +69,6 @@ class Resources:
             elif a in self.items and (row["field_name"] == "Owner"
                                       or g == roster.actors.opens.get(a, {}).get("class_path")):
                 emit("owners", context.owner(i, row))
-
-
-def main(export, roster, context, emit):
-    resources = Resources(roster)
-    rows = iter_selected(export / "fields.parquet", FIELDS, resources.mask, probe_columns=PROBE)
-    with closing(rows):
-        yield from resources.records(rows, context, emit)
 
 
 def _scopes(export):

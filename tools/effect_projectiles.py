@@ -75,8 +75,9 @@ class Origins:
 
 
 class Projectiles:
-    def __init__(self, gear):
-        self.origins = Origins(gear, {path for profile in PROFILES.values() for path in profile[1:3]})
+    def __init__(self, gear, extra_sources=()):
+        sources = {path for profile in PROFILES.values() for path in profile[1:3]}
+        self.origins = Origins(gear, sources.union(extra_sources))
         self.actors = gear.decoder.actors
 
     def match(self, link, timeline):

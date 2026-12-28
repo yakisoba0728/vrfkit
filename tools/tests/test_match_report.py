@@ -6,6 +6,8 @@ import json
 import unittest
 from unittest import mock
 
+import pyarrow as pa
+
 from support import TempDirTestCase, expected_source_hashes, read_parquet, run_cli
 import tactical_export as source
 import extract_engagements
@@ -13,6 +15,17 @@ import match_report as report
 
 
 class MatchTests(TempDirTestCase):
+    def test_new_columns_follow_the_v1_tails(self):
+        rounds = report.ROUNDS
+        tail = [("live_ultimate_events", pa.int64()), ("clutch_player", pa.uint32()),
+                ("transition_type", pa.int32()), ("teams_on_match_point", pa.list_(pa.int32())),
+                ("penalized_players", pa.list_(pa.uint32()))]
+        self.assertEqual(list(rounds)[37:42], list(pa.schema(tail)))
+        self.assertEqual(report.PLAYERS[37], pa.field("score_per_played_round", pa.float64()))
+        self.assertEqual(report.PLAYER_ROUNDS[29], pa.field("enemy_damage_taken_by_targets", pa.float64()))
+        for key in ("live_distinct_ultimate_payloads", "observed_site_index", "result_index", "score_award"):
+            self.assertGreaterEqual(rounds.get_field_index(key), 42)
+
     def publish(self, src):
         out = src.parent / "match"
         code, stdout, stderr = run_cli(report.main, "--export-dir", src, "--out-dir", out)
@@ -45,6 +58,9 @@ class MatchTests(TempDirTestCase):
         for name in extract_engagements.OUTPUTS:
             self.assertEqual((shared / f"{name}.ndjson").read_bytes(), (out / f"{name}.ndjson").read_bytes())
         red, blue = doc["teams"]
+        self.assertEqual((doc["schema_version"], doc["played_rounds"], doc["confirmed_played_rounds"]), (1, 1, 1))
+        self.assertEqual(doc["teams"], doc["confirmed_teams"])
+        self.assertEqual(doc["players"][0]["score_per_confirmed_round"], 210.)
         self.assertEqual((red["opening_kills"], red["plants"], red["plant_wins"], red["opening_wins"]), (1, 1, 0, 0))
         self.assertEqual((blue["defense_wins"], blue["retakes"]), (1, 1))
         killer, victim, confirmed, unconfirmed = doc["players"]
@@ -80,6 +96,8 @@ class MatchTests(TempDirTestCase):
         self.assertIsNone(row["attackers_at_plant"])
         self.assertIsNone(row["defenders_at_plant"])
         self.assertEqual(row["plant_lineup_gap"], "lineup")
+        self.assertEqual((row["plant_site"], row["observed_site_index"], row["site_source"]),
+                         (None, None, "incomplete"))
         self.assertEqual((rows[0]["first_damager_openings"], rows[1]["first_contacts_received"]), (1, 1))
 
     def test_plant_disadvantage_is_only_counted_with_a_complete_snapshot(self):
@@ -134,6 +152,44 @@ class MatchTests(TempDirTestCase):
         self.assertEqual(len(rows), 4)
         self.assertEqual(doc["players"][0]["score_per_played_round"], 210.)
         self.assertEqual([t["played_round_wins"] for t in doc["teams"]], [0, 1])
+
+    def test_the_first_surrender_award_can_share_a_started_index(self):
+        fields = source.records()
+        for field in fields:
+            if field["field_name"] == "RoundResults[0].RoundResult":
+                field["value_str"] = "surrendered"
+        for t, name, value, label in source.result_rows(500, 1, "Blue", "defender", "surrendered"):
+            fields.append(source.field_row(field_name=name, value_i64=value, value_str=label, time_ms=t, packet_id=30))
+        doc, players = self.publish(source.fixture(self.tmp(), fields=fields))
+        self.assertEqual((doc["started_rounds"], doc["played_rounds"], doc["awarded_unplayed"]), (1, 1, 1))
+        self.assertEqual((doc["confirmed_played_rounds"], doc["score_awards"]), (0, 2))
+        self.assertEqual(doc["counts"]["played_surrenders"], 1)
+        self.assertEqual((doc["started_awards"], doc["unknown_results"]), (1, 0))
+        self.assertEqual(doc["rounds"][0]["result_index"], 0)
+        self.assertTrue(doc["rounds"][0]["score_award"])
+        self.assertFalse(doc["rounds"][0]["has_played_result"])
+        self.assertEqual([t["played_round_wins"] for t in doc["teams"]], [0, 1])
+        self.assertEqual([t["played_round_wins"] for t in doc["confirmed_teams"]], [0, 0])
+        self.assertEqual(len(players), 4)
+        self.assertEqual([p["team_won"] for p in players], [False, True, None, None])
+        self.assertTrue(all(p["confirmed_team_won"] is None and p["has_played_result"] is False for p in players))
+        player = doc["players"][0]
+        self.assertEqual((player["attacking_rounds"], player["confirmed_attacking_rounds"]), (1, 0))
+        self.assertEqual(player["score_per_played_round"], 210.)
+        self.assertIsNone(player["score_per_confirmed_round"])
+        self.assertEqual(doc["rounds"][0]["post_plant_outcome"], "defender_defuse")
+        self.assertIsNone(doc["rounds"][0]["confirmed_post_plant_outcome"])
+
+    def test_missing_outcome_is_neither_played_nor_an_award(self):
+        fields = [r for r in source.records() if r["field_name"] != "RoundResults[0].RoundResult"]
+        doc, _ = self.publish(source.fixture(self.tmp(), fields=fields))
+        self.assertEqual((doc["started_rounds"], doc["played_rounds"], doc["awarded_unplayed"]), (1, 1, 0))
+        self.assertEqual((doc["confirmed_played_rounds"], doc["score_awards"]), (0, 0))
+        self.assertEqual(doc["unknown_results"], 1)
+        self.assertIsNone(doc["rounds"][0]["has_played_result"])
+        self.assertIsNone(doc["rounds"][0]["score_award"])
+        self.assertEqual(doc["players"][0]["score_per_played_round"], 210.)
+        self.assertIsNone(doc["players"][0]["score_per_confirmed_round"])
 
     def test_mid_report_failure_and_input_change_cannot_leave_partial_tables(self):
         src = source.fixture(self.tmp())

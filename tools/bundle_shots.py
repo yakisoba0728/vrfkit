@@ -286,11 +286,8 @@ def _decode_effect_elements(data: bytes, bit_count: int, spec: _EffectArraySpec,
                             tally=None):
     """Decode one effect value array -> list of (tag_index, value) tuples.
 
-    ``spec.read_value`` must raise on a short read, not return a sentinel:
-    a failed read leaves the earlier value untouched. Each leaf reader must
-    end at its declared payload boundary. Keep usable pairs on malformed
-    input. Count the affected blob once, independently of incomplete pairs
-    and residual bits.
+    Read each known handle once. Repetition invalidates its slot, while
+    independent slots can still contribute to the partial shot.
     """
     r = _BitReader(data, bit_count)
     try:
@@ -327,7 +324,8 @@ def _decode_effect_elements(data: bytes, bit_count: int, spec: _EffectArraySpec,
             deviation = True
         previous = idx
         tag = val = None
-        fields = 0
+        seen = set()
+        repeated = False
         element_end = False
         while r.pos < r.end:
             try:
@@ -337,10 +335,13 @@ def _decode_effect_elements(data: bytes, bit_count: int, spec: _EffectArraySpec,
             if enc_h == 0:
                 element_end = True
                 break
-            fields += 1
-            if fields > 8:  # vrf-decode MAX_FIELDS_PER_ELEMENT
-                deviation = True
             handle = enc_h - 1
+            if handle in seen:
+                repeated = deviation = True
+            elif handle in (spec.tag_handle, spec.value_handle):
+                seen.add(handle)
+            else:
+                deviation = True
             try:
                 payload_bits = r.read_int_packed()
             except (EOFError, ValueError):
@@ -348,6 +349,8 @@ def _decode_effect_elements(data: bytes, bit_count: int, spec: _EffectArraySpec,
             if payload_bits > r.end - r.pos:
                 break
             payload = r.take(payload_bits)
+            if repeated:
+                continue
             if handle == spec.tag_handle:
                 read = _read_leaf(_BitReader.read_int_packed, payload)
                 if read is None:
@@ -362,7 +365,7 @@ def _decode_effect_elements(data: bytes, bit_count: int, spec: _EffectArraySpec,
                     val = read
         if not element_end:
             deviation = True
-        elements[idx] = (tag, val)
+        elements[idx] = (None, None) if repeated else (tag, val)
     if deviation or not array_end or r.pos < r.end:
         bump(tally, "effect_framing_deviations")
     # A declared slot missing either half, never visited or lost mid-read, is

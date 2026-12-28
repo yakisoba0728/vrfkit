@@ -11,7 +11,7 @@ from bisect import bisect_right
 from collections import Counter, defaultdict
 from operator import itemgetter
 
-from atomic_io import report_hashes, run_report_cli, staged_output, write_streams
+from atomic_io import report_hashes, report_tool, write_streams
 from domain_report import closed_counts, source_files
 from engagement_evidence import COUNTS as DAMAGE_COUNTS, Evidence
 from extract_rounds import SPIKE_COLUMNS
@@ -24,7 +24,7 @@ OUTPUTS = ("contacts", "rounds", "trades", "signals", "scoreboard", "ultimate_ev
 GAPS = ("unbounded", "lineup", "body_change", "team_change", "simultaneous_life", "unknown_player", "temporary_death",
         "life_sequence", "unlinked_death", "no_live_damage")
 COUNTS = (*OUTPUTS, *DAMAGE_COUNTS, *ultimates.COUNTS, "rejected", "analysis_withheld", "incomplete_live_window",
-          "missing_buy_lineup", "unresolved_starting_team", "unresolved_starting_body", "played_surrenders",
+          "missing_buy_lineup", "unresolved_starting_team", "unresolved_starting_body", "started_awards", "played_surrenders",
           "first_contacts", "tied_first_contacts", "unresolved_first_contacts",
           "opening_kills", "tied_opening_kills", "comparable_openings", "first_pair_openings",
           "first_damager_openings", "opening_trades", "known_plant_lineups", "unknown_plant_lineups",
@@ -33,7 +33,8 @@ COUNTS = (*OUTPUTS, *DAMAGE_COUNTS, *ultimates.COUNTS, "rejected", "analysis_wit
           "last_player_windows", "last_player_unknown",
           *("last_player_" + reason for reason in GAPS), "clutch_ceremonies", "unresolved_clutch_player",
           "observed_plants", "observed_retakes", "plants_without_known_winner", "unlinked_transitions",
-          "rounds_without_combat", "scoreboard_disagreements", "scoreboard_tails")
+          "rounds_without_combat", "scoreboard_disagreements", "scoreboard_tails",
+          "side_score_disagreements", "side_score_unknown", "side_score_tails")
 
 
 def _single(rows):
@@ -58,22 +59,29 @@ def _clutch(signals, chosen):
     return None
 
 
-def _winner(item, team):
+def _winner(item, team, *, confirmed=True):
+    if confirmed and not item.get("has_played_result", True):
+        return None
     winner = item["winning_team"]
     return team == winner if winner in tactics.SIDES and team in tactics.SIDES else None
 
 
-def _objective(item, counts):
-    planted = item["plant_ms"] is not None
-    counts["observed_plants"] += planted
-    winner = item["winning_role"]
-    counts["plants_without_known_winner"] += planted and winner not in ("attacker", "defender")
-    if not planted:
+def plant_outcome(item, winner):
+    if item["plant_ms"] is None:
         return None
     if item["defuse_ms"] is not None and item["defuse_ms"] > item["plant_ms"] and winner == "defender":
-        counts["observed_retakes"] += 1
         return "defender_defuse"
     return {"attacker": "attacker_win", "defender": "defender_win"}.get(winner)
+
+
+def _objective(item, counts):
+    planted = item["plant_ms"] is not None
+    winner = item["winning_role"] if item.get("has_played_result", True) else None
+    outcome = plant_outcome(item, winner)
+    counts["observed_plants"] += planted
+    counts["plants_without_known_winner"] += planted and outcome is None
+    counts["observed_retakes"] += outcome == "defender_defuse"
+    return outcome
 
 
 def _opening_pair(contact, opening, trades, counts):
@@ -137,6 +145,7 @@ class Analysis:
         else:
             self._run(match)
         self.counts.update({name: len(rows) for name, rows in self.rows.items()})
+        self.counts["played_surrenders"] = self.counts["started_awards"]
         self.counts = closed_counts(self.counts, COUNTS)
 
     def _run(self, match):
@@ -192,6 +201,11 @@ class Analysis:
         for record in self.rows["scoreboard"]:
             self.counts["scoreboard_disagreements"] += record["candidate_agrees"] is False
             self.counts["scoreboard_tails"] += record["score_row_ordinal"] is None
+            if record["score_row_ordinal"] is None:
+                self.counts["side_score_tails"] += len(record["side_row_ordinals"])
+            else:
+                self.counts["side_score_disagreements"] += record["side_agrees"] is False
+                self.counts["side_score_unknown"] += record["side_agrees"] is None
         self.counts["unlinked_transitions"] = len(match.signals[END])
         for item in match.rounds:
             self.rows["rounds"].append(self._round(item))
@@ -204,7 +218,7 @@ class Analysis:
         counts["missing_buy_lineup"] += phase is None
         counts["unresolved_starting_team"] += sum(p["team"] is None for p in players)
         counts["unresolved_starting_body"] += sum(p["body"] is None for p in players)
-        counts["played_surrenders"] += item["result"] == "surrendered"
+        counts["started_awards"] += item["score_award"] is True
         counts["incomplete_live_window"] += phase is None or item["post_round_ms"] is None
         contacts = self.by_round[n]
         counts["rounds_without_combat"] += not contacts
@@ -249,13 +263,11 @@ def write(stage, data, script):
             **report_hashes(stage, source_files(script))}
 
 
-def extract(export, out):
-    return staged_output(export, out, INPUTS, lambda stage: write(stage, Analysis(Match(export)), __file__),
-                         prefix=".engagements-")
+def _write(export, stage):
+    return write(stage, Analysis(Match(export)), __file__)
 
 
-def main(argv=None):
-    return run_report_cli(__doc__, extract, "engagements", argv)
+extract, main = report_tool(__doc__, "engagements", INPUTS, _write, prefix=".engagements-")
 
 
 if __name__ == "__main__":

@@ -13,45 +13,31 @@ from bundle_shots import (EffectBlob, EffectBlobs, ShotContext, build_shot_event
 from export_scan import declaration_groups
 from wire_bits import MAX_ELEMENTS
 
-# Array fields whose consumer bit-decodes the blob itself (valplay's
-# collect_round_infos skips a non-dict), mapped to the TypeName the reference
-# labels it with; the general rule keeps the decoded elements instead
-# (CombatReport's `Rounds` needs them). The raw-blob rule, here and in
-# `RAW_SOURCED_RPC_PARAMS`: built from raw_bits whenever the row has them,
-# typed or not (`_get_value` reports raw only when every typed column is null).
+# valplay reads RoundInfos from raw bits even when a typed projection exists.
+# Keep decoded elements for other arrays such as CombatReport.Rounds.
 RAW_BLOB_PREFERRED = {"RoundInfos": "TArray<FAresPlayerRoundInfo>"}
 
 DAMAGE_RPC_NAMES = frozenset({"MulticastNotifyDamage_Point", "MulticastNotifyDamage_Base"})
 
-# Damage RPC parameters the reference bundle emits as labelled blobs, and
-# rpc_received keeps as blobs, although the parser types them (ObjectNetGuid).
+# The reference keeps both montage references as blobs.
 DEATH_MONTAGE_BLOB_PARAMS = frozenset({
     "DeathMontageEffectOverride",
     "DeathMontageEffectOverrideContext",
 })
 
-# RPC parameters built from raw_bits by the raw-blob rule, so typing one
-# upstream cannot swap its blob for a value its consumer cannot read: the shot
-# effect arrays (`_decode_effect_elements` needs the exact window), a damage
-# RPC's LifeChangeEvents (valplay's `_decode_remaining_hp` reads only bits)
-# and the death-montage pair. valplay reads either shape of its other
-# RETAINED_RAW_BLOB_KEYS.
+# Shot effects and remaining HP require exact wire windows. Keep these
+# parameters as blobs even if the exporter also publishes typed values.
 RAW_SOURCED_RPC_PARAMS = {
     "ReplayPlayContinuousEffectAtLocation": frozenset({"FloatValues", "ObjectValues", "VectorValues"}),
     **dict.fromkeys(DAMAGE_RPC_NAMES, DEATH_MONTAGE_BLOB_PARAMS | {"LifeChangeEvents"}),
 }
 
 
-# Replicated properties whose "(x,y,z)" value_str the reference emits as
-# {x, y, z}. Listed by name, never sniffed: a value
-# that merely looks like a vector is not evidence that it is one.
+# Only named vector properties support conversion from coordinate text.
 VECTOR_PROPERTIES = frozenset({"ReplicatedGravityDirection"})
 
 
-# Replicated properties the parser writes as a JSON object in value_str
-# (FRepMovement fits no single column), listed by name: the overlay's only
-# RepMovement name. Passed through untouched; `location` is in world units,
-# and an export carrying location/100 is regenerated, never rescaled.
+# ReplicatedMovement JSON already uses world units. Preserve its scale.
 JSON_OBJECT_PROPERTIES = frozenset({"ReplicatedMovement"})
 
 
@@ -81,15 +67,8 @@ REGIONAL_DAMAGE_MAP = {
 _PATH_RE = re.compile(r'([A-Za-z_][A-Za-z0-9_]*)(?:\[(\d+)\])?')
 
 
-# Combat report leaf labels
-#
-# The parser labels each flattened array leaf with the name the replay
-# declares, wrong for this bundle twice over: compute_metrics.py reads the
-# reference's names (the wire spells six differently, e.g. bDidKill and
-# Riot's DamageRecieved), and declared names repeat within one element
-# (HUDConfig at eight positions: keyed by name, 3,405 of 02d4d478's 20,298
-# payload paths would merge). Resolve handles through this replay's declarations
-# to the reference's member names; unknown members remain `_h{handle}`.
+# Repeated names such as HUDConfig collide within an element. Resolve handles
+# to the reference spellings and keep unknown members distinct by handle.
 COMBAT_REPORT_GROUP = "CombatReportComponent"
 TAG_GROUP = "NetworkGameplayTagNodeIndex"
 

@@ -26,7 +26,7 @@ import pyarrow.compute as pc
 
 from atomic_io import load_manifest
 from export_scan import is_u32
-from wire_bits import VALUE_COLUMNS, PendingTuples, iter_selected, optional_scalar, text_mask
+from wire_bits import FIELDS, VALUE_COLUMNS, PendingTuples, iter_selected, optional_scalar, text_mask
 
 #: The PlayerState classes that replicate `SpawnedCharacter`: Bomb, and the
 #: Swiftplay alias `GROUP_ALIASES` in crates/vrf-decode/src/overlay.rs maps to
@@ -76,10 +76,12 @@ def _mask(batch):
     return text_mask(batch, "field_name", pc.equal, "SpawnedCharacter")
 
 
-def actor_references(export, *extra, channel=False):
-    """Read player, owner and instigator writes in physical order with any raw evidence."""
+def actor_references(export, *extra, channel=False, full=False):
+    """Read references in physical order. Full evidence requires the entire wire projection."""
     columns = [*_COLUMNS, "channel_index"] if channel else _COLUMNS
     optional = ("raw_bits", "bit_count", *VALUE_COLUMNS[1:])
+    if full:
+        columns, optional = FIELDS, ()
     names = pa.array(["SpawnedCharacter", "Owner", "Instigator", *extra])
     # Owner writes are dense. Stream once in half-sized batches to bound the raw windows.
     return iter_selected(export / "fields.parquet", [*columns, *optional],

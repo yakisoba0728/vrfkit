@@ -13,7 +13,7 @@ from player_identity import PLAYER_STATE_GROUPS
 from resource_respawns import DIRECT
 from team_state import GAME
 import temporary_deaths as down
-from wire_bits import FIELDS, WireError, iter_selected, require_field_clock, text_mask
+from wire_bits import FIELDS, WireError, group_slots, iter_selected, require_field_clock, text_mask
 
 ROUTES = (life.RESET, life.RAISE, down.OLD)
 CACHES = {g + SUFFIX for g in GAME}
@@ -59,9 +59,8 @@ class Stream:
                     self.reference_slots[group, h] = key
 
     def references(self, export, *collect):
-        cache, slots = pa.array(sorted(CACHES)), pa.array(self.handles)
-        refs = pa.array(sorted({g for g, h in self.reference_slots}), pa.string())
-        keys = pa.array(sorted({h for g, h in self.reference_slots}), pa.int64())
+        calls = group_slots(CACHES, self.handles)
+        references = group_slots({g for g, _ in self.reference_slots}, {h for _, h in self.reference_slots})
         names = pa.array(sorted(LINKS))
         pattern = "^(" + "|".join(ROUTES) + ")"
 
@@ -69,10 +68,7 @@ class Stream:
             return pc.or_kleene(pc.match_substring_regex(key, pattern), pc.is_in(key, names))
 
         def mask(batch):
-            h = batch.column("handle")
-            call = pc.and_(text_mask(batch, "group_path", pc.is_in, cache), pc.is_in(h, slots))
-            known = pc.and_(text_mask(batch, "group_path", pc.is_in, refs), pc.is_in(h, keys))
-            return pc.or_kleene(text_mask(batch, "field_name", by_name), pc.or_kleene(call, known))
+            return pc.or_kleene(text_mask(batch, "field_name", by_name), pc.or_kleene(calls(batch), references(batch)))
 
         for i, row in iter_selected(export / "fields.parquet", FIELDS, mask, collect=collect):
             require_field_clock(i, row)

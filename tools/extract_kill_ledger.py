@@ -1,7 +1,8 @@
 """Join declared character-death events to component-local KillData evidence.
 
-Event identity comes from active character PlayerState references. Time is only
-a bounded corroboration; ambiguous matches are never resolved by greedy order.
+word0 identifies the instigator pawn. Compare the legacy two-player join
+with a separate victim, round and time join before inferring agreement with
+the KillData owner. Each join requires mutual uniqueness.
 """
 from __future__ import annotations
 
@@ -13,14 +14,13 @@ import struct
 import pyarrow.compute as pc
 
 import extract_kill_observations as observation_extractor, kill_state
-from atomic_io import count_lines, run_json_cli, sha256_file as file_sha
+from atomic_io import count_lines, run_json_cli, sha256_file as file_sha, source_hashes
 from domain_lifetimes import Dormancy
 from domain_report import source_files
 from export_scan import is_u32
 from wire_bits import (InputError, column_records, event_rows, exact_ref, iter_selected, raw_hex, read_parquet,
                        require_u32_keys, text_mask, valid_window)
 
-#: Matched lags measure 5-41 ms; a 100 ms cap changed no match.
 MAX_REPLICATION_LAG_MS = 50
 #: This file and the modules it runs, hashed as provenance and refused as --out.
 SOURCE_NAMES = source_files(__file__)
@@ -236,7 +236,9 @@ def validate_event_payload(row, word_count, expected_tag, expected_name):
         or struct.pack('<d', row['payload_seconds']) != struct.pack('<d', float(seconds))):
         return 'payload_seconds_column'
     time_ms = row['time1']
-    if type(time_ms) is not int or not 0 <= time_ms <= 0xFFFFFFFF or abs(seconds*1000-time_ms) > 1.001:
+    end = row.get('time2', time_ms)
+    if (type(time_ms) is not int or not 0 <= time_ms <= 0xFFFFFFFF or abs(seconds*1000-time_ms) > 1.001
+            or type(end) is not int or end != time_ms):
         return 'payload_time'
     return None
 
@@ -266,24 +268,24 @@ def resolve_round(rounds, timestamp):
             'round_event_row_ordinal':row['event_row_ordinal']}
 
 
-def joinable(death):
-    """A validated death payload whose killer, victim and round all resolved."""
-    return (death['payload_issue'] is None
-            and death['killer_identity']['status'] == death['victim_identity']['status'] == 'resolved'
-            and death['round_identity']['status'] == 'resolved')
+def joinable(death, *, require_instigator=True):
+    return (death["payload_issue"] is None
+            and (not require_instigator or death["killer_identity"]["status"] == "resolved")
+            and death["victim_identity"]["status"] == death["round_identity"]["status"] == "resolved")
 
 
-def match_deaths(deaths, complete_main):
+def match_deaths(deaths, complete_main, *, require_instigator=True):
     """Require exactly one candidate on each side, without consuming greedily."""
     by_pair = defaultdict(list)
     for index, death in enumerate(deaths):
-        if joinable(death):
-            by_pair[(death['killer_identity']['player_state_ref'], death['victim_identity']['player_state_ref'],
-                     death['round_identity']['round_number'])].append(index)
+        if joinable(death, require_instigator=require_instigator):
+            state = death["killer_identity"]["player_state_ref"] if require_instigator else None
+            by_pair[state, death["victim_identity"]["player_state_ref"],
+                    death["round_identity"]["round_number"]].append(index)
     candidates, reverse = [], defaultdict(list)
     for index, observation in enumerate(complete_main):
-        pair = (observation['actor_net_guid'], observation['members']['victim_ref'],
-                observation['members']['round_number'])
+        pair = (observation["actor_net_guid"] if require_instigator else None,
+                observation["members"]["victim_ref"], observation["members"]["round_number"])
         observation_time = observation.get('time_ms')
         matches = []
         if type(observation_time) is int:
@@ -294,6 +296,29 @@ def match_deaths(deaths, complete_main):
             reverse[i].append(index)
     return [(index, options[0]) for index, options in enumerate(candidates)
             if len(options) == 1 and len(reverse[options[0]]) == 1], candidates, dict(reverse)
+
+
+def _joins(deaths, complete, source_indices, entities, *, require_instigator):
+    pairs, candidates, reverse = match_deaths(deaths, complete, require_instigator=require_instigator)
+    by_event = {event: observation for observation, event in pairs}
+    field = "killdata_join" if require_instigator else "victim_time_join"
+    for index, death in enumerate(deaths):
+        options = reverse.get(index, ())
+        entry = {"status": "ambiguous" if options else "no_candidate",
+                 "candidate_observation_indices": [source_indices[i] for i in options]}
+        if index in by_event:
+            i = by_event[index]
+            observation = complete[i]
+            entry.update(status="matched", observation_source_index=source_indices[i],
+                         entity_index=entities[observation["object_net_guid"], observation["element_index"]],
+                         replication_lag_ms=observation["time_ms"] - death["time1"])
+            if not require_instigator:
+                identity = death["killer_identity"]
+                entry["instigator_matches_owner"] = (
+                    identity["player_state_ref"] == observation["actor_net_guid"]
+                    if identity["status"] == "resolved" else None)
+        death[field] = entry
+    return dict(pairs), candidates
 
 
 def player_state_rows(path):
@@ -343,7 +368,7 @@ def _events(events, identity, counts):
 def extract(export):
     """Return all death events, validated state, and explicit unmatched records."""
     export = Path(export)
-    sources = {name:file_sha(Path(__file__).parent/name) for name in SOURCE_NAMES}
+    sources = source_hashes(SOURCE_NAMES)
     inputs, manifest_hash = observation_extractor.input_hashes(export, file_sha, 'events')
     observations = observation_extractor.extract(export, hashes=(inputs, manifest_hash))
     projection = kill_state.project_kill_state(observations)
@@ -356,45 +381,30 @@ def extract(export):
     complete_indices = [i for i,x in enumerate(observations['observations'])
                         if x['source_table']=='fields' and x['members_complete']]
     complete = [observations['observations'][i] for i in complete_indices]
-    pairs,candidates,reverse = match_deaths(deaths,complete)
-    event_to_observation = {event:index for index,event in pairs}
-    observation_to_event = dict(pairs)
     entity_indices = {(x['key']['object_net_guid'],x['key']['element_index']):i
                       for i,x in enumerate(projection['entities'])}
-    for index,death in enumerate(deaths):
-        options = reverse.get(index,[])
-        if index in event_to_observation:
-            observation_index = event_to_observation[index]
-            observation = complete[observation_index]
-            death['killdata_join'] = {
-                'status':'matched','observation_source_index':complete_indices[observation_index],
-                'entity_index':entity_indices[(observation['object_net_guid'],observation['element_index'])],
-                'replication_lag_ms':observation['time_ms']-death['time1'],
-                'candidate_observation_indices':[complete_indices[i] for i in options],
-            }
-        else:
-            death['killdata_join'] = {'status':'no_candidate' if not options else 'ambiguous',
-                                     'candidate_observation_indices':[complete_indices[i] for i in options]}
-    unmatched = [dict(observation_source_index=complete_indices[i],
-                      entity_index=entity_indices[(x['object_net_guid'],x['element_index'])],
-                      status='no_candidate' if not candidates[i] else 'ambiguous',
-                      candidate_event_row_ordinals=[deaths[j]['event_row_ordinal'] for j in candidates[i]])
-                 for i,x in enumerate(complete) if i not in observation_to_event]
-    for item in unmatched:
-        observation=observations['observations'][item['observation_source_index']]
-        observation_time=observation.get('time_ms')
-        item['different_killer_same_victim_context'] = [
-            {'event_row_ordinal':death['event_row_ordinal'],
-             'event_killer_player_state_ref':death['killer_identity']['player_state_ref'],
-             'replication_lag_ms':observation_time-death['time1']}
-            for death in deaths
-            if type(observation_time) is int
-            and joinable(death)
-            and death['round_identity']['round_number'] == observation['members']['round_number']
-            and death['victim_identity']['player_state_ref'] == observation['members']['victim_ref']
-            and death['killer_identity']['player_state_ref'] != observation['actor_net_guid']
-            and 0 <= observation_time-death['time1'] <= MAX_REPLICATION_LAG_MS
-        ]
+    args = deaths, complete, complete_indices, entity_indices
+    pairs, candidates = _joins(*args, require_instigator=True)
+    victim_pairs, by_victim = _joins(*args, require_instigator=False)
+    agreements = Counter(deaths[j]["victim_time_join"]["instigator_matches_owner"]
+                         for j in victim_pairs.values())
+    unmatched = []
+    for i, observation in enumerate(complete):
+        if i in pairs:
+            continue
+        context = []
+        for j in by_victim[i]:
+            death = deaths[j]
+            state = death["killer_identity"].get("player_state_ref")
+            if joinable(death) and state != observation["actor_net_guid"]:
+                context.append({"event_row_ordinal": death["event_row_ordinal"],
+                                "event_killer_player_state_ref": state,
+                                "replication_lag_ms": observation["time_ms"] - death["time1"]})
+        unmatched.append(dict(observation_source_index=complete_indices[i],
+                              entity_index=entity_indices[observation["object_net_guid"], observation["element_index"]],
+                              status="no_candidate" if not candidates[i] else "ambiguous",
+                              candidate_event_row_ordinals=[deaths[j]["event_row_ordinal"] for j in candidates[i]],
+                              different_killer_same_victim_context=context))
     if (inputs, manifest_hash) != observation_extractor.input_hashes(export, file_sha, 'events'):
         raise InputError('source export changed during ledger extraction')
     return {
@@ -402,10 +412,15 @@ def extract(export):
         'provenance':{'export_id':export.name,'replay_build':observations['provenance']['replay_build'],
                       'input_sha256':inputs,'manifest_sha256':manifest_hash,'source_sha256':sources},
         'join_contract':{'identity':'active character PlayerState at prior time',
+                         'word0':'instigator pawn', 'word1':'victim pawn',
+                         'victim_time_join':'independent of instigator identity and KillData owner',
                          'round':'matching KillData round_number and strictly prior validated roundStarted word0',
                          'lag_ms_min':0,'lag_ms_max':MAX_REPLICATION_LAG_MS,'mutual_unique_required':True},
         'counts':{'character_death_events':len(deaths),'validated_payloads':sum(x['payload_issue'] is None for x in deaths),
                   'matched_pairs':len(pairs),'unmatched_events':len(deaths)-len(pairs),
+                  'victim_time_pairs': len(victim_pairs),
+                  'victim_time_instigator_disagreements': agreements[False],
+                  'victim_time_unknown_instigators': agreements[None],
                   'complete_main_observations':len(complete),'unmatched_main_observations':len(unmatched),
                   'ambiguous_events':sum(x['killdata_join']['status']=='ambiguous' for x in deaths),
                   'ambiguous_main_observations':sum(x['status']=='ambiguous' for x in unmatched),

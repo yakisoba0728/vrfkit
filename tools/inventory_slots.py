@@ -165,7 +165,7 @@ class InventoryState:
         if not is_u32(actor) or not is_u32(obj) or not actor or not obj or actor == obj:
             raise WireError("slot_object")
         clock = row["time_ms"], row["packet_id"]
-        if not all(map(is_u32, clock)) or prior and not _by(prior, clock):
+        if not all(map(is_u32, clock)) or (prior and not _by(prior, clock)):
             raise WireError("slot_clock")
         if row["group_path"] == INVENTORY:
             index, slot = slot_value(row, build)
@@ -184,13 +184,13 @@ class InventoryState:
 
     def lookup(self, actor, index, item_index, *, at=None):
         slot = self.slots.get((actor, index)) if is_u32(actor) and is_u32(index) else None
-        if slot is None or at and not _by(slot, at):
+        if slot is None or (at and not _by(slot, at)):
             return {"status": "unknown_slot"}
         ordinal, inventory, slot_guid, _ = slot
         entry = {"slot_row_ordinal": ordinal, "inventory_net_guid": inventory,
                  "slot_net_guid": slot_guid}
         contents = self.items.get((actor, slot_guid)) if slot_guid else None
-        if contents is None or at and not _by(contents, at):
+        if contents is None or (at and not _by(contents, at)):
             return {**entry, "status": "unknown_contents"}
         ordinal, _, items, _ = contents
         entry["contents_row_ordinal"] = ordinal
@@ -198,3 +198,25 @@ class InventoryState:
             return {**entry, "status": "index_unavailable"}
         entry["contents_row_ordinal"], guid = items[item_index]
         return {**entry, "status": "observed" if guid else "empty", "item_net_guid": guid}
+
+    def unique_item(self, actor, inventory, item, *, at=None):
+        """Return one live slot witness, suppressing absent or duplicate bindings."""
+        if not all(is_u32(v) and v for v in (actor, inventory, item)):
+            return None
+        match = None
+        for slot in range(len(SLOT_CHECKSUMS)):
+            binding = self.slots.get((actor, slot))
+            if not binding or binding[1] != inventory or not binding[2]:
+                continue
+            contents = self.items.get((actor, binding[2]))
+            if not contents:
+                continue
+            for index, (_, guid) in enumerate(contents[2]):
+                if guid != item:
+                    continue
+                entry = self.lookup(actor, slot, index, at=at)
+                if entry["status"] == "observed":
+                    if match:
+                        return None
+                    match = dict(entry, slot=slot, index=index)
+        return match

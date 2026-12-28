@@ -149,7 +149,9 @@ def _build(export, start, end, pawn, abilities, effects, *, stream):
         import extract_ability_lifecycle
         for index, item in enumerate(extract_ability_lifecycle.build(export)["records"]):
             attrs = dict(actor=item["actor_net_guid"], player=item["linked_player_net_guid"],
-                         path=item["class_path"], unresolved=item["unresolved_reasons"])
+                         path=item["class_path"], unresolved=item["unresolved_reasons"],
+                         ability_slot=item.get("ability_slot"), actor_category=item.get("actor_category"),
+                         ability_name=item.get("ability_name"))
             add(item["opened_time_ms"], "ability_actor_open", "ability_lifecycle", index, **attrs)
             if item["closed_time_ms"] is not None:
                 add(item["closed_time_ms"], "ability_actor_close", "ability_lifecycle", index, **attrs)
@@ -159,9 +161,10 @@ def _build(export, start, end, pawn, abilities, effects, *, stream):
         result = extract_player_effects.build(export)
         coverage = {k: result["totals"][k] for k in ("blind_coverage_counts", "blind_orphan_child_rows")}
         for index, item in enumerate(result["records"]):
+            evidence = {key: item[key] for key in ("blind_evidence", "blind_parent_row_ordinal") if key in item}
             add(item["time_ms"], item["kind"], "player_effects", index,
                 actor=item["actor_net_guid"], target_identity=item["target_identity"],
-                effect=item["effect_container_path"], packet_id=item["packet_id"])
+                effect=item["effect_container_path"], packet_id=item["packet_id"], **evidence)
     # Stable for ties within each source. Table order is not cross-stream causality.
     rows.sort(key=lambda r: r["time_ms"])
     movement = [] if pawn is None else _movement(export, start, end, pawn, number, stream)

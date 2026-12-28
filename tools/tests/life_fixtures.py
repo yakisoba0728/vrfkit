@@ -5,7 +5,7 @@ import struct
 
 from combat_actors import Roster
 from movement_evidence import Actors
-from wire_fixtures import field_row, packed
+from wire_fixtures import actor_row as actor, field_row, packed
 
 PREFIX = "++Ares-Core+release-"
 EARLY, BUILD, LATE = (PREFIX + v for v in ("11.08", "13.05", "13.11"))
@@ -24,10 +24,6 @@ CAST = {0: ("ResurrectorPlayer", 2881757195), 1: ("ResurrectedPlayer", 283996708
 
 def pc(agent):
     return f"/Game/Characters/{agent}/{agent}_PC.{agent}_PC_C"
-
-
-def actor(guid, path, ch):
-    return dict(actor_net_guid=guid, class_path=path, event="open", time_ms=5, packet_id=1, channel_index=ch)
 
 
 def roster(build=BUILD, *, reset_handle=33, target=300, agent="Phoenix"):

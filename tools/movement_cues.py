@@ -11,7 +11,7 @@ import continuous_values as values
 from inventory_slots import BUILDS, row_reference
 from movement_cue_routes import RULES, SHOT, SLIDE
 from movement_timeline import CHECKSUM
-from wire_bits import FIELDS as COLUMNS, WireError, iter_selected, packed_guid, text_mask
+from wire_bits import FIELDS as COLUMNS, WireError, iter_selected, packed_guid, sorted_u32, text_mask
 
 HEADS = (SHOT + ".EffectContainer", effects.PLAY + ".EffectContainer")
 SHOT_ARGS = {k: effects.BEFORE[k] for k in (0, 1, 2, 10, 22, 23, 24)}
@@ -59,7 +59,7 @@ def selected(export, registry):
             heads[i] = row["packet_id"]
     if not heads:
         return
-    packets = pa.array(sorted(set(heads.values())), pa.uint32())
+    packets = sorted_u32(set(heads.values()))
 
     def cue_name(names):
         return pc.or_kleene(pc.starts_with(names, SHOT + "."), pc.starts_with(names, effects.PLAY + "."))

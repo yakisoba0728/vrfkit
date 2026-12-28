@@ -41,6 +41,18 @@ DECL = {
     USER: {2: (USING, 2976205367), 5: (CLOCK, 2319860043)},
 }
 POINT = (3., -4.5, 22.)
+EXTRA = {
+    0: ("BombCarrierKilledRPC", 1497581421, ("OldCarrier", 3650253119)),
+    3: ("BombDefuserKilledRPC", 1331773180, ("ShooterCharacter", 3160740819)),
+    6: ("BombDroppedRPC", 3946197854, ("OldBombHolder", 2540096549)),
+    7: ("BombExplodedRPC", 945187375, ("PlantSite", 2721616182)),
+    8: ("BombPickedUpRPC", 1351192292, ("NewBombHolder", 143321527)),
+    9: ("BombPlantCancelRPC", 2895353423, ("PlantSite", 2721616182)),
+    11: ("BombPlanterKilledRPC", 2635604806, ("Planter", 3204108415)),
+    12: ("BombPlantStartRPC", 4239199107, ("Planter", 3204108415), ("PlantSite", 2721616182)),
+}
+EXTENDED = {**DECL, CACHE: {**DECL[CACHE], **{h: route[:2] for h, route in EXTRA.items()}},
+            **{EVENTS + ":" + fn: dict(enumerate(args)) for fn, _, *args in EXTRA.values()}}
 
 
 def actors(game=GAME, pawn=PC, bomb=BOMB):
@@ -90,6 +102,19 @@ def properties():
     yield field(USER, 5, struct.pack("<f", -1.), 32), -1.
 
 
+def extra(h, i=101, *, site=None, who=20):
+    fn, _, *fields = EXTRA[h]
+    first = dict(field(CACHE, 5, None, 0), handle=h)
+    rows = []
+    for j, (key, crc) in enumerate(fields):
+        if key == "PlantSite" and site is None:
+            continue
+        raw = bytes([site]) if key == "PlantSite" else packed(who)
+        rows.append((i + j, dict(first, field_name=fn + "." + key, compatible_checksum=crc,
+                                 raw_bits=raw, bit_count=2 if key == "PlantSite" else len(raw) * 8)))
+    return rows or [(i, dict(first, field_name=fn, raw_bits=bytes(2), bit_count=9))]
+
+
 def change(rows, j=0, **changes):
     result = rows[:]
     i, r = result[j]
@@ -98,6 +123,49 @@ def change(rows, j=0, **changes):
 
 
 class SpikeTests(unittest.TestCase):
+    def test_all_custody_and_plant_routes_are_declared_and_bound(self):
+        self.assertEqual(set(wire.ROUTES), set(range(13)))
+        for h, (fn, _, *args) in EXTRA.items():
+            with self.subTest(h=h):
+                rows = extra(h, site=2)
+                expected = {"function": fn}
+                if h not in (7, 9):
+                    expected.update(character_net_guid=20, character_class=PC, character_open_ordinal=1)
+                if h in (7, 9, 12):
+                    expected["site"] = 2
+                self.assertEqual(reader(EXTENDED).decode(rows), expected)
+                for invalid in (change(rows, handle=5), change(rows, actor_net_guid=40),
+                                change(rows, object_net_guid=22), change(rows, compatible_checksum=0),
+                                change(rows, value_bool=False)):
+                    with self.assertRaises(WireError):
+                        reader(EXTENDED).decode(invalid)
+                for decl in (DECL, EXTENDED | {EVENTS + ":" + fn: {}}):
+                    with self.assertRaises(WireError):
+                        reader(decl).decode(rows)
+
+    def test_omitted_site_envelopes_are_distinct_from_an_empty_stop_or_explicit_zero(self):
+        decoder = reader(EXTENDED)
+        for h in (7, 9):
+            rows = extra(h)
+            self.assertEqual(decoder.decode(rows), {"function": EXTRA[h][0], "site": None})
+            self.assertEqual(list(wire.grouped(rows + extra(h, 102))), [rows, extra(h, 102)])
+            for invalid in (extra(h, site=0), extra(h, site=3), change(rows, compatible_checksum=0),
+                            change(rows, raw_bits=None, bit_count=0), change(rows, bit_count=8),
+                            change(rows, raw_bits=bytes([0, 1])), change(rows, value_i64=0)):
+                with self.subTest(h=h, invalid=invalid), self.assertRaises(WireError):
+                    decoder.decode(invalid)
+        self.assertIsNone(decoder.decode(extra(12))["site"])
+        self.assertEqual(decoder.decode(extra(12, site=1))["site"], 1)
+
+    def test_plant_start_members_must_be_adjacent_and_share_every_coordinate(self):
+        decoder, rows = reader(EXTENDED), extra(12, site=1)
+        for key in ("actor_net_guid", "object_net_guid", "time_ms", "packet_id", "channel_index", "handle"):
+            with self.subTest(key=key), self.assertRaises(WireError):
+                decoder.decode(change(rows, 1, **{key: rows[1][1][key] + 2}))
+        with self.assertRaises(WireError):
+            decoder.decode([rows[0], (103, rows[1][1])])
+        self.assertEqual(list(wire.grouped(rows + extra(12, 103))), [rows, extra(12, 103)])
+
     def test_marker_properties_and_arguments_do_not_discard_foreign_values(self):
         decoder = reader()
         for entries in ([command(h) for h in DECL[CACHE]], [[(8, row)] for row, _ in properties()]):

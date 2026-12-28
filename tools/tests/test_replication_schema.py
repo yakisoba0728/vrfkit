@@ -31,6 +31,17 @@ class CheckpointKeys(TempDirTestCase):
     def test_main_and_snapshots_use_the_same_paths_from_an_iterator(self):
         self.assertEqual(self.declarations(paths=iter(["A"])), self.declarations())
 
+    def test_checkpoint_members_do_not_require_a_main_declaration_or_agree_across_scopes(self):
+        scopes = self.declarations(paths=("A", "B"))
+        self.assertEqual(scopes[None].members, {"A": {}})
+        self.assertEqual(scopes[0].members, {"A": {0: ("First", 4)}})
+        self.assertEqual(scopes[1].members, {"A": {0: ("Second", 5)}, "B": {}})
+        scoped = self.declarations(paths=("B",), overrides=[
+            ("fields", "group_ordinal", [0, 1]), ("fields", "path_name_index", [2, 3])])
+        self.assertEqual(scoped[None].members, {})
+        self.assertNotIn(0, scoped)
+        self.assertEqual(scoped[1].members, {"B": {0: ("Second", 5)}})
+
     def test_aliased_main_handles_and_checksums_are_rejected(self):
         for key, value in (("handle", True), ("handle", 1.0), ("handle", 2**32),
                            ("compatible_checksum", True), ("compatible_checksum", 1.0),

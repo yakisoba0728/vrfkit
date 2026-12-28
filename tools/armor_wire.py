@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from continuous_values import scalar, small
 from effect_links import actor_ref
+from equippable_table import HEAVY_ARMOR as HEAVY, LIGHT_ARMOR as LIGHT, PLASMA_ARMOR as PLASMA
 from inventory_slots import row_reference
 import recovered_rpcs
 import rpc_signatures as sig
@@ -19,9 +20,6 @@ BASIC = sig.DAMAGE_CLASSES[sig.ARMOR]
 NATIVE = sig.DAMAGE_CLASSES[sig.PREVENT]
 CNC = sig.CNC
 SECTION_CACHES = {NATIVE + CNC, recovered_rpcs.ARMOR_CACHE}
-PLASMA = "/Game/Gear/PlasmaArmor/PlasmaArmorItem.PlasmaArmorItem_C"
-HEAVY = "/Game/Gear/HeavyArmorItem.HeavyArmorItem_C"
-LIGHT = "/Game/Gear/LightArmorItem.LightArmorItem_C"
 ITEMS = {PLASMA, LIGHT, HEAVY}
 REGEN = PLASMA + ":ForceRegenPoolUpdate"
 PATHS = ({BASIC, NATIVE, *ITEMS} | {g + CNC for g in (BASIC, NATIVE, *ITEMS)}

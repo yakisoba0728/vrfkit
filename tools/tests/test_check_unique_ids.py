@@ -6,6 +6,7 @@ import unittest
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from identity_fixtures import ONE, TWO, account, malformed_projections, projection, string
 from support import TempDirTestCase, malformed_manifests, read_parquet, run_cli
 from check_checksum_types import compatible_checksum
 import check_unique_ids as checker
@@ -15,19 +16,6 @@ from wire_fixtures import CHECKPOINT_FIELD_SCHEMA, FIELD_SCHEMA, field_row
 BUILD = "++Ares-Core+release-11.06"
 GROUP = "/Game/GameModes/Bomb/BombPlayerState.BombPlayerState_C"
 OBSERVER = "/Game/GameModes/Common/BaseObserverPlayerState.BaseObserverPlayerState_C"
-ONE, TWO = ["-".join(c * n for n in (8, 4, 4, 4, 12)) for c in ("a", "2")]
-
-
-def string(value):
-    return struct.pack("<i", len(value) + 1) + value.encode("ascii") + bytes(1)
-
-
-def account(value):
-    return bytes([248]) + string("Riot") + string(value)
-
-
-def projection(prefix=248, kind="Riot", subject=ONE):
-    return json.dumps({"prefix": prefix, "type": kind, "id": subject}, separators=(",", ":"))
 
 
 def pair(actor=8, account_id=ONE, subject=ONE):
@@ -174,20 +162,7 @@ class CheckTests(TempDirTestCase):
             self.assertEqual(report[stream]["reasons"], {})
 
     def test_rejects_noncanonical_or_disagreeing_typed_unique_id_without_leaking(self):
-        bad_values = [
-            projection(prefix=7), projection(prefix=249), projection(kind="Steam"),
-            projection(subject=TWO),
-            '{"prefix":248,"type":"Riot"}',
-            '{"prefix":248,"type":"Riot","id":"' + ONE + '","extra":1}',
-            '{"prefix":248,"prefix":248,"type":"Riot","id":"' + ONE + '"}',
-            '{"prefix":248.0,"type":"Riot","id":"' + ONE + '"}',
-            '{"prefix":"248","type":"Riot","id":"' + ONE + '"}',
-            '{"prefix":248,"type":"Riot","id":248}',
-            '{"type":"Riot","prefix":248,"id":"' + ONE + '"}',
-            '{"prefix": 248, "type": "Riot", "id": "' + ONE + '"}',
-            "{not json", "[]", "null",
-        ]
-        for bad in bad_values:
+        for bad in malformed_projections(ONE, TWO):
             with self.subTest(bad=bad[:40]):
                 uid, subject = pair()
                 rows = [dict(uid, value_str=bad), subject]

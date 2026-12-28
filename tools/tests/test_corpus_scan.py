@@ -1,14 +1,15 @@
 """Guards for the shared `.vrf` corpus discovery: top level by default, the
 subdirectory files it leaves out always counted, case-insensitive suffixes."""
+from contextlib import contextmanager
 import errno
 import os
-import subprocess
+import stat
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from support import TempDirTestCase, denied_listing, denied_stat, link_denied
+from support import TempDirTestCase, denied_listing, denied_stat, try_symlink
 import atomic_io
 import corpus_scan
 
@@ -54,14 +55,9 @@ class DiscoverTests(TempDirTestCase):
         directory.mkdir()
         (directory / ".hidden.VrF").touch()
         (self.root / ".vrf").touch()
-        expected = ["a.vrf", "b.vrf", ".hidden.VrF", "c.vrf", "d.vrf", "e.vrf"]
-        try:
-            (self.root / "link").symlink_to(directory, target_is_directory=True)
-            (self.root / "link.vrf").symlink_to(self.root / "a.vrf")
-            expected.append("link.vrf")
-        except OSError as exc:
-            if not link_denied(exc):
-                raise
+        expected = ["a.vrf", "b.vrf", ".hidden.VrF", "c.vrf", "d.vrf", "e.vrf", "link.vrf"]
+        self._link(self.root / "link", directory, directory=True)
+        self._link(self.root / "link.vrf", self.root / "a.vrf")
         scan = corpus_scan.discover(self.root, True)
         self.assertCountEqual((p.name for p in scan.files), expected)
         self.assertEqual(scan.files, sorted(scan.files))
@@ -69,19 +65,13 @@ class DiscoverTests(TempDirTestCase):
     def test_a_linked_directory_is_counted_rather_than_silently_skipped(self):
         elsewhere = self.tmp()
         (elsewhere / "f.vrf").touch()
-        linked = 0
-        try:
-            for link in (self.root / "link", self.root / "old" / "link"):
-                link.symlink_to(elsewhere, target_is_directory=True)
-                linked += 1
-        except OSError as exc:
-            if not link_denied(exc):
-                raise
+        for link in (self.root / "link", self.root / "old" / "link"):
+            self._link(link, elsewhere, directory=True)
         for recursive in (False, True):
             with self.subTest(recursive=recursive):
                 scan = corpus_scan.discover(self.root, recursive)
                 self.assertTrue(corpus_scan.scope_line(scan).endswith(
-                    f"; {linked} linked directories not followed"), corpus_scan.scope_line(scan))
+                    "; 2 linked directories not followed"), corpus_scan.scope_line(scan))
                 self.assertNotIn("f.vrf", [p.name for p in scan.files])
 
     def test_a_link_whose_target_cannot_be_examined_is_counted_as_not_followed(self):
@@ -134,25 +124,83 @@ class DiscoverTests(TempDirTestCase):
             scan = corpus_scan.discover(root, recursive=True)
         self.assertEqual(scan.files, sorted([lower, upper]))
 
+    def _link(self, link, target, *, directory=False):
+        if not try_symlink(link, target, directory=directory):
+            self._simulate_link(link, directory=directory)
+
+    def _junction(self, link, create):
+        try:
+            create(str(self.root / "old"), str(link))
+        except OSError as exc:
+            code = getattr(exc, "winerror", None)
+            if code not in (1, 5, 50, 1314):
+                self.fail(f"unexpected CreateJunction failure ({code})")
+            # The API can leave its empty directory on an unsupported volume.
+            if os.path.lexists(link):
+                link.rmdir()
+            return False
+        self.addCleanup(link.rmdir)
+        self.assertTrue((link / "c.vrf").samefile(self.root / "old/c.vrf"))
+        return True
+
+    def test_junction_fallback_requires_a_capability_error(self):
+        link = self.root / "linked"
+        for code in (1, 5, 50, 1314, 2, 3, 87, None):
+            error = OSError("unavailable")
+            error.winerror = code
+            create = mock.Mock(side_effect=error)
+            with self.subTest(code=code):
+                if code in (1, 5, 50, 1314):
+                    link.mkdir()
+                    self.assertFalse(self._junction(link, create))
+                    self.assertFalse(link.exists())
+                else:
+                    with self.assertRaisesRegex(AssertionError, "unexpected CreateJunction"):
+                        self._junction(link, create)
+
+    def _simulate_link(self, link, *, directory, mount=False):
+        info = (SimpleNamespace(st_mode=stat.S_IFDIR, st_reparse_tag=stat.IO_REPARSE_TAG_MOUNT_POINT)
+                if mount else SimpleNamespace(st_mode=stat.S_IFLNK))
+        if directory:
+            link.mkdir()
+            (link / "excluded.vrf").touch()
+            entry = SimpleNamespace(path=str(link), is_dir=lambda **kwargs: mount, stat=lambda **kwargs: info)
+            if hasattr(os.DirEntry, "is_junction"):
+                entry.is_junction = lambda: mount
+            scan = os.scandir
+
+            @contextmanager
+            def entries(path):
+                if Path(path) == link:
+                    self.fail("traversed a linked directory")
+                with scan(path) as items:
+                    yield (entry if Path(item.path) == link else item for item in items)
+
+            self.enterContext(mock.patch.object(os, "scandir", entries))
+        else:
+            link.touch(exist_ok=False)
+        lstat = Path.lstat
+        self.enterContext(mock.patch.object(Path, "lstat", lambda p: info if p == link else lstat(p)))
+
     def test_native_directory_link_is_counted_but_never_followed_or_removed(self):
-        # mklink /J works without symbolic-link privileges on Windows runners.
-        # The in-root target exercises the explicit removal guard independently
-        # of the separate out-of-root containment check.
         link = self.root / "linked"
         if os.name == "nt":
-            subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", "linked", "old"],
-                           cwd=self.root, check=True, capture_output=True)
-            self.addCleanup(link.rmdir)
+            from _winapi import CreateJunction
+            native = self._junction(link, CreateJunction)
         else:
             link.symlink_to("old", target_is_directory=True)
-        self.assertTrue(atomic_io.is_link(link))
-        for recursive in (False, True):
-            scan = corpus_scan.discover(self.root, recursive)
-            self.assertEqual(scan.linked_dirs, 1)
-            self.assertEqual((len(scan.files), scan.excluded), (5, 0) if recursive else (2, 3))
-        with self.assertRaisesRegex(ValueError, "linked directory"):
-            atomic_io.remove_tree(link, self.root)
-        self.assertTrue((self.root / "old/c.vrf").is_file())
+            native = True
+        with self.subTest(capability="native" if native else "simulated mount point"):
+            if not native:
+                self._simulate_link(link, directory=True, mount=True)
+            self.assertTrue(atomic_io.is_link(link))
+            for recursive in (False, True):
+                scan = corpus_scan.discover(self.root, recursive)
+                self.assertEqual(scan.linked_dirs, 1)
+                self.assertEqual((len(scan.files), scan.excluded), (5, 0) if recursive else (2, 3))
+            with self.assertRaisesRegex(ValueError, "linked directory"):
+                atomic_io.remove_tree(link, self.root)
+            self.assertTrue((self.root / "old/c.vrf").is_file())
 
     def test_windows_junctions_are_not_traversed_including_on_python_311(self):
         for modern in (False, True):

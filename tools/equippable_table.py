@@ -11,6 +11,12 @@ Keys: the 'Package.Class_C' path, the package alone and the
 (no case folding).
 """
 
+# Armor is named by its wire class, outside the priced weapon lookup.
+PLASMA_ARMOR = "/Game/Gear/PlasmaArmor/PlasmaArmorItem.PlasmaArmorItem_C"
+HEAVY_ARMOR = "/Game/Gear/HeavyArmorItem.HeavyArmorItem_C"
+LIGHT_ARMOR = "/Game/Gear/LightArmorItem.LightArmorItem_C"
+ARMOR_BY_PATH = {PLASMA_ARMOR: "Plasma Armor", HEAVY_ARMOR: "Heavy Armor", LIGHT_ARMOR: "Light Armor"}
+
 # fmt: off
 
 EQUIPPABLE_DEFINITIONS = [
@@ -58,5 +64,7 @@ def _build_lookup():
 
 
 EQUIPPABLE_BY_PATH = _build_lookup()
+FIREARM_CLASSES = frozenset(path for path in EQUIPPABLE_BY_PATH
+                            if path.startswith("/Game/Equippables/Guns/") and "." in path and path.endswith("_C"))
 
 # fmt: on

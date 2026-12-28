@@ -4,6 +4,8 @@ Use one export or a parent of exports. By default read the main stream.
 The proxy opens at the origin and the two projectiles start attached.
 Compare only coordinates related by a specific NetGUID and timestamp.
 With --checkpoints also test the proxy's own snapshot spawn coordinates.
+--compare-main adds an exact same-actor comparison at the saved frame and
+reports the first later movement separately as a control.
 Exit 1 on a rejected row, a typed mismatch, a contradiction, or an anchor that
 no whole-unit fit explains: `anchor_unmatched` above `anchor_bracketed` (a Pull
 indicator between its last two moving samples).
@@ -12,9 +14,11 @@ See docs/DATA.md for the timing tolerance and negative controls.
 from __future__ import annotations
 
 import argparse
+from bisect import bisect_right
 from collections import Counter, defaultdict
 import json
 import math
+from operator import itemgetter
 from pathlib import Path
 import sys
 
@@ -36,13 +40,14 @@ PICKUP = "/Game/Weapons/WeaponPickups/EquippableGroundPickup.EquippableGroundPic
 INDICATOR = "/Game/Abilities/GrenadeExplodeIndicator.GrenadeExplodeIndicator_C_ClassNetCache"
 CNC = "_ClassNetCache"
 MOVEMENT = "ReplicatedMovement"
+MOVEMENT_ID = (10, 2749104612)
 PARENT = "AttachParent"
 POINT = "Selected Point"
 STOP = "MulticastStopProjectile"
 HIT = "MulticastTriggerExplodeIndicator.IndicatorLocation"
 PROJECTILES = (PULL, FLASH)
 CLASSES = (*PROJECTILES, PROXY)
-FIELDS = {MOVEMENT: (10, 2749104612), PARENT: (4, 3846863854), POINT: (15, 2469525580),
+FIELDS = {MOVEMENT: MOVEMENT_ID, PARENT: (4, 3846863854), POINT: (15, 2469525580),
           STOP: (9, None), HIT: (0, 2537364069)}
 COLUMNS = [*FIELD_IDENTITY, "raw_bits", "value_str"]
 SCALES = (1, 10, 100)
@@ -50,6 +55,45 @@ COUNTS = ("rows", "one_width", "compared", "typed_mismatches", "tracks", "aims",
           "pairs", "pair_1", "pair_10", "pair_100", "segments", "segment_1", "segment_10", "segment_100", "overlap_1",
           "aim_1", "aim_10", "aim_100", "anchor_1", "anchor_10", "anchor_100", "anchor_unmatched",
           "anchor_bracketed", "contradictions")
+HISTORY_COUNTS = ("saved", "prior_missing", "prior_equal", "prior_different", "same_ms",
+                  "next_available", "next_equal", "origin", "width_75", "moving")
+
+
+class ProxyHistory:
+    """Only validated main proxy windows from one export may corroborate a saved proxy."""
+
+    def __init__(self, counts):
+        self.series = defaultdict(list)
+        self.counts = counts
+
+    @staticmethod
+    def _window(row):
+        return row["bit_count"], row["raw_bits"]
+
+    def observe(self, row):
+        seq = self.series[row["actor_net_guid"]]
+        t, packet = row["time_ms"], row["packet_id"]
+        if seq and (seq[-1][0] > t or seq[-1][1] > packet):
+            raise ValueError("disordered main proxy movement")
+        seq.append((t, packet, self._window(row)))
+
+    def compare(self, row, position, velocity):
+        counts = self.counts
+        counts["saved"] += 1
+        counts["origin"] += not any(position)
+        counts["moving"] += any(velocity)
+        counts["width_75"] += row["bit_count"] == 75
+        seq = self.series.get(row["actor_net_guid"], ())
+        t, window = row["time_ms"], self._window(row)
+        n = bisect_right(seq, t, key=itemgetter(0))
+        if n:
+            counts["same_ms"] += seq[n-1][0] == t
+            counts["prior_equal" if seq[n-1][2] == window else "prior_different"] += 1
+        else:
+            counts["prior_missing"] += 1
+        if n < len(seq):
+            counts["next_available"] += 1
+            counts["next_equal"] += seq[n][2] == window
 
 
 def impact_fit(p, velocity, indicator, scale, gap_ms):
@@ -209,7 +253,7 @@ def _field(row, counts, compare):
     raise ValueError("unsupported field")
 
 
-def inspect(export, counts, compare):
+def inspect(export, counts, compare, *, history=None):
     guids, classes = registries(export, False)
     actors, registry = classes[None], guids[None]
     opens = defaultdict(list)
@@ -248,6 +292,8 @@ def inspect(export, counts, compare):
             continue
         if group == PROXY:
             moves[actor, time].append(value[0])
+            if history is not None:
+                history.observe(row)
         elif group == PICKUP:
             if actors.get(value) == PROXY:
                 attachments[value, time].append(opens[actor, channel])
@@ -266,7 +312,7 @@ def inspect(export, counts, compare):
     return rejected
 
 
-def inspect_checkpoints(export, counts, compare):
+def inspect_checkpoints(export, counts, compare, *, history=None):
     """A snapshot can open a proxy away from the main-stream origin."""
     keys = ["checkpoint_index", "actor_net_guid", "channel_index", "time_ms"]
     opens = defaultdict(list)
@@ -289,10 +335,12 @@ def inspect_checkpoints(export, counts, compare):
             continue
         point, = opens.pop(key)
         try:
-            p, _ = _field(row, {PROXY: counts}, compare)
+            p, velocity = _field(row, {PROXY: counts}, compare)
         except ValueError:
             rejected += 1
             continue
+        if history is not None:
+            history.compare(row, p, velocity)
         if finite_vectors(point) and math.hypot(*point) >= 50:
             _measure(counts, lambda s: point_fit(p, point, s, 0.06))
     return rejected
@@ -304,20 +352,29 @@ def main(argv=None):
     parser.add_argument("--require-all", action="store_true", help="require anchors and width evidence for all three")
     parser.add_argument("--compare-typed", action="store_true", help="also check every exported movement value")
     parser.add_argument("--checkpoints", action="store_true", help="also check snapshot proxy spawns and movement")
+    parser.add_argument("--compare-main", action="store_true",
+                        help="compare saved proxies to their last main movement, implies --checkpoints")
     args = parser.parse_args(argv)
     counts = {g: Counter(dict.fromkeys(COUNTS, 0)) for g in CLASSES}
     snapshot = Counter(dict.fromkeys(COUNTS, 0))
+    history_counts = Counter(dict.fromkeys(HISTORY_COUNTS, 0))
+    checkpoints = args.checkpoints or args.compare_main
     try:
         exports = discover_exports(args.roots)
-        rejected = sum(inspect(export, counts, args.compare_typed) for export in exports)
-        if args.checkpoints:
-            rejected += sum(inspect_checkpoints(export, snapshot, args.compare_typed) for export in exports)
+        rejected = 0
+        for export in exports:
+            history = ProxyHistory(history_counts) if args.compare_main else None
+            rejected += inspect(export, counts, args.compare_typed, history=history)
+            if checkpoints:
+                rejected += inspect_checkpoints(export, snapshot, args.compare_typed, history=history)
     except (OSError, ValueError, KeyError, pa.ArrowException) as error:
         console(f"paprika-movement: {error}", file=sys.stderr)
         return 2
     report = {"exports": len(exports), "classes": counts, "rejected": rejected}
-    if args.checkpoints:
+    if checkpoints:
         report["checkpoint_proxy"] = snapshot
+    if args.compare_main:
+        report["checkpoint_history"] = history_counts
     print(json.dumps(report, sort_keys=True))
     all_counts = [*counts.values(), snapshot]
     if not rejected and not any(c["rows"] for c in all_counts):
@@ -325,8 +382,9 @@ def main(argv=None):
     insufficient = args.require_all and (
         any(not c["one_width"] or not c["anchor_1"] for c in counts.values())
         or any(not counts[g]["aim_1"] for g in PROJECTILES)
-        or (args.checkpoints and not snapshot["anchor_1"]))
-    return int(bool(rejected or insufficient or any(
+        or (checkpoints and not snapshot["anchor_1"]))
+    mismatch = history_counts["prior_missing"] + history_counts["prior_different"]
+    return int(bool(rejected or insufficient or mismatch or any(
         c["contradictions"] or c["typed_mismatches"] or c["anchor_unmatched"] > c["anchor_bracketed"]
         for c in all_counts)))
 

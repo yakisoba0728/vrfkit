@@ -5,12 +5,11 @@ import json
 import struct
 from unittest import mock
 
-import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import ExportTestCase, read_parquet, run_cli
+from support import ExportTestCase, declaration_fields, read_parquet, run_cli, write_manifest
 from wire_bits import MAX_ELEMENTS
-from wire_fixtures import FIELD_SCHEMA, array, field_row
+from wire_fixtures import array, field_row, write_ordered_fields
 import extract_ability_stats as ability
 
 HANDLES = {"Effects": 13, "AffectedTargetsArray": 18}
@@ -100,8 +99,7 @@ def element_rows(t, packet, actor, index, *points, shown=None):
 
 class AbilityFixture(ExportTestCase):
     def write(self, rows, *, declared=True, players=None):
-        ordered = sorted(rows, key=lambda r: (r["time_ms"], r["packet_id"]))
-        pq.write_table(pa.Table.from_pylist(ordered, schema=FIELD_SCHEMA), self.export / "fields.parquet")
+        write_ordered_fields(self.export, rows)
         fields = ([{"handle": h, "name": n, "compatible_checksum": 1} for n, h in HANDLES.items()]
                   + [{"handle": h, "name": "EffectLocations", "compatible_checksum": 1}
                      for h in (LOCATIONS_ARRAY, LOCATIONS_ELEMENT)]) if declared else []
@@ -109,7 +107,7 @@ class AbilityFixture(ExportTestCase):
                     "net_field_export_groups": [{"path": ability.GROUP, "fields": fields}],
                     "players": [{"actor_net_guid": guid, "subject": subject}
                                 for guid, subject in (PS if players is None else players).items()]}
-        (self.export / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        write_manifest(self.export, manifest)
         return self.export
 
     def build(self, rows, **kw):
@@ -128,14 +126,12 @@ class CastTests(AbilityFixture):
     def test_a_cast_carries_its_effects_targets_and_locations(self):
         document = self.build(self.full_cast())
         (cast,) = document["casts"]
-        self.assertEqual((cast["player_uuid"], cast["slot"], cast["round"], cast["round_phase"],
-                          cast["cast_time"], cast["destroyed_count"]), (PLAYER_1, 3, 1, 4, 2.5, 0))
-        self.assertEqual((cast["cast_x"], cast["cast_y"], cast["cast_z"]), (1.0, 2.0, 3.0))
+        self.assert_fields(cast, player_uuid=PLAYER_1, slot=3, round=1, round_phase=4, cast_time=2.5,
+                           destroyed_count=0, cast_x=1.0, cast_y=2.0, cast_z=3.0)
         self.assertEqual(cast["effect_locations"], [{"x": 10.0, "y": 20.0, "z": 30.0},
                                                     {"x": 11.5, "y": 21.5, "z": 31.5}])
         (effect,) = cast["effects"]
-        self.assertEqual((effect["statistic"], effect["localized_stat"], effect["value"], effect["time"]),
-                         (7, "EnemiesBlocked", 2.0, 3.0))
+        self.assert_fields(effect, statistic=7, localized_stat="EnemiesBlocked", value=2.0, time=3.0)
         self.assertEqual([(t["player_state_net_guid"], t["subject"], t["value"])
                           for t in effect["affected_targets"]], [(10, "subject-a", 1.0), (20, "subject-b", 1.0)])
         self.assertEqual(document["summary"], {
@@ -183,7 +179,7 @@ class CastTests(AbilityFixture):
         document = self.build(rows)
         (cast,) = document["casts"]
         self.assertEqual([e["value"] for e in cast["effects"]], [4.0])
-        self.assertEqual((cast["first_seen_ms"], cast["last_seen_ms"]), (100, 900))
+        self.assert_fields(cast, first_seen_ms=100, last_seen_ms=900)
 
     def test_a_shrinking_array_drops_the_stale_nested_entries(self):
         """Targets are cut to the count the Effects window declares, then effects to its capacity."""
@@ -281,7 +277,7 @@ class CastTests(AbilityFixture):
                 row(300, 3, COMP_1, child(0, "DestroyedCount"), value_i64=5)]
         document = self.build(rows)
         cast, = document["casts"]
-        self.assertEqual((cast["destroyed_count"], cast["last_seen_ms"]), (0, 100))
+        self.assert_fields(cast, destroyed_count=0, last_seen_ms=100)
         self.assertEqual(document["counts"]["elements without an identity"], 1)
 
     def test_malformed_indices_cannot_allocate_or_modify_any_array(self):
@@ -442,8 +438,7 @@ class CastTests(AbilityFixture):
                 (cast,) = self.build([
                     *cast_rows(100, 1, COMP_1, 0, location=f"({label},0,0)"),
                     window(100, 1, COMP_1, [(0, [])])])["casts"]
-                self.assertEqual((cast["cast_x"], cast["cast_y"], cast["cast_z"]),
-                                 (None, None, None))
+                self.assert_fields(cast, cast_x=None, cast_y=None, cast_z=None)
                 leaves = [(0, [(LOCATIONS_ELEMENT, 192, struct.pack("<ddd", value, 0.0, 0.0))]),
                           (1, [(LOCATIONS_ELEMENT, 192, struct.pack("<ddd", 9.0, 8.0, 7.0))])]
                 raw, width = array(leaves)
@@ -471,8 +466,7 @@ class CastTests(AbilityFixture):
             *locations_rows(100, 1, COMP_1, 0, (0.0, 0.0, 0.0)),
             window(100, 1, COMP_1, [(0, [effects_leaf((0, 1))])])])
         cast = zeros["casts"][0]
-        self.assertEqual((cast["cast_time"], cast["cast_x"], cast["cast_y"], cast["cast_z"]),
-                         (0.0, 0.0, 0.0, 0.0))
+        self.assert_fields(cast, cast_time=0.0, cast_x=0.0, cast_y=0.0, cast_z=0.0)
         self.assertEqual((cast["effects"][0]["value"], cast["effects"][0]["time"],
                           cast["effects"][0]["affected_targets"][0]["value"]), (0.0, 0.0, 0.0))
         self.assertEqual(cast["effect_locations"], [{"x": 0.0, "y": 0.0, "z": 0.0}])
@@ -495,12 +489,38 @@ class CastTests(AbilityFixture):
         with self.assertRaisesRegex(ValueError, "declares no Comp_AbilityStatisticsReplicator_C group"):
             self.build(self.full_cast(), declared=False)
 
+    def test_a_same_leaf_in_another_package_cannot_declare_cast_children(self):
+        export = self.write(self.full_cast())
+        path = export / "manifest.json"
+        manifest = json.loads(path.read_bytes())
+        manifest["net_field_export_groups"][0]["path"] = "/Game/Other.Comp_AbilityStatisticsReplicator_C"
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "declares no Comp_AbilityStatisticsReplicator_C group"):
+            ability.build(export)
+
+    def test_missing_or_null_checksums_cannot_confirm_a_cast_layout(self):
+        export = self.write(self.full_cast())
+        path = export / "manifest.json"
+        original = path.read_bytes()
+        for absent in (True, False):
+            manifest = json.loads(original)
+            field = manifest["net_field_export_groups"][0]["fields"][0]
+            if absent:
+                del field["compatible_checksum"]
+            else:
+                field["compatible_checksum"] = None
+            path.write_text(json.dumps(manifest), encoding="utf-8")
+            with self.subTest(absent=absent), self.assertRaisesRegex(ValueError, "checksums"):
+                ability.build(export)
+        path.write_bytes(original)
+        self.assertEqual(ability.build(export)["summary"]["casts"], 1)
+
     def test_a_partial_declaration_fails_the_run(self):
         export = self.write(self.full_cast())
         manifest = json.loads((export / "manifest.json").read_text(encoding="utf-8"))
         manifest["net_field_export_groups"][0]["fields"] = [
             f for f in manifest["net_field_export_groups"][0]["fields"] if f["name"] != "Effects"]
-        (export / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        write_manifest(export, manifest)
         with self.assertRaisesRegex(ValueError, "declares 0 Effects handles"):
             ability.build(export)
 
@@ -523,7 +543,7 @@ class CastTests(AbilityFixture):
         path = export / "manifest.json"
         manifest = json.loads(path.read_text(encoding="utf-8"))
         manifest["replay_build"] = "++Ares-Core+release-13.01"
-        decl = [{"handle": h, "name": n, "compatible_checksum": c} for h, n, c in fields]
+        decl = declaration_fields(fields)
         if corrupt:
             decl[1]["compatible_checksum"] += 1
         manifest["net_field_export_groups"][0]["fields"] = decl

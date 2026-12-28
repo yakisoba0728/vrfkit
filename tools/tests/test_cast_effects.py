@@ -9,7 +9,8 @@ from unittest import mock
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, read_parquet
+from support import (TempDirTestCase, declaration_groups, edit_rows, read_parquet,
+                     write_manifest, write_rows)
 from wire_fixtures import field_row, packed
 import effect_casts as links
 import extract_cast_effects as tool
@@ -201,7 +202,7 @@ class MatchingTests(unittest.TestCase):
 
 def synthetic(root, *, first_owner=PAWN, contents=ITEM, wrong_handle=False,
               later_round=False, bad_inventory=False, wrong_owner=False, build=effects.BUILD,
-              statistic=1046360960, extra=()):
+              statistic=1046360960, extra=(), locations=(LOCATION,)):
     def ref(guid, actor, obj, group, name, handle, checksum):
         return field_row(actor_net_guid=actor, object_net_guid=obj, packet_id=1, channel_index=12, time_ms=10,
                          group_path=group, field_name=name, handle=handle, compatible_checksum=checksum,
@@ -214,7 +215,7 @@ def synthetic(root, *, first_owner=PAWN, contents=ITEM, wrong_handle=False,
     value = ref(contents, PAWN, 900, slots.SINGLE, "Contents", 0, 914122246)
     rows = [owner, binding, value, *targeting.multi(200, 10, [CLICK], actor=ITEM),
             *ability.cast_rows(205, 11, PAWN, 0, slot=5),
-            *ability.locations_rows(205, 11, PAWN, 0, LOCATION), *ability.element_rows(205, 11, PAWN, 0, LOCATION),
+            *ability.locations_rows(205, 11, PAWN, 0, *locations), *ability.element_rows(205, 11, PAWN, 0, *locations),
             ability.window(205, 11, PAWN, [(0, [])])]
     if bad_inventory:
         rows.append(dict(value, time_ms=206, packet_id=12, raw_bits=packed(54000)))
@@ -227,19 +228,18 @@ def synthetic(root, *, first_owner=PAWN, contents=ITEM, wrong_handle=False,
                14: ("Statistic", statistic)}
     if wrong_handle:
         summary[10] = ("EffectLocations", 0)
-    for group, members in ((stats.GROUP, summary), (SMOKE, {11: ("Owner", 1022089157)}),
-                           (slots.INVENTORY, {7: ("ItemSlots", 2408533797)}),
-                           (slots.SINGLE, {0: ("Contents", 914122246)})):
-        declared = [{"handle": h, "name": n, "compatible_checksum": c} for h, (n, c) in members.items()]
-        manifest["net_field_export_groups"].append({"path": group, "fields": declared})
+    manifest["net_field_export_groups"].extend(declaration_groups({
+        stats.GROUP: summary, SMOKE: {11: ("Owner", 1022089157)},
+        slots.INVENTORY: {7: ("ItemSlots", 2408533797)}, slots.SINGLE: {0: ("Contents", 914122246)},
+    }))
     manifest["players"] = [{"subject": ability.PLAYER_1, "actor_net_guid": 22}]
-    (src / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    write_manifest(src, manifest)
     actors = [open_actor(PAWN, "Character"), open_actor(ITEM, SMOKE), spawn(), open_actor(20, "Target")]
-    pq.write_table(pa.Table.from_pylist(actors), src / "actors.parquet")
+    write_rows(src / "actors.parquet", actors)
     events = [{"group": "roundStarted", "time1": 0, "word0": 1}]
     if later_round:
         events.append({"group": "roundStarted", "time1": 215, "word0": 2})
-    pq.write_table(pa.Table.from_pylist(events), src / "events.parquet")
+    write_rows(src / "events.parquet", events)
     return src
 
 
@@ -254,28 +254,106 @@ class IntegrationTests(TempDirTestCase):
                          hashlib.sha256(child).hexdigest())
         counts = receipt["counts"]
         self.assertEqual(receipt["input_sha256_before"], receipt["input_sha256_after"])
-        self.assertEqual((counts["rejected"], counts["contexts"], counts["linked_updates"]), (0, 1, 2))
-        self.assertEqual((counts["word_agrees"], counts["word_differs"]), (0, 1))
+        self.assert_fields(counts, rejected=0, contexts=1, linked_updates=2, word_agrees=0,
+                           word_differs=1)
         (context,) = effects.records(out, "contexts")
-        self.assertEqual((context["status"], context["cast_index"], context["effect_location_index"]),
-                         ("linked", 0, 0))
-        self.assertEqual((context["extra_word"], context["slot_order"], context["word_matches_order"]),
-                         (2, 0, False))
+        self.assert_fields(context, status="linked", cast_index=0, effect_location_index=0,
+                           extra_word=2, slot_order=0, word_matches_order=False)
         checks = context["word_checks"]
         self.assertEqual(checks["through_open"]["cast_indices"], [])
         self.assertEqual(checks["through_first_update"], {"cast_indices": [0], "matches_count_minus_one": False})
         self.assertEqual(receipt["word_checks"]["before_open"]["no_observations"], 1)
         self.assertEqual(receipt["word_checks"]["through_first_update"]["disagrees"], 1)
         self.assertEqual(context["map_point_indices"], [0])
+        self.assert_fields(counts, final_candidates=1, observed_before=1, linked_observed_before=1,
+                           history_observed_before=1)
+        self.assertEqual(context["final_candidate"]["effect_location_indices"], [0])
+        self.assertEqual(context["history_candidate"]["location_history_indices"], [0])
         self.assertEqual(context["item_owner"]["physical_row_ordinal"], 0)
-        self.assertEqual(context["inventory"]["slot_row_ordinal"], 1)
-        self.assertEqual(context["inventory"]["contents_row_ordinal"], 2)
+        self.assert_fields(context["inventory"], slot_row_ordinal=1, contents_row_ordinal=2)
         self.assertEqual([x["time_ms"] for x in context["updates"]], [210, 230])
         self.assertEqual(len(effects.records(out / "effects", "windows")), 2)
         (point,) = effects.records(out, "map_points")
-        self.assertEqual((point["cast_index"], point["source_row_ordinal"]), (0, 3))
+        self.assert_fields(point, cast_index=0, source_row_ordinal=3)
         self.assertNotIn(ability.PLAYER_1, (out / "casts.ndjson").read_text(encoding="utf-8"))
         self.assertNotIn(ability.PLAYER_1, (out / "map_points.ndjson").read_text(encoding="utf-8"))
+
+    def test_multiple_positions_on_one_cast_do_not_select_a_unique_link(self):
+        root = self.tmp()
+        export = synthetic(root, locations=(LOCATION, LOCATION))
+        out = root / "report"
+        counts = tool.extract(export, out)["counts"]
+        (context,) = effects.records(out, "contexts")
+        self.assertEqual(context["status"], "ambiguous_location")
+        self.assertIsNone(context["cast_index"])
+        self.assertEqual(context["final_candidate"]["effect_location_indices"], [0, 1])
+        self.assertEqual(context["history_candidate"]["location_history_indices"], [0, 1])
+        self.assert_fields(counts, linked_contexts=0, repeated_positions=1, observed_before=1,
+                           linked_observed_before=0)
+
+    def test_location_replacement_checks_both_clocks_and_the_parent_ordinal(self):
+        for time, packet in ((240, 241), (210, 210), (209, 209)):
+            with self.subTest(time=time, packet=packet):
+                root = self.tmp()
+                extra = [*ability.locations_rows(time, packet, PAWN, 0, LOCATION),
+                         ability.window(time, packet, PAWN, [(0, [])])]
+                out = root / "report"
+                counts = tool.extract(synthetic(root, locations=(OTHER,), extra=extra), out)["counts"]
+                (context,) = effects.records(out, "contexts")
+                self.assertEqual(context["status"], "linked")
+                self.assertTrue(context["final_candidate"]["cast_preceding"])
+                self.assertFalse(context["final_candidate"]["location_preceding"])
+                self.assertFalse(context["history_candidate"]["observed_before"])
+                self.assert_fields(counts, observed_before=0, history_observed_before=0)
+                (record,) = effects.records(out, "casts")
+                self.assertGreater(record["location_sources"][0]["physical_row_ordinal"],
+                                   context["updates"][0]["physical_row_ordinal"])
+                self.assertEqual(context["history_candidate"]["location_history_indices"], [1])
+
+    def replaced_cast(self, extra):
+        root = self.tmp()
+        out = root / "report"
+        counts = tool.extract(synthetic(root, extra=extra), out)["counts"]
+        (context,) = effects.records(out, "contexts")
+        return context, counts
+
+    def test_a_replaced_position_remains_available_only_as_historical_evidence(self):
+        extra = [*ability.locations_rows(240, 241, PAWN, 0, OTHER),
+                 ability.window(240, 241, PAWN, [(0, [])])]
+        context, counts = self.replaced_cast(extra)
+        self.assertEqual(context["status"], "unmatched_location")
+        self.assertIsNone(context["cast_index"])
+        self.assertIsNone(context["final_candidate"])
+        self.assertTrue(context["history_candidate"]["observed_before"])
+        self.assert_fields(counts, history_only=1, final_candidates=0, linked_contexts=0)
+
+    def test_repeated_writes_that_round_to_one_point_keep_the_first_and_final_evidence(self):
+        extra = [*ability.locations_rows(240, 241, PAWN, 0, (10.11, -3.27, 66.)),
+                 ability.window(240, 241, PAWN, [(0, [])])]
+        context, counts = self.replaced_cast(extra)
+        self.assertFalse(context["final_candidate"]["observed_before"])
+        self.assertTrue(context["history_candidate"]["observed_before"])
+        self.assertEqual(counts["history_repeated_positions"], 0)
+        self.assertEqual(context["history_candidate"]["location_history_indices"], [0])
+
+    def test_a_replaced_competing_cast_remains_ambiguous_in_the_history(self):
+        extra = [*ability.cast_rows(240, 241, PAWN, 1, slot=5, cast_time=3.5),
+                 *ability.locations_rows(240, 241, PAWN, 1, LOCATION),
+                 ability.window(240, 241, PAWN, [(1, [])]),
+                 *ability.locations_rows(250, 251, PAWN, 1, OTHER),
+                 ability.window(250, 251, PAWN, [(1, [])])]
+        context, counts = self.replaced_cast(extra)
+        self.assertEqual(context["status"], "linked")
+        self.assertTrue(context["final_candidate"]["observed_before"])
+        self.assertIsNone(context["history_candidate"])
+        self.assert_fields(counts, final_only=1, history_candidates=0)
+
+    def test_the_last_location_needs_its_parent_even_at_the_end_of_the_export(self):
+        root = self.tmp()
+        orphan = ability.locations_rows(240, 241, PAWN, 0, OTHER)
+        with self.assertRaisesRegex(stats.InputError, "closing parent"):
+            tool.extract(synthetic(root, extra=orphan), root / "report")
+        self.assertFalse((root / "report").exists())
 
     def test_causer_updates_must_fall_inside_both_actor_clocks(self):
         for boundary, packet, status in (("open", 211, "outside_actor_interval"), ("open", 210, "linked"),
@@ -289,11 +367,13 @@ class IntegrationTests(TempDirTestCase):
                     data[2].update(time_ms=210, packet_id=packet)
                 else:
                     data.append(dict(data[2], event="close", time_ms=230, packet_id=packet))
-                pq.write_table(pa.Table.from_pylist(data), path)
+                write_rows(path, data)
                 out = root / "report"
-                tool.extract(export, out)
+                counts = tool.extract(export, out)["counts"]
                 context, = effects.records(out, "contexts")
                 self.assertEqual(context["status"], status)
+                self.assertEqual(context["final_candidate"]["active_by_packet"], status == "linked")
+                self.assertEqual(counts["outside_packet_interval"], int(status != "linked"))
 
     def test_state_writes_cannot_precede_an_actor_or_use_a_pre_wake_channel(self):
         for index, name in ((0, "inventory_actor"), (1, "item_owner_class")):
@@ -312,7 +392,7 @@ class IntegrationTests(TempDirTestCase):
                         actor.update(time_ms=0, packet_id=0, channel_index=17 if change == "return" else 12)
                         actors.extend([dict(actor, event="dormant"), dict(actor, time_ms=1, packet_id=1,
                                       channel_index=12 if change == "return" else 17)])
-                    pq.write_table(pa.Table.from_pylist(actors), path)
+                    write_rows(path, actors)
                     out = root / "report"
                     receipt = tool.extract(export, out)
                     expected = change == "return"
@@ -340,12 +420,8 @@ class IntegrationTests(TempDirTestCase):
                                 (1, "packet_id", 211), (2, "time_ms", 211)):
             root = self.tmp()
             src = synthetic(root)
-            file = src / "fields.parquet"
-            with pq.ParquetFile(file) as reader:
-                table = reader.read()
-            rows = table.to_pylist()
-            rows[index][key] = bad
-            pq.write_table(pa.Table.from_pylist(rows, schema=table.schema), file)
+            with edit_rows(src / "fields.parquet") as rows:
+                rows[index][key] = bad
             with self.subTest(index=index, key=key):
                 if key == "value_str":  # The map reader checks Owner before the inventory scan.
                     with self.assertRaisesRegex(WireError, "Owner"):
@@ -381,11 +457,10 @@ class IntegrationTests(TempDirTestCase):
         with pq.ParquetFile(path) as source:
             actors = source.read().to_pylist()
         actors[1]["class_path"] = "/Other." + SMOKE.split(".")[-1]
-        pq.write_table(pa.Table.from_pylist(actors), path)
+        write_rows(path, actors)
         receipt = tool.extract(src, root / "report")
         self.assertEqual(receipt["state_rejections"], {"item_owner_class": 2})
-        self.assertEqual(receipt["counts"]["linked_contexts"], 0)
-        self.assertEqual(receipt["counts"]["linked_map_points"], 0)
+        self.assert_fields(receipt["counts"], linked_contexts=0, linked_map_points=0)
 
     def test_malformed_manifest_is_rejected(self):
         self.assert_rejects_bad_manifest(tool.extract, synthetic(self.tmp()))

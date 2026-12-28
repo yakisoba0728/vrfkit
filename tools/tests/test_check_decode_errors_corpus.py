@@ -1,22 +1,17 @@
-"""Guards for the corpus decode-error gate: every way it could print OK over
-an export that failed, decoded nothing, or printed a line the gate never read.
-The summary patterns themselves are test_summary_counters.py's.
-"""
+"""Check failure, liveness and summary coverage across corpus exports."""
 import contextlib
 import io
 import re
 import subprocess
 import sys
 import unittest
+from string import Template
 from unittest import mock
 
-
 from support import CONSOLE_CASES, TempDirTestCase, run_cli
+from summary_fixtures import trailers
 import check_decode_errors_corpus as guard
 
-#: The main-pass sink lines, failure counters at zero. Values from a real 13.02
-#: `--checkpoints` export log, except synthetic CNC, movement, route, FocusProjectiles trailer and walk lines;
-#: the network lines are the 13.01 reference replay's (tools/baselines/export_02d4d478.json).
 CLEAN_SINK = """
 Content blocks:   608080
 RPCs:             342990
@@ -50,23 +45,9 @@ CNC brute force:   454 attempted / 0 unwalked
 Movement components: 3 attempted / 3 complete / 0 errors / 0 empty
 Component envelopes: 3 validated / 90 payload bytes / 5 unused bits
 Component headers: 3 input / 2 discrepancy
-ActiveBlinds trailers: 3 empty deltas
-VisibleOverrides trailers: 0 empty deltas
-FocusProjectiles trailers: 0 empty deltas
-EffectLocations trailers: 0 empty deltas
-FocusProjectiles refused: 0 parent updates with a mismatched declaration
-ActorListActors trailers: 0 empty deltas
-PlayspaceAuthPlayspaces trailers: 0 empty deltas
-ActorListActors refused: 0 parent updates with a mismatched declaration
-PlayspaceAuthPlayspaces refused: 0 parent updates with a mismatched declaration
-AttachChildren trailers: 0 empty deltas
-AttachmentDataAssets trailers: 0 empty deltas
-AttachChildren refused: 0 parent updates with a mismatched declaration
-AttachmentDataAssets refused: 0 parent updates with a mismatched declaration
-"""
+""" + trailers(active=3)
 
-#: Measured on a live export: 742738 + 0 + 72644 + 171605 + 1996 = 988983
-#: matches "Rows offered" only with `No field name` in the sum.
+# Rows offered includes the unnamed bucket.
 LIVE_EXPORT = """
 Rows offered:      988983
 Decoded OK:        742738
@@ -78,7 +59,6 @@ Struct blobs:      63 decoded / 0 failed
 Reward opaque:     4470 empty variants
 """ + CLEAN_SINK
 
-#: The `=== Checkpoints ===` block, as summary.rs's print_checkpoints prints it.
 CLEAN_WITH_CHECKPOINTS = LIVE_EXPORT + """
 === Checkpoints ===
   Checkpoints:      12
@@ -104,20 +84,7 @@ CLEAN_WITH_CHECKPOINTS = LIVE_EXPORT + """
   Checkpoint movement components: 0 attempted / 0 complete / 0 errors / 0 empty
   Checkpoint component envelopes: 0 validated / 0 payload bytes / 0 unused bits
   Checkpoint component headers: 0 input / 0 discrepancy
-  Checkpoint ActiveBlinds trailers: 1 empty deltas
-  Checkpoint VisibleOverrides trailers: 0 empty deltas
-  Checkpoint FocusProjectiles trailers: 0 empty deltas
-  Checkpoint EffectLocations trailers: 0 empty deltas
-  Checkpoint FocusProjectiles refused: 0 parent updates with a mismatched declaration
-  Checkpoint ActorListActors trailers: 0 empty deltas
-  Checkpoint PlayspaceAuthPlayspaces trailers: 0 empty deltas
-  Checkpoint ActorListActors refused: 0 parent updates with a mismatched declaration
-  Checkpoint PlayspaceAuthPlayspaces refused: 0 parent updates with a mismatched declaration
-  Checkpoint AttachChildren trailers: 0 empty deltas
-  Checkpoint AttachmentDataAssets trailers: 0 empty deltas
-  Checkpoint AttachChildren refused: 0 parent updates with a mismatched declaration
-  Checkpoint AttachmentDataAssets refused: 0 parent updates with a mismatched declaration
-  Checkpoint suffix:0 RPC bits
+""" + trailers("  Checkpoint ", active=1) + """  Checkpoint suffix:0 RPC bits
   Checkpoint CNC:   3 RPC rows
   Checkpoint CNC brute force: 0 attempted / 0 unwalked
 """
@@ -151,14 +118,12 @@ class ReadCountersTests(unittest.TestCase):
                           counters["cp_overlay_handle_conflicts_refused"]), (500, 4))
 
     def test_a_nonzero_exit_is_not_a_clean_replay(self):
-        """The summary prints before the Parquet files are finalised."""
+        """A printed summary can precede a failure to close the output."""
         counters, err = guard.read_counters(LIVE_EXPORT, 1)
         self.assertIsNone(counters)
         self.assertIn("exit 1", err)
 
     def test_unreconciled_movement_component_accounting_is_unreadable_in_each_pass(self):
-        """attempted = complete + errors: every count present and every
-        failure counter zero, but the components do not add up."""
         for old, new, problem in (
                 ("Movement components: 3 attempted", "Movement components: 4 attempted",
                  "native movement counters: attempted != complete + errors"),
@@ -222,8 +187,6 @@ WORK_CASES = (
 
 
 class DeadCounterTests(unittest.TestCase):
-    """Corpus totals that must have moved, in both passes."""
-
     def test_each_work_counter_at_zero_or_absent_is_named_alone_with_its_gates(self):
         for checkpoint, key, label, gate in WORK_CASES:
             must_move = guard.PASSES[checkpoint][1]
@@ -243,8 +206,6 @@ class DeadCounterTests(unittest.TestCase):
 
 
 class ReconcileTests(unittest.TestCase):
-    """The five printed overlay buckets must add up to `Rows offered`."""
-
     def test_the_live_export_reconciles(self):
         counters, err = guard.read_counters(LIVE_EXPORT, 0)
         self.assertEqual(err, "")
@@ -296,7 +257,6 @@ class FailureTests(unittest.TestCase):
                                  [(key, 7)])
 
     def test_a_handle_conflict_is_read_but_is_not_a_failure(self):
-        """A conflict is the overlay refusing to type a renamed handle."""
         clean, _ = guard.read_counters(CLEAN_WITH_CHECKPOINTS, 0, require_checkpoints=True)
         counters = dict(clean, cp_overlay_handle_conflicts_refused=99)
         self.assertEqual(guard.replay_failures(counters, checkpoints=True), [])
@@ -308,9 +268,6 @@ class FailureTests(unittest.TestCase):
             guard.replay_failures(counters, checkpoints=False)
 
     def test_the_gates_are_verify_build_corpus_sink_zero(self):
-        """A counter added to the shared SINK_ZERO (summary_counters.py, which
-        verify_build_corpus.py and benchmark_resources.py both import and which
-        needs nothing beyond the standard library) must be gated here too."""
         sink_zero = guard.sc.SINK_ZERO
         self.assertEqual({"overlay_decoded_err" if k == "overlay_decode_errors" else k
                           for k in guard.FAILURES}, set(sink_zero))
@@ -318,8 +275,6 @@ class FailureTests(unittest.TestCase):
                          | {"cp_" + k for k in guard.sc.CHECKPOINT_SINK_ZERO})
 
     def test_both_passes_gate_every_network_loss_the_other_audits_gate(self):
-        """All of NET_ZERO, not the part of it that happens to be read, and the
-        `rpc_loss` verify_build_corpus.py nets itself."""
         for prefix, checkpoint in (("", False), ("cp_", True)):
             with self.subTest(checkpoint=checkpoint):
                 wanted = {prefix + key for key in (*guard.sc.NET_ZERO, "rpc_payloads_lost")}
@@ -338,8 +293,7 @@ class FailureTests(unittest.TestCase):
                     self.assertEqual(guard.replay_failures(counters | {key: 1}, True), [(key, 1)])
 
     def test_legitimately_nonzero_network_counters_are_read_but_never_gated(self):
-        """Preserved RPC payloads and suffix bits are measured shapes: pinned
-        by check_export_baseline.py, never zero gates here."""
+        """Unresolved payloads and suffix bits are pinned separately."""
         clean, err = guard.read_counters(CLEAN_WITH_CHECKPOINTS, 0, require_checkpoints=True)
         self.assertEqual(err, "")
         self.assertEqual((clean["unresolved_rpc_payloads_preserved"],
@@ -363,9 +317,6 @@ class FailureTests(unittest.TestCase):
 
 
 class LivenessCoverageTests(unittest.TestCase):
-    """Every failure gate is backed by a work counter that must move, or is
-    declared unbacked with a reason -- never neither."""
-
     def test_every_gate_is_backed_or_declared_unbacked_exactly_once(self):
         for checkpoint, (failures, must_move, unbacked) in guard.PASSES.items():
             with self.subTest(checkpoint=checkpoint):
@@ -382,9 +333,8 @@ class LivenessCoverageTests(unittest.TestCase):
                     self.assertTrue(gates)
 
 
-#: Stand-in for `vrfkit.exe` as `_export_one` invokes it: a file named `export`
-#: run under `sys.executable`. Its output depends on the replay's filename.
-FAKE_EXPORT_SCRIPT = '''\
+FAKE_EXPORT_SCRIPT = Template('''\
+import re
 import sys
 from pathlib import Path
 
@@ -426,22 +376,8 @@ CNC brute force:   4 attempted / 0 unwalked
 Movement components: 5 attempted / 5 complete / 0 errors / 0 empty
 Component envelopes: 5 validated / 150 payload bytes / 7 unused bits
 Component headers: 5 input / 4 discrepancy
-ActiveBlinds trailers: 2 empty deltas
-VisibleOverrides trailers: 0 empty deltas
-FocusProjectiles trailers: 0 empty deltas
-EffectLocations trailers: 0 empty deltas
-FocusProjectiles refused: 0 parent updates with a mismatched declaration
-ActorListActors trailers: 0 empty deltas
-PlayspaceAuthPlayspaces trailers: 0 empty deltas
-ActorListActors refused: 0 parent updates with a mismatched declaration
-PlayspaceAuthPlayspaces refused: 0 parent updates with a mismatched declaration
-AttachChildren trailers: 0 empty deltas
-AttachmentDataAssets trailers: 0 empty deltas
-AttachChildren refused: 0 parent updates with a mismatched declaration
-AttachmentDataAssets refused: 0 parent updates with a mismatched declaration
-"""
+""" + $main_trailers
 
-# Printed only when the gate passed --checkpoints on, as vrfkit does.
 CHECKPOINTS = """
 === Checkpoints ===
   Checkpoint net:   3691 bunches / 22247 blocks / 101007 fields / 170 RPCs
@@ -465,20 +401,7 @@ CHECKPOINTS = """
   Checkpoint movement components: 0 attempted / 0 complete / 0 errors / 0 empty
   Checkpoint component envelopes: 0 validated / 0 payload bytes / 0 unused bits
   Checkpoint component headers: 0 input / 0 discrepancy
-  Checkpoint ActiveBlinds trailers: 1 empty deltas
-  Checkpoint VisibleOverrides trailers: 0 empty deltas
-  Checkpoint FocusProjectiles trailers: 0 empty deltas
-  Checkpoint EffectLocations trailers: 0 empty deltas
-  Checkpoint FocusProjectiles refused: 0 parent updates with a mismatched declaration
-  Checkpoint ActorListActors trailers: 0 empty deltas
-  Checkpoint PlayspaceAuthPlayspaces trailers: 0 empty deltas
-  Checkpoint ActorListActors refused: 0 parent updates with a mismatched declaration
-  Checkpoint PlayspaceAuthPlayspaces refused: 0 parent updates with a mismatched declaration
-  Checkpoint AttachChildren trailers: 0 empty deltas
-  Checkpoint AttachmentDataAssets trailers: 0 empty deltas
-  Checkpoint AttachChildren refused: 0 parent updates with a mismatched declaration
-  Checkpoint AttachmentDataAssets refused: 0 parent updates with a mismatched declaration
-  Checkpoint suffix:0 RPC bits
+""" + $checkpoint_trailers + """  Checkpoint suffix:0 RPC bits
   Checkpoint CNC brute force: 0 attempted / 0 unwalked
 """
 
@@ -503,7 +426,6 @@ if "badexit" in name:
     print("exporter crashed", file=sys.stderr)
     raise SystemExit(9)
 if "nothingran" in name:
-    # Every counter a legitimate zero.
     emit(re.sub(r"\\d+", "0", CLEAN), SINK.replace("10 elements / 40 fields", "0 elements / 0 fields"))
 if "decodeerr" in name:
     emit(CLEAN.replace("Decoded OK:        90", "Decoded OK:        80")
@@ -511,7 +433,6 @@ if "decodeerr" in name:
 if "missingcounter" in name:
     emit(CLEAN.replace("No field name:     2", ""))
 if "mismatch" in name:
-    # Every line present, but the five buckets undercount Rows offered by one.
     emit(CLEAN.replace("No field name:     2", "No field name:     1"))
 if "cploss" in name:
     emit(checkpoints=CHECKPOINTS.replace("0 malformed blocks / 0 transform", "0 malformed blocks / 5 transform"))
@@ -519,8 +440,7 @@ if "cpsuffix" in name:
     emit(checkpoints=CHECKPOINTS.replace("Checkpoint suffix:0", "Checkpoint suffix:6"))
 if "cpleaf" in name:
     emit(checkpoints=CHECKPOINTS.replace("Checkpoint leaf:  0", "Checkpoint leaf:  4"))
-# The array walker never reached; every other counter is what a good run
-# prints. The checkpoint name is tested first because it contains the other.
+# The checkpoint case contains the main case as a substring.
 if "cpnoarray" in name:
     emit(checkpoints=CHECKPOINTS.replace("30 elements / 90 fields", "0 elements / 0 fields"))
 if "noarray" in name:
@@ -535,7 +455,8 @@ if "unopened" in name:
 if "unknownloss" in name:
     emit(sink=SINK.replace("0 RPC loss", "? RPC loss"))
 emit()
-'''.replace("import sys\n", "import re\nimport sys\n", 1)
+''').substitute(main_trailers=repr(trailers(active=2)),
+              checkpoint_trailers=repr(trailers('  Checkpoint ', active=1)))
 
 
 class MainWiringTests(TempDirTestCase):
@@ -555,8 +476,6 @@ class MainWiringTests(TempDirTestCase):
         return code, out
 
     def test_a_clean_checkpoint_run_prints_every_total_and_what_backs_its_zeros(self):
-        """Every total prints, zeros included, and the OK line separates the
-        gates work backs from the ones nothing does."""
         code, output = self.run_main("a.vrf", extra_args=["--checkpoints"])
         self.assertEqual(code, 0, output)
         for line in (
@@ -619,8 +538,6 @@ class MainWiringTests(TempDirTestCase):
                       ok[0])
 
     def test_a_failure_counter_fails_the_run_in_each_pass(self):
-        """Asserted on the failure block's line: the totals print `Decode
-        errors` on every run."""
         for name, extra, line in (
                 ("decodeerr.vrf", (), "decodeerr.vrf: Decode errors=10"),
                 ("cpleaf.vrf", ("--checkpoints",),
@@ -652,8 +569,7 @@ class MainWiringTests(TempDirTestCase):
                 self.assertIn("never moved", output)
 
     def test_one_replay_that_did_the_work_keeps_the_corpus_alive(self):
-        """Corpus totals: a replay whose walker found no array beside one
-        whose walker did is not a dead counter."""
+        """Work is measured across the corpus, including replays without arrays."""
         code, output = self.run_main("a.vrf", "noarray.vrf")
         self.assertEqual(code, 0, output)
 

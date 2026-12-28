@@ -6,7 +6,7 @@ from unittest import mock
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-import support  # puts tools/ on sys.path
+import support
 import extract_section_observations as tool
 import section_timeline
 from wire_fixtures import BitWriter, CHECKPOINT_FIELD_SCHEMA, FIELD_SCHEMA, field_row, packed
@@ -99,7 +99,7 @@ class SectionObservationTests(support.TempDirTestCase):
 
     def export(self, rows, manifest, checkpoint=()):
         export = self.tmp()
-        (export / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        support.write_manifest(export, manifest)
         pq.write_table(pa.table({"net_guid": [1], "path": [tool.HEALTH_SECTION_PATH]}),
                        export / "net_guids.parquet")
         for table, items, schema in (("fields", rows, FIELD_SCHEMA),
@@ -107,8 +107,7 @@ class SectionObservationTests(support.TempDirTestCase):
             physical = [field_row(packet_id=2, field_name="Unrelated")] * (items[-1][0] + 1 if items else 0)
             for ordinal, record in items:
                 physical[ordinal] = record
-            pq.write_table(pa.Table.from_pylist(physical, schema=schema),
-                           export / f"{table}.parquet", row_group_size=2)
+            support.write_rows(export / f"{table}.parquet", physical, schema, row_group_size=2)
         return export
 
     def test_both_section_clis_write_the_library_document_across_array_batches(self):
@@ -684,11 +683,17 @@ class SectionObservationTests(support.TempDirTestCase):
         result = tool.extract(export, hash_inputs=False)
         self.assertIsNone(result["observations"][0]["raw_lifecycle_tokens"]["RespawnNumber"][0]["raw_bits_hex"])
 
-    def test_missing_optional_column_falls_back_to_dict_rows(self):
-        route, items, manifest = fixture()
-        export = self.export([(o, r) for o, r in items], manifest)
-        table = support.read_parquet(export / "fields.parquet").drop(["value_str"])
-        pq.write_table(table, export / "fields.parquet")
-        result = tool.extract(export, hash_inputs=False)
+    def test_missing_optional_column_keeps_tuple_order_and_physical_ordinals(self):
+        _, items, manifest = fixture()
+        export = self.export(items, manifest)
+        path = export / "fields.parquet"
+        complete = tool.extract(export, hash_inputs=False)
+        table = support.read_parquet(path).drop(["value_str"])
+        pq.write_table(table.select(table.column_names[::-1]), path, row_group_size=2)
+        with support.retained_parquet_readers() as readers:
+            result = tool.extract(export, hash_inputs=False)
+            self.assertEqual(sum(r.test_path == str(path) for r in readers), 2)
+            self.assertTrue(all(r.closed for r in readers))
+        self.assertEqual(result, complete)
         self.assertEqual(result["counts"]["main_coordinate_groups"], 1)
         self.assertIsNone(result["observations"][0]["source_rows"][0]["value_str"])

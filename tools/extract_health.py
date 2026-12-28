@@ -21,7 +21,7 @@ import damage_calls as damage
 import health_calls as health
 from health_history import Intervals, Sections
 from health_sources import BODY, TIME, Sources
-from wire_bits import FIELDS, PendingTuples, WireError, iter_selected, text_mask
+from wire_bits import FIELDS, PendingTuples, WireError, iter_selected, sorted_u32, text_mask
 
 INPUTS = stream.INPUTS
 SOURCES = source_files(__file__)
@@ -46,7 +46,7 @@ def _slots(roster):
 def _call_mask(roster):
     # Collect by either route or name. Dropping an unrecognised parameter
     # could turn a corrupt call into a convincing shorter call.
-    slots = pa.array(sorted(_slots(roster)), pa.uint32())
+    slots = sorted_u32(_slots(roster))
     pattern = "^(" + "|".join(FUNCTIONS) + r")(\.|$)"
 
     def mask(batch):
@@ -74,8 +74,8 @@ def _history(export, reader):
         return
     names = pa.array([*BODY, "Owner", "Instigator"])
     slots = _slots(reader.roster)
-    actors = pa.array(sorted(reader.characters | reader.owners), pa.uint32())
-    times = pa.array(sorted({t for _, t in reader.calls if t is not None}), pa.uint32())
+    actors = sorted_u32(reader.characters | reader.owners)
+    times = sorted_u32({t for _, t in reader.calls if t is not None})
 
     def mask(batch):
         refs = pc.and_(text_mask(batch, "field_name", pc.is_in, names),

@@ -15,16 +15,16 @@ from unittest import mock
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import DEEP_JSON, TempDirTestCase, refused_symlink, run_cli
+from support import DEEP_JSON, TempDirTestCase, refused_symlink, run_cli, write_manifest, write_rows
+from wire_fixtures import field_schema
 import summarize_unresolved_fields as priority
 
 
-SCHEMA = pa.schema([
-    pa.field("group_path", pa.string(), nullable=False), pa.field("field_name", pa.string()),
-    pa.field("compatible_checksum", pa.uint32()), pa.field("bit_count", pa.uint32(), nullable=False),
-    pa.field("raw_bits", pa.binary()), pa.field("value_i64", pa.int64()), pa.field("value_f64", pa.float64()),
-    pa.field("value_bool", pa.bool_()), pa.field("value_str", pa.string()),
-])
+SCHEMA = field_schema(
+    ("group_path", "field_name", "compatible_checksum", "bit_count", "raw_bits",
+     "value_i64", "value_f64", "value_bool", "value_str"),
+    required=("group_path", "bit_count"),
+)
 
 
 def field(group: str, name: str | None, checksum: int | None, bits: int, raw: bytes | None, **values: object) -> dict:
@@ -80,7 +80,7 @@ class RawPriorityTests(TempDirTestCase):
         (root / "manifest.json").write_bytes('{"replay_build":"13.05"}'.encode("utf-16"))
         report, catalog = priority.summarize([root])
         self.assertFalse(report["complete"])
-        self.assertEqual((report["successful_exports"], report["failed_exports"]), (0, 1))
+        self.assert_fields(report, successful_exports=0, failed_exports=1)
         self.assertIn("manifest", report["errors"][0]["error"])
         self.assertEqual(report["tables"]["fields"]["physical_rows"], 0)
         self.assertEqual(catalog, [])
@@ -169,10 +169,10 @@ class RawPriorityTests(TempDirTestCase):
     def write_export(self, directory: Path, rows: list[dict], checkpoint: list[dict] | None = None,
                      build: str = "13.05", schema: pa.Schema = SCHEMA) -> None:
         directory.mkdir(parents=True)
-        (directory / "manifest.json").write_text(json.dumps({"replay_build": build}), encoding="utf-8")
-        pq.write_table(pa.Table.from_pylist(rows, schema=schema), directory / "fields.parquet")
+        write_manifest(directory, {"replay_build": build})
+        write_rows(directory / "fields.parquet", rows, schema)
         if checkpoint is not None:
-            pq.write_table(pa.Table.from_pylist(checkpoint, schema=schema), directory / "checkpoint_fields.parquet")
+            write_rows(directory / "checkpoint_fields.parquet", checkpoint, schema)
 
     def test_only_all_null_values_are_untyped_and_keys_keep_width_checksum_and_nulls(self):
         rows = [
@@ -187,11 +187,8 @@ class RawPriorityTests(TempDirTestCase):
         root = td / "one"
         self.write_export(root, rows, checkpoint=[field("/A", "raw", 7, 4, b"\x03")])
         report, catalog = priority.summarize(priority.discover([root]))
-        self.assertEqual(report["tables"]["fields"]["physical_rows"], 6)
-        self.assertEqual(report["tables"]["fields"]["typed_rows"], 2)
-        self.assertEqual(report["tables"]["fields"]["untyped_rows"], 4)
-        self.assertEqual(report["tables"]["fields"]["untyped_declared_bit_sum"], 23)
-        self.assertEqual(report["tables"]["fields"]["untyped_preserved_raw_bit_sum"], 23)
+        self.assert_fields(report["tables"]["fields"], physical_rows=6, typed_rows=2, untyped_rows=4,
+                           untyped_declared_bit_sum=23, untyped_preserved_raw_bit_sum=23)
         raw = [entry for entry in catalog if entry["table"] == "fields" and entry["field_name"] == "raw"]
         self.assertEqual([(entry["physical_untyped_rows"], entry["declared_bit_sum"]) for entry in raw], [(2, 17)])
         unnamed = next(entry for entry in catalog if entry["table"] == "fields" and entry["field_name"] is None)
@@ -250,8 +247,7 @@ class RawPriorityTests(TempDirTestCase):
         expected = sorted(str(d.resolve()) for d in exports)
         self.assertEqual(len({id(p) for entry in catalog for p in entry["impacted_export_ids"]}), 3)
         for entry in catalog:
-            self.assertEqual(entry["impacted_export_ids"], expected)
-            self.assertEqual(entry["physical_untyped_rows"], 4)
+            self.assert_fields(entry, impacted_export_ids=expected, physical_untyped_rows=4)
 
     def test_transient_checkpoint_exists_false_still_scans_the_snapshot(self):
         root = self.tmp() / "one"
@@ -412,7 +408,7 @@ class RawPriorityTests(TempDirTestCase):
         summary = json.loads((out / names[0]).read_text(encoding="utf-8"))
         catalog = json.loads((out / names[1]).read_text(encoding="utf-8"))
         self.assertFalse(summary["complete"])
-        self.assertEqual((summary["successful_exports"], summary["failed_exports"]), (1, 1))
+        self.assert_fields(summary, successful_exports=1, failed_exports=1)
         self.assertEqual([Path(item["export"]).resolve() for item in summary["errors"]], [bad.resolve()])
         self.assertIn("bit_count contains null values", summary["errors"][0]["error"])
         self.assertEqual(summary["tables"]["fields"]["physical_rows"], 1)
@@ -464,8 +460,7 @@ class RawPriorityTests(TempDirTestCase):
         root = td / "one"
         self.write_export(root, [field("/A", "bad", None, 9, b"\x01")])
         report, _catalog = priority.summarize([root])
-        self.assertEqual(report["tables"]["fields"]["untyped_rows"], 1)
-        self.assertEqual(report["tables"]["fields"]["untyped_wrong_raw_length_rows"], 1)
+        self.assert_fields(report["tables"]["fields"], untyped_rows=1, untyped_wrong_raw_length_rows=1)
 
     def test_string_raw_bits_is_not_binary_evidence(self):
         root = self.tmp() / "one"
@@ -473,7 +468,7 @@ class RawPriorityTests(TempDirTestCase):
         self.write_export(root, [field("/A", "raw", 9, 8, "a")], schema=schema)
         report, catalog = priority.summarize([root])
         self.assertFalse(report["complete"])
-        self.assertEqual((report["successful_exports"], report["failed_exports"]), (0, 1))
+        self.assert_fields(report, successful_exports=0, failed_exports=1)
         self.assertEqual([Path(item["export"]).resolve() for item in report["errors"]], [root.resolve()])
         self.assertIn("raw_bits", report["errors"][0]["error"])
         totals = report["tables"]["fields"]
@@ -514,12 +509,12 @@ class RawPriorityTests(TempDirTestCase):
         self.write_export(root, rows)
         report, catalog = priority.summarize([root])
         totals = report["tables"]["fields"]
-        self.assertEqual((totals["untyped_declared_bit_sum"], totals["untyped_preserved_raw_bit_sum"]), (16, 8))
-        self.assertEqual((totals["untyped_missing_raw_nonempty_rows"], totals["untyped_missing_declared_bit_sum"]), (1, 8))
-        self.assertEqual(totals["untyped_zero_bit_marker_rows"], 2)
+        self.assert_fields(totals, untyped_declared_bit_sum=16, untyped_preserved_raw_bit_sum=8,
+                           untyped_missing_raw_nonempty_rows=1, untyped_missing_declared_bit_sum=8,
+                           untyped_zero_bit_marker_rows=2)
         self.assertEqual(report["top_preserved_raw"][0]["field_name"], "preserved")
         missing = next(item for item in catalog if item["field_name"] == "missing")
-        self.assertEqual((missing["preserved_raw_bit_sum"], missing["missing_declared_bit_sum"]), (0, 8))
+        self.assert_fields(missing, preserved_raw_bit_sum=0, missing_declared_bit_sum=8)
 
     def test_typed_only_batches_keep_counts_without_catalog_rows(self):
         rows = [field("/A", "typed", 7, 8, b"\x01", value_i64=0),
@@ -530,7 +525,7 @@ class RawPriorityTests(TempDirTestCase):
         with mock.patch.object(priority, "BATCH_SIZE", 1):
             report, catalog = priority.summarize([root])
         totals = report["tables"]["fields"]
-        self.assertEqual((totals["physical_rows"], totals["typed_rows"], totals["untyped_rows"]), (2, 2, 0))
+        self.assert_fields(totals, physical_rows=2, typed_rows=2, untyped_rows=0)
         detail = report["provenance"][0]["tables"]["fields"]["counts"]
         self.assertEqual(detail, {name: totals[name] for name in priority.TOTALS})
         self.assertEqual(catalog, [])

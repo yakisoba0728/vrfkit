@@ -73,9 +73,7 @@ def unexpanded(handle, group=GROUP):
 
 class VerifyTests(unittest.TestCase):
     def assert_reason(self, ordinal, parent, children, reason):
-        with self.assertRaises(WireError) as raised:
-            verify(ordinal, parent, children)
-        self.assertEqual(str(raised.exception), reason)
+        return windows.wire_failure(self, verify, reason, ordinal, parent, children)
 
     def test_accepts_parent_leaf_order_and_returns_child_count(self):
         elements = [windows.entry(47, 0, (1, 2, 3), subject=windows.TWO, afk=0, status=4),
@@ -295,11 +293,8 @@ class VerifyTests(unittest.TestCase):
             self.assertEqual(verify(ordinal, parent, children), 3)
             changed = [(index, dict(child)) for index, child in children]
             changed[0][1]["field_name"] = "sensitive-" + windows.ONE
-            with self.assertRaises(WireError) as raised:
-                verify(ordinal, parent, changed)
+            message = self.assert_reason(ordinal, parent, changed, "child_name")
         self.assertEqual((out.getvalue(), err.getvalue()), ("", ""))
-        message = str(raised.exception)
-        self.assertEqual(message, "child_name")
         self.assertNotIn(windows.ONE, message)
         self.assertNotIn(windows.ONE[:-1], message)
         self.assertNotIn("\\x", message)
@@ -307,10 +302,7 @@ class VerifyTests(unittest.TestCase):
 
         malformed = dict(parent)
         malformed["raw_bits"], malformed["bit_count"] = b"\xff" + windows.ONE.encode(), 8
-        with self.assertRaises(WireError) as raised:
-            verify(ordinal, malformed, children)
-        message = str(raised.exception)
-        self.assertEqual(message, "parent_window")
+        message = self.assert_reason(ordinal, malformed, children, "parent_window")
         self.assertNotIn(windows.ONE, message)
         self.assertNotIn("\\x", message)
 

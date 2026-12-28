@@ -3,14 +3,13 @@ from __future__ import annotations
 
 from collections import defaultdict
 
-import pyarrow as pa
 import pyarrow.compute as pc
 
 from effect_links import actor_ref, witness
 from extract_gameplay_effects import COLUMNS
 from inventory_slots import INVENTORY, SINGLE, slot_value
 from replication_schema import main_declarations
-from wire_bits import OTHER_TYPED, WireError, iter_selected, same_coordinates, text_mask
+from wire_bits import OTHER_TYPED, WireError, iter_selected, same_coordinates, sorted_u32, text_mask
 
 
 def _observe(windows, row, ordinal, value, status):
@@ -19,7 +18,7 @@ def _observe(windows, row, ordinal, value, status):
 
 
 def _owners(export, ids):
-    actors = pa.array(sorted(ids), pa.uint32())
+    actors = sorted_u32(ids)
 
     def mask(batch):
         return pc.and_(text_mask(batch, "field_name", pc.equal, "Owner"),
@@ -31,7 +30,7 @@ def _owners(export, ids):
 
 def _inventory(export, build, targets, scene, declared, guids, windows, counts):
     """Keep the latest *preceding* slot binding, including clears and errors."""
-    actors = pa.array(sorted({k[0] for k in targets}), pa.uint32())
+    actors = sorted_u32({k[0] for k in targets})
 
     def mask(b):
         names = text_mask(b, "field_name",

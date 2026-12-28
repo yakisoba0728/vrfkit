@@ -1,29 +1,15 @@
 #!/usr/bin/env python3
-"""Pin the export path's own numbers and fail when they drift.
+"""Compare export counters, manifest totals and Parquet tables with a baseline.
 
-The export summary's counters and the six main Parquet files (the checkpoint
-tables too, under `--checkpoints`), checked three ways:
+Check summary counters against observed row counts, using the sink tally for
+fields. Check all five overlay buckets in each enabled stream and compare
+checkpoint GUID paths with main declarations. Pin selected counters plus
+each table's row count, byte size and SHA-256.
 
-  1. CROSS-CHECK: the counters that are Parquet row counts
-     (`cross_check_identities`) must equal them, baseline or not; a counter
-     the summary did not print fails too. fields.parquet's is the sink's
-     `Sink tally` fields (NetStats' `Fields:` counts framed properties only).
-  2. MANIFEST: the counts the manifest publishes beside the summary
-     (`MANIFEST_CHECKS`) must agree with it, and under `--checkpoints` every
-     checkpoint GUID path must match the main stream's own declaration
-     (`checkpoint_guid_crosscheck`).
-  3. BASELINE: every `P` counter of `summary_counters.LINES` and each file's rows, bytes and SHA-256 against
-     a pinned JSON -- the data moving while the summary faithfully reports
-     it. Bytes moving with every counter equal means the values moved, or
-     the parquet crate did (Cargo.lock pins it).
+Resolve the baseline replay under VRFKIT_CORPUS_DIR. A missing input skips
+the check unless --require-input or VRFKIT_REQUIRE_CORPUS is set.
 
-The baseline names its replay by bare filename, resolved against
-VRFKIT_CORPUS_DIR; a missing replay is SKIPPED unless --require-input or
-VRFKIT_REQUIRE_CORPUS is set.
-
-Usage:
-    python tools/check_export_baseline.py --baseline tools/baselines/export_02d4d478.json
-    python tools/check_export_baseline.py --baseline <path> --update
+    python tools/check_export_baseline.py --baseline FILE [--checkpoints] [--update]
 """
 
 from __future__ import annotations
@@ -35,7 +21,7 @@ import pyarrow.parquet as pq
 
 import summary_counters as sc
 from atomic_io import CHECKPOINT_PARQUET_FILES, PARQUET_FILES, console, load_manifest, sha256_file
-from wire_bits import column_rows, read_parquet, require_projection, uint32_column
+from wire_bits import column_rows, projected_file, read_parquet, uint32_column
 
 REPO = Path(__file__).resolve().parent.parent
 DEFAULT_EXE = sc.DEFAULT_EXE
@@ -179,8 +165,7 @@ MAIN_GUID_COLUMNS = ("net_guid", "path", "outer_net_guid")
 
 def _main_guids(path):
     rows, duplicates, missing = {}, 0, 0
-    with pq.ParquetFile(path, pre_buffer=False) as source:
-        require_projection(source, MAIN_GUID_COLUMNS)
+    with projected_file(path, MAIN_GUID_COLUMNS) as source:
         _check_guid_schema(source.schema_arrow, MAIN_GUID_COLUMNS)
         for batch in source.iter_batches(columns=list(MAIN_GUID_COLUMNS), use_threads=False):
             for key in ("net_guid", "outer_net_guid"):
@@ -200,11 +185,8 @@ def _entry_rows(entries):
         yield from column_rows(batch)
 
 
-#: Every count `checkpoint_guid_crosscheck` returns, in print order, zeros
-#: included. Per kind, joined = path_equal + indexed_case_alias (indexed
-#: entries only) + path_differs = outer_equal +
-#: outer_value_differs + outer_presence_differs; indexed entries are joined,
-#: unjoined or unresolved.
+# Joined rows partition by both path and outer. Only indexed entries can
+# use case aliases or remain unresolved. Keep zero counts in print order.
 GUID_CROSSCHECK_KEYS = (
     "indexed_joined", "indexed_path_equal", "indexed_case_alias", "indexed_path_differs",
     "indexed_unresolved", "indexed_outer_equal", "indexed_outer_value_differs",
@@ -379,10 +361,12 @@ def _compare_guids(entries, main_rows, duplicates):
 
 def _sink(*keys):
     """A MANIFEST_CHECKS pick for `quality.sink[key]` and its checkpoint twin."""
+    summary = {key: sc.OVERLAY_SUMMARY.get(key, key) for key in keys}
+
     def pick(quality, checkpoints):
-        values = {key: quality["sink"][key] for key in keys}
+        values = {name: quality["sink"][key] for key, name in summary.items()}
         if checkpoints:
-            values.update({"cp_" + key: quality["checkpoints"]["sink"][key] for key in keys})
+            values.update({"cp_" + name: quality["checkpoints"]["sink"][key] for key, name in summary.items()})
         return values
     return pick
 
@@ -395,15 +379,13 @@ def _frames(quality, checkpoints):
     return values
 
 
-#: `(what, pick)`: counts the manifest publishes that must equal the summary's,
-#: zeros included. None is a zero gate -- each is a measured shape, legitimately
-#: nonzero. Summary and manifest read one variable for the frame skips and
-#: `Trailing bytes`, so crates/vrfkit/tests/frame_skips.rs and
-#: checkpoint_unread.rs guard the wiring this cannot see.
+# Manifest and summary counts must agree, including nonzero skips.
+# Rust tests check the shared counters at their sources.
 MANIFEST_CHECKS = (
     ("tracked rewards opaque-empty", _sink("tracked_rewards_opaque_empty_variants")),
     ("targeting world-location", _sink("targeting_world_locations_decoded")),
     ("sink component/opaque tally", _sink(*SINK_TALLY_KEYS)),
+    ("overlay bucket", _sink(*sc.OVERLAY_SUMMARY)),
     ("frame-skip", _frames),
     ("checkpoint trailing-bytes", lambda quality, checkpoints: {
         "cp_trailing_bytes": quality["checkpoints"]["checkpoint_trailing_bytes"]}
@@ -484,7 +466,9 @@ def measure(exe: Path, replay: Path, out_dir: Path, checkpoints: bool = False) -
     if code != 0:
         raise SystemExit(f"export failed (exit {code}): {sc.tail(text, 5, 400)}")
     pinned = COUNTERS + (CHECKPOINT_COUNTERS if checkpoints else ())
-    counters = sc.read(text, pinned)
+    # Compare the checkpoint buckets without adding keys to the stored baseline.
+    extra = tuple("cp_" + k for k in sc.OVERLAY_PARTITION) if checkpoints else ()
+    counters = sc.read(text, (*pinned, *extra))
     try:
         parquet = parquet_shape(
             out_dir, PARQUET_FILES + (CHECKPOINT_PARQUET_FILES if checkpoints else ()), sha=True)

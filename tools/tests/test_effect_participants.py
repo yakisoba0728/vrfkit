@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import unittest
+from types import SimpleNamespace
 
 import support  # noqa: F401  (puts tools/ on sys.path)
 from effect_participants import Participants
+from spike_calls import BOT
 import test_controlled_pawns as f
 from test_team_history import modern, put
 from test_team_state import BASE, number, role
@@ -30,6 +32,24 @@ def request(who=40, *, side="Attacker", score="DoingGreat", at=50, h=None, **cha
 
 
 class ParticipantTests(unittest.TestCase):
+    def test_spike_proxy_needs_a_prior_instigator_and_a_current_player_body(self):
+        h = participants()
+        event = {"character_net_guid": 70, "character_class": BOT}
+        prior = dict(f.clock(41), physical_row_ordinal=41, value=40)
+        records = SimpleNamespace(instigator={70: [prior]})
+        linked = h.spike(event, f.clock(50), 50, records)
+        self.assertEqual(linked["body"]["player_state_net_guid"], 20)
+        self.assertEqual(linked["proxy_instigator_row_ordinal"], 41)
+        for changes in (dict(value=None), dict(value=0), dict(value=60), dict(packet_id=51), dict(time_ms=51)):
+            with self.subTest(changes=changes):
+                records.instigator[70] = [prior, dict(prior, physical_row_ordinal=42) | changes]
+                self.assertIsNone(h.spike(event, f.clock(50), 50, records))
+        records.instigator[70] = [prior]
+        self.assertIsNone(h.spike(event, f.clock(41), 41, records))
+        self.assertIsNone(h.spike(dict(event, character_class="Other"), f.clock(50), 50, records))
+        h.roster.observe(49, f.row(20, f.BODY, 0, 49))
+        self.assertIsNone(h.spike(event, f.clock(50), 50, records))
+
     def test_body_and_controlled_pawn(self):
         h = participants()
         pc = h.find(40, f.clock(50), 50)

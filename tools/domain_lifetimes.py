@@ -91,6 +91,12 @@ def lifecycle_clocks(rows):
     return ("ambiguous_actor_lifecycle" if duplicate else None), clocks
 
 
+def class_changed(opening, event):
+    """A closing or dormant row may omit the class, but cannot rename it."""
+    name = event.get("class_path")
+    return name is not None and name != opening.get("class_path")
+
+
 def replay_openings(rows):
     """Active open after each boundary, up to the first ambiguous transition.
 
@@ -110,11 +116,11 @@ def replay_openings(rows):
         elif row["event"] == "close":
             if active is None:
                 return states, i, "close_without_open"
-            if not same_pair:
+            if not same_pair or class_changed(active, row):
                 return states, i, "close_identity_mismatch"
             active, dormant = None, False
         elif row["event"] == "dormant" and active is not None:
-            if not same_pair:
+            if not same_pair or class_changed(active, row):
                 return states, i, "dormant_identity_mismatch"
             dormant = True
         states.append(active)
@@ -149,7 +155,8 @@ def channel_opening(entries, row, *, allow_close=False, allow_open_packet=False,
             opening, asleep = event, False
             if time <= row["time_ms"] and packet <= row["packet_id"]:
                 active = (ordinal, event)
-        elif not opening or (require_channel and event["channel_index"] != opening["channel_index"]):
+        elif (not opening or class_changed(opening, event)
+              or require_channel and event["channel_index"] != opening["channel_index"]):
             return None
         elif event["event"] == "dormant":
             asleep = True
@@ -168,7 +175,7 @@ def channel_opening(entries, row, *, allow_close=False, allow_open_packet=False,
     return active
 
 
-def boundary_rows(path, *extra):
+def boundary_rows(path, *extra, channels=None):
     """Actor events in lifetime order, folding wakes into the initial open.
 
     Resolve dormancy after sorting each actor. Legacy exports can omit the
@@ -205,27 +212,51 @@ def boundary_rows(path, *extra):
                 active = (active[0] if wake else name), channel
             elif event == "close":
                 active = None
+            if channels is not None:
+                order = -1 if event == "open" else END_OF_PACKET
+                position = (time, order if packet == -1 else packet, order)
+                channels[guid].append((position, event, channel if "channel_index" in available else -1))
             if not wake:
                 yield guid, event, time, name, None if packet == -1 else packet, *values
 
 
-def actor_boundaries(path):
+def actor_boundaries(path, *, channels=None):
     """One timeline of lifetime boundaries per GUID. A wake continues its open.
 
     Opens precede the fields of a packet and closes follow them. On a legacy
     export without actor packet IDs the same rule covers the whole millisecond.
     """
     events = defaultdict(list)
-    for guid, event, time, name, packet in boundary_rows(path):
+    for guid, event, time, name, packet in boundary_rows(path, channels=channels):
         if event == "dormant":
             continue
         order = -1 if event == "open" else END_OF_PACKET
         events[guid].append(((time, order if packet is None else packet, order), event, name))
     for history in events.values():
         history.sort(key=itemgetter(0))
+    if channels is not None:
+        for history in channels.values():
+            history.sort(key=itemgetter(0))
     return events
 
 
 def lifetime_index(history, position):
     """Number of actor boundaries through a field's (time, packet, ordinal)."""
     return bisect.bisect_right(history, position, key=itemgetter(0))
+
+
+def channel_matches(history, position, channel):
+    """True for the active channel, None for a legacy open without a channel."""
+    index = lifetime_index(history, position)
+    if not index:
+        return False
+    (start, packet, _), event, opened = history[index - 1]
+    if event != "open" or packet > position[1] or packet == position[1] and start != position[0]:
+        return False
+    if index < len(history):
+        (end, last, _), closing, _ = history[index]
+        if last != -1 and (last < position[1] or last == position[1] and (end != position[0] or closing == "open")):
+            return False
+    if opened == -1:
+        return None
+    return is_u32(channel) and opened == channel

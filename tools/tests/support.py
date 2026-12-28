@@ -113,6 +113,43 @@ def link_denied(exc):
             or exc.errno in (errno.ENOSYS, getattr(errno, "ENOTSUP", errno.ENOSYS)))
 
 
+def try_symlink(link, target, *, directory=False):
+    """Some Windows filesystems report success without creating an entry."""
+    try:
+        link.symlink_to(target, target_is_directory=directory)
+    except OSError as exc:
+        if link_denied(exc):
+            return False
+        raise
+    try:
+        mode = link.lstat().st_mode
+    except FileNotFoundError:
+        if os.name == "nt":
+            return False
+        raise
+    if not stat.S_ISLNK(mode):
+        raise AssertionError("expected a symlink")
+    return True
+
+
+@contextlib.contextmanager
+def dangling_file(link, target):
+    """Preserve a directory entry while simulating its missing target if needed."""
+    if try_symlink(link, target):
+        yield
+        return
+    link.touch(exist_ok=False)
+    original = Path.stat
+
+    def lookup(path, *args, **kwargs):
+        if path == link and kwargs.get("follow_symlinks", True):
+            raise FileNotFoundError(errno.ENOENT, "missing link target", str(target))
+        return original(path, *args, **kwargs)
+
+    with mock.patch.object(Path, "stat", lookup):
+        yield
+
+
 @contextlib.contextmanager
 def linked_output(source, output):
     """Use a hard link when possible. Otherwise verify the old bytes survive until replace."""
@@ -146,12 +183,7 @@ def linked_output(source, output):
 @contextlib.contextmanager
 def refused_symlink(link, target, mode, *, directory=False):
     """Check that refusal leaves a symlink intact. Simulate the query if necessary."""
-    try:
-        link.symlink_to(target, target_is_directory=directory)
-    except OSError as exc:
-        if not link_denied(exc):
-            raise
-    else:
+    if try_symlink(link, target, directory=directory):
         try:
             yield
             if not link.is_symlink():
@@ -177,6 +209,18 @@ def refused_symlink(link, target, mode, *, directory=False):
 
 
 class TempDirTestCase(unittest.TestCase):
+    @contextlib.contextmanager
+    def assert_cli_rejected(self):
+        """Require a controlled argument error and expose its diagnostics."""
+        with contextlib.redirect_stderr(io.StringIO()) as errors, self.assertRaises(SystemExit) as raised:
+            yield errors
+        self.assertEqual(raised.exception.code, 2, errors.getvalue())
+        self.assertNotIn("Traceback", errors.getvalue())
+
+    def assert_fields(self, record, /, **expected):
+        for key, value in expected.items():
+            self.assertEqual(record[key], value, key)
+
     def tmp(self) -> Path:
         """A fresh directory removed when the test ends."""
         return Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
@@ -357,12 +401,54 @@ class ExportTestCase(TempDirTestCase):
                 self.assertEqual(target.read_bytes(), before)
 
 
+def declaration_fields(triples):
+    """Manifest fields in wire order, including duplicates and gaps."""
+    return [{"handle": h, "name": name, "compatible_checksum": crc} for h, name, crc in triples]
+
+
+def declaration_groups(groups):
+    """Expand {path: {handle: (name, checksum)}} in insertion order."""
+    return [{"path": path, "fields": declaration_fields((h, n, c) for h, (n, c) in members.items())}
+            for path, members in groups.items()]
+
+
+def write_manifest(directory, manifest):
+    (directory / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+
 def read_parquet(path):
     """Materialize one fixture file and close its input before returning."""
     import pyarrow.parquet as pq
 
     with pq.ParquetFile(path, pre_buffer=False) as source:
         return source.read()
+
+
+@contextlib.contextmanager
+def edit_rows(path):
+    """Edit a fixture's rows in order without changing the Arrow schema."""
+    table = read_parquet(path)
+    rows = table.to_pylist()
+    yield rows
+    write_rows(path, rows, table.schema)
+
+
+def insert_row_copy(path, source, *, at=None, **changes):
+    """Insert a modified copy without recoding the other rows."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    table = read_parquet(path)
+    if at is None:
+        at = len(table)
+    if not 0 <= at <= len(table) or not 0 <= source < len(table):
+        raise IndexError((source, at))
+    row, = table.slice(source, 1).to_pylist()
+    unknown = changes.keys() - row.keys()
+    if unknown:
+        raise KeyError(sorted(unknown))
+    copy = pa.Table.from_pylist([row | changes], schema=table.schema)
+    pq.write_table(pa.concat_tables([table.slice(0, at), copy, table.slice(at)]), path)
 
 
 def replace_column_value(path, name, value):

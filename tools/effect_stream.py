@@ -24,7 +24,7 @@ from movement_evidence import snapshot_evidence
 from reload_evidence import CURRENT, EQUIP
 import spike_calls as spike
 import team_state as teams
-from wire_bits import iter_selected, iter_text_matches, text_mask
+from wire_bits import iter_selected, iter_text_matches, sorted_u32, text_mask
 
 BODY = ("PlayerState", combat_actors.SPAWN)
 HISTORY = ("Owner", "Instigator", EQUIP, *BODY, *teams.BASE_NAMES, *teams.GAME_NAMES,
@@ -50,14 +50,13 @@ def _mask(routes, items, characters):
     caches = [(h, pa.array(names)) for h, names in by_slot.items()]
     groups = pa.array([*spike.SLOTS, spike.CACHE, teams.TEAM, charge.CACHE, charge.ZONE])
     names = pa.array(sorted(set(HISTORY)))
-    charged = pa.array(sorted(items), pa.uint32())
-    players = pa.array(sorted(characters), pa.uint32())
+    charged = sorted_u32(items)
+    players = sorted_u32(characters)
     charge_names = pa.array([CURRENT, *(n for _, n in charge.SCALARS)])
 
     def mask(batch):
         keep = src.selected(batch, checkpoint=False)
-        keep = pc.or_kleene(keep, text_mask(batch, "group_path",
-                                            pc.is_in, groups))
+        keep = pc.or_kleene(keep, text_mask(batch, "group_path", pc.is_in, groups))
         keep = pc.or_kleene(keep, text_mask(batch, "field_name", lambda name: pc.or_kleene(
             pc.is_in(name, names), pc.match_substring_regex(name, CALL_PATTERN))))
         for h, paths in caches:

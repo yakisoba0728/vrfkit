@@ -15,7 +15,7 @@ import rpc_signatures as sig
 import state_rpc_signatures as routes
 from domain_lifetimes import CHANNEL_COLUMNS, channel_opening
 from recovered_rpcs import check_field
-from wire_bits import ExactBits, PendingTuples, WireError, read_parquet, rows_at, text_mask
+from wire_bits import ExactBits, PendingTuples, WireError, read_parquet, rows_at, sorted_u32, text_mask
 
 MACHINES = {
     "Slide_State_Sliding": "Slide_StateMachine",
@@ -85,7 +85,7 @@ class StateEvidence:
         ids.update(a for a, path in self.actors.items() if path in routes.COVERS)
         if not ids:
             return None
-        selected = pa.array(sorted(ids), pa.uint32())
+        selected = sorted_u32(ids)
         openings = read_parquet(export / "actors.parquet", columns=CHANNEL_COLUMNS)
         positions = pc.indices_nonzero(pc.is_in(openings.column("actor_net_guid"), selected))
         for i, row in rows_at(openings, positions, 0):

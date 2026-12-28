@@ -6,8 +6,10 @@ component, whose outer is the character. All three NetGUIDs are distinct.
 """
 from __future__ import annotations
 
+from functools import cache
 import math
 import struct
+from types import MappingProxyType
 
 from export_scan import SAMPLED_12_10_TO_13_00, is_u32
 from inventory_slots import BUILDS, reference
@@ -21,6 +23,7 @@ CHILD = AUTH + "[0].User"
 TIME = "ReplayLastTransformUpdateTimeStamp"
 SPAWN = "SpawnedCharacter"
 POINTS = ("NumUltimatePoints", "TotalAcquiredUltimatePoints")
+ACTIVE = "bUltimateActive"
 NO_HOLDS = set(SAMPLED_12_10_TO_13_00)
 START = (2, 3, 4, 5, 6, 7, 8)
 SPARSE_START = (2, 4, 5, 6, 7, 8)
@@ -174,17 +177,28 @@ def transform_time(row, declared, actors):
     return _scalar(row, "float")
 
 
-def state_value(row, declared, build):
-    """The state layout shifts twice. Verify each observed handle and checksum."""
-    if build not in BUILDS or row["object_net_guid"] is not None:
+@cache
+def state_routes(build):
+    """The pawn, ultimate flag and balances move together across both layout changes."""
+    if build not in BUILDS:
         raise WireError("state_identity")
     branch = build.removeprefix("++Ares-Core+release-")
     base = 210 if branch <= "11.10" else 195 if branch <= "12.05" else 198
-    name = row["field_name"]
-    handle, checksum = {
+    return MappingProxyType({
         SPAWN: (base, 1413303948),
+        ACTIVE: (base + 2, 451234599),
         POINTS[0]: (base + 3, 3828482062),
         POINTS[1]: (base + 4, 256783480),
-    }[name]
+    })
+
+
+def state_value(row, declared, build):
+    if row["object_net_guid"] is not None:
+        raise WireError("state_identity")
+    name = row["field_name"]
+    routes = state_routes(build)
+    if name != SPAWN and name not in POINTS:
+        raise WireError("state_identity")
+    handle, checksum = routes[name]
     _identity(row, declared, handle, name, checksum)
     return _scalar(row, "ref" if name == SPAWN else "int")

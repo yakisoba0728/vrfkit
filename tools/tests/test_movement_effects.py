@@ -7,7 +7,8 @@ import unittest
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, dictionary_columns, read_parquet, run_cli
+from support import (TempDirTestCase, declaration_groups, dictionary_columns, read_parquet,
+                     run_cli, write_manifest, write_rows)
 from wire_bits import WireError, iter_selected
 from wire_fixtures import FIELD_SCHEMA, BitWriter, array, field_row, malformed_windows, packed
 import test_input_actions as inputs
@@ -319,19 +320,16 @@ def fixture(root, calls, *, before=None, moves=None, press=True, pawn=PAWN, tag=
     src = inputs.generate(root, data)
     path = src / "manifest.json"
     doc = json.loads(path.read_text(encoding="utf-8"))
-    for group, members in DECL.items():
-        if group == TAGS and not tag:
-            continue
-        doc["net_field_export_groups"].append(dict(path=group, fields=[
-            dict(handle=h, name=name, compatible_checksum=crc) for h, (name, crc) in members.items()]))
-    path.write_text(json.dumps(doc), encoding="utf-8")
-    pq.write_table(pa.Table.from_pylist(actors(pawn)), src / "actors.parquet")
+    declared = {path: members for path, members in DECL.items() if tag or path != TAGS}
+    doc["net_field_export_groups"].extend(declaration_groups(declared))
+    write_manifest(src, doc)
+    write_rows(src / "actors.parquet", actors(pawn))
     guids = [dict(net_guid=i, path=n, outer_net_guid=p) for i, (n, p) in WORLD.items()]
-    pq.write_table(pa.Table.from_pylist(guids), src / "net_guids.parquet")
+    write_rows(src / "net_guids.parquet", guids)
     if moves is None:
         moves = [sample(9, 100, 88, 0., yaw=89.), sample(9, 100, 88, 0., actor=48),
                  sample(12, 108, 89, 665., x=12., z=81.)]
-    pq.write_table(pa.Table.from_pylist(moves), src / "movement.parquet")
+    write_rows(src / "movement.parquet", moves)
     return src
 
 
@@ -363,15 +361,13 @@ class ExtractionTests(TempDirTestCase):
 
     def test_same_pawn_movement_preceding_inventory_and_following_press(self):
         report, (event,) = self.extract(rows())
-        self.assertEqual(report["counts"]["decoded"], 1)
-        self.assertEqual(report["counts"]["jump_with_press"], 1)
+        self.assert_fields(report["counts"], decoded=1, jump_with_press=1)
         self.assertEqual(report["input_sha256_before"], report["input_sha256_after"])
         self.assertEqual(set(report["input_sha256_before"]),
                          {"actors.parquet", "movement.parquet", "net_guids.parquet", "fields.parquet", "manifest.json"})
         self.assertEqual(event["status"], "decoded")
         self.assertEqual(event["identity"]["actor_net_guid"], 20)
-        self.assertEqual(event["event"]["actor_net_guid"], 40)
-        self.assertEqual(event["event"]["equippable_class"], ITEM)
+        self.assert_fields(event["event"], actor_net_guid=40, equippable_class=ITEM)
         self.assertEqual(event["equipment"]["physical_row_ordinal"], 2)
         self.assertTrue(event["equipment"]["matches"])
         self.assertEqual(event["jump_presses"][0]["data_parameter"]["physical_row_ordinal"], 11)
@@ -444,8 +440,7 @@ class ExtractionTests(TempDirTestCase):
         path = src / "fields.parquet"
         pq.write_table(dictionary_columns(read_parquet(path), "field_name", "group_path"), path)
         encoded = tool.extract(src, root / "encoded")
-        self.assertEqual(encoded["counts"], plain["counts"])
-        self.assertEqual(encoded["effects_sha256"], plain["effects_sha256"])
+        self.assert_fields(encoded, counts=plain["counts"], effects_sha256=plain["effects_sha256"])
         selected = [field_row(field_name=n, group_path=g, handle=h) for n, g, h in (
             (wire.CALL + ".EffectContainer", wire.CNC, 2), (tool.EQUIP, wire.CNC, 2),
             ("Other", "other", 2), (None, wire.CNC, 2), ("Other", "other", None))]
@@ -473,9 +468,7 @@ class ExtractionTests(TempDirTestCase):
         body = rows()
         damaged = body[:3] + [field_row(field_name="gap", group_path="other", handle=0)] + body[4:]
         report, events = self.extract(rows(51) + damaged + rows(47))
-        self.assertEqual(report["counts"]["parameter_rows"], 20)
-        self.assertEqual(report["counts"]["decoded"], 2)
-        self.assertEqual(report["counts"]["rejected"], 2)
+        self.assert_fields(report["counts"], parameter_rows=20, decoded=2, rejected=2)
         self.assertEqual([r["event"]["kind"] if r["event"] else None for r in events],
                          ["footstep", None, None, "jump_land"])
         self.assertEqual([r["raw_bits_hex"] for x in events[1:3] for r in x["parameters"]],

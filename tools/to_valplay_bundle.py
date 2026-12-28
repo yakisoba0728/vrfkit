@@ -207,17 +207,9 @@ def _json_scalar_column(arr, *, shorten=False, grid=None):
     return arrow_json.float64_tokens(pa.array(arr), _JSON.encode)
 
 
-# Conversion phases
-#
-# A window ends only between packets. Its stable sort keeps events tying on
-# (packet_id, time_ms) in phase order (actors, properties, RPCs, server
-# timeline) and in the original append order inside each phase.
-#: The bundle manifest's shape version. valplay's gate is an equality check
-#: (scripts/parse_replays.py ADAPTER_SCHEMA_VERSION), so a bump refuses every
-#: existing bundle until valplay re-pins VRFKIT_REF: bump only when a consumer
-#: that ignores the change would MISREAD a bundle. A new event type or key is
-#: not that (valplay matches exact types and ignores unknown keys), nor is a
-#: removed `losses` key (valplay forwards `losses` without reading its keys).
+# End windows only between packets. Stable sorting keeps ties in append
+# order across actors, properties, RPCs and the server timeline.
+# valplay checks equality. Bump only when existing readers would misread data.
 BUNDLE_SCHEMA_VERSION = 2
 BUNDLE_CONVERTER = "vrfkit/tools/to_valplay_bundle.py"
 BUNDLE_FILES = ("manifest.json", "events.ndjson", "movement.ndjson")
@@ -493,10 +485,7 @@ def _rpc_first_parameters(manifest):
     return first - other
 
 
-#: `actors.event` -> the bundle event type (`open` is actor_spawned). `dormant`
-#: suspends replication of a live actor, NOT a despawn: valplay pairs
-#: spawn/close into a lifetime, so a settled wall published as a close would
-#: read as destroyed. An unmapped value becomes `actor_lifecycle_unknown`.
+# A dormant actor is still live. Closing it here would truncate its lifetime.
 _ACTOR_EVENT_TYPES = {
     "close": "actor_closed",
     "dormant": "actor_dormant",
@@ -593,6 +582,7 @@ def _build_server_timeline_events(export_dir: Path, fields, verbose: bool):
         )
         if (
             expected_tag is not None
+            and second_time == first_time
             and type(tag) is int
             and tag == expected_tag
             and payload_enum_name == expected_name
@@ -824,12 +814,8 @@ def _write_movement_window(handle, table, template):
     def load(name):
         return required_column(table, name, "movement").to_numpy(zero_copy_only=False)
 
-    # The last sub-move per (packet, character), as the reference keeps: a
-    # packet's move chain shares one time_ms, and valplay's posture.py counts
-    # a dt=0 leg short (distance_m 3.1-5.2 m low). Keyed on the PACKET, never
-    # the millisecond, which also merges two packets landing in one ms. The
-    # first index of each (packet << 32 | char) key in the reversed array is
-    # its last in the original; both are uint32, so the pack cannot collide.
+    # Keep the last sub-move per packet and character. Milliseconds can span
+    # multiple packets, and zero-duration legs bias valplay's distance estimate.
     character = load("character_net_guid")
     key64 = packed_key(load("packet_id"), character)
     first_in_rev = numpy.unique(key64[::-1], return_index=True)[1]

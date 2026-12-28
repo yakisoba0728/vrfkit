@@ -7,7 +7,7 @@ import unittest
 import support  # noqa: F401  (puts tools/ on sys.path)
 from effect_links import witness
 from movement_evidence import Actors
-from test_check_unique_ids import ONE, TWO, account, projection
+from identity_fixtures import ONE, TWO, account, malformed_projections, projection
 from test_combat_reports import actor
 from wire_fixtures import field_row, packed
 import combat_actors as roster
@@ -140,20 +140,7 @@ class ActorTests(unittest.TestCase):
             self.assertNotIn(private, repr(out))
 
     def test_rejects_disagreeing_typed_unique_id_without_leaking(self):
-        bad_values = [
-            projection(prefix=7), projection(prefix=249), projection(kind="Steam"),
-            projection(subject=TWO),
-            '{"prefix":248,"type":"Riot"}',
-            '{"prefix":248,"type":"Riot","id":"' + ONE + '","extra":1}',
-            '{"prefix":248,"prefix":248,"type":"Riot","id":"' + ONE + '"}',
-            '{"prefix":248.0,"type":"Riot","id":"' + ONE + '"}',
-            '{"prefix":"248","type":"Riot","id":"' + ONE + '"}',
-            '{"prefix":248,"type":"Riot","id":248}',
-            '{"type":"Riot","prefix":248,"id":"' + ONE + '"}',
-            '{"prefix": 248, "type": "Riot", "id": "' + ONE + '"}',
-            "{not json", "[]", "null",
-        ]
-        for bad in bad_values:
+        for bad in malformed_projections(ONE, TWO):
             with self.subTest(bad=bad[:40]):
                 idx, out = read([dict(row(30, "UniqueId", ONE), value_str=bad)])
                 self.assertNotEqual(out[0]["status"], "decoded")

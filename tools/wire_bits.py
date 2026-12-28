@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import deque
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import lru_cache
 from io import BytesIO
@@ -780,7 +781,7 @@ def event_rows(export, *, all_columns=False):
     """Full payload evidence for group validation in physical event order."""
     columns = ["group", "word0", "word1", "payload_tag", "payload_size", "payload_name", "time1",
                "payload_seconds", "raw_payload"]
-    table = event_table(export / "events.parquet", columns, all_columns=all_columns)
+    table = event_table(export / "events.parquet", columns, optional=("time2",), all_columns=all_columns)
     require_text_columns(table.schema, "payload_name")
     return column_records(table)
 
@@ -867,6 +868,23 @@ def text_mask(batch, name, predicate, *args):
         return pa.chunked_array([_dictionary_mask(chunk, predicate, args) for chunk in column.chunks],
                                 type=pa.bool_())
     return _dictionary_mask(column, predicate, args)
+
+
+def sorted_u32(keys):
+    """Build a deterministic membership set with a stable dtype even when empty."""
+    return pa.array(sorted(keys), pa.uint32())
+
+
+def group_slots(paths, handles):
+    """Select the cross product, including damaged field names. Readers check exact pairs."""
+    groups = pa.array(sorted(paths), pa.string())
+    slots = sorted_u32(handles)
+
+    def mask(batch):
+        selected = text_mask(batch, "group_path", pc.is_in, groups)
+        return pc.and_(selected, pc.is_in(batch.column("handle"), slots))
+
+    return mask
 
 
 def field_pairs(pairs):
@@ -1129,6 +1147,7 @@ def checkpoint_groups(export, select, *, slots=False, checksum=True, optional_ke
     reduced pair of tables with one coordinate omitted on *both* sides. A
     one-sided omission or a null key can never establish a declaration.
     Each reader decides how to handle conflicting scopes and repeated handles.
+    checksum=None also reads available checksums in older, name-only projections.
     """
     with (pq.ParquetFile(export / "checkpoint_export_groups.parquet", pre_buffer=False) as g,
           pq.ParquetFile(export / "checkpoint_export_fields.parquet", pre_buffer=False) as f):
@@ -1141,7 +1160,7 @@ def checkpoint_groups(export, select, *, slots=False, checksum=True, optional_ke
                 raise InputError(f"missing checkpoint declaration key {left} or {right}")
         group_columns = [*group_keys, "group_path"]
         field_columns = [*field_keys, "handle", "rendered_name"]
-        if checksum:
+        if checksum or (checksum is None and "compatible_checksum" in f.schema_arrow.names):
             field_columns.append("compatible_checksum")
         slots = slots or "declared_slots" in g.schema_arrow.names
         if slots:
@@ -1161,7 +1180,8 @@ def checkpoint_groups(export, select, *, slots=False, checksum=True, optional_ke
         by_index = list(selected.values())
         for batch in f.iter_batches(columns=[*field_columns, "checkpoint_id"], use_threads=False):
             checkpoint_labels(batch, labels)
-            require_checkpoint_keys(batch, *field_columns)
+            require_checkpoint_keys(batch, *(name for name in field_columns
+                                             if checksum is not None or name != "compatible_checksum"))
             for name in ("handle", "compatible_checksum", "slot"):
                 if name in field_columns:
                     checkpoint_coordinate(batch, name)
@@ -1190,17 +1210,21 @@ def checkpoint_groups(export, select, *, slots=False, checksum=True, optional_ke
     return selected.values(), conflicts
 
 
-def read_selected(path, columns, mask, *, u32_keys=(), nullable_u32=(), text_columns=()):
-    """{column: values} of the rows of a Parquet file where `mask(batch)`
-    holds, in physical order; the filter runs in Arrow, batch by batch, so only
-    selected rows are ever Python objects. Check label types before filtering
-    and integer keys on selected rows. Only nullable_u32 allows a missing key."""
-    out = {name: [] for name in columns}
-    columns = list(out)  # A repeated projection still has one list per name.
+@contextmanager
+def projected_file(path, columns, *, text_columns=()):
+    """Open one file without read-ahead and check required names even on empty inputs."""
     with pq.ParquetFile(path, pre_buffer=False) as source:
         require_projection(source, columns)
         if text_columns:
             require_text_columns(source.schema_arrow, *text_columns)
+        yield source
+
+
+def read_selected(path, columns, mask, *, u32_keys=(), nullable_u32=(), text_columns=()):
+    """Collect selected column values in physical order. Only nullable_u32 permits null keys."""
+    out = {name: [] for name in columns}
+    columns = list(out)  # A repeated projection still has one list per name.
+    with projected_file(path, columns, text_columns=text_columns) as source:
         for _, batch, selected in selected_batches(source, columns, mask):
             hits = batch.filter(selected)
             if not hits.num_rows:
@@ -1248,7 +1272,7 @@ def selected_guid_names(export, guids, *, actors=False):
         path, key, name = export / "actors.parquet", "actor_net_guid", "class_path"
     else:
         path, key, name = export / "net_guids.parquet", "net_guid", "path"
-    wanted = pa.array(sorted(guids), pa.uint32())
+    wanted = sorted_u32(guids)
     table = read_selected(path, [key, name], lambda b: pc.is_in(b[key], value_set=wanted),
                           u32_keys=(key,))
     return zip(table[key], table[name], strict=True)
@@ -1316,11 +1340,7 @@ class _PendingSelection:
 
 
 class PendingRows(_PendingSelection):
-    """A sparse filter to collect during a wider scan, then drain once.
-
-    A missing mask selects no rows. Rows matching multiple filters share
-    a dict and must be treated as read-only.
-    """
+    """Drain once after a shared scan. Overlapping filters share read-only dicts."""
     def __iter__(self):
         while self._rows:
             yield self._rows.popleft()
@@ -1366,11 +1386,7 @@ def _with_presence(batch, columns, presence, *, allow_missing=False):
 
 
 class PendingTuples(_PendingSelection):
-    """Retain a dense secondary selection in Arrow until the primary scan ends.
-
-    The reader adds these columns to its projection. If the projected buffers
-    exceed the budget, discard them and let the caller repeat the scan.
-    """
+    """Retain projected buffers until drained. On overflow discard all and require a rescan."""
     def __init__(self, mask, columns, *, limit_bytes, presence=None):
         super().__init__(mask)
         self.columns = tuple(columns)
@@ -1516,35 +1532,25 @@ def require_projection(source, columns, *, optional=False):
 def iter_selected(path, columns, mask, window=None, probe_columns=None, *, batch_size=65536,
                   as_tuple=False, require_columns=False, collect=(), presence=None, text_columns=(),
                   fill_missing=()):
-    """(physical row ordinal, row) for each row of a Parquet file where
-    `mask(batch)` holds; the filter runs in Arrow, before any row dict.
+    """Yield physical ordinals and rows after filtering batches in Arrow.
 
-    `window=(column, low, high)` skips every row group whose statistics prove
-    the column has no value in [low, high) (either bound may be None). The
-    caller's `mask` must already reject rows outside the window: the skip only
-    saves reading them, and ordinals still count the skipped rows.
+    window=(column, low, high) skips groups outside [low, high) by statistics.
+    Either bound may be None. The mask must still reject out-of-range rows.
+    With probe_columns, the mask first tests those columns alone in each
+    group. Both optimizations preserve ordinals. Use smaller batches to limit
+    memory on wide tables.
 
-    `probe_columns` first reads only those required columns per row group and skips a
-    group whose `mask` matches no row there; `mask` must only read those
-    columns in that pass. It halves work for a selective predicate on a large
-    table with one column dictionary. Smaller `batch_size` limits the live
-    projected columns for wide rows. `as_tuple` yields each row as a tuple in
-    the requested column order. A missing column on a selected batch is an
-    error in this mode because it would shift every following value.
-    Set `require_columns` to True to check the projection even on an empty
-    result, or pass the required subset alongside optional columns.
-    `text_columns` also checks the types of specific labels before filtering.
-    For old exports, `fill_missing` lists optional columns to append as
-    nulls before the main mask and projection. Probes and required columns
-    still need real data. By default, missing optional dict keys are omitted.
+    require_columns=True checks all columns before scanning, or supply just
+    the required names. text_columns checks label types. Missing optional
+    keys are omitted from dicts. Tuple rows require every projected column
+    and follow projection order.
+    fill_missing supplies null columns before the main mask and projection.
+    Probes and required columns always need actual data.
 
-    For presence=(label, names), append one Boolean indicating whether any
-    of those optional columns has a non-null value. The mask sees the input
-    columns and the result retains only this flag alongside the projection.
-    For a full scan, pass PendingRows or PendingTuples filters in collect.
-    PendingTuples columns widen the scan without adding keys to primary
-    row dicts. They can share a tuple or presence projection because their
-    filters run on the original columns. Drain them after the iterator.
+    presence=(label, names) appends a flag for any non-null named value.
+    The mask sees the original data. Drain collect filters after a full scan.
+    A missing filter selects nothing. PendingTuples widens only the scan and
+    supports both tuple and presence projections.
     """
     if collect:
         collect = tuple(pending for pending in collect if pending._mask is not None)

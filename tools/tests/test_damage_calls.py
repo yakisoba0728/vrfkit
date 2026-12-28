@@ -9,7 +9,7 @@ import unittest
 import support  # noqa: F401  (puts tools/ on sys.path)
 from movement_evidence import Actors
 from wire_bits import WireError
-from wire_fixtures import BitWriter, array, field_row, packed, rpc_key_aliases
+from wire_fixtures import BitWriter, actor_row, array, field_row, packed, rpc_key_aliases
 import damage_calls as wire
 
 BASE = "/Script/ShooterGame.DamageableComponent"
@@ -76,7 +76,7 @@ def decl(build=BUILD):
 
 
 def opening(i, channel, path):
-    return dict(actor_net_guid=i, event="open", class_path=path, channel_index=channel, time_ms=1, packet_id=1)
+    return actor_row(i, path, channel, time_ms=1)
 
 
 def actors():

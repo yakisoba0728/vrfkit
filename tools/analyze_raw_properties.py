@@ -1,23 +1,10 @@
-"""Measure preserved, uninterpreted replicated-property payloads.
+"""Count recurring wire shapes of unnamed properties without assigning types.
 
-A corpus instrument, not a decoder: it assigns no names or types. A handle,
-compatible checksum, bit width and group path measure whether a wire shape
-recurs, not what the property means.
-
-One replay at a time is exported into a private temporary directory, its
-``fields.parquet`` columns streamed into the aggregate and the directory
-removed, so peak temporary storage is one export. The default is a
-deterministic size-stratified sample of the newest three builds found;
-``--all`` is the exhaustive sweep.
-
-Output is identifier-redacted by construction: build labels, counts, bit
-widths and anonymous ranks only, never replay paths or filenames, friendly
-names, group paths, actor/object/channel IDs, handles, compatible checksums,
-or payload bytes or hashes.
-
-An unnamed property row with no ``raw_bits``, or whose byte length cannot hold
-its declared ``bit_count`` exactly, is an integrity failure (exit 1): it can
-be neither interpreted today nor recovered by a future decoder.
+Stream one temporary export at a time. By default sample by size from the
+newest three builds. Use --all for the full selection. Output contains
+build labels, counts, bit widths and anonymous ranks only. Exit 1 when
+an unnamed property lacks raw bits or its byte length disagrees with
+its declared bit count.
 """
 from __future__ import annotations
 

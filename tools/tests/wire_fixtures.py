@@ -1,9 +1,7 @@
-"""Wire and Parquet builders shared by the extractor tests.
-
-Written from the format, not from the tools: a fixture built here is the
-evidence a reader is checked against, so nothing here imports tools/.
-"""
+"""Wire fixtures constructed independently of the extractors."""
 from __future__ import annotations
+
+import json
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -94,6 +92,10 @@ def array(elements) -> tuple[bytes, int]:
 
 
 #: fields.parquet's columns as the extractors read them, names as plain strings.
+ACTOR_SCHEMA = pa.schema([
+    ("time_ms", pa.uint32()), ("packet_id", pa.uint32()), ("channel_index", pa.uint32()),
+    ("actor_net_guid", pa.uint32()), ("event", pa.string()), ("class_path", pa.string()),
+])
 FIELD_SCHEMA = pa.schema([
     ("time_ms", pa.uint32()), ("packet_id", pa.uint32()), ("channel_index", pa.uint32()),
     ("actor_net_guid", pa.uint32()), ("object_net_guid", pa.uint32()),
@@ -119,6 +121,50 @@ EMPTY_TABLE_SCHEMAS = {
 }
 
 
+def actor_row(guid, path, ch, *, time_ms=5, packet_id=1, event="open"):
+    return dict(actor_net_guid=guid, class_path=path, event=event, time_ms=time_ms,
+                packet_id=packet_id, channel_index=ch)
+
+
+def write_player_fields(root, players, rows, **manifest):
+    """Start a player export in stable time and packet order."""
+    roster = [{"actor_net_guid": p["ps"], "subject": p["subject"], "character_net_guid": p["pawn"],
+               "character_net_guids": [p["pawn"]]} for p in players]
+    info = {"replay_build": "++Ares-Core+release-test", **manifest, "players": roster}
+    (root / "manifest.json").write_text(json.dumps(info), encoding="utf-8")
+    write_ordered_fields(root, rows)
+
+
+def write_ordered_fields(root, rows):
+    ordered = sorted(rows, key=lambda r: (r["time_ms"], r["packet_id"]))
+    pq.write_table(pa.Table.from_pylist(ordered, schema=FIELD_SCHEMA), root / "fields.parquet")
+
+
+def write_round_events(root, events):
+    pq.write_table(pa.table({
+        "group": pa.array([e[0] for e in events], pa.string()),
+        "time1": pa.array([e[1] for e in events], pa.uint32()),
+        "word0": pa.array([e[2] for e in events], pa.uint32())}), root / "events.parquet")
+
+
+def write_round_starts(root, events, switches=()):
+    starts = [("roundStarted", t, n) for t, n in events]
+    write_round_events(root, starts + [("switchTeams", t, None) for t in switches])
+
+
+def write_guid_paths(root, *, actors=None, names=None, dictionary=False):
+    for table, key, column, labels in (
+        ("actors", "actor_net_guid", "class_path", actors),
+        ("net_guids", "net_guid", "path", names),
+    ):
+        if labels is not None:
+            paths = pa.array(list(labels.values()), pa.string() if dictionary else None)
+            if dictionary:
+                paths = paths.dictionary_encode()
+            pq.write_table(pa.table({key: pa.array(list(labels), pa.uint32()), column: paths}),
+                           root / f"{table}.parquet")
+
+
 def write_checkpoint_declarations(root, groups, fields):
     """Write the coordinates shared by both checkpoint declaration tables."""
     index = ("path_name_index", pa.uint32())
@@ -133,6 +179,14 @@ def write_checkpoint_declarations(root, groups, fields):
 def write_empty_tables(root) -> None:
     for name, schema in EMPTY_TABLE_SCHEMAS.items():
         pq.write_table(pa.Table.from_pylist([], schema=schema), root / f"{name}.parquet")
+
+
+def field_schema(columns, *, required=()):
+    """Project field types in fixture order with explicit non-null columns."""
+    columns, required = tuple(columns), set(required)
+    if missing := required.difference(columns):
+        raise ValueError(f"missing required field columns {missing}")
+    return pa.schema([FIELD_SCHEMA.field(name).with_nullable(name not in required) for name in columns])
 
 
 def field_row(defaults=(), **kw) -> dict:

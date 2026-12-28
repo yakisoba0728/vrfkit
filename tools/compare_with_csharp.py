@@ -1,19 +1,8 @@
-"""Compare vrfkit (Rust) parser output against the C# reference parser's output.
+"""Compare a local C# replay export with the corresponding vrfkit export.
 
-It is a report, not a gate: vrfkit exports more than the C# parser, so
-"vrfkit only" is expected, and C#-only pairs are listed under INVESTIGATE, not
-gated. Only a comparison that measured nothing fails (`coverage_problems`).
-NDJSON is streamed.
-
-Usage:
-    python tools/compare_with_csharp.py CSHARP_DIR VRFKIT_DIR [--out REPORT]
-
-    CSHARP_DIR   the C# export (manifest.json, events.ndjson, movement.ndjson)
-    VRFKIT_DIR   vrfkit's export of the same replay (manifest.json,
-                 fields.parquet, movement.parquet)
-    --out        where the report is written (default:
-                 VRFKIT_DIR/comparison_report.txt); it may not be one of the
-                 inputs above
+Stream the reference events and movement. Report C#-only pairs under
+INVESTIGATE and list additional vrfkit output separately. A comparison
+with no measurable overlap fails. Individual differences are diagnostic.
 """
 
 from __future__ import annotations
@@ -296,7 +285,7 @@ def vrfkit_rpc_names(vk_parquet_path: Path) -> Counter:
     function is the field_name before the first '.' ("Func.Param", "Func._hN",
     or a zero-parameter RPC's bare "Func"). The group check keeps array leaves
     such as "Rounds[3].Score" out. A ClassNetCache custom-delta property
-    (`ActiveGameplayEffects` on 02d4d478) counts among the functions, as the
+    (`ActiveGameplayEffects`) counts among the functions, as the
     bundle publishes it.
     """
     return _Fields(vk_parquet_path).rpcs

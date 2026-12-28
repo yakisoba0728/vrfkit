@@ -13,12 +13,12 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from support import (TempDirTestCase, denied_listing, denied_stat, linked_output,
-                     malformed_manifests, refused_symlink, run_cli)
+                     malformed_manifests, refused_symlink, retained_parquet_readers, run_cli)
 import atomic_io
 import export_jsonl
 
 
-class ExportJsonlTests(TempDirTestCase):
+class JsonlFixture(TempDirTestCase):
     def fixture(self, table=None, *, name="fields", row_group_size=2):
         root = self.tmp()
         export = root / "export"
@@ -28,6 +28,8 @@ class ExportJsonlTests(TempDirTestCase):
         pq.write_table(table, export / f"{name}.parquet", row_group_size=row_group_size)
         return root, export, root / "rows.jsonl"
 
+
+class ExportJsonlTests(JsonlFixture):
     def read_lines(self, output):
         return [json.loads(line) for line in output.read_text(encoding="utf-8").splitlines()]
 
@@ -139,7 +141,8 @@ class ExportJsonlTests(TempDirTestCase):
         self.assertEqual(options, [(False, {"batch_size": 2, "columns": ["ordinal"], "use_threads": False})])
         self.assertEqual(steps, [1, 3, 5])
         self.assertEqual(batch_sizes, [2, 2, 1])
-        self.assertTrue(all(reader.closed for reader in readers))
+        self.assertEqual(len(readers), 1)
+        self.assertTrue(readers[0].closed)
         lines = [json.loads(line) for line in buffer.getvalue().splitlines()]
         self.assertEqual([line["values"]["ordinal"] for line in lines[1:]], list(range(5)))
 
@@ -156,23 +159,23 @@ class ExportJsonlTests(TempDirTestCase):
                 self.assertEqual(output.read_text(encoding="utf-8"), "previous complete file\n")
                 self.assertEqual(list(output.parent.glob("*.tmp")), [])
 
+    def assert_bad_batches(self, export, output, batches, error, reason):
+        output.write_bytes(b"old")
+        with (mock.patch.object(pq.ParquetFile, "iter_batches", batches),
+              self.assert_parquet_error(error, reason)):
+            export_jsonl.export_jsonl(export, output, batch_size=1)
+        self.assertEqual(output.read_bytes(), b"old")
+        self.assertEqual(list(output.parent.glob("*.tmp")), [])
+
     def test_midstream_read_failure_keeps_old_output_and_closes_reader(self):
         _, export, output = self.fixture()
-        output.write_bytes(b"old")
         real_batches = pq.ParquetFile.iter_batches
-        readers = []
 
         def broken_batches(reader, **kwargs):
-            readers.append(reader)
             yield next(real_batches(reader, **kwargs))
             raise OSError("simulated later-page failure")
 
-        with mock.patch.object(pq.ParquetFile, "iter_batches", broken_batches):
-            with self.assertRaisesRegex(OSError, "later-page"):
-                export_jsonl.export_jsonl(export, output, batch_size=1)
-        self.assertEqual(output.read_bytes(), b"old")
-        self.assertTrue(all(reader.closed for reader in readers))
-        self.assertEqual(list(output.parent.glob("*.tmp")), [])
+        self.assert_bad_batches(export, output, broken_batches, OSError, "later-page")
 
     def test_cli_reports_arrow_read_and_write_failures_atomically(self):
         _, export, output = self.fixture()
@@ -181,9 +184,9 @@ class ExportJsonlTests(TempDirTestCase):
             with self.subTest(attribute=attribute):
                 output.write_bytes(b"old")
                 error = pa.ArrowNotImplementedError("unsupported Arrow operation")
-                with mock.patch.object(target, attribute, side_effect=error):
-                    code, out, err = run_cli(export_jsonl.main, "--export", export,
-                                             "--out", output)
+                with mock.patch.object(target, attribute, side_effect=error), retained_parquet_readers() as readers:
+                    code, out, err = run_cli(export_jsonl.main, "--export", export, "--out", output)
+                    self.assertTrue(readers and all(reader.closed for reader in readers))
                 self.assertEqual((code, out), (1, ""))
                 self.assertEqual(err, "FAILED: unsupported Arrow operation\n")
                 self.assertEqual(output.read_bytes(), b"old")
@@ -191,23 +194,16 @@ class ExportJsonlTests(TempDirTestCase):
 
     def test_incomplete_batch_iterator_cannot_publish_a_truncated_success(self):
         _, export, output = self.fixture()
-        output.write_bytes(b"old")
         real_batches = pq.ParquetFile.iter_batches
 
         def incomplete_batches(reader, **kwargs):
             yield next(real_batches(reader, **kwargs))
 
-        with mock.patch.object(pq.ParquetFile, "iter_batches", incomplete_batches):
-            with self.assertRaisesRegex(ValueError, "row count"):
-                export_jsonl.export_jsonl(export, output, batch_size=1)
-        self.assertEqual(output.read_bytes(), b"old")
+        self.assert_bad_batches(export, output, incomplete_batches, ValueError, "row count")
 
     def test_batch_columns_differing_from_the_selection_do_not_publish(self):
-        """A reader returning other or extra columns must not be exported
-        positionally under the selected names."""
+        """Return all five rows so only the schema can prevent publication."""
         _, export, output = self.fixture()
-        output.write_bytes(b"old")
-        # Every row of the table, so only the column check stands in the way.
         ordinal = pa.array(range(5), type=pa.uint64())
         for batch in (pa.record_batch([ordinal], names=["renamed"]),
                       pa.record_batch([ordinal, ordinal], names=["ordinal", "extra"]),
@@ -218,10 +214,8 @@ class ExportJsonlTests(TempDirTestCase):
                 def other_batches(reader, batch=batch, **kwargs):
                     yield batch
 
-                with mock.patch.object(pq.ParquetFile, "iter_batches", other_batches):
-                    with self.assertRaisesRegex(ValueError, "differ from the selected schema"):
-                        export_jsonl.export_jsonl(export, output, batch_size=1)
-                self.assertEqual(output.read_bytes(), b"old")
+                self.assert_bad_batches(export, output, other_batches, ValueError,
+                                        "differ from the selected schema")
 
     def test_changed_inputs_or_new_replay_destination_do_not_publish(self):
         real_batches = pq.ParquetFile.iter_batches
@@ -434,6 +428,20 @@ class ExportJsonlTests(TempDirTestCase):
                 self.assertEqual((code, stdout), (1, ""))
                 self.assertRegex(stderr, r"^FAILED: .*\\uacb0\\uacfc")
 
+    def test_the_source_reader_closes_before_atomic_replacement(self):
+        _, export, output = self.fixture()
+        replace = atomic_io.os.replace
+        with retained_parquet_readers() as readers:
+            def checked(source, target):
+                self.assertEqual(len(readers), 1)
+                self.assertTrue(readers[0].closed)
+                replace(source, target)
+
+            with mock.patch.object(atomic_io.os, "replace", side_effect=checked) as publish:
+                export_jsonl.export_jsonl(export, output)
+                publish.assert_called_once()
+        self.assertEqual(self.read_lines(output)[0]["rows"], 5)
+
     def test_symlink_aliases_are_refused_and_hardlinks_preserve_input_bytes(self):
         root, export, output = self.fixture()
         original = export / "fields.parquet"
@@ -475,16 +483,19 @@ class ExportJsonlTests(TempDirTestCase):
         self.assertEqual(replay.read_bytes(), b"replay")
 
 
-class FastPathTests(TempDirTestCase):
-    """The per-batch finite check, dictionary lookup and block writes keep the
-    bytes the per-cell code wrote."""
+class FastPathTests(JsonlFixture):
+    """Compare batched encoding with Python scalar JSON bytes."""
+
+    @staticmethod
+    def row_bytes(table, *, ensure_ascii=True):
+        lines = (json.dumps({"type": "row", "values": row}, ensure_ascii=ensure_ascii,
+                            separators=(",", ":"), allow_nan=False) + "\n"
+                 for row in table.to_pylist())
+        return "".join(lines).encode("utf-8")
 
     def export(self, table, *, row_group_size=10_000):
-        root = self.tmp()
-        export = root / "export"
-        export.mkdir()
-        pq.write_table(table, export / "fields.parquet", row_group_size=row_group_size)
-        return export, root / "rows.jsonl"
+        _, export, output = self.fixture(table, row_group_size=row_group_size)
+        return export, output
 
     def test_the_first_nonfinite_cell_in_row_major_order_is_named_inside_a_batch(self):
         # Row 1 holds the first bad cell (column "b"); row 3 has one in "a".
@@ -539,10 +550,8 @@ class FastPathTests(TempDirTestCase):
         })
         export, output = self.export(table, row_group_size=3)
         export_jsonl.export_jsonl(export, output, batch_size=6)
-        expected = "".join(json.dumps({"type": "row", "values": row}, ensure_ascii=False,
-                                      separators=(",", ":"), allow_nan=False) + "\n"
-                           for row in table.to_pylist())
-        self.assertEqual(output.read_bytes().split(b"\n", 1)[1], expected.encode("utf-8"))
+        expected = self.row_bytes(table, ensure_ascii=False)
+        self.assertEqual(output.read_bytes().split(b"\n", 1)[1], expected)
 
     def test_compact_offsets_require_a_bound_for_the_whole_utf8_block(self):
         choose = export_jsonl._block_text_type
@@ -570,10 +579,8 @@ class FastPathTests(TempDirTestCase):
         widths = [len(call.args[0]) for call in encode.call_args_list]
         self.assertEqual(max(widths), 8 * export_jsonl.WRITE_BLOCK_ROWS)
         self.assertEqual(sum(widths), rows * 17)
-        expected = "".join(json.dumps({"type": "row", "values": row},
-                                      separators=(",", ":"), allow_nan=False) + "\n"
-                           for row in table.select(names).to_pylist())
-        self.assertEqual(output.read_bytes().split(b"\n", 1)[1], expected.encode())
+        expected = self.row_bytes(table.select(names))
+        self.assertEqual(output.read_bytes().split(b"\n", 1)[1], expected)
 
     def test_projected_movement_keeps_angle_position_velocity_and_null_bytes(self):
         rows = export_jsonl.WRITE_BLOCK_ROWS * 2
@@ -589,19 +596,15 @@ class FastPathTests(TempDirTestCase):
         (export / "fields.parquet").rename(export / "movement.parquet")
         names = ["vel_y", "pitch", "pos_x", "vel_x", "yaw"]
         export_jsonl.export_jsonl(export, output, table="movement", columns=names)
-        expected = "".join(json.dumps({"type": "row", "values": row},
-                                      separators=(",", ":"), allow_nan=False) + "\n"
-                           for row in table.select(names).to_pylist())
-        self.assertEqual(output.read_bytes().split(b"\n", 1)[1], expected.encode())
+        expected = self.row_bytes(table.select(names))
+        self.assertEqual(output.read_bytes().split(b"\n", 1)[1], expected)
 
     def test_half_floats_follow_the_native_scalar_encoder_on_each_arrow_version(self):
         half = pa.array([0x3266, None, 0x8000, 0x7bff], type=pa.uint16()).view(pa.float16())
         table = pa.table({"half": half})
         export, output = self.export(table)
         try:
-            expected = "".join(json.dumps({"type": "row", "values": row},
-                                          separators=(",", ":"), allow_nan=False) + "\n"
-                               for row in table.to_pylist())
+            expected = self.row_bytes(table)
         except TypeError:
             # PyArrow 15 returns NumPy float16 scalars here.
             output.write_bytes(b"previous")
@@ -610,7 +613,7 @@ class FastPathTests(TempDirTestCase):
             self.assertEqual(output.read_bytes(), b"previous")
         else:
             export_jsonl.export_jsonl(export, output)
-            self.assertEqual(output.read_bytes().split(b"\n", 1)[1], expected.encode())
+            self.assertEqual(output.read_bytes().split(b"\n", 1)[1], expected)
 
     def test_dictionary_finiteness_checks_only_referenced_values_in_projection_order(self):
         def batch(last):

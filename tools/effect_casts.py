@@ -31,10 +31,14 @@ def _valid_axis(value):
     return type(value) in (int, float) and abs(value) <= 1e37
 
 
+def _precedes(write, ordinal, at):
+    return (write is not None and write["physical_row_ordinal"] < ordinal
+            and write["time_ms"] <= at["time_ms"] and write["packet_id"] <= at["packet_id"])
+
+
 def _prior_owner(owner, value, ordinal, at):
     return (owner and is_u32(owner["value"]) and owner["value"] and owner["value"] == value
-            and owner["physical_row_ordinal"] < ordinal and owner["time_ms"] <= at["time_ms"]
-            and owner["packet_id"] <= at["packet_id"])
+            and _precedes(owner, ordinal, at))
 
 
 def spawn_axis(value):
@@ -91,9 +95,12 @@ class CastIndex:
         self.points = []
         self.by_map = defaultdict(list)
         self.by_spawn = defaultdict(list)
+        self.by_history = defaultdict(list)
         self.by_slot = defaultdict(list)
         for i, cast in enumerate(casts):
             record = {"cast_index": i, **{k: cast[k] for k in CAST_COLUMNS},
+                      "first_source": cast.get("first_source"), "location_sources": cast.get("location_sources", ()),
+                      "location_history": cast.get("location_history", ()),
                       "map_point_indices": [], "slot_order": None, "order_evidence": None}
             self.casts.append(record)
             source = record["component_actor_net_guid"]
@@ -107,6 +114,14 @@ class CastIndex:
                     self.by_spawn[source, spawn].append((i, j))
                 if record["slot"] == 5:
                     self.by_map[source, record["round"], pos].append((i, j))
+            # Distinct raw writes at one index can round to the same spawn.
+            observed = set()
+            for j, location in enumerate(record["location_history"]):
+                spawn = tuple(map(spawn_axis, xyz(location["position"])))
+                key = location["location_index"], spawn
+                if any(spawn) and key not in observed:
+                    self.by_history[source, spawn].append((i, j))
+                    observed.add(key)
 
     def click(self, click_index, call, owner):
         if call["ability"] not in SMOKES:
@@ -175,11 +190,12 @@ class CastIndex:
             cast.update(slot_order=start + m["location_index"], order_evidence="multi_click",
                         order_point_index=m["point_index"])
 
-    def find(self, source, opening):
+    def find(self, source, opening, *, history=False):
         position = tuple(opening["spawn_" + k] for k in "xyz")
         if not all(map(_valid_axis, position)):
             return []
-        return [(i, j) for i, j in self.by_spawn.get((source, position), ())
+        lookup = self.by_history if history else self.by_spawn
+        return [(i, j) for i, j in lookup.get((source, position), ())
                 if abs(self.casts[i]["first_seen_ms"] - opening["time_ms"]) <= SPAWN_MS]
 
     def word_checks(self, cast, opened_ms, first_update_ms, word):
@@ -199,34 +215,9 @@ class CastIndex:
                 "through_first_update": sample(first_update_ms)}
 
 
-def associate(index, timeline, inventory, owner, record):
-    """A missing or conflicting witness leaves the whole candidate unlinked."""
-    source = record["source_net_guid"]
-    causer = record["causer_net_guid"]
-    item = record["associated_net_guid"]
-    first = record["updates"][0]
-    opened = timeline.actor(causer)
-    if not opened or not timeline.actor(item) or not timeline.actor(source):
-        return "unresolved_actor"
-    record["causer_spawn"] = {key: opened[key] for key in ("physical_row_ordinal", *ACTOR_COLUMNS)}
-    observations = record["updates"]
-    if not all(timeline.at(causer, v) for v in observations):
-        return "outside_actor_interval"
-    hits = index.find(source, opened)
-    if len(hits) != 1:
-        return "ambiguous_location" if hits else "unmatched_location"
-    (i, j), = hits
-    cast = index.casts[i]
-    number = timeline.current(opened["time_ms"])
-    if (number is None or number != cast["round"]
-            or not all(timeline.current(v["time_ms"]) == number for v in observations)):
-        return "round_disagreement"
-    record["item_owner"] = owner
-    if not _prior_owner(owner, source, first["physical_row_ordinal"], first):
-        return "owner_unverified"
-    # The named slot comes from the independent statistics stream. Require
-    # exactly one matching item in its observed contents at the first update.
-    binding = inventory.slots.get((source, cast["slot"]))
+def _loadout(inventory, source, item, slot, first):
+    """Require one occurrence of the associated item before the first change."""
+    binding = inventory.slots.get((source, slot))
     if not binding or not binding[2]:
         return "missing_slot"
     contents = inventory.items.get((source, binding[2]))
@@ -236,18 +227,82 @@ def associate(index, timeline, inventory, owner, record):
     if len(choices) != 1:
         return "ambiguous_item" if choices else "slot_disagreement"
     (k,) = choices
-    witness = inventory.lookup(source, cast["slot"], k, at=(first["time_ms"], first["packet_id"]))
+    witness = inventory.lookup(source, slot, k, at=(first["time_ms"], first["packet_id"]))
     if (witness["status"] != "observed"
             or max(witness["contents_row_ordinal"], witness["slot_row_ordinal"]) >= first["physical_row_ordinal"]):
         return "inventory_order"
+    return k, witness
+
+
+def _candidate(cast, hits, first, active, *, history=False):
+    """Record which matching observations preceded the first effect change."""
+    ordinal = first["physical_row_ordinal"]
+    locations = [j for _, j in hits]
+    if history:
+        key = "location_history_indices"
+        stamps = (cast["location_history"][j]["first_source"] for j in locations)
+    else:
+        key = "effect_location_indices"
+        stamps = (cast["location_sources"][j] for j in locations if j < len(cast["location_sources"]))
+    prior_cast = _precedes(cast["first_source"], ordinal, first)
+    prior_point = any(_precedes(stamp, ordinal, first) for stamp in stamps)
+    return {"cast_index": cast["cast_index"], key: locations,
+            "active_by_packet": active, "cast_preceding": prior_cast, "location_preceding": prior_point,
+            "observed_before": active and prior_cast and prior_point}
+
+
+def associate(index, timeline, inventory, owner, record):
+    """Separate time-bounded single-cast evidence from an unambiguous packet-level link."""
+    source = record["source_net_guid"]
+    causer = record["causer_net_guid"]
+    item = record["associated_net_guid"]
+    first = record["updates"][0]
+    record.update(final_candidate=None, history_candidate=None)
+    opened = timeline.actor(causer)
+    if not opened or not timeline.actor(item) or not timeline.actor(source):
+        return "unresolved_actor"
+    record["causer_spawn"] = {key: opened[key] for key in ("physical_row_ordinal", *ACTOR_COLUMNS)}
+    observations = record["updates"]
+    closed = timeline.closes.get(causer)
+    if any(not is_u32(v["time_ms"]) or v["time_ms"] < opened["time_ms"]
+           or closed and closed["time_ms"] < v["time_ms"] for v in observations):
+        return "outside_actor_interval"
+    active = all(timeline.at(causer, v) for v in observations)
+    strict = None if active else "outside_actor_interval"
+    hits = index.find(source, opened)
+    history = index.find(source, opened, history=True)
+    if len(hits) != 1:
+        strict = strict or ("ambiguous_location" if hits else "unmatched_location")
+    candidates = hits or history
+    if len({i for i, _ in candidates}) != 1:
+        return strict
+    i, j = candidates[0]
+    cast = index.casts[i]
+    number = timeline.current(opened["time_ms"])
+    if (number is None or number != cast["round"]
+            or not all(timeline.current(v["time_ms"]) == number for v in observations)):
+        return strict or "round_disagreement"
+    record["item_owner"] = owner
+    if not _prior_owner(owner, source, first["physical_row_ordinal"], first):
+        return strict or "owner_unverified"
+    checked = _loadout(inventory, source, item, cast["slot"], first)
+    if isinstance(checked, str):
+        return strict or checked
+    k, witness = checked
+    record.update(item_index=k, inventory=witness)
+    if hits:
+        record["final_candidate"] = _candidate(cast, hits, first, active)
+    if history and all(other == i for other, _ in history):
+        record["history_candidate"] = _candidate(cast, history, first, active, history=True)
+    if strict:
+        return strict
     order = cast["slot_order"]
     if cast["order_evidence"] == "multi_click" and index.points[cast["order_point_index"]]["actor_net_guid"] != item:
         order = None
     word = record["extra_word"]
     points = [n for n in cast["map_point_indices"] if index.points[n]["actor_net_guid"] == item
               and index.points[n]["effect_location_index"] == j]
-    record.update(cast_index=i, effect_location_index=j, map_point_indices=points, item_index=k,
-                  inventory=witness, slot_order=order,
+    record.update(cast_index=i, effect_location_index=j, map_point_indices=points, slot_order=order,
                   word_checks=index.word_checks(cast, opened["time_ms"], first["time_ms"], word),
                   word_matches_order=word == order if word is not None and order is not None else None)
     return "linked"

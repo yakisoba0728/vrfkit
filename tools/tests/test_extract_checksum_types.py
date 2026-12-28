@@ -1,11 +1,4 @@
-"""Guards for the checksum-table generator.
-
-A different set of replays teaches a different subset of the same
-content-addressed table, so byte equality with a fresh render can never hold.
-`--check` catches disagreement instead -- a checksum both the file and the
-manifests know, mapped two ways -- which is portable: it compares only the
-overlap.
-"""
+"""Check checksum-table agreement on the intersection of available evidence."""
 import json
 import sys
 import subprocess
@@ -17,7 +10,7 @@ from unittest import mock
 from support import DEEP_JSON, TOOLS, TempDirTestCase, denied_stat, run_cli
 import extract_checksum_types as gen
 
-#: The one multi-field braced type, in the one-line spelling `render` writes.
+# Mirror the one-line braced type emitted by render.
 BYTE_WHOLE = ("FieldType::RepMovement { rotation: RotatorQuantization::ByteComponents, "
               "location: VectorQuantization::RoundWholeNumber }")
 
@@ -32,32 +25,22 @@ def read_with(attribute: str, text: str, reader):
 
 
 class ReconcileTests(unittest.TestCase):
+    """Only disagreements on shared checksums indicate drift."""
+
     def test_a_wider_basis_is_not_staleness(self):
-        """Learning more than the file holds is coverage, not drift."""
-        verdict = gen.reconcile(
-            committed={1: "FieldType::Int32"},
-            learned={1: "FieldType::Int32", 2: "FieldType::Float"},
-        )
+        verdict = gen.reconcile({1: "FieldType::Int32"}, {1: "FieldType::Int32", 2: "FieldType::Float"})
         self.assertEqual(verdict.disagreed, {})
         self.assertEqual(verdict.new, {2: "FieldType::Float"})
         self.assertTrue(verdict.ok)
 
     def test_a_narrower_basis_is_not_staleness_either(self):
-        """One replay cannot teach what seventy-one did. That is not an error."""
-        verdict = gen.reconcile(
-            committed={1: "FieldType::Int32", 2: "FieldType::Float"},
-            learned={1: "FieldType::Int32"},
-        )
+        verdict = gen.reconcile({1: "FieldType::Int32", 2: "FieldType::Float"}, {1: "FieldType::Int32"})
         self.assertEqual(verdict.disagreed, {})
         self.assertEqual(verdict.unseen, {2: "FieldType::Float"})
         self.assertTrue(verdict.ok)
 
     def test_a_type_that_changed_is_caught(self):
-        """The one thing that is real drift."""
-        verdict = gen.reconcile(
-            committed={1: "FieldType::Int32"},
-            learned={1: "FieldType::Float"},
-        )
+        verdict = gen.reconcile({1: "FieldType::Int32"}, {1: "FieldType::Float"})
         self.assertEqual(
             verdict.disagreed, {1: ("FieldType::Int32", "FieldType::Float")})
         self.assertFalse(verdict.ok)
@@ -81,9 +64,7 @@ class MergeTests(unittest.TestCase):
 
 
 class RetypeTests(unittest.TestCase):
-    """`--retype`, the one deliberate way to change a committed type: a
-    retyped donor (the `EffectID`s, UInt64 -> Int64) teaches a type `merge`
-    refuses, and the table must never be fixed by hand."""
+    """Only explicit retyping can replace a committed type."""
 
     def test_a_named_disagreement_takes_the_learned_type(self):
         merged = gen.merge(
@@ -132,46 +113,33 @@ class RetypeTests(unittest.TestCase):
 
 
 class ConflictTests(unittest.TestCase):
-    """`learn()`'s `conflicts` reach the verdict too: dropping a conflict is
-    right for NEW evidence, but a committed type its donors now rule out, or
-    no longer settle, must fail `--check` and leave the table on write."""
+    """Conflicts can remove a donor without invalidating unrelated declarations."""
+
+    @staticmethod
+    def conflicts():
+        return {1: (["FieldType::Int32", "FieldType::UInt32"], ["Foo"])}
 
     def test_a_committed_type_the_evidence_rules_out_is_caught(self):
-        verdict = gen.reconcile(
-            committed={1: "FieldType::Float"},
-            learned={},
-            conflicts={1: (["FieldType::Int32", "FieldType::UInt32"], ["Foo"])},
-        )
+        verdict = gen.reconcile({1: "FieldType::Float"}, {}, self.conflicts())
         self.assertIn(1, verdict.contradicted)
         self.assertFalse(verdict.ok)
 
     def test_a_committed_type_among_conflicting_donors_fails_closed(self):
-        """Once donors disagree, no candidate remains safe to publish."""
-        verdict = gen.reconcile(
-            committed={1: "FieldType::Int32"},
-            learned={},
-            conflicts={1: (["FieldType::Int32", "FieldType::UInt32"], ["Foo"])},
-        )
+        verdict = gen.reconcile({1: "FieldType::Int32"}, {}, self.conflicts())
         self.assertEqual(verdict.contradicted, {})
         self.assertIn(1, verdict.ambiguous)
         self.assertFalse(verdict.ok)
 
     def test_a_conflict_the_file_never_committed_is_not_a_problem(self):
-        """The safety property stays: an unwritten checksum stays unwritten."""
-        verdict = gen.reconcile(
-            committed={},
-            learned={},
-            conflicts={1: (["FieldType::Int32", "FieldType::UInt32"], ["Foo"])},
-        )
+        verdict = gen.reconcile({}, {}, self.conflicts())
         self.assertTrue(verdict.ok)
         self.assertEqual(verdict.ambiguous, {})
 
     def test_merge_drops_an_existing_mapping_when_widened_donors_conflict(self):
-        """Write mode heals the file by omitting the unsafe checksum."""
         merged = gen.merge(
             {1: "FieldType::Int32", 2: "FieldType::Float"},
             {},
-            conflicts={1: (["FieldType::Int32", "FieldType::UInt32"], ["Foo"])},
+            conflicts=self.conflicts(),
         )
         self.assertEqual(merged, {2: "FieldType::Float"})
 
@@ -185,8 +153,6 @@ class ParseTests(unittest.TestCase):
             self.assertTrue(ftype.startswith("FieldType::"), ftype)
 
     def test_the_overlay_table_is_read_in_the_spelling_render_writes(self):
-        """A braced type broken over lines with a trailing comma reads as the
-        one-line spelling `render` writes, and an escaped key is unescaped."""
         table = (
             "pub static OVERLAY_TABLE: [OverlayEntry; 2] = [\n"
             "    OverlayEntry {\n"
@@ -212,8 +178,6 @@ class ParseTests(unittest.TestCase):
             read_with("TABLE_RS", table.replace("; 2]", "; 3]"), gen.load_overlay_table)
 
     def test_every_committed_row_is_read_or_reading_fails(self):
-        """A row broken over lines is still read, or --check would skip it and
-        the next write drop it; a read short of the declared length fails."""
         head = gen.render({}).split("pub static")[0]
         rows = (
             "    (5, FieldType::Float),\n"
@@ -235,9 +199,7 @@ class ParseTests(unittest.TestCase):
 
 class RenderTests(unittest.TestCase):
     def test_a_quantized_type_brings_its_import(self):
-        """RepMovement names RotatorQuantization and VectorQuantization, so it
-        needs their import -- only then: an unused `use` fails clippy -D
-        warnings."""
+        """RepMovement uses both quantization enums."""
         self.assertIn(
             "use crate::types::{RotatorQuantization, VectorQuantization};",
             gen.render({1: "FieldType::Int32", 2: BYTE_WHOLE}))
@@ -246,8 +208,6 @@ class RenderTests(unittest.TestCase):
 
 class LearnTests(TempDirTestCase):
     def test_only_raw_and_skip_teach_nothing(self):
-        """Raw and Skip carry no decode, so they are not donors; a type whose
-        name merely contains one of them still is."""
         temp = self.tmp()
         manifest = temp / "manifest.json"
         manifest.write_text(json.dumps({"net_field_export_groups": [
@@ -264,8 +224,7 @@ class LearnTests(TempDirTestCase):
         self.assertEqual((resolved, conflicts), ({3: "FieldType::RawBits"}, {}))
 
     def test_a_scoped_checksum_is_never_learned(self):
-        """Scoped types must not become reachable by checksum alone, even when
-        an exact table entry shares the checksum."""
+        """Scoped types cannot become global checksum donors."""
         temp = self.tmp()
         manifest = temp / "manifest.json"
         manifest.write_text(json.dumps({"net_field_export_groups": [
@@ -312,8 +271,6 @@ class CliGuardTests(TempDirTestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("OK:", result.stdout)
         self.assertNotIn("SKIP:", result.stdout + result.stderr)
-        # Verify the tiny offline smoke fixture independently. CI also checks
-        # the union of the pinned public exports with a larger minimum.
         table = gen.load_overlay_table()
         resolved, conflicts = gen.learn([export / "manifest.json"], table)
         overlap = gen.load_committed().keys() & resolved.keys()

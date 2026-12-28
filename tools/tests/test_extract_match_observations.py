@@ -12,11 +12,33 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 
-from support import TempDirTestCase, read_parquet, replace_column_value, run_cli
+from support import TempDirTestCase, edit_rows, read_parquet, replace_column_value, run_cli, write_rows
 import extract_match_observations as observations
 
 
-def write_export(root: Path) -> None:
+PLAYER_INFO = "/Script/ShooterGame.OwnerExclusivePlayerInfo"
+STATE_MACHINE = "/Script/ShooterGame.EquippableStateMachineComponent"
+AMMO = "/Script/ShooterGame.AmmoComponent"
+PURCHASE = "/Script/ShooterGame.PurchasedItemComponent"
+BOMB = "/Game/GameModes/Bomb/TimedBomb.TimedBomb_C"
+MONEY = "/Script/ShooterGame.MoneyManagementComponent"
+PLAYER_STATE = "/Game/GameModes/Bomb/BombPlayerState.BombPlayerState_C"
+INVENTORY = "/Script/ShooterGame.AresInventory"
+TEAM = "/Script/ShooterGame.BaseTeamState"
+GAME = "/Game/GameModes/Bomb/BombGameState.BombGameState_C"
+
+
+def money_rows(updates):
+    return [(t, packet, 0, component, MONEY, "Money", value, None)
+            for t, packet, component, value in updates]
+
+
+def purchase_rows(t, packet, buyer, item, *, actor=910, component=911):
+    return [(t, packet, actor, component, PURCHASE, "PurchasingPlayerState", buyer, None),
+            (t, packet, actor, component, PURCHASE, "Purchaseable", item, None)]
+
+
+def write_export(root: Path) -> Path:
     pq.write_table(pa.table({
         "net_guid": [100, 300, 400, 401, 402, 500, 601, 700],
         "path": ["MagazineAmmo", None, "/State/ReloadState", "/State/IdleState", "/State/ReloadStateEmpty", None, None, "InventoryComponent"],
@@ -27,58 +49,50 @@ def write_export(root: Path) -> None:
         "time1": [0, 55],
     }), root / "events.parquet")
     rows = [
-        (10, 1, 0, 100, "/Script/ShooterGame.AmmoComponent", "AuthResourceAmount", 30, None),
-        (11, 1, 0, 100, "/Script/ShooterGame.AmmoComponent", "AuthResourceAmount", 30, None),
-        (20, 2, 0, 100, "/Script/ShooterGame.AmmoComponent", "AuthResourceAmount", 28, None),
+        (10, 1, 0, 100, AMMO, "AuthResourceAmount", 30, None),
+        (11, 1, 0, 100, AMMO, "AuthResourceAmount", 30, None),
+        (20, 2, 0, 100, AMMO, "AuthResourceAmount", 28, None),
         (21, 2, 0, 0, "/Script/ShooterGame.ReplayEffectComponent_ClassNetCache", "ReplayPlayContinuousEffectAtLocation.EffectID", 7, None),
-        (5, 1, 701, 700, "/Script/ShooterGame.AresInventory", "CurrentEquippable", 200, None),
-        (30, 1, 701, 700, "/Script/ShooterGame.AresInventory", "NewCurrentEquippable", 201, None),
-        (12, 1, 0, 300, "/Script/ShooterGame.EquippableStateMachineComponent", "CurrentState", 400, None),
-        (25, 1, 0, 300, "/Script/ShooterGame.EquippableStateMachineComponent", "CurrentState", 401, None),
-        (40, 1, 800, 0, "/Game/GameModes/Bomb/TimedBomb.TimedBomb_C", "DefuseProgress", None, 0.0),
-        (50, 1, 800, 0, "/Game/GameModes/Bomb/TimedBomb.TimedBomb_C", "DefuseProgress", None, 1.0),
-        (60, 1, 800, 0, "/Game/GameModes/Bomb/TimedBomb.TimedBomb_C", "DefuseProgress", None, 0.0),
-        (70, 1, 601, 0, "/Script/ShooterGame.OwnerExclusivePlayerInfo", "RoundInfos[3].StartOfRoundMoney", 800, None),
-        (71, 1, 601, 0, "/Script/ShooterGame.OwnerExclusivePlayerInfo", "RoundInfos[3].EndOfRoundMoney", 900, None),
-        (69, 1, 600, 0, "/Game/GameModes/Bomb/BombPlayerState.BombPlayerState_C", "Owner", 42, None),
-        (69, 2, 601, 0, "/Script/ShooterGame.OwnerExclusivePlayerInfo", "Owner", 42, None),
-        (82, 1, 602, 0, "/Game/GameModes/Bomb/BombPlayerState.BombPlayerState_C", "Owner", 43, None),
-        (82, 2, 601, 0, "/Script/ShooterGame.OwnerExclusivePlayerInfo", "Owner", 43, None),
-        (90, 1, 601, 0, "/Script/ShooterGame.OwnerExclusivePlayerInfo", "RoundInfos[4].EndOfRoundMoney", 1000, None),
-        (80, 1, 900, 0, "/Script/ShooterGame.BaseTeamState", "LoadoutValue", 5000, None),
-        (80, 1, 900, 0, "/Script/ShooterGame.BaseTeamState", "AverageLoadoutValue", 1000, None),
-        (81, 1, 901, 0, "/Game/GameModes/Bomb/BombGameState.BombGameState_C", "TeamEconomy[0].LoadoutValue", 4500, None),
-        (81, 1, 901, 0, "/Game/GameModes/Bomb/BombGameState.BombGameState_C", "TeamEconomy[0].AverageLoadoutValue", 900, None),
-        (90, 1, 0, 500, "/Script/ShooterGame.MoneyManagementComponent", "Money", 1000, None),
-        (100, 1, 0, 500, "/Script/ShooterGame.MoneyManagementComponent", "Money", 700, None),
-        # The component state arrives across packets. A later duplicate must
-        # not become a second observation.
-        (101, 1, 910, 911, "/Script/ShooterGame.PurchasedItemComponent", "PurchasingPlayerState", 600, None),
-        (102, 2, 910, 911, "/Script/ShooterGame.PurchasedItemComponent", "Purchaseable", 200, None),
-        (102, 2, 910, 911, "/Script/ShooterGame.PurchasedItemComponent", "PurchasableTransactionSource", 2, None),
-        (103, 3, 910, 911, "/Script/ShooterGame.PurchasedItemComponent", "Purchaseable", 200, None),
-        (102, 2, 912, 913, "/Script/ShooterGame.PurchasedItemComponent", "Purchaseable", 201, None),
+        (5, 1, 701, 700, INVENTORY, "CurrentEquippable", 200, None),
+        (30, 1, 701, 700, INVENTORY, "NewCurrentEquippable", 201, None),
+        (12, 1, 0, 300, STATE_MACHINE, "CurrentState", 400, None),
+        (25, 1, 0, 300, STATE_MACHINE, "CurrentState", 401, None),
+        (40, 1, 800, 0, BOMB, "DefuseProgress", None, 0.0),
+        (50, 1, 800, 0, BOMB, "DefuseProgress", None, 1.0),
+        (60, 1, 800, 0, BOMB, "DefuseProgress", None, 0.0),
+        (70, 1, 601, 0, PLAYER_INFO, "RoundInfos[3].StartOfRoundMoney", 800, None),
+        (71, 1, 601, 0, PLAYER_INFO, "RoundInfos[3].EndOfRoundMoney", 900, None),
+        (69, 1, 600, 0, PLAYER_STATE, "Owner", 42, None),
+        (69, 2, 601, 0, PLAYER_INFO, "Owner", 42, None),
+        (82, 1, 602, 0, PLAYER_STATE, "Owner", 43, None),
+        (82, 2, 601, 0, PLAYER_INFO, "Owner", 43, None),
+        (90, 1, 601, 0, PLAYER_INFO, "RoundInfos[4].EndOfRoundMoney", 1000, None),
+        (80, 1, 900, 0, TEAM, "LoadoutValue", 5000, None),
+        (80, 1, 900, 0, TEAM, "AverageLoadoutValue", 1000, None),
+        (81, 1, 901, 0, GAME, "TeamEconomy[0].LoadoutValue", 4500, None),
+        (81, 1, 901, 0, GAME, "TeamEconomy[0].AverageLoadoutValue", 900, None),
+        (90, 1, 0, 500, MONEY, "Money", 1000, None),
+        (100, 1, 0, 500, MONEY, "Money", 700, None),
+        # The final duplicate spans packets but belongs to the same purchase.
+        (101, 1, 910, 911, PURCHASE, "PurchasingPlayerState", 600, None),
+        (102, 2, 910, 911, PURCHASE, "Purchaseable", 200, None),
+        (102, 2, 910, 911, PURCHASE, "PurchasableTransactionSource", 2, None),
+        (103, 3, 910, 911, PURCHASE, "Purchaseable", 200, None),
+        (102, 2, 912, 913, PURCHASE, "Purchaseable", 201, None),
     ]
     names = ("time_ms", "packet_id", "actor_net_guid", "object_net_guid",
              "group_path", "field_name", "value_i64", "value_f64")
-    table = pa.table({name: [row[index] for row in rows]
-                      for index, name in enumerate(names)})
-    # Match vrfkit's exported schema, including dictionary-encoded names.
-    for name in ("group_path", "field_name"):
-        table = table.set_column(table.schema.get_field_index(name), name,
-                                 table[name].dictionary_encode())
-    pq.write_table(table, root / "fields.parquet")
+    write_rows(root / "fields.parquet", [dict(zip(names, row, strict=True)) for row in rows],
+               dictionary=("group_path", "field_name"))
+    return root
 
 
 def append_field_rows(root: Path, rows: list[tuple]) -> None:
     """Append rows using the fixture's exported Arrow schema."""
     path = root / "fields.parquet"
     table = read_parquet(path)
-    names = table.schema.names
-    addition = pa.Table.from_pylist(
-        [{name: row[index] for index, name in enumerate(names)} for row in rows],
-        schema=table.schema,
-    )
+    records = [dict(zip(table.column_names, row, strict=True)) for row in rows]
+    addition = pa.Table.from_pylist(records, schema=table.schema)
     pq.write_table(pa.concat_tables([table, addition]), path)
 
 
@@ -91,8 +105,7 @@ class MatchObservationTests(TempDirTestCase):
         append_field_rows(root, rows)
 
     def test_build_deduplicates_and_labels_all_v1_evidence(self):
-        root = self.tmp()
-        write_export(root)
+        root = write_export(self.tmp())
         result = observations.build(root)
 
         self.assertEqual(len(result["ammo_changes"]), 1)
@@ -102,9 +115,8 @@ class MatchObservationTests(TempDirTestCase):
                          {"CurrentEquippable", "NewCurrentEquippable"})
         self.assertTrue(all(row["duration_ms"] is None
                             for row in result["equip_intervals"]))
-        self.assertEqual(result["equip_intervals"][0]["inventory_component_guid"], 700)
-        self.assertEqual(result["equip_intervals"][0]["inventory_actor_guid"], 701)
-        self.assertEqual(result["equip_intervals"][0]["owner_guid"], 600)
+        self.assert_fields(result["equip_intervals"][0], inventory_component_guid=700,
+                           inventory_actor_guid=701, owner_guid=600)
         self.assertIsNone(result["reload_intervals"][0]["duration_ms"])
         self.assertEqual(result["reload_intervals"][0]["observed_span_ms"], 13)
         self.assertTrue(result["reload_intervals"][0]["left_censored"])
@@ -115,8 +127,8 @@ class MatchObservationTests(TempDirTestCase):
         self.assertEqual(result["round_balances"][1]["owner_controller_guid"], 42)
         self.assertEqual(result["round_balances"][1]["player_join_source"],
                          "OwnerExclusivePlayerInfo.Owner@time -> BombPlayerState.Owner@time")
-        self.assertEqual(result["round_balances"][2]["owner_controller_guid"], 43)
-        self.assertEqual(result["round_balances"][2]["player_state_guid"], 602)
+        self.assert_fields(result["round_balances"][2], owner_controller_guid=43,
+                           player_state_guid=602)
         self.assertEqual(result["round_balances"][1]["round_info_slot"], 3)
         self.assertEqual({row["source"] for row in result["team_loadouts"]},
                          {"BaseTeamState", "BombGameState.TeamEconomy"})
@@ -124,10 +136,8 @@ class MatchObservationTests(TempDirTestCase):
                             for row in result["team_loadouts"]))
         self.assertEqual(result["money_decreases"][0]["amount"], 300)
         self.assertEqual(len(result["transaction_snapshots"]), 1)
-        self.assertEqual(result["transaction_snapshots"][0]["source_packet_id"], 2)
-        self.assertEqual(result["transaction_snapshots"][0]["round_ordinal"], 0)
-        self.assertEqual(result["transaction_snapshots"][0]["nearby_money_decrease_count_2s"], 1)
-        self.assertEqual(result["transaction_snapshots"][0]["transaction_source"], 2)
+        self.assert_fields(result["transaction_snapshots"][0], source_packet_id=2, round_ordinal=0,
+                           nearby_money_decrease_count_2s=1, transaction_source=2)
         self.assertIn("state transition; not a purchase ledger",
                       result["transaction_snapshots"][0]["evidence"])
         self.assertEqual(result["attribution_coverage"]["equip_owner_outer"], {
@@ -138,8 +148,7 @@ class MatchObservationTests(TempDirTestCase):
         self.assertEqual(result["attribution_coverage"]["round_balance_player"]["joined"], 3)
 
     def test_familiar_scalar_names_still_require_the_right_group(self):
-        root = self.tmp()
-        write_export(root)
+        root = write_export(self.tmp())
         expected = observations.build(root)
         append_field_rows(root, [
             (110, 5, 601, 500, "OwnerExclusivePlayerInfo", "Money", 1, None),
@@ -150,8 +159,7 @@ class MatchObservationTests(TempDirTestCase):
         self.assertEqual(observations.build(root), expected)
 
     def test_identical_writes_after_a_close_begin_a_new_inventory_interval(self):
-        root = self.tmp()
-        write_export(root)
+        root = write_export(self.tmp())
         append_field_rows(root, [
             (6, 1, 701, 700, "AresInventory", "CurrentEquippable", 200, None),
             (6, 2, 701, 700, "AresInventory", "CurrentEquippable", 200, None),
@@ -166,8 +174,7 @@ class MatchObservationTests(TempDirTestCase):
                          [(5, 6, "actor_close"), (6, None, "end_of_stream")])
 
     def test_same_state_reobserved_at_round_reset_restores_only_left_censored_evidence(self):
-        root = self.tmp()
-        write_export(root)
+        root = write_export(self.tmp())
         append_field_rows(root, [
             (15, 2, 0, 300, "EquippableStateMachineComponent", "CurrentState", 400, None),
             (17, 3, 0, 300, "EquippableStateMachineComponent", "CurrentState", 400, None),
@@ -179,8 +186,7 @@ class MatchObservationTests(TempDirTestCase):
                          [(12, 15, "first_observation", None), (15, 25, "after_round_reset", None)])
 
     def test_component_suffixes_and_foreign_array_paths_do_not_produce_evidence(self):
-        root = self.tmp()
-        write_export(root)
+        root = write_export(self.tmp())
         before = observations.build(root)
         append_field_rows(root, [
             (15, 5, 0, 100, "NotAmmoComponent", "AuthResourceAmount", 25, None),
@@ -192,8 +198,7 @@ class MatchObservationTests(TempDirTestCase):
         self.assertEqual(observations.build(root), before)
 
     def test_purchase_and_inventory_writes_require_a_component(self):
-        root = self.tmp()
-        write_export(root)
+        root = write_export(self.tmp())
         append_field_rows(root, [
             (140, 1, 910, None, "PurchasedItemComponent", "PurchasingPlayerState", 600, None),
             (141, 2, 910, None, "PurchasedItemComponent", "Purchaseable", 200, None),
@@ -213,8 +218,7 @@ class MatchObservationTests(TempDirTestCase):
                          [(6, 1), (6, 2)])
 
     def test_information_actor_cannot_identify_itself_as_the_controller(self):
-        root = self.tmp()
-        write_export(root)
+        root = write_export(self.tmp())
         append_field_rows(root, [(101, 4, 601, 0, "OwnerExclusivePlayerInfo", "Owner", 601, None)])
         self.assert_export_refused(observations.main, root, root / "report.json", prior=b"saved")
 
@@ -242,8 +246,7 @@ class MatchObservationTests(TempDirTestCase):
                 self.assert_export_refused(observations.main, root, root / "report.json", prior=b"saved")
 
     def test_present_raw_payloads_and_other_projections_must_agree(self):
-        root = self.tmp()
-        write_export(root)
+        root = write_export(self.tmp())
         path = root / "fields.parquet"
         table = read_parquet(path)
         for value, raw, bits in ((True, None, None), (None, b"abcd", 32), (None, bytes(4), 31)):
@@ -271,11 +274,9 @@ class MatchObservationTests(TempDirTestCase):
             self.assertEqual(result["ammo_changes"][0]["weapon_rpc_within_300ms"], count)
             self.assertEqual(result["ammo_decrease_weapon_rpc_within_300ms"],
                              {k: int(k == tally) for k in observations.WEAPON_RPC_TALLY})
-        root = self.tmp()
-        write_export(root)
-        net = read_parquet(root / "net_guids.parquet").to_pylist()
-        pq.write_table(pa.Table.from_pylist([dict(r, outer_net_guid=None) if r["net_guid"] == 100
-                                             else r for r in net]), root / "net_guids.parquet")
+        root = write_export(self.tmp())
+        with edit_rows(root / "net_guids.parquet") as net:
+            next(r for r in net if r["net_guid"] == 100)["outer_net_guid"] = None
         result = observations.build(root)
         self.assertIsNone(result["ammo_changes"][0]["weapon_rpc_within_300ms"])
         self.assertEqual(result["ammo_decrease_weapon_rpc_within_300ms"]["no_weapon"], 1)
@@ -302,11 +303,10 @@ class MatchObservationTests(TempDirTestCase):
         self.assertIsNone(compact[2][2])
 
     def test_reload_conflict_closes_at_an_unknown_boundary(self):
-        root = self.tmp()
-        write_export(root)
+        root = write_export(self.tmp())
         append_field_rows(root, [
-            (20, 3, 0, 300, "/Script/ShooterGame.EquippableStateMachineComponent", "CurrentState", 400, None),
-            (20, 3, 0, 300, "/Script/ShooterGame.EquippableStateMachineComponent", "CurrentState", 401, None),
+            (20, 3, 0, 300, STATE_MACHINE, "CurrentState", 400, None),
+            (20, 3, 0, 300, STATE_MACHINE, "CurrentState", 401, None),
         ])
         result = observations.build(root)
 
@@ -318,31 +318,25 @@ class MatchObservationTests(TempDirTestCase):
         self.assertEqual(interval["end_boundary"], "ambiguous_same_packet")
 
     def test_reload_magazine_evidence_is_same_weapon_and_inside_interval(self):
-        root = self.tmp()
-        write_export(root)
+        root = write_export(self.tmp())
         append_field_rows(root, [
-            # 30 -> 35 is a positive magazine observation while the
-            # observed ReloadState interval is still open.
-            (18, 2, 0, 100, "/Script/ShooterGame.AmmoComponent", "AuthResourceAmount", 35, None),
-            # Different component/object has no proven same-weapon outer
-            # join and must not be attached.
-            (19, 1, 0, 999, "/Script/ShooterGame.AmmoComponent", "AuthResourceAmount", 99, None),
+            # Only the first magazine has the right weapon outer.
+            (18, 2, 0, 100, AMMO, "AuthResourceAmount", 35, None),
+            (19, 1, 0, 999, AMMO, "AuthResourceAmount", 99, None),
         ])
         result = observations.build(root)
 
         interval = result["reload_intervals"][0]
-        self.assertEqual(interval["magazine_increase_count"], 1)
-        self.assertEqual(interval["magazine_increase_join"],
-                         "same_weapon_outer_guid; observed_interval")
+        self.assert_fields(interval, magazine_increase_count=1,
+                           magazine_increase_join="same_weapon_outer_guid; observed_interval")
         self.assertEqual(len(result["reload_magazine_increases"]), 1)
-        self.assertEqual(result["reload_magazine_increases"][0]["time_ms"], 18)
-        self.assertEqual(result["reload_magazine_increases"][0]["magazine_component_guid"], 100)
+        self.assert_fields(result["reload_magazine_increases"][0], time_ms=18,
+                           magazine_component_guid=100)
 
     def test_unknown_state_path_breaks_reload_interval(self):
-        root = self.tmp()
-        write_export(root)
+        root = write_export(self.tmp())
         append_field_rows(root, [
-            (20, 2, 0, 300, "/Script/ShooterGame.EquippableStateMachineComponent", "CurrentState", 999, None),
+            (20, 2, 0, 300, STATE_MACHINE, "CurrentState", 999, None),
         ])
         result = observations.build(root)
 
@@ -352,12 +346,11 @@ class MatchObservationTests(TempDirTestCase):
         self.assertTrue(interval["left_censored"])
 
     def test_known_nonreload_then_reload_empty_has_observed_entry(self):
-        root = self.tmp()
-        write_export(root)
+        root = write_export(self.tmp())
         self._replace_state_rows(root, [
-            (5, 1, 0, 300, "/Script/ShooterGame.EquippableStateMachineComponent", "CurrentState", 401, None),
-            (12, 1, 0, 300, "/Script/ShooterGame.EquippableStateMachineComponent", "CurrentState", 402, None),
-            (25, 1, 0, 300, "/Script/ShooterGame.EquippableStateMachineComponent", "CurrentState", 401, None),
+            (5, 1, 0, 300, STATE_MACHINE, "CurrentState", 401, None),
+            (12, 1, 0, 300, STATE_MACHINE, "CurrentState", 402, None),
+            (25, 1, 0, 300, STATE_MACHINE, "CurrentState", 401, None),
         ])
         result = observations.build(root)
 
@@ -368,44 +361,48 @@ class MatchObservationTests(TempDirTestCase):
         self.assertEqual(interval["end_boundary"], "state_change")
 
     def test_first_reload_normal_exit_is_left_censored(self):
-        root = self.tmp(); write_export(root)
+        root = write_export(self.tmp())
         interval = observations.build(root)["reload_intervals"][0]
         self.assertTrue(interval["left_censored"])
         self.assertFalse(interval["right_censored"])
 
     def test_known_idle_reload_stream_end_is_not_left_censored(self):
-        root = self.tmp(); write_export(root)
+        root = write_export(self.tmp())
         self._replace_state_rows(root, [
-            (5, 1, 0, 300, "/Script/ShooterGame.EquippableStateMachineComponent", "CurrentState", 401, None),
-            (12, 1, 0, 300, "/Script/ShooterGame.EquippableStateMachineComponent", "CurrentState", 400, None),
+            (5, 1, 0, 300, STATE_MACHINE, "CurrentState", 401, None),
+            (12, 1, 0, 300, STATE_MACHINE, "CurrentState", 400, None),
         ])
         interval = observations.build(root)["reload_intervals"][0]
         self.assertFalse(interval["left_censored"])
         self.assertTrue(interval["right_censored"])
 
     def test_same_timestamp_later_packet_is_inside_but_boundary_packet_is_excluded(self):
-        root = self.tmp(); write_export(root)
+        root = write_export(self.tmp())
         append_field_rows(root, [
-            # Same state-entry packet is unorderable and excluded; packet 2
-            # at the same timestamp is strictly inside the interval.
-            (12, 1, 0, 100, "/Script/ShooterGame.AmmoComponent", "AuthResourceAmount", 35, None),
-            (12, 2, 0, 100, "/Script/ShooterGame.AmmoComponent", "AuthResourceAmount", 40, None),
+            # Only the second packet is strictly inside the state interval.
+            (12, 1, 0, 100, AMMO, "AuthResourceAmount", 35, None),
+            (12, 2, 0, 100, AMMO, "AuthResourceAmount", 40, None),
         ])
         rows = observations.build(root)["reload_magazine_increases"]
         self.assertEqual([(row["time_ms"], row["packet_id"]) for row in rows], [(12, 2)])
 
     def test_unknown_then_reload_is_left_censored(self):
-        root = self.tmp(); write_export(root)
+        root = write_export(self.tmp())
         append_field_rows(root, [
-            (13, 1, 0, 300, "/Script/ShooterGame.EquippableStateMachineComponent", "CurrentState", 999, None),
-            (14, 1, 0, 300, "/Script/ShooterGame.EquippableStateMachineComponent", "CurrentState", 400, None),
+            (13, 1, 0, 300, STATE_MACHINE, "CurrentState", 999, None),
+            (14, 1, 0, 300, STATE_MACHINE, "CurrentState", 400, None),
         ])
         rows = observations.build(root)["reload_intervals"]
-        self.assertTrue(rows[-1]["left_censored"])
+        first, second = rows
+        self.assert_fields(first, from_ms=12, to_ms=13, observed_span_ms=1, duration_ms=None,
+                           start_boundary="after_round_reset", end_boundary="unknown_state_path",
+                           left_censored=True, right_censored=True, closed_by_state_change=False)
+        self.assert_fields(second, from_ms=14, to_ms=25, observed_span_ms=11, duration_ms=None,
+                           start_boundary="after_unknown_state_path", end_boundary="state_change",
+                           left_censored=True, right_censored=False, closed_by_state_change=True)
 
     def test_empty_fields_still_requires_the_observation_columns(self):
-        root = self.tmp()
-        write_export(root)
+        root = write_export(self.tmp())
         fields, out = root / "fields.parquet", root / "report.json"
         empty = read_parquet(fields).slice(0, 0)
         pq.write_table(empty, fields)
@@ -437,8 +434,7 @@ class MatchObservationTests(TempDirTestCase):
                     self.assertIn(column, error)
 
     def test_untyped_writes_break_scalar_history_and_owner_joins(self):
-        root = self.tmp()
-        write_export(root)
+        root = write_export(self.tmp())
         append_field_rows(root, [
             (15, 20, 0, 300, "EquippableStateMachineComponent", "CurrentState", None, None),
             (15, 20, 0, 100, "AmmoComponent", "AuthResourceAmount", None, None),
@@ -448,14 +444,12 @@ class MatchObservationTests(TempDirTestCase):
             (95, 20, 0, 500, "MoneyManagementComponent", "Money", None, None),
         ])
         report = observations.build(root)
-        self.assertEqual(report["ammo_changes"], [])
-        self.assertEqual(report["money_decreases"], [])
+        self.assert_fields(report, ammo_changes=[], money_decreases=[])
         self.assertEqual(len(report["defuse_progress_transitions"]), 1)
         self.assertIsNone(report["round_balances"][1]["player_state_guid"])
         self.assertEqual(report["reload_intervals"][0]["end_boundary"], "untyped_value")
         self.assertIsNone(report["reload_intervals"][0]["duration_ms"])
-        self.assertEqual(report["equip_intervals"][0]["end_boundary"], "untyped_value")
-        self.assertEqual(report["equip_intervals"][0]["to_ms"], 15)
+        self.assert_fields(report["equip_intervals"][0], end_boundary="untyped_value", to_ms=15)
         for name in ("CurrentState", "AuthResourceAmount", "CurrentEquippable", "DefuseProgress",
                      "Owner", "Money"):
             self.assertEqual(report["untyped_value_counts"][name], 1, name)
@@ -463,8 +457,7 @@ class MatchObservationTests(TempDirTestCase):
         self.assertFalse(any(report["ambiguous_same_packet_counts"].values()))
 
     def test_missing_component_guids_do_not_join_disjoint_actors(self):
-        root = self.tmp()
-        write_export(root)
+        root = write_export(self.tmp())
         append_field_rows(root, [
             (110, 1, 600, None, "MoneyManagementComponent", "Money", 5000, None),
             (120, 2, 602, None, "MoneyManagementComponent", "Money", 800, None),
@@ -478,8 +471,7 @@ class MatchObservationTests(TempDirTestCase):
         self.assertEqual([x["amount"] for x in report["money_decreases"]], [300])
 
     def test_cli_brackets_optional_actors_and_all_input_tables(self):
-        root = self.tmp()
-        write_export(root)
+        root = write_export(self.tmp())
         output = root / "match.json"
         report = observations.extract(root)
         proof = report["provenance"]
@@ -497,11 +489,13 @@ class MatchObservationTests(TempDirTestCase):
             self.assert_export_refused(observations.main, root, output, prior=b"safe")
 
     def test_optional_integer_key_nulls_remain_valid(self):
-        root = self.tmp()
-        write_export(root)
+        root = write_export(self.tmp())
         replace_column_value(root / "fields.parquet", "object_net_guid", None)
         replace_column_value(root / "net_guids.parquet", "outer_net_guid", None)
-        observations.build(root)
+        report = observations.build(root)
+        self.assert_fields(report, schema_version=1, reload_intervals=[], equip_intervals=[], ammo_changes=[])
+        self.assertEqual(report["defuse_completions"],
+                         [{"time_ms": 55, "source": "events.spikeDefused", "authoritative": True}])
 
     def test_nontext_labels_and_wrong_numeric_types_never_publish(self):
         root = self.tmp()
@@ -560,30 +554,29 @@ class MatchObservationTests(TempDirTestCase):
                     self.assert_export_refused(observations.main, root, root / "report.json", prior=b"saved")
 
     def test_a_repeated_net_guid_fails_loudly(self):
-        root = self.tmp(); write_export(root)
+        root = write_export(self.tmp())
         net = read_parquet(root / "net_guids.parquet")
         pq.write_table(pa.concat_tables([net, net.slice(0, 1)]), root / "net_guids.parquet")
         with self.assertRaisesRegex(ValueError, "repeats"):
             observations.build(root)
 
     def test_a_second_weapons_magazine_does_not_join(self):
-        root = self.tmp(); write_export(root)
+        root = write_export(self.tmp())
         net = read_parquet(root / "net_guids.parquet")
         pq.write_table(pa.concat_tables([net, pa.table({
             "net_guid": [101], "path": ["MagazineAmmo"], "outer_net_guid": [201],
         })]), root / "net_guids.parquet")
         append_field_rows(root, [
-            (10, 1, 0, 101, "/Script/ShooterGame.AmmoComponent", "AuthResourceAmount", 30, None),
-            (18, 1, 0, 101, "/Script/ShooterGame.AmmoComponent", "AuthResourceAmount", 35, None),
+            (10, 1, 0, 101, AMMO, "AuthResourceAmount", 30, None),
+            (18, 1, 0, 101, AMMO, "AuthResourceAmount", 35, None),
         ])
         rows = observations.build(root)["reload_magazine_increases"]
         self.assertEqual(rows, [])
 
     def test_round_reset_breaks_reload_magazine_join(self):
-        root = self.tmp()
-        write_export(root)
+        root = write_export(self.tmp())
         append_field_rows(root, [
-            (18, 2, 0, 100, "/Script/ShooterGame.AmmoComponent", "AuthResourceAmount", 35, None),
+            (18, 2, 0, 100, AMMO, "AuthResourceAmount", 35, None),
         ])
         events = read_parquet(root / "events.parquet")
         pq.write_table(pa.concat_tables([events, pa.table({
@@ -609,7 +602,7 @@ class MatchObservationTests(TempDirTestCase):
         write_export(original)
         write_export(shuffled)
         conflict = [
-            (80, 1, 900, 0, "/Script/ShooterGame.BaseTeamState", "LoadoutValue", 5100, None),
+            (80, 1, 900, 0, TEAM, "LoadoutValue", 5100, None),
         ]
         append_field_rows(original, conflict)
         append_field_rows(shuffled, conflict)
@@ -626,14 +619,13 @@ class MatchObservationTests(TempDirTestCase):
         self.assertEqual(result["ambiguous_same_packet_counts"]["team_loadout"], 1)
 
     def test_owner_join_does_not_look_ahead_to_a_later_same_time_packet(self):
-        root = self.tmp()
-        write_export(root)
+        root = write_export(self.tmp())
         append_field_rows(root, [
-            (82, 1, 601, 0, "/Script/ShooterGame.OwnerExclusivePlayerInfo", "RoundInfos[5].EndOfRoundMoney", 1200, None),
+            (82, 1, 601, 0, PLAYER_INFO, "RoundInfos[5].EndOfRoundMoney", 1200, None),
             (95, 1, 700, 0, observations.PLAYER_STATE_GROUPS[1], "Owner", 101, None),
-            (96, 1, 701, 0, "/Script/ShooterGame.OwnerExclusivePlayerInfo", "Owner", 101, None),
-            (97, 1, 701, 0, "/Script/ShooterGame.OwnerExclusivePlayerInfo", "RoundInfos[6].EndOfRoundMoney", 700, None),
-            (104, 4, 910, 911, "/Script/ShooterGame.PurchasedItemComponent", "Purchaseable", 0, None),
+            (96, 1, 701, 0, PLAYER_INFO, "Owner", 101, None),
+            (97, 1, 701, 0, PLAYER_INFO, "RoundInfos[6].EndOfRoundMoney", 700, None),
+            (104, 4, 910, 911, PURCHASE, "Purchaseable", 0, None),
         ])
         result = observations.build(root)
 
@@ -643,12 +635,10 @@ class MatchObservationTests(TempDirTestCase):
         self.assertEqual(next(r["player_state_guid"] for r in result["round_balances"]
                               if r["round_info_slot"] == 6), 700)
         self.assertEqual(len(result["transaction_snapshots"]), 1)
-        self.assertEqual(balance["owner_controller_guid"], 42)
-        self.assertEqual(balance["player_state_guid"], 600)
+        self.assert_fields(balance, owner_controller_guid=42, player_state_guid=600)
 
     def test_all_zero_starts_are_counted_without_publishing_a_balance(self):
-        root = self.tmp()
-        write_export(root)
+        root = write_export(self.tmp())
         path = root / "fields.parquet"
         fields = read_parquet(path)
         values = fields["value_i64"].to_pylist()
@@ -662,12 +652,10 @@ class MatchObservationTests(TempDirTestCase):
         self.assertIn("  suppressed zero round starts: 1", list(observations.summary(result, path)))
 
     def test_zero_start_is_evidence_in_a_populated_export_and_zero_ends_always_are(self):
-        root = self.tmp()
-        write_export(root)
-        info = "/Script/ShooterGame.OwnerExclusivePlayerInfo"
+        root = write_export(self.tmp())
         append_field_rows(root, [
-            (93, 1, 601, 0, info, "RoundInfos[5].StartOfRoundMoney", 0, None),
-            (94, 2, 601, 0, info, "RoundInfos[5].EndOfRoundMoney", 0, None),
+            (93, 1, 601, 0, PLAYER_INFO, "RoundInfos[5].StartOfRoundMoney", 0, None),
+            (94, 2, 601, 0, PLAYER_INFO, "RoundInfos[5].EndOfRoundMoney", 0, None),
         ])
         result = observations.build(root)
         self.assertEqual([(r["value_kind"], r["money"]) for r in result["round_balances"][-2:]],
@@ -676,20 +664,17 @@ class MatchObservationTests(TempDirTestCase):
         self.assertIn("  suppressed zero round starts: 0", list(observations.summary(result, root)))
 
     def test_a_cleared_owner_ends_the_round_balance_join(self):
-        """Owner 43 is cleared to 0 on both links (a disconnect), then a
-        balance is written: no controller holds it, so no player joins."""
-        root = self.tmp()
-        write_export(root)
+        root = write_export(self.tmp())
         append_field_rows(root, [
-            (95, 1, 602, 0, "/Game/GameModes/Bomb/BombPlayerState.BombPlayerState_C", "Owner", 0, None),
-            (95, 2, 601, 0, "/Script/ShooterGame.OwnerExclusivePlayerInfo", "Owner", 0, None),
-            (100, 1, 601, 0, "/Script/ShooterGame.OwnerExclusivePlayerInfo", "RoundInfos[6].EndOfRoundMoney", 1300, None),
+            (95, 1, 602, 0, PLAYER_STATE, "Owner", 0, None),
+            (95, 2, 601, 0, PLAYER_INFO, "Owner", 0, None),
+            (100, 1, 601, 0, PLAYER_INFO, "RoundInfos[6].EndOfRoundMoney", 1300, None),
         ])
         result = observations.build(root)
 
         balance = next(row for row in result["round_balances"] if row["round_info_slot"] == 6)
-        self.assertEqual((balance["owner_controller_guid"], balance["player_state_guid"],
-                          balance["player_join_source"]), (0, None, "unavailable"))
+        self.assert_fields(balance, owner_controller_guid=0, player_state_guid=None,
+                           player_join_source="unavailable")
         self.assertEqual(result["attribution_coverage"]["round_balance_player"]["joined"], 3)
 
     def test_packet_order_is_stable_when_source_rows_are_shuffled(self):
@@ -702,8 +687,7 @@ class MatchObservationTests(TempDirTestCase):
                          observations._changes(list(reversed(samples))))
 
     def test_round_balance_player_stays_null_without_the_owner_chain(self):
-        root = self.tmp()
-        write_export(root)
+        root = write_export(self.tmp())
         table = read_parquet(root / "fields.parquet")
         keep = pa.array([
             not (group.endswith("BombPlayerState_C") and name == "Owner")
@@ -721,8 +705,6 @@ class MatchObservationTests(TempDirTestCase):
 
     @staticmethod
     def _team_switch(root: Path, events: dict, money: list[tuple], buyer_snapshot_ms=None):
-        """Append switch/round events, a Money component 510 of PlayerState 610,
-        and optionally a PurchasedItemComponent snapshot of that player."""
         net = read_parquet(root / "net_guids.parquet")
         pq.write_table(pa.concat_tables([net, pa.table({
             "net_guid": [510, 511], "path": pa.array([None, None], pa.string()),
@@ -730,20 +712,14 @@ class MatchObservationTests(TempDirTestCase):
         })]), root / "net_guids.parquet")
         old = read_parquet(root / "events.parquet")
         pq.write_table(pa.concat_tables([old, pa.table(events)]), root / "events.parquet")
-        group = "/Script/ShooterGame.MoneyManagementComponent"
-        rows = [(time_ms, packet_id, 0, component, group, "Money", value, None)
-                for time_ms, packet_id, component, value in money]
+        rows = money_rows(money)
         if buyer_snapshot_ms is not None:
-            item = "/Script/ShooterGame.PurchasedItemComponent"
-            rows += [(buyer_snapshot_ms, 1, 920, 921, item, "PurchasingPlayerState", 610, None),
-                     (buyer_snapshot_ms, 1, 920, 921, item, "Purchaseable", 202, None)]
+            rows.extend(purchase_rows(buyer_snapshot_ms, 1, 610, 202, actor=920, component=921))
         append_field_rows(root, rows)
 
     def test_team_switch_credit_reset_is_not_a_money_decrease(self):
-        """Shaped like 0002c486 (13.02): the resets 8 ms after switchTeams,
-        before the round start, are no snapshot's nearest decrease."""
-        root = self.tmp()
-        write_export(root)
+        """The first reset occurs 8 ms after the switch and before the round start."""
+        root = write_export(self.tmp())
         self._team_switch(
             root, {"group": ["switchTeams", "roundStarted"], "time1": [200, 250]},
             [(100, 1, 510, 5200), (208, 2, 510, 800),
@@ -769,8 +745,7 @@ class MatchObservationTests(TempDirTestCase):
     def test_a_carried_over_800_then_a_buy_after_the_round_start_is_a_decrease(self):
         """The buy's collapsed interval spans the switch; its own time does not
         (see `_team_switch_windows`)."""
-        root = self.tmp()
-        write_export(root)
+        root = write_export(self.tmp())
         self._team_switch(
             root, {"group": ["switchTeams", "roundStarted"], "time1": [200, 250]},
             [(100, 1, 510, 800), (208, 2, 510, 800), (300, 3, 510, 300)],
@@ -780,16 +755,14 @@ class MatchObservationTests(TempDirTestCase):
         self.assertEqual(result["money_decreases_in_team_switch_window"], [])
         buy = next(row for row in result["money_decreases"]
                    if row["money_component_guid"] == 510)
-        self.assertEqual((buy["time_ms"], buy["before"], buy["after"]), (300, 800, 300))
+        self.assert_fields(buy, time_ms=300, before=800, after=300)
         snapshot = next(row for row in result["transaction_snapshots"]
                         if row["purchasing_player_state_guid"] == 610)
-        self.assertEqual(snapshot["nearest_money_decrease_ms"], 300)
-        self.assertEqual(snapshot["nearest_money_decrease_amount"], 500)
+        self.assert_fields(snapshot, nearest_money_decrease_ms=300, nearest_money_decrease_amount=500)
 
     def test_a_final_switch_with_no_later_round_start_windows_to_the_end(self):
         """As in the overtime replays that end soon after their last switch."""
-        root = self.tmp()
-        write_export(root)
+        root = write_export(self.tmp())
         self._team_switch(root, {"group": ["switchTeams"], "time1": [200]},
                           [(100, 1, 510, 300), (208, 2, 510, 0)])
         result = observations.build(root)
@@ -800,8 +773,7 @@ class MatchObservationTests(TempDirTestCase):
         self.assertEqual(result["team_switch_windows"]["closed_by_end_of_stream"], 1)
 
     def test_a_decrease_before_the_switch_is_untouched(self):
-        root = self.tmp()
-        write_export(root)
+        root = write_export(self.tmp())
         self._team_switch(
             root, {"group": ["switchTeams", "roundStarted"], "time1": [200, 250]},
             [(100, 1, 510, 5200), (199, 2, 510, 800)])
@@ -810,19 +782,16 @@ class MatchObservationTests(TempDirTestCase):
         self.assertEqual(result["money_decreases_in_team_switch_window"], [])
         self.assertIn(199, [row["time_ms"] for row in result["money_decreases"]])
 
-    def _transactions(self, root, money, snapshots):
-        write_export(root)
-        m, p = "/Script/ShooterGame.MoneyManagementComponent", "/Script/ShooterGame.PurchasedItemComponent"
-        rows = [(t, i, 0, c, m, "Money", v, None) for t, i, c, v in money]
-        for i, (t, buyer, item) in enumerate(snapshots):
-            rows += [(t, i + 1, 910, 911, p, "PurchasingPlayerState", buyer, None),
-                     (t, i + 1, 910, 911, p, "Purchaseable", item, None)]
+    def _transactions(self, money, snapshots):
+        root = write_export(self.tmp())
+        rows = money_rows(money)
+        for packet, (t, buyer, item) in enumerate(snapshots, 1):
+            rows.extend(purchase_rows(t, packet, buyer, item))
         append_field_rows(root, rows)
         return observations.build(root)
 
     def test_transaction_snapshot_duplicate_times_and_tie_keep_insertion_order(self):
-        root = self.tmp()
-        result = self._transactions(root, [
+        result = self._transactions([
             (0, 1, 100, 1100), (0, 1, 300, 1200),
             (10, 2, 100, 1000), (10, 2, 300, 1000),
             (4900, 3, 100, 1600), (4900, 3, 300, 1600),
@@ -835,8 +804,7 @@ class MatchObservationTests(TempDirTestCase):
         self.assertEqual(rows, [(10, 2, 10, 100), (15, 2, 10, 100), (5100, 2, 5200, 500)])
 
     def test_transaction_snapshot_window_boundaries_and_empty_buyer(self):
-        root = self.tmp()
-        result = self._transactions(root, [
+        result = self._transactions([
             (0, 1, 100, 1100), (0, 2, 100, 1000), (3999, 3, 100, 2000), (4000, 4, 100, 1000),
             (0, 1, 300, 1200), (0, 2, 300, 1000), (3999, 3, 300, 2100), (4001, 4, 300, 1000),
             (0, 1, 400, 1100), (0, 2, 400, 1000),
@@ -849,12 +817,11 @@ class MatchObservationTests(TempDirTestCase):
                          [(0, None, None)] * 3)
 
     def test_a_non_finite_defuse_progress_is_an_unknown_boundary_and_counted(self):
-        root = self.tmp()
-        write_export(root)
+        root = write_export(self.tmp())
         append_field_rows(root, [
-            (45, 1, 800, 0, "/Game/GameModes/Bomb/TimedBomb.TimedBomb_C",
+            (45, 1, 800, 0, BOMB,
              "DefuseProgress", None, float("nan")),
-            (55, 1, 800, 0, "/Game/GameModes/Bomb/TimedBomb.TimedBomb_C",
+            (55, 1, 800, 0, BOMB,
              "DefuseProgress", None, 1.0),
         ])
         result = observations.build(root)
@@ -865,21 +832,19 @@ class MatchObservationTests(TempDirTestCase):
         self.assertEqual(result["defuse_progress_transitions"][0]["delta_seconds"], -1.0)
 
     def test_conflicting_owner_values_in_one_packet_are_counted(self):
-        root = self.tmp()
-        write_export(root)
+        root = write_export(self.tmp())
         append_field_rows(root, [
-            (69, 2, 601, 0, "/Script/ShooterGame.OwnerExclusivePlayerInfo", "Owner", 43, None),
-            (69, 1, 600, 0, "/Game/GameModes/Bomb/BombPlayerState.BombPlayerState_C",
+            (69, 2, 601, 0, PLAYER_INFO, "Owner", 43, None),
+            (69, 1, 600, 0, PLAYER_STATE,
              "Owner", 43, None),
         ])
         result = observations.build(root)
 
         counts = result["ambiguous_same_packet_counts"]
-        self.assertEqual((counts["owner_info"], counts["player_owner"]), (1, 1))
+        self.assert_fields(counts, owner_info=1, player_owner=1)
 
     def test_summary_prints_every_list_and_ambiguous_counter_even_at_zero(self):
-        root = self.tmp()
-        write_export(root)
+        root = write_export(self.tmp())
         out = root / "observations.json"
         code, stdout, _ = run_cli(observations.main, "--export", root, "--out", out)
         self.assertEqual(code, 0)
@@ -896,8 +861,7 @@ class EquipIntervalEndTests(TempDirTestCase):
     """The fixture's inventory actor 701 writes at (5, 1) and (30, 1)."""
 
     def intervals(self, *closes) -> dict:
-        root = self.tmp()
-        write_export(root)
+        root = write_export(self.tmp())
         if closes:
             pq.write_table(pa.Table.from_pylist(
                 [{"time_ms": time, "packet_id": packet, "actor_net_guid": actor, "event": event}
@@ -909,19 +873,17 @@ class EquipIntervalEndTests(TempDirTestCase):
 
     def test_an_interval_without_a_later_write_ends_at_the_actors_close(self):
         rows = self.intervals((45, 9, 701, "close"), (46, 9, 700, "close"))
-        self.assertEqual(rows["CurrentEquippable"], (45, 40, "actor_close"))
-        self.assertEqual(rows["NewCurrentEquippable"], (45, 15, "actor_close"))
-        self.assertEqual(self.counts["actor_close"], 2)
-        self.assertEqual(self.counts["end_of_stream"], 0)
+        self.assert_fields(rows, CurrentEquippable=(45, 40, "actor_close"),
+                           NewCurrentEquippable=(45, 15, "actor_close"))
+        self.assert_fields(self.counts, actor_close=2, end_of_stream=0)
 
     def test_a_reopened_actor_uses_the_close_that_follows_the_start(self):
         rows = self.intervals((4, 1, 701, "close"), (60, 1, 701, "close"), (8, 1, 701, "open"))
         self.assertEqual(rows["CurrentEquippable"], (60, 55, "actor_close"))
 
     def test_the_next_write_ends_an_interval_before_a_later_close(self):
-        root = self.tmp()
-        write_export(root)
-        append_field_rows(root, [(35, 1, 701, 700, "/Script/ShooterGame.AresInventory",
+        root = write_export(self.tmp())
+        append_field_rows(root, [(35, 1, 701, 700, INVENTORY,
                                   "CurrentEquippable", 0, None)])
         pq.write_table(pa.table({"time_ms": [45], "packet_id": [1], "actor_net_guid": [701],
                                  "event": ["close"]}), root / "actors.parquet")
@@ -940,8 +902,7 @@ class EquipIntervalEndTests(TempDirTestCase):
 
 class CoverageSourceTests(TempDirTestCase):
     def test_the_round_balance_source_names_the_player_state_that_joined(self):
-        root = self.tmp()
-        write_export(root)
+        root = write_export(self.tmp())
         table = read_parquet(root / "fields.parquet")
         swiftplay = observations.PLAYER_STATE_GROUPS[1]
         groups = [swiftplay if "BombPlayerState" in group else group

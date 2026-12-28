@@ -448,6 +448,35 @@ class TimelineTests(TempDirTestCase):
             self.assertTrue(all(reader.closed for reader in readers))
 
 
+def _linear_step(active, dormant, ordinal, row):
+    same = active is not None and all(active[k] == row[k] for k in ("actor_net_guid", "channel_index"))
+    if row["event"] == "open":
+        if active is not None and not dormant:
+            return None, False, "reopen_without_close"
+        if not same:
+            active = {**row, "physical_row_ordinal": ordinal}
+        dormant = False
+    elif row["event"] == "close":
+        if active is None:
+            return None, False, "close_without_open"
+        if not same:
+            return None, False, "close_identity_mismatch"
+        active, dormant = None, False
+    elif row["event"] == "dormant" and active is not None:
+        if not same:
+            return None, False, "dormant_identity_mismatch"
+        dormant = True
+    return active, dormant, None
+
+
+def _linear_result(active, coordinate):
+    if active is None:
+        return None, "no_active_actor"
+    if any(active[k] != coordinate[k] for k in ("actor_net_guid", "channel_index")):
+        return None, "active_identity_mismatch"
+    return active, "active"
+
+
 def _linear_active_at(history, coordinate):
     """The per-coordinate whole-history scan, kept as the oracle."""
     clocks = [(r.get("time_ms"), r.get("packet_id")) for _, r in history]
@@ -461,34 +490,10 @@ def _linear_active_at(history, coordinate):
     for ordinal, row in history:
         if row["time_ms"] > coordinate["time_ms"]:
             break
-        if row["event"] == "open":
-            if active is not None:
-                if not dormant:
-                    return None, "reopen_without_close"
-                if (row["actor_net_guid"] != active["actor_net_guid"]
-                        or row["channel_index"] != active["channel_index"]):
-                    active = {**row, "physical_row_ordinal": ordinal}
-                dormant = False
-            else:
-                active = {**row, "physical_row_ordinal": ordinal}
-                dormant = False
-        elif row["event"] == "close":
-            if active is None:
-                return None, "close_without_open"
-            if any(active[k] != row[k] for k in ("actor_net_guid", "channel_index")):
-                return None, "close_identity_mismatch"
-            active = None
-            dormant = False
-        elif row["event"] == "dormant":
-            if active is not None:
-                if any(active[k] != row[k] for k in ("actor_net_guid", "channel_index")):
-                    return None, "dormant_identity_mismatch"
-                dormant = True
-    if active is None:
-        return None, "no_active_actor"
-    if any(active[k] != coordinate[k] for k in ("actor_net_guid", "channel_index")):
-        return None, "active_identity_mismatch"
-    return active, "active"
+        active, dormant, error = _linear_step(active, dormant, ordinal, row)
+        if error:
+            return None, error
+    return _linear_result(active, coordinate)
 
 
 def _linear_active_at_packet(history, coordinate):
@@ -503,38 +508,14 @@ def _linear_active_at_packet(history, coordinate):
         last = packet
         if packet == coordinate["packet_id"]:
             reason = "same_packet_boundary"
-        if row["event"] == "open":
-            if active is not None:
-                if not dormant:
-                    return None, "reopen_without_close"
-                if (row["actor_net_guid"] != active["actor_net_guid"]
-                        or row["channel_index"] != active["channel_index"]):
-                    active = {**row, "physical_row_ordinal": ordinal}
-                dormant = False
-            else:
-                active = {**row, "physical_row_ordinal": ordinal}
-                dormant = False
-        elif row["event"] == "close":
-            if active is None:
-                return None, "close_without_open"
-            if any(active[k] != row[k] for k in ("actor_net_guid", "channel_index")):
-                return None, "close_identity_mismatch"
-            active = None
-            dormant = False
-        elif row["event"] == "dormant":
-            if active is not None:
-                if any(active[k] != row[k] for k in ("actor_net_guid", "channel_index")):
-                    return None, "dormant_identity_mismatch"
-                dormant = True
+        active, dormant, error = _linear_step(active, dormant, ordinal, row)
+        if error:
+            return None, error
         states.append(active)
     if reason:
         return None, reason
     active = states[sum(r["packet_id"] < coordinate["packet_id"] for _, r in history)]
-    if active is None:
-        return None, "no_active_actor"
-    if any(active[k] != coordinate[k] for k in ("actor_net_guid", "channel_index")):
-        return None, "active_identity_mismatch"
-    return active, "active"
+    return _linear_result(active, coordinate)
 
 
 class IndexedLifetimeTests(unittest.TestCase):

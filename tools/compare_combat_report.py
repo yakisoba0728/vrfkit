@@ -1,23 +1,10 @@
 """Compare CombatReport values as multisets per path shape.
 
-A leaf-by-leaf path join under-counts: C# writes array positions into its own
-`Index` field while we encode the wire index in the path brackets. Comparing
-the multiset of values for each *shape* (indices collapsed) sidesteps that and
-still catches a wrong decoder, whose error changes the values themselves.
-Restricted to the leaves valplay derives metrics from.
-
-Three of the ten leaves are spelled differently on the wire (DamageRecieved,
-HitsRecieved, bDidKill), so our side is relabelled through the bundle
-adapter's declaration-aware names (shared so the two cannot drift);
-`INTERESTING` keeps the C# spelling.
-
-The reference is the C# reference parser's `export` of the 13.01 reference
-replay, kept machine-local because it carries per-player values; docs/USAGE.md
-section 6 has the commands that produce it. compare_rpc_params.py shares
-`parse_args`, `missing_input` and `verdict`.
-
-Usage:
-    python tools/compare_combat_report.py [--reference EVENTS] [--ours PARQUET]
+The C# reference stores positions in Index and vrfkit uses path brackets.
+Collapse positions and normalize the three differing leaf names through
+the valplay adapter. This checks values and multiplicities for ten metric
+leaves but cannot detect a pure permutation. Keep both exports local.
+See docs/USAGE.md section 6 for preparation.
 """
 
 import argparse
@@ -39,13 +26,9 @@ from bundle_payloads import (  # noqa: E402
     COMBAT_REPORT_GROUP, combat_report_leaf_name, declared_names,
 )
 
-#: The C# reference parser's export of replay 02d4d478.
-REFERENCE_DIR = r"%LOCALAPPDATA%\vrfkit\csharp-reference\02d4d478-1dfb-4412-9a77-29ca29105a9d"
-#: Its CombatReportComponent lines (the whole events.ndjson works too). The C#
-#: build must decode Rounds; one that keeps it a raw payload has no values.
-DEFAULT_REFERENCE = REFERENCE_DIR + r"\combat_report.ndjson"
-#: vrfkit's export of the same replay.
-DEFAULT_OURS = "out/nested/fields.parquet"
+REFERENCE_DIR = Path("out") / "csharp-reference"
+DEFAULT_REFERENCE = str(REFERENCE_DIR / "combat_report.ndjson")
+DEFAULT_OURS = str(Path("out") / "nested" / "fields.parquet")
 
 # The leaves that drive K/D/A, ADR, HS%, multikills and wallbangs.
 INTERESTING = {

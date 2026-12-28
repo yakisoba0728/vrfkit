@@ -3,7 +3,7 @@ import json
 import struct
 import unittest
 
-from support import TempDirTestCase, run_cli
+from support import TempDirTestCase, declaration_groups, run_cli
 from wire_fixtures import BitWriter, CHECKPOINT_FIELD_SCHEMA, array, field_row, packed
 from wire_bits import WireError
 from levitation_tracks import _point
@@ -169,14 +169,8 @@ def sample(guid=20, time=250, packet=59):
 
 def export(root, actors, rows, *, declarations=DECLARED, snapshots=(), movement=None, parent=400, build=BUILD,
            bindings=(), deaths=()):
-    # Reuse the GAS fixture's declarations, independently built item and
-    # two snapshots with repeated names. All application IDs are synthetic.
     manifest, tables = gas.fixture(rows, build=build)
-    manifest["net_field_export_groups"].extend([
-        {"path": path, "fields": [{"handle": h, "name": n, "compatible_checksum": c}
-                                  for h, (n, c) in fields.items()]}
-        for path, fields in declarations.items()])
-
+    manifest["net_field_export_groups"].extend(declaration_groups(declarations))
     tables["actors"] = (actors, None)
     guids, _ = tables["net_guids"]
     for row in guids:
@@ -232,22 +226,17 @@ class ReaderTests(TempDirTestCase):
         self.assertEqual(code, 0, receipt)
         self.assertEqual(receipt["counts"]["verified_proxies"], 60)
         zone, = out["zones"]
-        self.assertEqual(zone["zone_net_guid"], 300)
-        self.assertEqual(zone["end_ms"], 7250)
-        self.assertEqual(zone["position_status"], "decoded")
+        self.assert_fields(zone, zone_net_guid=300, end_ms=7250, position_status="decoded")
         cast = zone["cast"]
         self.assertIsNotNone(cast)
-        self.assertEqual((cast["caster_net_guid"], cast["ability_net_guid"], cast["projectile_net_guid"]),
-                         (80, 34000, 100))
-        self.assertEqual(cast["flag_delay_ms"], 6)
-        self.assertEqual(cast["setup_to_throw_ms"], 90)
+        self.assert_fields(cast, caster_net_guid=80, ability_net_guid=34000, projectile_net_guid=100,
+                           flag_delay_ms=6, setup_to_throw_ms=90)
         self.assertEqual(rows[cast["stop_call_row_ordinal"]]["field_name"], EXPLICIT)
         self.assertEqual(rows[cast["setup_row_ordinal"]]["field_name"], CALL)
         self.assertEqual(cast["impact_offset_ms"], 0)
         player, = zone["players"]
         self.assertEqual(player["player_start"], list(START))
-        self.assertEqual(player["movement"]["distance"], 0.5)
-        self.assertEqual(player["movement"]["movement_row_ordinal"], 0)
+        self.assert_fields(player["movement"], distance=0.5, movement_row_ordinal=0)
         self.assertEqual(len(player["effects"]), 1)
         effect, = player["effects"]
         self.assertEqual(effect["definition_path"], "Default__Buff_Paprika_X_BigLevitate_C")
@@ -261,8 +250,7 @@ class ReaderTests(TempDirTestCase):
         self.assertIsNotNone(pickup["landing"])
         self.assertEqual(pickup["release"]["actor_net_guid"], 106)
         self.assertEqual(pickup["landing"]["actor_net_guid"], 108)
-        self.assertEqual(pickup["closed_after_zone_ms"], 4002)
-        self.assertEqual(pickup["motion_rows"], 2)
+        self.assert_fields(pickup, closed_after_zone_ms=4002, motion_rows=2)
         self.assertTrue(pickup["first_motion_before_attach"])
         self.assertEqual(pickup["release_distance"], 0.)
         self.assertEqual(receipt["counts"]["unbound_motion_rows"], 1)
@@ -359,8 +347,7 @@ class ReaderTests(TempDirTestCase):
         code, rec, out = self.read(actors, rows)
         self.assertEqual(code, 0)
         self.assertEqual(out["zones"][0]["cast"]["flag_delay_ms"], 6)
-        self.assertEqual(rec["counts"]["setup_calls"], 2)
-        self.assertEqual(rec["counts"]["explicit_stops"], 1)
+        self.assert_fields(rec["counts"], setup_calls=2, explicit_stops=1)
         omitted = [r for r in out["windows"] if r["field_name"] == CALL]
         self.assertEqual([r["value"] for r in omitted], [{"parameter_present": False}] * 2)
 

@@ -1,4 +1,4 @@
-"""Read the four arrays of a main-stream ability statistics update.
+"""Read the four arrays of an ability statistics update in its own population.
 
 Match every physical child against the enclosing bits. EffectLocations has
 a physical array row before its elements. Effects and AffectedTargetsArray
@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from combat_reports import Write, _subject, _typed, main_children, physical_child
+from combat_reports import Write, _subject, _typed, array_children, physical_child
 import continuous_values as payload
 from extract_ability_stats import ARRAY, GROUP, nested_window
 from inventory_slots import BUILDS, LEGACY, row_reference
@@ -53,11 +53,12 @@ class Array:
     extra_zero: bool
 
 
-def _layout(build, fields):
+def _layout(build, fields, *, saved=False):
     expected = DECLARED.copy()
     if build in LEGACY and build != "++Ares-Core+release-12.03":
         expected[14] = expected[14][0], 2902927578
-    if build == "++Ares-Core+release-13.01" and len(fields) in (10, 15):
+    if ((build == "++Ares-Core+release-13.01" and len(fields) in (10, 15))
+            or (saved and build == "++Ares-Core+release-13.02" and len(fields) == 10)):
         end = 12 if len(fields) == 10 else 17
         expected = {k: pair for k, pair in expected.items() if k <= end}
     return build in BUILDS and fields == expected
@@ -107,10 +108,12 @@ def _value(h, row, i, resolve):
 
 
 class Decoder:
-    def __init__(self, roster):
+    def __init__(self, roster, *, checkpoint_index=None, slots=None):
         self.roster = roster
+        self.scope = checkpoint_index
         self.fields = roster.declared.get(GROUP, {})
-        self.valid = _layout(roster.build, self.fields)
+        saved = checkpoint_index is not None
+        self.valid = slots == (25 if saved else None) and _layout(roster.build, self.fields, saved=saved)
 
     def _array(self, parent, prefix, raw, width, rows, ordinal=None):
         try:
@@ -151,7 +154,7 @@ class Decoder:
         if (parent["group_path"] != GROUP or parent["handle"] != 2
                 or (parent["field_name"], parent["compatible_checksum"]) != DECLARED[2]):
             raise WireError("cast_parent")
-        children = main_children(rows, "cast_position")
+        children = array_children(rows, "cast_position", scope=self.scope)
         actor, obj = parent["actor_net_guid"], parent["object_net_guid"]
         who = self.roster.actors.on_channel(parent)
         if (not who or actor & 1 or not who["class_path"].endswith("_PC_C") or not obj or obj & 1

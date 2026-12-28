@@ -1,29 +1,16 @@
-"""Guards for the compatible-checksum type check, which is worth running only
-if four things hold, each breakable without anything else noticing:
-
-  * the formula reproduces checksums the game itself wrote -- the vectors
-    below are declared checksums from real replays, not computed values;
-  * a different type string does NOT reproduce them, so a match is evidence
-    of the type and not of the name alone;
-  * `untestable` never reaches the match count, and every counter prints
-    even at zero;
-  * the expected-mismatch list excuses exactly the shapes it names: any
-    other mismatch still fails, and an item that applies to the input and
-    covers nothing is STALE and fails.
-"""
+"""Verify declared checksums, type discrimination and exact mismatch exceptions."""
 import json
 import random
 import unittest
 from pathlib import Path
 from unittest import mock
 
-from support import TempDirTestCase, run_cli
+from support import TempDirTestCase, declaration_fields, run_cli, write_manifest
 import check_checksum_types as cct
+from checksum_model import EnumSignature
 
 
-# A second implementation of the formula, written from UE 5.3 FCrc rather than
-# from zlib: a CRC-32 table built here, `StrCrc32` feeding every TCHAR as four
-# bytes low byte first, `MemCrc32` over the little-endian static index.
+# Independent UE 5.3 FCrc, using four bytes per TCHAR and a little-endian static index.
 
 def _table():
     table = []
@@ -61,10 +48,7 @@ def ue_checksum(name, cpp_type, static_index=0, parent=0):
     return ue_mem_crc32_u32(static_index, crc)
 
 
-# Declared checksums from real replays (11.06-13.06), with the parent chain
-# that reproduces them. Chains the overlay needs are in PARENT_CHAINS with
-# their source; the formula-only ones have theirs beside the constant.
-# (wire name, name hashed, C++ type, chain links, declared checksum)
+# Declarations from 11.06 to 13.06 in (wire name, hashed name, C++ type, chain, checksum) order.
 
 TRANSFORM = (("Transform", "FTransform"),)
 SPAWN_TRANSFORM = (("SpawnTransform", "FTransform"),)
@@ -128,6 +112,55 @@ REPLAY_VECTORS = (
 
 
 class FormulaTests(unittest.TestCase):
+    def test_explicit_width_bound_enums_match_the_independent_tchar_reader(self):
+        for name, cpp, bits, parent, expected in (
+                ("Role", "TEnumAsByte<ENetRole>", 3, 0, 1710918439),
+                ("CurrentState", "EVoteState", 3, 0, 299573704),
+                ("RequestState", "EAresGunRequestState", 2, 858683953, 2305320373),
+                ("MatchTimeoutState", "EAresMatchTimeoutState", 3, 4262375574, 1899373293),
+                ("CompletionState", "EMatchCompletionState", 4, 1977073318, 1086860633),
+                ("RoundResult", "EAresRoundOutcome", 4, 2344899009, 933158172),
+                ("WinningTeamRole", "EAresTeamRole", 3, 2344899009, 1956960439),
+                ("TeamRole", "EAresTeamRole", 3, 317912611, 2303278884)):
+            with self.subTest(name=name):
+                base = ue_checksum(name, cpp, parent=parent)
+                self.assertEqual(ue_mem_crc32_u32(0, ue_mem_crc32_u32(bits, base)), expected)
+                self.assertEqual(cct.compatible_enum_checksum(name, cpp, bits, parent), expected)
+                self.assertNotEqual(cct.compatible_enum_checksum(name, cpp, bits + 1, parent), expected)
+                self.assertNotEqual(cct.compatible_enum_checksum(name, cpp, bits, parent + 1), expected)
+
+    def test_enum_requires_an_exact_width_and_parent(self):
+        for bits, parent in ((0, 0), (9, 0), (True, 0), (2., 0), (3, False), (3, -1), (3, 1 << 32)):
+            with self.assertRaises(ValueError):
+                cct.compatible_enum_checksum("Role", "TEnumAsByte<ENetRole>", bits, parent)
+        for invalid in ("", "X\0", "\0X", "É", None, b"Role"):
+            for name, cpp in ((invalid, "E"), ("Property", invalid)):
+                with self.subTest(name=name, cpp=cpp), self.assertRaises(ValueError):
+                    cct.compatible_enum_checksum(name, cpp, 3)
+
+    def test_generated_enum_shape_and_checksum_are_independent_checks(self):
+        suffix = "Ab07" * 8
+        name = "Fixture_" + suffix
+        base = ue_checksum(name, "EExample", parent=81)
+        expected = ue_mem_crc32_u32(0, ue_mem_crc32_u32(3, base))
+        item = EnumSignature("Fixture", "EExample", 3, 81, expected, generated=True)
+        self.assertEqual(item.classify(name, expected), "accepted")
+        for bad in ("Other_" + suffix, name[:-1], name + "4", name[:-1] + "g", "Fixture"):
+            # A recomputed checksum cannot make a malformed generated spelling valid.
+            checksum = cct.compatible_enum_checksum(bad, item.cpp_type, 3, 81)
+            self.assertEqual(item._replace(checksum=checksum).classify(bad, checksum), "refused")
+        for bad in (item._replace(parent=82), item._replace(width=4), item._replace(generated=False)):
+            self.assertEqual(bad.classify(name, expected), "refused")
+
+    def test_named_and_expected_slots_remain_visible_when_a_checksum_drifts(self):
+        sig = EnumSignature("Role", "TEnumAsByte<ENetRole>", 3, 0, 1710918439)
+        self.assertEqual(sig.classify("215", sig.checksum), "accepted")
+        self.assertEqual(sig.classify("Another", sig.checksum), "refused")
+        for changed in (None, sig.checksum + 1, float(sig.checksum)):
+            self.assertEqual(sig.classify("215", changed), "unmatched")
+            self.assertEqual(sig.classify("Other", changed, expected_slot=True), "unmatched")
+            self.assertEqual(sig.classify("Opaque", changed), "unrelated")
+
     def test_the_two_implementations_agree(self):
         """zlib over UTF-32LE against the per-TCHAR FCrc loop, 2,000 inputs."""
         rng = random.Random(20260928)
@@ -160,8 +193,6 @@ class FormulaTests(unittest.TestCase):
                     self.assertNotEqual(cct.compatible_checksum(name, other, 0, seed), declared)
 
     def test_each_step_of_the_formula_is_load_bearing(self):
-        """Dropping the lower-casing, the UTF-32 width, the index or the parent
-        breaks every vector -- so the vectors pin the formula, not a lookalike."""
         import struct
         import zlib
         variants = {
@@ -194,8 +225,6 @@ class FormulaTests(unittest.TestCase):
             cct.compatible_checksum("Bé", "float")
 
     def test_every_parent_chain_fact_is_pinned_by_a_replay_vector(self):
-        """A chain with a typo would silently reproduce nothing; each one must
-        reproduce a declared checksum here, or be a prefix of one that does."""
         pinned = {links for *_, links, _ in REPLAY_VECTORS}
         prefixes = {links[:i] for links in pinned for i in range(1, len(links) + 1)}
         for chain in cct.PARENT_CHAINS:
@@ -249,8 +278,6 @@ class ParseTests(unittest.TestCase):
                 cct.parse_field_type("FieldType::VectorNetQuantize { " + params + " }")
 
     def test_every_field_type_variant_is_classified(self):
-        """A new FieldType must be given a C++ spelling (or a reason) before
-        this check can be trusted with it; main() refuses to run otherwise."""
         variants = cct.parse_field_type_variants(cct.DECODE_RS.read_text(encoding="utf-8"))
         self.assertIn("ObjectNetGuid", variants)
         self.assertEqual(set(variants) - set(cct.CPP_TYPES) - set(cct.UNTYPED_VARIANTS), set())
@@ -267,8 +294,6 @@ class ParseTests(unittest.TestCase):
         self.assertGreater(len(resolver.entries), 1000)
         self.assertGreater(len(resolver.checksums), 400)
         self.assertIn("Owner", resolver.engine_refs)
-        # every alias read out of overlay.rs must lead somewhere the table can
-        # type, or the Python resolver would be porting a different order
         self.assertTrue(resolver.aliases)
         tabled_groups = {group for group, _ in resolver.entries}
         for source, target in resolver.aliases.items():
@@ -290,8 +315,7 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(len(entries), 2)
 
     def test_a_repeated_entry_is_refused(self):
-        """Counting cannot see it -- the literal is declared, held and parsed
-        twice -- and a dict would keep one silently."""
+        """Duplicate literals can preserve aggregate counts while overwriting a mapping."""
         entry = ('    OverlayEntry {\n        group_path: "/G.A",\n        field_name: "X",\n'
                  '        field_type: FieldType::Float,\n    },\n')
         src = ('pub static OVERLAY_TABLE: [OverlayEntry; 2] = [\n' + entry * 2 + '];\n'
@@ -344,8 +368,6 @@ def checker(classes=("Actor", "Pawn"), chains=cct.PARENT_CHAINS):
 
 class ClassifyTests(unittest.TestCase):
     def test_the_right_type_matches_and_a_changed_type_string_mismatches(self):
-        """The mutation the check exists for: same declaration, vrfkit's type
-        changed from Float to Double -- the checksum now names `float`."""
         declared = cct.compatible_checksum("Health", "float")
         self.assertEqual(checker().classify("Float", "Health", declared).verdict, "match")
         wrong = checker().classify("Double", "Health", declared)
@@ -372,8 +394,7 @@ class ClassifyTests(unittest.TestCase):
                 self.assertEqual((v.verdict, v.detail), ("untestable", cct.ENUM_CAPABLE))
 
     def test_a_type_with_no_spelling_is_untestable_whatever_reproduces(self):
-        """`ByteArray` names no C++ type, so a `TArray` reproduction cannot
-        contradict it."""
+        """ByteArray has no unique C++ spelling."""
         declared = cct.compatible_checksum("Blob", "TArray")
         v = checker().classify("ByteArray { max_bytes: 64 }", "Blob", declared)
         self.assertEqual((v.verdict, v.detail), ("untestable", "no single C++ spelling"))
@@ -491,8 +512,7 @@ class SiblingSeedTests(unittest.TestCase):
         self.assertEqual((top.established, top.refused), ({}, {}))
 
     def test_equal_name_lengths_under_one_wrong_spelling_are_refused(self):
-        """The systematic false agreement: `A` and `B` are int32, both read as
-        uint8 -- their implied parents agree, at a wrong seed."""
+        """Two equal-width names can produce the same wrong seed for one repeated mistyping."""
         members = [(n, self.member(n, "int32"), ("uint8",)) for n in ("A", "B")]
         s = siblings_for()
         found = s.establish(members)
@@ -515,8 +535,6 @@ class SiblingSeedTests(unittest.TestCase):
         self.assertEqual(s.stats["candidate agreements"], 0)
 
     def test_a_compensating_misplacement_is_refused(self):
-        """`uint32` read as `uint64` beside `int32` read as `int64`, names one
-        character apart: wrong in the same place and the same way."""
         members = [("Abc", self.member("Abc", "uint32"), ("uint64",)),
                    ("Defg", self.member("Defg", "int32"), ("int64",))]
         s = siblings_for()
@@ -525,8 +543,6 @@ class SiblingSeedTests(unittest.TestCase):
         self.assertEqual(s.stats["refused: an alternative pair deviates identically"], 1)
 
     def test_a_sibling_seed_decides_what_the_known_seeds_could_not(self):
-        """No chains: 249 is untestable in tier 1, and a mismatch once its
-        siblings give back the parent."""
         c = checker(chains=())
         s = siblings_for(c)
         ids = {("/S.T:Fn", n, h, ck): identity("/S.T:Fn", n, h, ck) for n, h, ck in (
@@ -552,9 +568,7 @@ class SiblingSeedTests(unittest.TestCase):
         self.assertEqual((report.by_verdict["match"], report.by_verdict["untestable"]), (2, 1))
 
     def test_the_chains_are_re_derived_and_a_disagreement_is_counted(self):
-        """With the chains known, the sibling tier -- which never sees them --
-        must find the same parent. Then plant a pair that makes a chain
-        member imply ANOTHER established parent: that must be counted."""
+        """Derive the same parent independently with the sibling and parent-chain checks."""
         c = checker()
         ids = {("/S.T:Fn", n, h, ck): identity("/S.T:Fn", n, h, ck) for n, h, ck in (
             ("Translation", 1, 2235276067), ("Scale3D", 2, 2983776962))}
@@ -579,9 +593,6 @@ class SiblingSeedTests(unittest.TestCase):
         self.assertEqual(report.chain_rederived["DISAGREE: a sibling seed other than the chain's"], 1)
 
     def test_one_property_declared_twice_is_one_witness(self):
-        """`bFlag` as a bool in one build and a uint8 bitfield in another,
-        under one parent: both declarations imply it, but they are one
-        property, not two members, so they establish nothing."""
         members = [("bFlag", self.member("bFlag", "bool"), ("bool", "uint8")),
                    ("bFlag", self.member("bFlag", "uint8"), ("bool", "uint8"))]
         found = siblings_for().establish(members)
@@ -608,9 +619,6 @@ class SiblingSeedTests(unittest.TestCase):
         self.assertEqual(cct.exit_status(cct.Report(), [])[0], 1)
 
     def test_the_ambiguity_universe_holds_every_spelling_the_tool_can_claim(self):
-        """An agreement is weighed against every spelling the mismatch search
-        itself could report; a smaller universe would let an agreement stand
-        that one of the tool's own alternatives explains."""
         objects = cct.object_spellings(("Actor", "Foo_C"))
         universe = set(cct.spelling_universe(objects))
         claimable = set(cct.ALTERNATIVE_TYPES) | set(objects)
@@ -637,11 +645,9 @@ class SiblingSeedTests(unittest.TestCase):
 def write_export(root: Path, name: str, groups, build="++Ares-Core+release-13.06"):
     d = root / name
     d.mkdir()
-    (d / "manifest.json").write_text(json.dumps({
-        "replay_build": build,
-        "net_field_export_groups": [
-            {"path": path, "fields": [{"handle": h, "name": n, "compatible_checksum": c} for h, n, c in fields]}
-            for path, fields in groups.items()]}), encoding="utf-8")
+    declared = [{"path": path, "fields": declaration_fields(fields)}
+                for path, fields in groups.items()]
+    write_manifest(d, {"replay_build": build, "net_field_export_groups": declared})
     return d
 
 
@@ -655,19 +661,13 @@ def repo_resolver():
     return mock.patch.object(cct.Resolver, "from_repo", return_value=resolver)
 
 
-# Identities typed by the committed tables in ways no pending change touches:
-# `AresInventory.CorrectionIndex` (Int32, by name) and the engine reference
-# `Owner` (ObjectNetGuid).
 INVENTORY = "/Script/ShooterGame.AresInventory"
 CORRECTION_INDEX = 3198546915
 OWNER = cct.compatible_checksum("Owner", "AActor*")
 
 
 def write_checkpoint(d: Path, groups=((0, INVENTORY),), *, row_group_size=None, **fields):
-    """Checkpoint 0's declaration tables: `groups` are (ordinal, path), and
-    `fields` the field table's other columns; `group_checkpoint_index`,
-    `field_checkpoint_index` and `group_path` replace their defaults, and
-    `row_group_size` splits the files into row groups."""
+    """Write checkpoint declarations with optional overrides for either side of the join."""
     import pyarrow as pa
     import pyarrow.parquet as pq
     group_indices = fields.pop("group_checkpoint_index", [0] * len(groups))
@@ -705,7 +705,7 @@ class MainTests(TempDirTestCase):
         self.enterContext(repo_resolver())
         d = write_export(self.root, "e", {INVENTORY: [(30, "CorrectionIndex", CORRECTION_INDEX),
                                                       (2, "Owner", OWNER)]})
-        code, out, _ = run_main("--export", str(d))
+        code, out, _ = run_main("--export", d)
         self.assertEqual(code, 0, out)
         self.assertIn("      2  match", out)
         self.assertIn("      0  untestable", out)
@@ -715,8 +715,6 @@ class MainTests(TempDirTestCase):
         for step in ("name", "b-prefix", "handle", "alias name", "alias b-prefix", "alias handle",
                      "scoped", "engine reference", "checksum table"):
             self.assertRegex(out, rf"(?m)^ +\d+ / 0 / 0  {step}$")
-        # the identity partition and the checksum_table.rs partition both
-        # print their zero mismatch line
         self.assertEqual(out.count("      0  mismatch"), 2, out)
         self.assertIn("mismatches: 0 identities, 0 checksum_table.rs carriers", out)
         # the expected list, none of whose checksums this export declares
@@ -730,28 +728,25 @@ class MainTests(TempDirTestCase):
         self.assertIn(f"{n:>7}  not applicable", out)
         empty = self.root / "empty.json"
         empty.write_text(json.dumps({"expected": []}), encoding="utf-8")
-        code, out, _ = run_main("--export", str(d), "--expected", str(empty))
+        code, out, _ = run_main("--export", d, "--expected", empty)
         self.assertEqual(code, 0, out)
         self.assertIn("0 item(s)", out)
         for state in cct.EXPECTED_STATES:
             self.assertIn(f"      0  {state}:", out)
 
     def test_an_unclassified_field_type_variant_stops_the_run(self):
-        """A `FieldType` variant `CPP_TYPES` does not map would otherwise be
-        silently untestable: main() refuses the whole run, exit 2, and names
-        the variant. Removing `FTextTree` stands in for a new variant."""
         d = write_export(self.root, "e", {INVENTORY: [(30, "CorrectionIndex", CORRECTION_INDEX)]})
         trimmed = {k: v for k, v in cct.CPP_TYPES.items() if k != "FTextTree"}
         self.assertNotEqual(len(trimmed), len(cct.CPP_TYPES), "the fixture must remove a variant")
         with mock.patch.object(cct, "CPP_TYPES", trimmed):
-            code, out, err = run_main("--export", str(d))
+            code, out, err = run_main("--export", d)
         self.assertEqual(code, 2, out + err)
         self.assertIn("FieldType variant(s) ['FTextTree'] are not classified in CPP_TYPES", err)
         self.assertNotIn("OK:", out)
 
     def test_nothing_typed_is_a_failure_not_a_pass(self):
         d = write_export(self.root, "e", {"/Game/Nothing.Nothing_C": [(1, "NoSuchField", 5)]})
-        code, _, err = run_main("--export", str(d))
+        code, _, err = run_main("--export", d)
         self.assertEqual(code, 1)
         self.assertIn("nothing checked", err)
 
@@ -759,7 +754,7 @@ class MainTests(TempDirTestCase):
         self.enterContext(repo_resolver())
         empty = self.root / "empty"
         empty.mkdir()
-        self.assertEqual(run_main("--export", str(empty))[0], 2)
+        self.assertEqual(run_main("--export", empty)[0], 2)
         self.assertEqual(run_main()[0], 2)
 
     def test_dynamic_labels_and_paths_escape_on_restricted_console(self):
@@ -788,10 +783,8 @@ class MainTests(TempDirTestCase):
                     self.assertEqual("FAILED:" in text, want == 2)
 
     def assert_unreadable(self, d: Path, expected=None):
-        """Exit 2 with a FAILED line: the code the docstring gives an input
-        that cannot be read, never a traceback with a mismatch's 1."""
         try:
-            code, out, err = run_main("--export", str(d))
+            code, out, err = run_main("--export", d)
         except Exception as exc:  # noqa: BLE001 -- escaping is the failure
             self.fail(f"escaped as a traceback: {exc!r}")
         self.assertEqual(code, 2, out + err)
@@ -853,9 +846,6 @@ class MainTests(TempDirTestCase):
         self.assert_unreadable(d)
 
     def test_a_malformed_checkpoint_declaration_exits_2(self):
-        """The checkpoint tables are held to the manifest's shape: each case
-        differs from the control in one column, on a row that joins its
-        group (an orphan never reaches the check)."""
         self.enterContext(repo_resolver())
         import pyarrow as pa
 
@@ -867,7 +857,7 @@ class MainTests(TempDirTestCase):
                              compatible_checksum=checksum, rendered_name=rendered_name)
             return d
 
-        code, out, err = run_main("--export", str(export("control")))
+        code, out, err = run_main("--export", export("control"))
         self.assertEqual(code, 0, out + err)
         cases = {
             "a checksum past u32": dict(checksum=pa.array([1 << 32], pa.int64())),
@@ -923,7 +913,7 @@ class MainTests(TempDirTestCase):
         src = self.root / "synthetic-catalog"
         src.write_bytes(b"old")
         with repo_resolver(), mock.patch.object(cct, "TABLE_RS", src):
-            code, _, stderr = run_main("--export", str(d), "--json", str(src))
+            code, _, stderr = run_main("--export", d, "--json", src)
         self.assertEqual(code, 2)
         self.assertIn("aliases an input", stderr)
         self.assertEqual(src.read_bytes(), b"old")
@@ -931,7 +921,7 @@ class MainTests(TempDirTestCase):
     def test_corpus_children_and_generated_siblings(self):
         write_export(self.root, "a", {INVENTORY: [(30, "CorrectionIndex", CORRECTION_INDEX)]})
         write_export(self.root, ".a.vrfkit-staging-1-2", {INVENTORY: [(30, "CorrectionIndex", 5)]})
-        code, out, _ = run_main("--corpus", str(self.root))
+        code, out, _ = run_main("--corpus", self.root)
         self.assertEqual(code, 0, out)
         self.assertIn("inputs: 1 export(s)", out)
         self.assertIn("1 generated sibling dir(s) skipped", out)
@@ -944,18 +934,16 @@ class MainTests(TempDirTestCase):
                   "compatible_checksum": pa.array([CORRECTION_INDEX, 1076231069], pa.uint32()),
                   "rendered_name": ["CorrectionIndex", "LastSeenClientCorrectionIndex"]}
         write_checkpoint(d, **fields)
-        code, out, _ = run_main("--export", str(d))
+        code, out, _ = run_main("--export", d)
         self.assertEqual(code, 0, out)
         self.assertIn("2 checkpoint declarations (1 exports carry them, 1 without a group)", out)
-        self.assertEqual(run_main("--export", str(d), "--require-complete")[0], 1)
-        self.assertEqual(run_main("--export", str(d), "--json", str(d / "manifest.json"))[0], 2)
+        self.assertEqual(run_main("--export", d, "--require-complete")[0], 1)
+        self.assertEqual(run_main("--export", d, "--json", d / "manifest.json")[0], 2)
         self.assertIn("      1  match", out)
         write_checkpoint(d, ((0, INVENTORY), (0, INVENTORY)), **fields)
-        self.assertEqual(run_main("--export", str(d))[0], 2)
+        self.assertEqual(run_main("--export", d)[0], 2)
 
     def test_unreferenced_duplicate_or_null_checkpoint_keys_are_refused(self):
-        """The join-row guard missed duplicate group keys no field referenced
-        and null checkpoint_index, so empty or unreferenced tables passed."""
         self.enterContext(repo_resolver())
         import pyarrow as pa
         empty = {"group_ordinal": pa.array([], pa.uint32()),
@@ -989,8 +977,7 @@ class MainTests(TempDirTestCase):
                 self.assert_unreadable(d, expected)
 
     def test_chunked_dictionary_checkpoint_columns_are_read_across_row_groups(self):
-        """Dictionary columns read across row groups carry chunk-local
-        dictionaries; join and group_by must not refuse them."""
+        """A dictionary code has meaning only within its own row group."""
         import pyarrow as pa
         d = write_export(self.root, "e", {})
         paths = pa.chunked_array([
@@ -1005,7 +992,7 @@ class MainTests(TempDirTestCase):
                          handle=pa.array([30, 2], pa.uint32()),
                          compatible_checksum=pa.array([CORRECTION_INDEX, OWNER], pa.uint32()),
                          rendered_name=names)
-        code, out, err = run_main("--export", str(d))
+        code, out, err = run_main("--export", d)
         self.assertEqual(code, 0, out + err)
         self.assertIn("2 checkpoint declarations (1 exports carry them, 0 without a group)", out)
         self.assertIn("      2  match", out)
@@ -1032,12 +1019,12 @@ class MainTests(TempDirTestCase):
 
     def test_unfinished_corpus_children_are_counted_and_listed(self):
         write_export(self.root, "e", {INVENTORY: [(30, "CorrectionIndex", CORRECTION_INDEX)]})
-        code, out, err = run_main("--corpus", str(self.root))
+        code, out, err = run_main("--corpus", self.root)
         self.assertIn("unfinished (tables without manifest.json): 0", out, err)
         (self.root / "interrupted").mkdir()
         (self.root / "interrupted" / "fields.parquet").write_bytes(b"")
         (self.root / "empty").mkdir()
-        code, out, err = run_main("--corpus", str(self.root))
+        code, out, err = run_main("--corpus", self.root)
         self.assertEqual(code, 0, out + err)
         self.assertIn("unfinished (tables without manifest.json): 1", out)
         self.assertIn("interrupted", out)
@@ -1045,7 +1032,7 @@ class MainTests(TempDirTestCase):
     def test_json_lists_every_classified_identity(self):
         d = write_export(self.root, "e", {INVENTORY: [(30, "CorrectionIndex", CORRECTION_INDEX)]})
         out_json = self.root / "report.json"
-        self.assertEqual(run_main("--export", str(d), "--json", str(out_json))[0], 0)
+        self.assertEqual(run_main("--export", d, "--json", out_json)[0], 0)
         rows = json.loads(out_json.read_text(encoding="utf-8"))["identities"]
         self.assertEqual([(r["name"], r["verdict"], r["seed"]) for r in rows],
                          [("CorrectionIndex", "match",
@@ -1070,9 +1057,7 @@ def listed(**changes):
 
 
 def committed_items():
-    """The committed list, read the way `main` reads it. Tests derive counts
-    from it rather than pinning its size, so adding a reasoned item breaks
-    nothing that is still true."""
+    """Load the committed exceptions through the CLI parser."""
     return cct.load_expected(cct.EXPECTED_JSON, {label for label, _ in cct.Seeds().named})
 
 
@@ -1110,8 +1095,6 @@ class ExpectedShapeTests(unittest.TestCase):
                       "exactly as an item", message)
 
     def test_every_part_of_the_shape_is_load_bearing(self):
-        """Change any one of the five keys and the same mismatch is unlisted,
-        and the item -- whose checksum the input still declares -- is STALE."""
         other = {"checksum": ROTATION + 1, "name": "248", "parent": "SpawnTransform:FTransform",
                  "vrfkit_type": "VectorFloat", "declared_type": "FRotator"}
         self.assertEqual(set(other), set(cct.EXPECTED_SHAPE))
@@ -1130,8 +1113,6 @@ class ExpectedShapeTests(unittest.TestCase):
                 self.assertIn("STALE", message)
 
     def test_a_declared_checksum_with_no_mismatch_left_is_stale(self):
-        """The mismatch went away -- the type was changed, or the name no longer
-        reproduces -- while the input still declares the checksum."""
         untestable = quat_row(verdict="untestable", detail=cct.NOT_REPRODUCED, seed=None)
         outcome = cct.apply_expected([expected_item()], [untestable], [], [], {ROTATION})
         (result,) = outcome.results
@@ -1212,11 +1193,7 @@ class ExpectedListLoadTests(TempDirTestCase):
             cct.load_expected(tmp / "absent.json", self.PARENTS)
 
     def test_every_committed_item_is_a_real_mismatch(self):
-        """Each committed item's arithmetic, recomputed with the tool and with
-        the FCrc re-implementation above: the declared type reproduces the
-        checksum under the named parent, and no spelling of vrfkit's type
-        does at any static index. A typo would otherwise read STALE on every
-        corpus instead of saying what is wrong."""
+        """Recheck every committed shape and its competing spellings with the independent CRC."""
         seeds = dict(cct.Seeds().named)
         chains = {" > ".join(f"{n}:{t}" for n, t in c.links): c.links for c in cct.PARENT_CHAINS}
         items = cct.load_expected(cct.EXPECTED_JSON, set(seeds))
@@ -1258,7 +1235,7 @@ class ExpectedMainTests(TempDirTestCase):
     def test_the_committed_list_covers_both_transform_rotations(self):
         d = self.rotations()
         out_json = self.root / "report.json"
-        code, out, err = run_main("--export", str(d), "--json", str(out_json))
+        code, out, err = run_main("--export", d, "--json", out_json)
         self.assertEqual(code, 0, out + err)
         self.assertIn("mismatches: 2 identities, 2 checksum_table.rs carriers", out)
         self.assertIn("      0 / 0     unexpected", out)
@@ -1281,11 +1258,9 @@ class ExpectedMainTests(TempDirTestCase):
                          {ROTATION: "matched", SPAWN_ROTATION: "matched"})
 
     def test_a_mismatch_the_list_does_not_name_still_fails(self):
-        """Beside a listed mismatch, one the list lacks fails the run -- with
-        the list given explicitly, and with the committed list."""
         self.enterContext(repo_resolver())
         d = self.rotations()
-        code, out, err = run_main("--export", str(d), "--expected", str(self.write_list(listed())))
+        code, out, err = run_main("--export", d, "--expected", self.write_list(listed()))
         self.assertEqual(code, 1)
         self.assertIn(f"MISMATCH {RESPAWN} | 249 | {SPAWN_ROTATION}", out)
         self.assertIn(f"EXPECTED {EFFECT_RPC} | 249 | {ROTATION}", out)
@@ -1297,7 +1272,7 @@ class ExpectedMainTests(TempDirTestCase):
         wrong = cct.compatible_checksum("CorrectionIndex", "uint32", 0, seed)
         d = write_export(self.root, "f", {EFFECT_RPC: [(5, "249", ROTATION)],
                                           INVENTORY: [(30, "CorrectionIndex", wrong)]})
-        code, out, err = run_main("--export", str(d))
+        code, out, err = run_main("--export", d)
         self.assertEqual(code, 1)
         self.assertIn("MISMATCH /Script/ShooterGame.AresInventory | CorrectionIndex", out)
         self.assertIn("reproduces uint32 under AuthServerCorrectRepVariables", out)
@@ -1308,21 +1283,18 @@ class ExpectedMainTests(TempDirTestCase):
         d = self.rotations()
         path = self.write_list(listed(parent="SpawnTransform:FTransform"),
                                listed(checksum=SPAWN_ROTATION, parent="SpawnTransform:FTransform"))
-        code, out, err = run_main("--export", str(d), "--expected", str(path))
+        code, out, err = run_main("--export", d, "--expected", path)
         self.assertEqual(code, 1)
         self.assertIn(f"MISMATCH {EFFECT_RPC} | 249 | {ROTATION}", out)
         self.assertIn("      1  STALE", out)
-        self.assertIn("reproduces FQuat under Transform:FTransform)", out)  # the STALE line's why
+        self.assertIn("reproduces FQuat under Transform:FTransform)", out)
         self.assertIn("no item of expected.json lists that shape", err)
         self.assertIn("1 item(s) of expected.json are STALE", err)
 
     def test_a_declared_checksum_that_no_longer_mismatches_fails_as_stale(self):
-        """`Foo` carries 747197698: the checksum table types it VectorDouble,
-        nothing reproduces it, so it is untestable -- no mismatch. The item
-        applies (the checksum is declared) and covers nothing: STALE."""
         self.enterContext(repo_resolver())
         d = write_export(self.root, "e", {"/Game/X/Foo.Foo_C": [(1, "Foo", ROTATION)]})
-        code, out, err = run_main("--export", str(d))
+        code, out, err = run_main("--export", d)
         self.assertEqual(code, 1, out)
         self.assertIn("      0  matched", out)
         self.assertIn("      1  STALE", out)
@@ -1330,9 +1302,8 @@ class ExpectedMainTests(TempDirTestCase):
         self.assertIn("the input declares 747197698; its typed identities: 1 untestable as "
                       "VectorDouble", out)
         self.assertIn("STALE", err)
-        # the same export with an empty list passes: the failure was the item's
         empty = self.write_list()
-        self.assertEqual(run_main("--export", str(d), "--expected", str(empty))[0], 0)
+        self.assertEqual(run_main("--export", d, "--expected", empty)[0], 0)
 
     def test_an_unreadable_list_exits_2(self):
         self.enterContext(repo_resolver())
@@ -1341,6 +1312,6 @@ class ExpectedMainTests(TempDirTestCase):
         del no_reason["reason"]
         for path in (self.write_list(no_reason), self.root / "absent.json"):
             with self.subTest(path=path.name):
-                code, _, err = run_main("--export", str(d), "--expected", str(path))
+                code, _, err = run_main("--export", d, "--expected", path)
                 self.assertEqual(code, 2)
                 self.assertIn("FAILED: expected list", err)

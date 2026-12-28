@@ -7,7 +7,7 @@ All ordinals here refer to the main stream.
 """
 from __future__ import annotations
 
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 
 from combat_reports import _typed
 from effect_links import witness
@@ -116,6 +116,7 @@ class Timeline:
 
     def __init__(self, rows, starts):
         self.transitions, self.repeats = [], []
+        self.starts = starts
         self.phases = {}
         source = _ordered(rows)
         seed = next(source, None)
@@ -174,6 +175,27 @@ class Timeline:
             if item["time_ms"] <= ms and item["packet_id"] <= packet:
                 return item
         return None
+
+    def observation(self, i, ms, packet, number, phase):
+        """Compare the live prefix to the inclusive frame without moving either clock."""
+        prior = self.at(i, ms, packet)
+        pos = bisect_right(self.transitions, ms, key=lambda step: step["time_ms"])
+        through = self.transitions[pos - 1] if pos else None
+        pos = bisect_right(self.starts, ms, key=lambda event: event["time_ms"])
+        event = self.starts[pos - 1] if pos else None
+        start = self.phase(number, phase)
+        in_interval = None
+        if start:
+            j = bisect_right(self.transitions, start["state_row_ordinal"], key=lambda s: s["state_row_ordinal"])
+            in_interval = start["time_ms"] < ms and (j == len(self.transitions) or ms <= self.transitions[j]["time_ms"])
+        return {"prior_phase": prior and prior["phase"],
+                "prior_state_row_ordinal": prior and prior["state_row_ordinal"],
+                "through_ms_phase": through and through["phase"],
+                "through_ms_state_row_ordinal": through and through["state_row_ordinal"],
+                "round_event_index": event and event["round"],
+                "round_event_ordinal": event and event["event_row_ordinal"],
+                "round_event_agrees": event and event["round"] == number,
+                "in_reported_interval": in_interval}
 
     def project(self, number, phase, seconds, observed_ms):
         """Compare both origins. No rounding, clamping or nearest-fit choice."""

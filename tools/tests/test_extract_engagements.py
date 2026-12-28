@@ -47,6 +47,13 @@ class EngagementTests(TempDirTestCase):
         contact, = load(out, "contacts")
         self.assertEqual((contact["time_ms"], contact["death_ms"], contact["event_row_ordinals"]), (100, 94, [2]))
         self.assertEqual((contact["killer"], contact["killer_character"], contact["victim"]), (30, 20, 90))
+        self.assertTrue(contact["damager_opposes_victim"])
+        self.assertEqual([a["opposes_victim"] for a in contact["assists"]], [None, None])
+        scores = {r["player_state_net_guid"]: r for r in load(out, "scoreboard")}
+        self.assertTrue(scores[30]["side_agrees"])
+        self.assertTrue(scores[90]["side_agrees"])
+        self.assertIsNone(scores[200]["side_agrees"])
+        self.assertEqual(scores[200]["side_unknown_total"], 1)
         self.assertEqual((contact["damage_taken"], contact["damage_dealt"]), (80., 150.))
         self.assertAlmostEqual(contact["origin_to_impact"], math.hypot(2051. - 11.25, .5))
         self.assertIs(contact["notified_killer_in_sightings"], True)

@@ -37,12 +37,15 @@ class Log:
                 "array_row_ordinal": i, "damage_residual": None if reset else 0.}
         self.history.damage([(i, row)], data if valid else None)
 
-    def initial(self):
+    def initial(self, *, pool=None):
         self.row(0, "owner", 26)
         self.row(2, "instigator", 26)
         self.row(3, "alive", True)
         self.row(4, "last_owner", 200)
         self.row(6, "set_owner", 200, packet=23)
+        if pool is not None:
+            self.row(7, "pool", pool)
+        return self
 
     def read(self):
         result = defaultdict(list)
@@ -53,8 +56,7 @@ class Log:
 
 class HistoryTests(unittest.TestCase):
     def test_all_ownership_witnesses_are_exact_and_the_shift_is_separate(self):
-        log = Log()
-        log.initial()
+        log = Log().initial()
         log.row(9, "set_owner", 200, time=2010)
         log.row(10, "set_owner", 200, time=2011)
         log.row(11, "clear_owner", 0, time=2012)
@@ -74,8 +76,7 @@ class HistoryTests(unittest.TestCase):
 
     def test_wrong_item_wrong_handler_and_mismatched_owner_cannot_corroborate(self):
         for changes in [dict(section=46), dict(actor=24), dict(handler=202), dict(character=28), dict(opening=5)]:
-            log = Log()
-            log.initial()
+            log = Log().initial()
             log.damage(10, 20., -5., **changes)
             self.assertFalse(log.read()["changes"][0]["corroborated"])
         for position, packet, t, target in ((3, 22, 10, 26), (1, 23, 10, 26), (1, 22, 11, 26), (1, 22, 10, 28)):
@@ -93,8 +94,7 @@ class HistoryTests(unittest.TestCase):
             self.assertEqual(rec["ownership"][0]["command_row_ordinals"], [])
 
     def test_damage_comparisons_keep_previous_tick_and_previous_wire_observation(self):
-        log = Log()
-        log.initial()
+        log = Log().initial()
         log.damage(8, 0., -25., time=14)
         log.damage(11, 0., 0., time=16, reset=True)
         log.row(12, "set_life", 25., time=16)
@@ -114,9 +114,7 @@ class HistoryTests(unittest.TestCase):
 
     def test_rejection_is_a_barrier_and_snapshot_rows_never_extend_a_timeline(self):
         for dmg in [True, False]:
-            log = Log()
-            log.initial()
-            log.row(7, "pool", 50.)
+            log = Log().initial(pool=50.)
             log.damage(9, 7., -18.)
             if dmg:
                 log.damage(11, 7., 0., valid=False)
@@ -134,9 +132,7 @@ class HistoryTests(unittest.TestCase):
             self.assertEqual(data["pool_steps"][1]["status"], "initial")
 
     def test_two_updates_share_one_debit_and_matching_reset_is_kept_as_an_echo(self):
-        log = Log()
-        log.initial()
-        log.row(7, "pool", 50.)
+        log = Log().initial(pool=50.)
         log.damage(8, 5., -20.)
         log.row(10, "regen_start", time=3010)
         log.damage(12, 5.125, 0., time=3011, reset=True)
@@ -161,8 +157,7 @@ class HistoryTests(unittest.TestCase):
         self.assertAlmostEqual(next_step["residual"], -.0000002)
 
     def test_no_interpolation_across_missing_updates_and_no_fabricated_zero(self):
-        log = Log()
-        log.initial()
+        log = Log().initial()
         log.row(10, "pool", 50.)
         log.row(11, "set_life", 4., time=12)
         log.row(12, "pool", 49., time=12)
@@ -184,8 +179,7 @@ class HistoryTests(unittest.TestCase):
     def test_latest_owner_alive_and_handler_are_checked_individually(self):
         for update in (("owner", 28, {}), ("alive", True, {"section": 46}),
                        ("last_owner", 200, {"section": 46}), ("last_owner", 200, {"character": 28})):
-            log = Log()
-            log.initial()
+            log = Log().initial()
             name, value, options = update
             log.row(7, name, value, **options)
             if name == "owner":
@@ -195,9 +189,7 @@ class HistoryTests(unittest.TestCase):
 
     def test_an_unlinked_change_or_another_section_cannot_supply_the_pool_baseline(self):
         for kind in ("damage", "set_life"):
-            log = Log()
-            log.initial()
-            log.row(7, "pool", 50.)
+            log = Log().initial(pool=50.)
             log.damage(8, 12., -13.)
             if kind == "damage":
                 log.damage(10, 10., -2., handler=202)
@@ -226,8 +218,7 @@ class HistoryTests(unittest.TestCase):
         self.assertIsNone(step["life_writes"][0]["regen_start_row_ordinal"])
 
     def test_zero_repeats_do_not_count_as_depleting_hits(self):
-        log = Log(HEAVY)
-        log.initial()
+        log = Log(HEAVY).initial()
         log.row(8, "break", time=30)
         log.damage(9, 0., -50., time=30)
         log.damage(10, 0., 0., time=30)

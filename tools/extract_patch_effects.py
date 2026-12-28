@@ -26,7 +26,7 @@ import extract_ground_volumes as ground
 from inventory_slots import BUILDS, row_reference
 import patch_effects as patches
 from replication_schema import main_declarations, registries
-from wire_bits import VALUE_COLUMNS, PendingTuples, WireError, column_records, read_parquet, text_mask
+from wire_bits import VALUE_COLUMNS, PendingTuples, WireError, column_records, read_parquet, sorted_u32, text_mask
 
 PENDING_LIMIT = 16 << 20
 
@@ -61,7 +61,7 @@ def volumes(directory):
 
 
 def _pending_fields(actors, items):
-    wanted = pa.array(sorted(set(actors) | items), type=pa.uint32())
+    wanted = sorted_u32(set(actors) | items)
     damage = patches.DAMAGE
     volumes = pa.array(list(ground.ROUTE_BY_GROUP))
     names = pa.array(list(REFERENCES))
