@@ -362,10 +362,18 @@ class Placements(unittest.TestCase):
             b.instigators[a].append((pos, 200 if other == "actor" else 2))
             b.owners[a].append((pos, 130 if other != "shared" else 200))
         y = 9. if other != "point" else 9.1
+        if other == "zero":
+            b.cues[-1] = b.cues[-1]._replace(location=(9., -0.01, 10.))
+            y = 0.
         table = pa.table({k: [None] * 4 + [v] * 2 for k, v in zip(("spawn_x", "spawn_y", "spawn_z"),
                                                                       (9., y, 10.), strict=True)})
         with patch.object(p, "read_parquet", return_value=table):
             return tuple(p._placements(b, tuple(p._Bolts(b).collect()), Path()))
+
+    def test_spawn_preserves_destination_bits_when_the_report_rounds_to_negative_zero(self):
+        item, = self.measure("zero")
+        self.assertEqual(item.reported.location[1], -0.01)
+        self.assertEqual(struct.pack("<f", item.spawn[1]), bytes(4))
 
     def test_mutually_unique_spawn_comparison_separates_shared_and_direct_owner(self):
         for name in ("shared", "direct"):

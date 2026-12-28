@@ -1224,13 +1224,15 @@ def _placements(reader, bolts, export):
             continue
         for at, instigator in writes:
             if instigator and at.time_ms == op["time_ms"]:
-                targets[instigator, at.time_ms, point].append((actor, at))
+                targets[instigator, at.time_ms, point].append((actor, at, point))
     for (_, instigator, time, point), candidates in sources.items():
         opened = targets[instigator, time, point]
         if len(candidates) != 1 or len(opened) != 1:
             continue
         actor, signal, source = candidates[0]
-        child, child_write = opened[0]
+        # Signed zero can compare equal after quantization. Return the exact
+        # destination spawn and leave the original source on the report.
+        child, child_write, spawn = opened[0]
         p, dst = reader.projectiles[actor], Lifetime.read(actors, child)
         if (actor in invalid or len(stops[actor]) != 1 or stops[actor][0].at.time_ms != time
                 or stops[actor][0].at.packet_id >= dst.packet_id or child_write.packet_id != dst.packet_id
@@ -1239,7 +1241,7 @@ def _placements(reader, bolts, export):
             continue
         owner = reader.owners[child][0][1] if len(reader.owners[child]) == 1 else None
         shared = bool(owner and len(reader.owners[actor]) == 1 and owner == reader.owners[actor][0][1])
-        yield Placement(p, signal, stops[actor][0], dst, point, instigator, source, child_write,
+        yield Placement(p, signal, stops[actor][0], dst, spawn, instigator, source, child_write,
                         owner == actor, shared)
 
 
