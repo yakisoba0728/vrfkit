@@ -31,6 +31,8 @@ pub struct Selection {
     pub item_inputs: bool,
     /// Ordered ability role and infrastructure observations.
     pub lineage: bool,
+    /// Per-recipient changes, command witnesses and observed active intervals.
+    pub phases: bool,
     /// Ordered transforms, Tidal Wave chunks, rewind and missile paths.
     pub walls: bool,
 }
@@ -49,6 +51,7 @@ impl Selection {
             items: true,
             item_inputs: true,
             lineage: true,
+            phases: true,
             walls: true,
         }
     }
@@ -66,6 +69,9 @@ impl Selection {
         }
         if self.combat {
             routes.extend_from_slice(scores::Builder::WIRE_ROUTES);
+        }
+        if self.phases {
+            routes.extend_from_slice(abilities::phases::Builder::WIRE_ROUTES);
         }
         if self.ultimates {
             for &route in abilities::Builder::WIRE_ROUTES {
@@ -112,6 +118,7 @@ pub struct History {
     pub streaks: Option<economy::streaks::History>,
     pub items: Option<items::History>,
     pub lineage: Option<abilities::lineage::History>,
+    pub phases: Option<abilities::phases::History>,
     pub walls: Option<abilities::walls::History>,
 }
 
@@ -130,6 +137,7 @@ pub struct Builder {
     streaks: Option<economy::streaks::Builder>,
     items: Option<items::Builder>,
     lineage: Option<abilities::lineage::Builder>,
+    phases: Option<abilities::phases::Builder>,
     walls: Option<abilities::walls::Builder>,
 }
 
@@ -164,6 +172,7 @@ impl Builder {
                 .then(ultimates::rewards::Builder::default),
             streaks: selection.streaks.then(economy::streaks::Builder::default),
             lineage: selection.lineage.then(abilities::lineage::Builder::default),
+            phases: selection.phases.then(abilities::phases::Builder::default),
             walls: selection.walls.then(abilities::walls::Builder::default),
             items: (selection.items || selection.item_inputs)
                 .then(|| items::Builder::new(selection.item_inputs)),
@@ -241,6 +250,9 @@ impl Builder {
         if let Some(b) = &mut self.items {
             b.observe(event, first, &self.context);
         }
+        if let Some(b) = &mut self.phases {
+            b.observe(event, first, &self.context);
+        }
         if let Some(b) = &mut self.ultimates {
             b.observe(event, first, &self.context);
         }
@@ -301,6 +313,7 @@ impl Builder {
             )
         });
         Ok(History {
+            phases: self.phases.map(|b| b.finish(replay, &self.context)),
             walls: self.walls.map(|b| b.finish(self.context.actors())),
             lineage: self
                 .lineage

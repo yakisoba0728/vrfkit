@@ -239,3 +239,46 @@ class TestManager(unittest.TestCase):
                     decoder.array(rows)
             with self.assertRaises(WireError):
                 decoder.array(f.delta(size, patch, extra=True))
+
+
+class RecipientQueries(unittest.TestCase):
+    def query(self, *, invalidated=False, rival=False, future=False):
+        import blind_effect_fixtures as m
+        import blind_manager as manager
+        import blind_effects
+        from blind_assets import GUIDE
+
+        event = m.entry() | dict(moves=1, last_parent_ordinal=90, causer_clear={"parent_row_ordinal": 90})
+        r = m.roster()
+        source = f.actor(130, GUIDE.causers[0], 17, 110 if future else 50)
+        r.actors = Actors([*m.fx.actors(), source])
+        if invalidated:
+            event.update(invalidated_at=100, end=None)
+        calls = [m.command(), m.command(m.STOP)]
+        if rival:
+            calls.append(m.command(start=33))
+        effects = blind_effects.Effects(r, [event], calls)
+        positions = {i: manager.Position(i, ms, p, 3, 20, 28)
+                     for i, ms, p in ((60, 100, 11), (90, 850, 22), (100, 850, 23))}
+        records = {call["first_row_ordinal"]: call for call in effects.calls}
+        value = manager._interval(event, positions, r, records, effects, GUIDE)
+        return manager.Evidence(3, (value,), ())
+
+    def test_row_cut_distinguishes_clear_move_and_same_time_departure(self):
+        h = self.query()
+        i, e = next(h.for_recipient(20))
+        self.assertEqual((i, e.moves, e.play.first.row, e.stop.first.row), (0, 1, 20, 80))
+        self.assertEqual([e.causer_at_row(r) for r in (59, 60, 90, 100)], [None, 130, 0, None])
+        self.assertEqual(list(h.departures()), [(0, e.end)])
+        self.assertEqual(e.stop.difference_ticks, 0)
+
+    def test_competing_play_or_future_causer_cannot_erase_real_removal(self):
+        for h in (self.query(rival=True), self.query(future=True)):
+            self.assertEqual(len(list(h.departures())), 1)
+            self.assertIsNone(h.intervals[0].play)
+            self.assertIsNone(h.intervals[0].stop)
+
+    def test_invalidated_membership_has_no_known_end(self):
+        h = self.query(invalidated=True)
+        self.assertFalse(list(h.departures()))
+        self.assertIsNone(h.intervals[0].causer_at_row(100))

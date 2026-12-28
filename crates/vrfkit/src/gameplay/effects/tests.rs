@@ -41,7 +41,10 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let mut builder = Builder::default();
+        Self::using(Builder::default())
+    }
+
+    fn using(mut builder: Builder) -> Self {
         let mut replay = observed_replay(Builder::WIRE_ROUTES, |event| builder.observe(&event));
         let mut cache = NetGuidCache::new();
         for (net_guid, name) in [(301, "A"), (303, "B")] {
@@ -402,4 +405,34 @@ fn a_mixed_packet_batch_is_refused_even_without_wire_matches() {
         Err(Error::Incomplete)
     );
     assert_eq!(f.finish(), Err(Error::Incomplete));
+}
+
+#[test]
+fn context_changes_keep_generation_and_do_not_manufacture_deletions() {
+    let mut f = Fixture::using(Builder::with_changes());
+    let owner = (2, 4);
+    for (i, def, causer) in [(0, 301, Some(6)), (1, 301, Some(0)), (2, 303, None)] {
+        let mut update = delta(i, i + 1, &[(9, def, 4.)], &[]);
+        update.changed_items[0].context.causer_net_guid = causer;
+        f.write(owner, Chained, Ok(update));
+    }
+    f.write(owner, Chained, Ok(delta(3, 4, &[], &[9])));
+    let h = f.finish().unwrap();
+    let changes = h.changes().unwrap();
+    assert_eq!(
+        changes
+            .iter()
+            .map(|r| (r.lifetime, r.context.causer_net_guid))
+            .collect::<Vec<_>>(),
+        [(0, Some(6)), (0, Some(0)), (1, None)]
+    );
+    assert_eq!(h.for_recipient(2).count(), 2);
+    assert_eq!(h.for_recipient(4).count(), 0);
+    assert_eq!(
+        h.deletions()
+            .map(|(i, p)| (i, p.row_ordinal))
+            .collect::<Vec<_>>(),
+        [(1, 7)]
+    );
+    assert!(Fixture::new().finish().unwrap().changes().is_none());
 }

@@ -1,0 +1,229 @@
+//! Observed recipient changes and independent activation evidence.
+//!
+//! Select with [`crate::gameplay::review::Selection::phases`]. An effect
+//! clock, a command and an actual replicated change are separate observations.
+//! No actor close supplies a missing deactivation time.
+
+mod capture;
+mod commands;
+mod intervals;
+mod loops;
+mod recipients;
+mod targets;
+#[cfg(test)]
+mod tests;
+pub use intervals::{Censor, Role, Span, Transition};
+pub use loops::{Loop, LoopKind, Stop};
+pub use recipients::{BlindLink, Command};
+pub use targets::{Levitation, Reference, Target, Trail, TrailWindow};
+
+use crate::{
+    ReplayEvent, ReplaySummary,
+    gameplay::{blinds, counters::Position, effects, review::Context},
+    wire::Route,
+};
+
+/// Measured phase declarations. Identically numbered fields on different
+/// classes are not interchangeable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Field {
+    WallActivated,
+    IsActivated,
+    IsBurrowed,
+    IsArmed,
+    Deployed,
+    CurrentFuel,
+    IsFuelDraining,
+    ConcussLevel,
+    SmokeState,
+    BeginBuildingWall,
+    BeginFadeOut,
+    MulticastBeginDissipate,
+    DestroySmoke,
+    ProjectileStopped,
+    ProjectileThrown,
+    CurrentState,
+    Owner,
+    TrailManager,
+    Trails,
+    SpawnedBlast,
+    Projectile,
+    ProxyManager,
+    PlayerLevitatePositions,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub enum Value {
+    Flag(bool),
+    Scalar(f64),
+    Code(u8),
+    Count(u32),
+    Owner(u32),
+    DelayBeforeFuelDrain,
+    DeactivateCooldown,
+    Command,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Reading {
+    pub at: Position,
+    pub field: Field,
+    pub value: Value,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Issue {
+    Declaration,
+    Owner,
+    Receiver,
+    Clock,
+    Window,
+    Unsupported,
+    ScreenPair,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Refusal {
+    pub first: Position,
+    pub field: Field,
+    pub issue: Issue,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct Fuel {
+    pub amount: Option<(Position, f64)>,
+    pub draining: Option<(Position, bool)>,
+}
+
+#[derive(Debug, PartialEq)]
+#[non_exhaustive]
+pub struct History {
+    pub readings: Vec<Reading>,
+    pub references: Vec<Reference>,
+    /// Sparse manager writes, including positive no-edits and clears.
+    pub trail_windows: Vec<TrailWindow>,
+    pub levitations: Vec<Levitation>,
+    pub transitions: Vec<Transition>,
+    pub spans: Vec<Span>,
+    pub loops: Vec<Loop>,
+    pub refused: Vec<Refusal>,
+    /// Sparse recipient array histories independent of the effect commands.
+    pub blinds: Result<blinds::History, blinds::Error>,
+    /// One row per blind lifetime, in the same order. No row on a failed fold.
+    pub blind_links: Vec<BlindLink>,
+    /// Replication generations and per-change contexts on the target component.
+    pub effects: Result<effects::History, effects::Error>,
+}
+
+impl History {
+    pub fn for_actor(&self, actor: u32) -> impl Iterator<Item = &Reading> {
+        self.readings
+            .iter()
+            .filter(move |r| r.at.source.actor_net_guid == actor)
+    }
+
+    /// Last independent amount and drain flag through a physical field row.
+    /// A broken write invalidates inherited state on that exact component.
+    #[must_use]
+    pub fn fuel_at(&self, actor: u32, component: u32, row: u64) -> Fuel {
+        let on_component = |p: Position| {
+            p.source.actor_net_guid == actor
+                && p.source.object_net_guid == Some(component)
+                && p.field_row_ordinal <= row
+        };
+        let cut = self
+            .refused
+            .iter()
+            .rev()
+            .find(|r| on_component(r.first))
+            .map(|r| r.first.field_row_ordinal);
+        let mut found = Fuel::default();
+        for r in self.readings.iter().rev().filter(|r| on_component(r.at)) {
+            if cut.is_some_and(|ordinal| ordinal >= r.at.field_row_ordinal) {
+                break;
+            }
+            match (r.field, r.value) {
+                (Field::CurrentFuel, Value::Scalar(v)) if found.amount.is_none() => {
+                    found.amount = Some((r.at, v))
+                }
+                (Field::IsFuelDraining, Value::Flag(v)) if found.draining.is_none() => {
+                    found.draining = Some((r.at, v))
+                }
+                _ => {}
+            }
+            if found.amount.is_some() && found.draining.is_some() {
+                break;
+            }
+        }
+        found
+    }
+}
+
+pub(in crate::gameplay) struct Builder {
+    capture: capture::Collector,
+    blinds: blinds::Builder,
+    effects: effects::Builder,
+    commands: commands::Collector,
+}
+
+impl Default for Builder {
+    fn default() -> Self {
+        Self {
+            capture: capture::Collector::default(),
+            blinds: blinds::Builder::default(),
+            effects: effects::Builder::with_changes(),
+            commands: commands::Collector::default(),
+        }
+    }
+}
+
+impl Builder {
+    pub const WIRE_ROUTES: &'static [Route] = &[
+        Route::ActiveBlinds,
+        Route::GameplayEffects,
+        Route::EffectStop,
+        Route::ActiveEffects,
+    ];
+
+    pub fn observe(&mut self, event: &ReplayEvent<'_>, first: Option<u64>, context: &Context) {
+        // Each builder remembers its own error. An invalid blind delta must
+        // not discard independent gameplay-effect changes or phase flags.
+        let _ = self.blinds.observe(event);
+        let _ = self.effects.observe(event);
+        if let (ReplayEvent::Records(batch), Some(row), Some(branch)) =
+            (event, first, context.stream.branch.as_deref())
+        {
+            self.commands.observe(context.actors(), *batch, row, branch);
+            if let Some(version) = vrf_decode::measured_version(branch) {
+                self.capture.observe(context.actors(), *batch, row, version);
+            }
+        }
+    }
+
+    pub fn finish(self, replay: &ReplaySummary, context: &Context) -> History {
+        let blinds = self.blinds.finish(replay);
+        let blind_links = blinds
+            .as_ref()
+            .map(|b| self.commands.blind_links(b, context.actors()))
+            .unwrap_or_default();
+        let loops = self.commands.loops(context.actors());
+        let mut history = History {
+            blinds,
+            blind_links,
+            loops,
+            effects: self.effects.finish(replay),
+            readings: Vec::new(),
+            references: Vec::new(),
+            trail_windows: Vec::new(),
+            levitations: Vec::new(),
+            transitions: Vec::new(),
+            spans: Vec::new(),
+            refused: Vec::new(),
+        };
+        self.capture.finish(context.actors(), &mut history);
+        history
+    }
+}

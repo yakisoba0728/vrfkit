@@ -5,6 +5,10 @@ to the parent. Keep readable array syntax separate from the measured shape.
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
+from pathlib import Path
+
+from ability_lineage import Position
 from combat_reports import COORDS, _typed
 from continuous_effects import INDEXED_SOURCE, PREFIX, SOURCE_FIRST
 import continuous_values as payload
@@ -191,3 +195,108 @@ class Decoder:
             raise WireError("blind_trailer")
         bits.finish()
         return {"size": size, "writes": writes, "extra_zero": extra}
+
+
+@dataclass(frozen=True, slots=True)
+class Command:
+    """One unique EffectManager call on the same recipient before an array endpoint."""
+    first: Position
+    last_row: int
+    movement_time: float | None
+    difference_ticks: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class Interval:
+    """Recipient membership. Never extend this through a lost delta or nominal expiry."""
+    first: Position
+    last: Position
+    end: Position | None
+    invalidated_at: int | None
+    moves: int
+    causer_clear: Position | None
+    blind_id: int
+    effect_id: int
+    source_id: str
+    local: bool
+    transient: bool
+    config: int
+    causer: int
+    causer_path: str | None
+    duration: float
+    start_net_movement_time: float
+    play: Command | None
+    stop: Command | None
+    final_location: tuple[float, float, float] | None
+
+    def causer_at_row(self, row: int) -> int | None:
+        """A zero means an observed clear. None means membership is unproved."""
+        if (row < self.first.row or self.end and row >= self.end.row
+                or self.invalidated_at is not None and row >= self.invalidated_at):
+            return None
+        return 0 if self.causer_clear and row >= self.causer_clear.row else self.causer
+
+
+@dataclass(frozen=True, slots=True)
+class Evidence:
+    windows: int
+    intervals: tuple[Interval, ...]
+    refused: tuple[tuple[int, str], ...]
+
+    def departures(self):
+        return ((i, e.end) for i, e in enumerate(self.intervals) if e.end is not None)
+
+    def for_recipient(self, actor: int):
+        return ((i, e) for i, e in enumerate(self.intervals) if e.first.actor == actor)
+
+
+def _interval(entry, at, roster, calls, effects, rule):
+    def boundary(key):
+        value = entry[key]
+        return at[value["parent_row_ordinal"]] if value else None
+
+    v = entry["values"]
+    source = roster.actors.at(v["CausingActor"], entry)
+    path = source["class_path"] if source and rule and source["class_path"] in rule.causers else None
+    link = effects.connect(entry, rule if path else None)
+
+    def command(key, delta):
+        row = link[key]
+        if row is None:
+            return None
+        call = calls[row]
+        return Command(Position.read(row, call), call["last_row_ordinal"],
+                       call["event"]["movement_time"], link[delta])
+
+    return Interval(at[entry["first_parent_ordinal"]], at[entry["last_parent_ordinal"]],
+                    boundary("end"), entry["invalidated_at"], entry["moves"], boundary("causer_clear"),
+                    v["BlindId"], v["EffectID"], v["SourceID"], v["bLocalEffect"], v["bTransient"],
+                    v["BlindConfig"], v["CausingActor"], path, v["InitialDuration"], v["StartNetMovementTime"],
+                    command("play_row", "start_difference"), command("stop_row", "stop_difference"),
+                    tuple(link["location"]) if link["location"] is not None else None)
+
+
+def evidence(export: Path | str, *, roster=None) -> Evidence:
+    """Read main-stream updates and unique earlier play and stop witnesses.
+
+    Checks independent of the departure include effect identity, original
+    configuration and live causing class. A missing command leaves the
+    observed array removal intact. Saved populations are never mixed in.
+    """
+    # The higher-level readers import this module for their scalar decoder.
+    import blind_assets
+    import blind_effects
+    import blind_populations
+    import combat_stream
+
+    export = Path(export)
+    roster = roster if roster is not None else combat_stream.roster(export)
+    population = blind_populations.main_stream(export, roster)
+    effects = blind_effects.Effects.read(export, roster, population.entries)
+    calls = {call["first_row_ordinal"]: call for call in effects.calls}
+    positions = {w["last_row_ordinal"]: Position.read(w["last_row_ordinal"], w)
+                 for w in population.writes if w["kind"] == "array" and w["status"] == "decoded"}
+    intervals = tuple(_interval(e, positions, roster, calls, effects, blind_assets.CONFIGS.get(e["config_path"]))
+                      for e in population.entries)
+    refused = tuple((w["last_row_ordinal"], w["status"]) for w in population.writes if w["status"] != "decoded")
+    return Evidence(len(positions), intervals, refused)

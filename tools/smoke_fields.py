@@ -11,9 +11,10 @@ from atomic_io import strict_json_loads
 from combat_reports import _typed
 from continuous_values import scalar, small
 from effect_links import REFERENCES, actor_ref, witness
+from export_scan import character_asset, release_builds
 from inventory_slots import row_reference
 from reload_evidence import CURRENT, MACHINE, STATE_MACHINE
-from wire_bits import ExactBits, WireError, empty_payload, same_coordinates
+from wire_bits import ExactBits, WireError, check_typed_column, empty_payload, field_scope, same_coordinates
 
 PREFIX = "++Ares-Core+release-"
 EARLY = {PREFIX + "11." + v for v in ("06", "07", "08", "09", "10", "11")}
@@ -181,3 +182,34 @@ class Decoder:
             value, state, status = None, None, str(error)
         return dict(witness(row, i, value), status=status, class_path=actor and actor["class_path"],
                     actor_open_ordinal=actor and actor["physical_row_ordinal"], component_path=component, state_path=state)
+
+
+# The rendered numeric name is specific to this parent and these six
+# descendants. PendingState, SmokeDuration and later removal cues are separate.
+OPENING_ZONES = frozenset(character_asset(p) for p in (
+    "Iris/S0/Ability_E/GameObject_Iris_E_Smoke",
+    "Mage/S0/Ability_E/GameObject_Mage_E_WorldSmoke",
+    "Sarge/S0/Ability_MapTargetSmoke/GameObject_Sarge_4_Smoke_ProductionNEW",
+    "Smonk/S0/Ability_E/MapTargetSmoke/GameObject_Smonk_NewSmoke",
+    "Smonk/S0/Ability_E/MapTargetSmoke/GameObject_Smonk_NewSmoke_PDS",
+    "Wraith/S0/Ability_4/Zone_Wraith_4_Smoke",
+))
+OPENING_BUILDS = release_builds("13.10 13.11 china-13.11")
+OPENING_SLOT = ("200", 2250887200)
+
+
+def opening_state(row, roster) -> int:
+    """Return the measured opening code. No end or opacity follows from this field."""
+    path = row["group_path"]
+    opened = roster.actors.on_channel(row)
+    if (roster.build not in OPENING_BUILDS or not field_scope(row, None) or not same_coordinates(row, row)
+            or path not in OPENING_ZONES or not opened or opened["class_path"] != path
+            or not row["actor_net_guid"] or row["actor_net_guid"] & 1 or row["object_net_guid"] is not None
+            or row["handle"] != 15 or (row["field_name"], row["compatible_checksum"]) != OPENING_SLOT
+            or roster.declared.get(path, {}).get(15) != OPENING_SLOT):
+        raise WireError("smoke_state_identity")
+    check_typed_column(row, "value_i64", "smoke_state_projection")
+    value = small(row, 3, "value_i64")
+    if value != 1:
+        raise WireError("smoke_state_code")
+    return value

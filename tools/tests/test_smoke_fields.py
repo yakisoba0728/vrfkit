@@ -250,3 +250,21 @@ class SmokeFields(unittest.TestCase):
         r.declared[MACHINE][2] = "Other", 4056670932
         self.bad(ref(20, 2, 26, g=MACHINE, obj=22), r)
         self.bad(field(10, 58, b"\0", 1, value_bool=False) | {"object_net_guid": 20})
+
+
+class OpeningState(unittest.TestCase):
+    def test_measured_code_never_promotes_pending_state_or_an_unknown_receiver(self):
+        r = roster()
+        r.declared[ZONE][15] = ("200", 2250887200)
+        row = field_row(actor_net_guid=40, object_net_guid=None, channel_index=41,
+                        handle=15, time_ms=50, packet_id=15, group_path=ZONE,
+                        field_name="200", compatible_checksum=2250887200, raw_bits=bytes([1]), bit_count=3)
+        self.assertEqual(wire.opening_state(row, r), 1)
+        for patch in (dict(field_name="PendingState"), dict(group_path=PC), dict(handle=14),
+                      dict(bit_count=2), dict(raw_bits=bytes([9])), dict(raw_bits=bytes([2])),
+                      dict(actor_net_guid=80, channel_index=81), dict(value_bool=True)):
+            with self.assertRaises(wire.WireError):
+                wire.opening_state(row | patch, r)
+        r.build = VERSION + "13.05"
+        with self.assertRaises(wire.WireError):
+            wire.opening_state(row, r)

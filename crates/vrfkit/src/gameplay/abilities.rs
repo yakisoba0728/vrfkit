@@ -33,6 +33,7 @@ mod statistic;
 mod tests;
 #[cfg(all(test, feature = "export"))]
 pub(crate) use tests::example_cast;
+pub mod phases;
 mod timing;
 pub mod walls;
 mod window;
