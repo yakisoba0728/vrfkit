@@ -1,4 +1,4 @@
-use super::super::{MemberValue, properties, table};
+use super::super::{MemberValue, packed, properties, table};
 use super::{
     Body, Decoder, Error, Method, MethodCall, Parameter, ParameterGroup, ParameterKind,
     ParameterValue, Scope, registry,
@@ -7,13 +7,6 @@ use crate::wire::{declarations::same_source, enums};
 use crate::{FieldRecord, PacketSchema};
 use vrf_bitio::BitReader;
 use vrf_decode::replicated::value;
-
-fn packed(r: &mut BitReader<'_>) -> Result<u32, Error> {
-    r.read_minimal_int_packed()
-        .ok()
-        .flatten()
-        .ok_or(Error::Framing)
-}
 
 fn marker(
     method: &'static Method,

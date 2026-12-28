@@ -1,4 +1,4 @@
-use super::super::table::{Coverage, kind, number, rows};
+use super::super::table::{Coverage, kind, number, rows, transmitted};
 use super::{Body, Decoder, Method, ParameterGroup, ParameterKind, Scope};
 use std::sync::LazyLock;
 use vrf_schema::FxHashMap;
@@ -23,18 +23,7 @@ static CALLS: LazyLock<Directory<Method>> = LazyLock::new(|| {
     ] in rows(METHODS)
     {
         let handle = number(h);
-        let (body, handles) = match shape {
-            "zero" => (Body::ZeroBits, 0),
-            "omitted" => (Body::Omitted, 0),
-            _ => {
-                let mut handles = 0u64;
-                for h in shape.split(',').map(number) {
-                    assert!(h < 64 && h < number(plen) && (1u64 << h) > handles);
-                    handles |= 1u64 << h;
-                }
-                (Body::Parameters, handles)
-            }
-        };
+        let (body, handles) = transmitted(shape, plen);
         let parameters = (params != "-").then(|| ParameterGroup {
             path: params,
             slots: number(plen),

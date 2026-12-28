@@ -1,0 +1,60 @@
+# Scope per build in ascending release order, then China. M main, C checkpoint, B both, - unmeasured.
+# 11.06 11.07 11.08 11.09 11.10 11.11 12.00 12.01 12.02 12.03 12.04 12.05 12.06 12.07 12.08 12.09 12.10 12.11 13.00 13.01 13.02 13.04 13.05 13.06 13.08 13.09 13.10 13.11 china-13.11
+# parameters	slots	handle	name	checksum	kind	parent	spelling	coverage
+/Game/Audio/Aud_Blueprints/Aud_AmbientAudio/Breeze/AmbientAudio_Breeze_Def_Pipe.AmbientAudio_Breeze_Def_Pipe_C:PlayAmbientAudio	2	0	RandomInt	1312762680	i32	-	-	M-----M-----MM-----MMMM---M--
+/Game/Audio/Core/AmbientAudio.AmbientAudio_C:MulticastPlayAmbientAudio	3	0	RandomInt	1312762680	i32	-	-	-MMMMMMMMMMM--MM--MMM--------
+/Game/Audio/VOComponent/BaseVOComponent.BaseVOComponent_C:TriggerVOLineToAll	16	0	Event	2578340958	ref	-	-	MMMM-------------------------
+/Game/Audio/VOComponent/BaseVOComponent.BaseVOComponent_C:TriggerVOLineToAll	16	1	Priority	3577416193	code3	-	-	MMMM-------------------------
+/Game/Audio/VOComponent/BaseVOComponent.BaseVOComponent_C:TriggerVOLineToAll	16	12	RandomSeed	421145256	i32	-	-	MMMM-------------------------
+/Game/Audio/VOComponent/BaseVOComponent.BaseVOComponent_C:TriggerVOLineToAll	16	2	ToSelf	733345932	flag	-	-	MMMM-------------------------
+/Game/Audio/VOComponent/BaseVOComponent.BaseVOComponent_C:TriggerVOLineToAll	16	3	ToAllies	1572189330	flag	-	-	MMMM-------------------------
+/Game/Audio/VOComponent/BaseVOComponent.BaseVOComponent_C:TriggerVOLineToAll	16	4	ToEnemies	58381699	flag	-	-	MMMM-------------------------
+/Game/Audio/VOComponent/BaseVOComponent.BaseVOComponent_C:TriggerVOLineToAll	16	5	QueueTimeout	2140361407	f64	-	-	MMMM-------------------------
+/Game/Audio/VOComponent/BaseVOComponent.BaseVOComponent_C:TriggerVOLineToAll	16	7	AkSwitchArray	529631908	array	-	-	MMMM-------------------------
+/Game/Audio/VOComponent/BaseVOComponent.BaseVOComponent_C:TriggerVOLineToAll	16	8	Group_4_*	4015796765	word	7	1793733262	MMMM-------------------------
+/Game/Audio/VOComponent/BaseVOComponent.BaseVOComponent_C:TriggerVOLineToAll	16	9	State_5_*	90970890	word	7	3236312910	MMMM-------------------------
+/Game/Audio/VOComponent/BaseVOComponent.BaseVOComponent_C:TriggerVOLineToAll	20	0	Event	2578340958	ref	-	-	----MMMMMMMMMM---------------
+/Game/Audio/VOComponent/BaseVOComponent.BaseVOComponent_C:TriggerVOLineToAll	20	1	Priority	3577416193	code3	-	-	----MMMMMMMMMM---------------
+/Game/Audio/VOComponent/BaseVOComponent.BaseVOComponent_C:TriggerVOLineToAll	20	10	State_5_*	90970890	word	8	3236312910	----MMMMMMMMMM---------------
+/Game/Audio/VOComponent/BaseVOComponent.BaseVOComponent_C:TriggerVOLineToAll	20	13	RandomSeed	421145256	i32	-	-	----MMMMMMMMMM---------------
+/Game/Audio/VOComponent/BaseVOComponent.BaseVOComponent_C:TriggerVOLineToAll	20	2	ToSelf	733345932	flag	-	-	----MMMMMMMMMM---------------
+/Game/Audio/VOComponent/BaseVOComponent.BaseVOComponent_C:TriggerVOLineToAll	20	3	ToAllies	1572189330	flag	-	-	----MMMMMMMMMM---------------
+/Game/Audio/VOComponent/BaseVOComponent.BaseVOComponent_C:TriggerVOLineToAll	20	4	ToEnemies	58381699	flag	-	-	----MMMMMMMMMM---------------
+/Game/Audio/VOComponent/BaseVOComponent.BaseVOComponent_C:TriggerVOLineToAll	20	6	QueueTimeout	2140361407	f64	-	-	----MMMMMMMMMM---------------
+/Game/Audio/VOComponent/BaseVOComponent.BaseVOComponent_C:TriggerVOLineToAll	20	8	AkSwitchArray	529631908	array	-	-	----MMMMMMMMMM---------------
+/Game/Audio/VOComponent/BaseVOComponent.BaseVOComponent_C:TriggerVOLineToAll	20	9	Group_4_*	4015796765	word	8	1793733262	----MMMMMMMMMM---------------
+/Game/Audio/VOComponent/BaseVOComponent.BaseVOComponent_C:TriggerVOLineToAll	21	0	Event	2578340958	ref	-	-	--------------MMMMMMMMMMMMMMM
+/Game/Audio/VOComponent/BaseVOComponent.BaseVOComponent_C:TriggerVOLineToAll	21	1	Priority	2146801015	code3	-	-	--------------MMMMMMMMMMMMMMM
+/Game/Audio/VOComponent/BaseVOComponent.BaseVOComponent_C:TriggerVOLineToAll	21	10	State_5_*	90970890	word	8	3236312910	--------------MMMMMMMMMMMMMMM
+/Game/Audio/VOComponent/BaseVOComponent.BaseVOComponent_C:TriggerVOLineToAll	21	14	RandomSeed	421145256	i32	-	-	--------------MMMMMMMMMMMMMMM
+/Game/Audio/VOComponent/BaseVOComponent.BaseVOComponent_C:TriggerVOLineToAll	21	2	ToSelf	733345932	flag	-	-	--------------MMMMMMMMMMMMMMM
+/Game/Audio/VOComponent/BaseVOComponent.BaseVOComponent_C:TriggerVOLineToAll	21	3	ToAllies	1572189330	flag	-	-	--------------MMMMMMMMMMMMMMM
+/Game/Audio/VOComponent/BaseVOComponent.BaseVOComponent_C:TriggerVOLineToAll	21	4	ToEnemies	58381699	flag	-	-	--------------MMMMMMMMMMMMMMM
+/Game/Audio/VOComponent/BaseVOComponent.BaseVOComponent_C:TriggerVOLineToAll	21	6	QueueTimeout	2140361407	f64	-	-	--------------MMMMMMMMMMMMMMM
+/Game/Audio/VOComponent/BaseVOComponent.BaseVOComponent_C:TriggerVOLineToAll	21	8	AkSwitchArray	529631908	array	-	-	--------------MMMMMMMMMMMMMMM
+/Game/Audio/VOComponent/BaseVOComponent.BaseVOComponent_C:TriggerVOLineToAll	21	9	Group_4_*	4015796765	word	8	1793733262	--------------MMMMMMMMMMMMMMM
+/Game/Blueprint/SoundBarrier.SoundBarrier_C:ClientOnGameplayActiveChanged	2	0	NewGameplayActive	3205120279	flag	-	-	---------M-------------------
+/Game/Characters/States/FireProjectileMulticast_StateComponent.FireProjectileMulticast_StateComponent_C:Multicast Fire Projectiles	4	0	ProjectileFired	70747543	ref	-	-	MM-MMMMMMMMMMMMM---MMMMMMMMMM
+/Game/Characters/States/FireProjectileMulticast_StateComponent.FireProjectileMulticast_StateComponent_C:Multicast Fire Projectiles	4	1	FiringLocation	3359985314	vector	-	-	MM-MMMMMMMMMMMMM---MMMMMMMMMM
+/Game/Characters/States/FireProjectileMulticast_StateComponent.FireProjectileMulticast_StateComponent_C:Multicast Fire Projectiles	4	2	FiringDireciton	1978525106	vector	-	-	MM-MMMMMMMMMMMMM---MMMMMMMMMM
+/Game/Characters/States/StateComponent_WaitForKillOrAssist.StateComponent_WaitForKillOrAssist_C:MulticastKillOrAssist	3	0	VictimCharacter	2912315680	ref	-	-	MMMMMMMMMMMMMMMM---MMMMMMMMMM
+/Game/Characters/States/StateComponent_WaitForKillOrAssist.StateComponent_WaitForKillOrAssist_C:MulticastKillOrAssist	3	1	Response	1483554659	code8	-	-	MMMMMMMMMMMMMMMM---MMMMMMMMMM
+/Game/Characters/States/StateComponent_WaitUntilHitscanEquippableFired.StateComponent_WaitUntilHitscanEquippableFired_C:OnWeaponFired	7	0	249	3835149061	triple	-	-	MMMMM-MMMMMMMM-M---MMMMMM-MMM
+/Game/Characters/States/StateComponent_WaitUntilHitscanEquippableFired.StateComponent_WaitUntilHitscanEquippableFired_C:OnWeaponFired	7	1	Translation	936101465	vector	-	-	MMMMM-MMMMMMMM-M---MMMMMM-MMM
+/Game/Characters/States/StateComponent_WaitUntilHitscanEquippableFired.StateComponent_WaitUntilHitscanEquippableFired_C:OnWeaponFired	7	2	Scale3D	3465372300	vector	-	-	MMMMM-MMMMMMMM-M---MMMMMM-MMM
+/Game/Characters/States/StateComponent_WaitUntilHitscanEquippableFired.StateComponent_WaitUntilHitscanEquippableFired_C:OnWeaponFired	7	3	DamageResponseList	3486549140	array	-	-	MMMMM-MMMMMMMM-M---MMMMMM-MMM
+/Game/Characters/States/StateComponent_WaitUntilHitscanEquippableFired.StateComponent_WaitUntilHitscanEquippableFired_C:OnWeaponFired	7	4	DamageResponseList	3206886424	ref	3	-	MMMMM-MMMMMMMM-M---MMMMMM-MMM
+/Game/Environment/Plummet/Blueprints/RespawningPlummetShootable.RespawningPlummetShootable_C:OnPhaseChangeEvent	2	0	NewPhase	3954716686	code8	-	-	-------------------MMMMM--MMM
+/Game/GameModes/Bomb/BombDestination.BombDestination_C:MulticastActivateBombSiteEffects	2	0	BombLocation	1543508200	vector	-	-	-------------------MMMMM--MMM
+/Game/Interactable/RespawningDestructible.RespawningDestructible_C:OnDie	2	0	DamageCauser	60302591	ref	-	-	--------M--M-------MMMMMM-MMM
+/Game/Interactable/WallPlates/RespawningWallPlate.RespawningWallPlate_C:OnPhaseChangeEvent	2	0	NewPhase	3954716686	code8	-	-	MM-MM-M-M-MM--M-MM-MMMMMM-MMM
+/Script/ShooterGame.AttachedDamageSectionComponent:MulticastSetNewDamageOwner	2	0	NewDamageOwner	860202361	ref	-	-	MMMMM------------------------
+/Script/ShooterGame.DamageSectionComponent:MulticastNotifySetLife	3	0	NewLife	483411744	f32	-	-	M-MMMMMMMMMMMMMM---MMMMM-MMMM
+/Script/ShooterGame.DamageSectionComponent:MulticastNotifySetLife	3	1	bNewAlive	3653658445	flag	-	-	MMMMMMMMMMMMMMMM---MMMMMMMMMM
+/Script/ShooterGame.MapTargetingStateComponent:MulticastClearClickedLocations	2	0	bShouldPlayFXC	3845285	flag	-	-	-------------------MMMM------
+/Script/ShooterGame.MapTargetingStateComponent:MulticastRespondToValidMapClick	4	0	WorldLocation	2052180909	array	-	-	MMMMMMMMMMMMMMMM---MMMMMMMMMM
+/Script/ShooterGame.MapTargetingStateComponent:MulticastRespondToValidMapClick	4	1	WorldLocation	3965480401	vector	0	-	MMMMMMMMMMMMMMMM---MMMMMMMMMM
+/Script/ShooterGame.MapTargetingStateComponent:MulticastRespondToValidSingleMapClick	2	0	ClickedLocation	975869058	vector	-	-	-----------MMMMM---MMMMMMMMMM
+/Script/ShooterGame.SyncedTimerComponent:MulticastSetNetExpireTime	2	0	NewNetExpireTime	1476346269	f32	-	-	MMMMMMMMMMMMMMMMMMMMMMMMMMMMM
+/Script/ShooterGame.SyncedTimerComponent:MulticastSetTimerDuration	2	0	NewDuration	4069010149	f32	-	-	-------------------MMMM--MMMM
+/Script/ShooterGame.TrapComponent:MulticastTransitionToState	2	0	NewState	1194457553	code3	-	-	-M-M-M-M-MM---M----MMMM---MMM

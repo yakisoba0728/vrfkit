@@ -13,6 +13,7 @@
 mod arrays;
 mod calls;
 mod ground;
+mod instances;
 mod methods;
 mod properties;
 mod table;
@@ -26,6 +27,10 @@ pub use calls::{
     PlacementProjectile, Playspace, PredictionReset,
 };
 pub use ground::{Fragment, GroundEntry};
+pub use instances::{
+    Instance, InstanceArgument, InstanceCall, InstanceMethod, InstanceObservation, InstancePacket,
+    InstanceReader, InstanceSource,
+};
 pub use methods::{
     Body, Method, MethodCall, Parameter, ParameterBinding, ParameterGroup, ParameterKind,
     ParameterValue,
@@ -53,8 +58,17 @@ pub enum Error {
     Projection,
     #[error("invalid call boundary, packed header or argument sequence")]
     Framing,
+    #[error("out-of-order instance observations or inconsistent actor lifetime")]
+    Order,
     #[error(transparent)]
     Wire(#[from] vrf_decode::replicated::Error),
+}
+
+fn packed(r: &mut vrf_bitio::BitReader<'_>) -> Result<u32, Error> {
+    r.read_minimal_int_packed()
+        .ok()
+        .flatten()
+        .ok_or(Error::Framing)
 }
 
 /// A branch selector. It retains no actors, objects or field exports.

@@ -2,7 +2,7 @@
 //! They contain exact paths, names, slot bounds and compatibility checksums.
 //! Each coverage column refers to one measured release, in header order.
 
-use super::{Decoder, Error, Scope};
+use super::{Body, Decoder, Error, Scope};
 use crate::{FieldDeclaration, FieldRecord, PacketSchema};
 use std::sync::LazyLock;
 use vrf_decode::replicated::{delta::Layout, delta::Resize, value::Kind};
@@ -80,6 +80,21 @@ pub(super) fn rows<const N: usize>(text: &'static str) -> impl Iterator<Item = [
 
 pub(super) fn number(s: &str) -> u32 {
     s.parse().expect("unsigned declaration constant")
+}
+
+pub(super) fn transmitted(shape: &str, slots: &str) -> (Body, u64) {
+    match shape {
+        "zero" => (Body::ZeroBits, 0),
+        "omitted" => (Body::Omitted, 0),
+        _ => {
+            let mut handles = 0u64;
+            for h in shape.split(',').map(number) {
+                assert!(h < 64 && h < number(slots) && (1u64 << h) > handles);
+                handles |= 1u64 << h;
+            }
+            (Body::Parameters, handles)
+        }
+    }
 }
 
 pub(super) fn kind(s: &str) -> Kind {
