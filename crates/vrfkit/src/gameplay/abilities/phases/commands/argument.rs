@@ -1,8 +1,25 @@
 //! Checked physical arguments of EffectManager calls. Parent RPC handles
 //! differ from parameter handles, and tagged values have two more children.
-use crate::{FieldRecord, PacketSchema, wire::EffectSource};
+use crate::{
+    FieldRecord, PacketSchema,
+    wire::{EffectSource, Tagged},
+};
 use vrf_bitio::BitReader;
 use vrf_decode::{EffectArrayKind, decode_effect_blob_json};
+
+/// Look up a typed member from an already validated ServerActiveEffects
+/// window. Indices in its tag table are local to this replay pass.
+pub(super) fn tagged<T: Copy>(
+    schema: PacketSchema<'_>,
+    values: Option<&[Tagged<T>]>,
+    name: &str,
+) -> Option<T> {
+    let mut found = values?
+        .iter()
+        .filter(|v| schema.field("NetworkGameplayTagNodeIndex", v.tag_index) == Some((name, 0)));
+    let value = found.next()?.value;
+    found.next().is_none().then_some(value)
+}
 
 pub(super) fn source(f: &FieldRecord, expected: EffectSource) -> Option<()> {
     if f.bit_count != expected.bit_count()
@@ -159,6 +176,36 @@ mod tests {
         group(&mut c, 2, "NetworkGameplayTagNodeIndex", &[(9, tag, 0)]);
         c
     }
+    #[test]
+    fn snapshot_arguments_follow_the_local_tag_table_and_never_default_to_zero() {
+        let cache = context("FXC.Duration");
+        let schema = packet(&cache, &[], &[]).schema;
+        let duration = Tagged {
+            tag_index: 9,
+            value: 7_f32,
+        };
+        let select = |v: &[Tagged<f32>]| tagged(schema, Some(v), "FXC.Duration");
+        assert_eq!(select(&[duration]), Some(7.));
+        assert_eq!(select(&[duration, duration]), None);
+        assert_eq!(
+            select(&[Tagged {
+                tag_index: 10,
+                value: 7.
+            }]),
+            None
+        );
+        assert_eq!(select(&[]), None);
+        assert_eq!(tagged(schema, Some(&[duration]), "FXC.EffectContext"), None);
+        let cache = context("FXC.EffectContext");
+        let schema = packet(&cache, &[], &[]).schema;
+        let flags = [Tagged {
+            tag_index: 9,
+            value: 0u32,
+        }];
+        assert_eq!(tagged(schema, Some(&flags), "FXC.EffectContext"), Some(0));
+        assert_eq!(tagged::<u32>(schema, None, "FXC.EffectContext"), None);
+    }
+
     fn vector_pair(x: f64) -> Vec<u8> {
         let mut raw: Vec<u8> = [1, 1, 8, 8, 9, 9, 192]
             .into_iter()

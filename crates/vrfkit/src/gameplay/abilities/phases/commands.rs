@@ -219,8 +219,16 @@ impl Collector {
                             location: None,
                             initial: true,
                             timestamp: Some(item.start_time_stamp),
-                            actor_context: None,
-                            duration: None,
+                            actor_context: argument::tagged(
+                                batch.schema,
+                                item.objects.as_deref(),
+                                "FXC.EffectContext",
+                            ),
+                            duration: argument::tagged(
+                                batch.schema,
+                                item.floats.as_deref(),
+                                "FXC.Duration",
+                            ),
                         });
                     }
                 }

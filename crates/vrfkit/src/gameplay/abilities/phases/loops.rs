@@ -57,7 +57,9 @@ pub struct Loop {
     pub effect_id: i64,
     pub initial: bool,
     pub start_time_stamp: Option<f32>,
+    /// Literal FXC.EffectContext reference. No ownership is implied.
     pub context_actor: Option<u32>,
+    /// Literal FXC.Duration in seconds. Only an observed stop supplies an end.
     pub duration_setting: Option<f32>,
     pub stop: Option<Stop>,
     pub repeated_stops: Vec<Stop>,

@@ -126,6 +126,17 @@ class Screen(unittest.TestCase):
 
 
 class SparseEvents(unittest.TestCase):
+    def test_loop_snapshot_uses_component_tags_and_retains_zero(self):
+        tags = phases._loop_parameters
+        self.assertEqual(tags({"objects": {"FXC.EffectContext": 8},
+                               "floats": {"FXC.Duration": 7.}}), (8, 7.))
+        self.assertEqual(tags({"objects": {"FXC.EffectContext": 0},
+                               "floats": {"FXC.Duration": 0.}}), (0, 0.))
+        self.assertEqual(tags({"objects": None, "floats": None}), (None, None))
+        self.assertEqual(tags({"objects": {"FXC.Duration": 8},
+                               "floats": {"FXC.EffectContext": 3.},
+                               "context_net_guid": 10}), (None, None))
+
     def test_alarm_reentry_and_close_without_burrowed_false(self):
         on = row(phases.BOT, 61, True)
         off = row(phases.BOT, 61, False, time=120, packet=11)

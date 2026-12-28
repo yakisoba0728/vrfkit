@@ -831,6 +831,16 @@ def _eligible(actor, event, initial):
             and event["attach_socket"] is None)
 
 
+def _loop_parameters(event):
+    """Read only the tagged values of this verified play or initial item.
+
+    The context reference alone does not identify a player. A duration
+    setting does not mark an observed stop.
+    """
+    return ((event.get("objects") or {}).get("FXC.EffectContext"),
+            (event.get("floats") or {}).get("FXC.Duration"))
+
+
 def _loops(export, roster):
     targets = {actor: op["class_path"] for actor, op in roster.actors.opens.items()
                if op["class_path"] in _LOOPS}
@@ -879,7 +889,7 @@ def _loops(export, roster):
                 repeated = tuple(accepted[1:])
         results.append(Loop(at, key, event["container_package"], initial, stop,
                             event.get("start_time_stamp"), event.get("movement_time"), clock,
-                            event.get("context_net_guid"), (event.get("floats") or {}).get("FXC.Duration"), repeated))
+                            *_loop_parameters(event), repeated))
     return tuple(results)
 
 
