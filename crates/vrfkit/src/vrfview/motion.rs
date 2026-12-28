@@ -23,13 +23,13 @@ impl Pose {
     }
 }
 
-struct Sample {
-    t: u32,
-    body: u32,
+pub(super) struct Sample {
+    pub(super) t: u32,
+    pub(super) body: u32,
     pose: Pose,
 }
 
-struct Move {
+pub(super) struct Move {
     t: u32,
     body: u32,
     packet: Option<u32>,
@@ -37,7 +37,35 @@ struct Move {
 }
 
 impl Move {
-    fn key(&self) -> (u32, Option<u32>) {
+    pub(super) fn from_record(m: &MovementRecord, diag: &mut Counters) -> Self {
+        let pose = [m.pos_x, m.pos_y, m.pos_z, m.yaw, m.pitch];
+        let pose = if !pose.iter().all(|&v| spatial(v.into())) {
+            count(diag, "invalidPose", 1);
+            None
+        } else if parked(m.pos_x.into(), m.pos_z.into()) {
+            count(diag, "parked", 1);
+            None
+        } else {
+            Some(pose)
+        };
+        // A rejected first observation still consumes a pending reset.
+        Self {
+            t: m.time_ms,
+            body: m.character_net_guid,
+            packet: Some(m.packet_id),
+            pose,
+        }
+    }
+
+    pub(super) fn player(&self, players: &Players, diag: &mut Counters) -> Option<u32> {
+        let id = players.body(self.body);
+        if id.is_none() && self.pose.is_some() {
+            count(diag, "unknownPawn", 1);
+        }
+        id
+    }
+
+    pub(super) fn key(&self) -> (u32, Option<u32>) {
         (self.t, self.packet)
     }
 }
@@ -84,7 +112,7 @@ impl Movement {
     }
 }
 
-struct Reset {
+pub(super) struct Reset {
     t: u32,
     body: u32,
     packet: u32,
@@ -100,23 +128,7 @@ struct History {
 impl Movement {
     pub fn observe(&mut self, moves: &[MovementRecord], diag: &mut Counters) {
         for m in moves {
-            let pose = [m.pos_x, m.pos_y, m.pos_z, m.yaw, m.pitch];
-            let pose = if !pose.iter().all(|&v| spatial(v.into())) {
-                count(diag, "invalidPose", 1);
-                None
-            } else if parked(m.pos_x.into(), m.pos_z.into()) {
-                count(diag, "parked", 1);
-                None
-            } else {
-                Some(pose)
-            };
-            // A rejected first observation still consumes a pending reset.
-            self.push(Move {
-                t: m.time_ms,
-                body: m.character_net_guid,
-                packet: Some(m.packet_id),
-                pose,
-            });
+            self.push(Move::from_record(m, diag));
         }
     }
 
@@ -130,38 +142,12 @@ impl Movement {
         diag: &mut Counters,
     ) -> Vec<Track> {
         let mut history = BTreeMap::<u32, History>::new();
-        for call in calls {
-            let lives::Event::Reset(pose) = call.event else {
-                continue;
-            };
-            let Some(p) = call.target.and_then(|b| players.bound(b)) else {
-                count(diag, "unknownReset", 1);
-                continue;
-            };
-            let [x, y, z] = pose.translation;
-            let at = [x, y, z, pose.yaw_degrees, 0.];
-            let transform = if parked(x, z) {
-                count(diag, "parkedReset", 1);
-                None
-            } else if !at.into_iter().all(spatial) {
-                count(diag, "invalidReset", 1);
-                None
-            } else {
-                Some(at)
-            };
-            let source = call.position.source;
-            history.entry(p).or_default().resets.push(Reset {
-                t: source.time_ms,
-                packet: source.packet_id,
-                body: pose.character_net_guid,
-                pose: transform,
-            });
+        for (p, reset) in mapped_resets(calls, players, diag) {
+            history.entry(p).or_default().resets.push(reset);
         }
         for m in self.chunks.into_iter().flatten() {
-            if let Some(p) = players.body(m.body) {
+            if let Some(p) = m.player(players, diag) {
                 history.entry(p).or_default().moves.push(m);
-            } else if m.pose.is_some() {
-                count(diag, "unknownPawn", 1);
             }
         }
         history
@@ -173,73 +159,153 @@ impl Movement {
 
 impl History {
     fn track(
-        mut self,
+        self,
         p: u32,
         classes: &Classes,
         hz: u16,
         boundaries: &[u32],
         diag: &mut Counters,
     ) -> Option<Track> {
-        self.resets.sort_by_key(|r| (r.t, r.packet));
-        let mut times: Vec<_> = self.resets.iter().map(|r| r.t).collect();
-        times.dedup();
-        let mut resets = self.resets.into_iter().peekable();
-        let mut samples = Vec::with_capacity(self.moves.len() + times.len());
+        let mut resets = Resets::new(self.resets);
+        let mut samples = Vec::with_capacity(self.moves.len() + resets.times.len());
         for m in self.moves.ordered() {
-            let mut pending = None;
-            while let Some(r) = resets
-                .next_if(|r| r.t < m.t || r.t == m.t && m.packet.is_some_and(|p| p >= r.packet))
-            {
-                pending = Some(r);
-            }
-            if resets.peek().is_some_and(|r| r.t == m.t) {
-                let reason = if m.packet.is_some() {
-                    "previousLifeSamples"
-                } else {
-                    "unorderedResetSamples"
-                };
-                count(diag, reason, 1);
-                continue;
-            }
-            let Some(values) = m.pose else { continue };
-            if let Some(r) = pending {
-                if r.t == m.t {
-                    count(diag, "resetCorrections", 1);
-                } else if let Some(pose) = r.pose.filter(|_| {
-                    r.body == m.body
-                        && m.t - r.t <= 480
-                        && classes.path(r.body, r.t, Some(r.packet)).is_some()
-                        && classes.path(m.body, m.t, m.packet).is_some()
-                }) {
-                    samples.push(Sample {
-                        t: r.t,
-                        body: r.body,
-                        pose: Pose::AtReset(Box::new(pose)),
-                    });
+            if let Some((reset, sample)) = resets.accept(m, classes, diag) {
+                if let Some(at) = reset {
+                    samples.push(at);
                 }
+                samples.push(sample);
             }
-            samples.push(Sample {
+        }
+        let cuts = if samples.is_empty() {
+            Vec::new()
+        } else {
+            sample(&mut samples, hz, boundaries, &resets.times, diag)
+        };
+        Track::complete(p, samples, cuts, resets.times, diag)
+    }
+}
+
+pub(super) fn mapped_resets(
+    calls: &[lives::Call],
+    players: &Players,
+    diag: &mut Counters,
+) -> impl Iterator<Item = (u32, Reset)> {
+    calls.iter().filter_map(move |call| {
+        let lives::Event::Reset(pose) = call.event else {
+            return None;
+        };
+        let Some(p) = call.target.and_then(|b| players.bound(b)) else {
+            count(diag, "unknownReset", 1);
+            return None;
+        };
+        let [x, y, z] = pose.translation;
+        #[cfg(all(
+            feature = "vrfview-browser",
+            target_arch = "wasm32",
+            target_os = "unknown"
+        ))]
+        let yaw = super::browser::yaw::degrees(pose.rotation_xyz[2]);
+        #[cfg(not(all(
+            feature = "vrfview-browser",
+            target_arch = "wasm32",
+            target_os = "unknown"
+        )))]
+        let yaw = pose.yaw_degrees;
+        let at = [x, y, z, yaw, 0.];
+        let transform = if parked(x, z) {
+            count(diag, "parkedReset", 1);
+            None
+        } else if !at.into_iter().all(spatial) {
+            count(diag, "invalidReset", 1);
+            None
+        } else {
+            Some(at)
+        };
+        let source = call.position.source;
+        Some((
+            p,
+            Reset {
+                t: source.time_ms,
+                packet: source.packet_id,
+                body: pose.character_net_guid,
+                pose: transform,
+            },
+        ))
+    })
+}
+
+// Both producers consume even an unplaceable reset on the first eligible
+// observation. A rejected pose is still such an observation.
+pub(super) struct Resets {
+    pending: std::iter::Peekable<std::vec::IntoIter<Reset>>,
+    pub(super) times: Vec<u32>,
+}
+
+impl Default for Resets {
+    fn default() -> Self {
+        Self::new(Vec::new())
+    }
+}
+
+impl Resets {
+    pub(super) fn new(mut rows: Vec<Reset>) -> Self {
+        rows.sort_by_key(|r| (r.t, r.packet));
+        let mut times: Vec<_> = rows.iter().map(|r| r.t).collect();
+        times.dedup();
+        Self {
+            pending: rows.into_iter().peekable(),
+            times,
+        }
+    }
+
+    pub(super) fn accept(
+        &mut self,
+        m: Move,
+        classes: &Classes,
+        diag: &mut Counters,
+    ) -> Option<(Option<Sample>, Sample)> {
+        let mut consumed = None;
+        while let Some(r) = self
+            .pending
+            .next_if(|r| r.t < m.t || r.t == m.t && m.packet.is_some_and(|p| p >= r.packet))
+        {
+            consumed = Some(r);
+        }
+        if self.pending.peek().is_some_and(|r| r.t == m.t) {
+            let reason = if m.packet.is_some() {
+                "previousLifeSamples"
+            } else {
+                "unorderedResetSamples"
+            };
+            count(diag, reason, 1);
+            return None;
+        }
+        let values = m.pose?;
+        let reset = consumed.and_then(|r| {
+            if r.t == m.t {
+                count(diag, "resetCorrections", 1);
+                return None;
+            }
+            let pose = r.pose.filter(|_| {
+                r.body == m.body
+                    && m.t - r.t <= 480
+                    && classes.path(r.body, r.t, Some(r.packet)).is_some()
+                    && classes.path(m.body, m.t, m.packet).is_some()
+            })?;
+            Some(Sample {
+                t: r.t,
+                body: r.body,
+                pose: Pose::AtReset(Box::new(pose)),
+            })
+        });
+        Some((
+            reset,
+            Sample {
                 t: m.t,
                 body: m.body,
                 pose: Pose::Move(values),
-            });
-        }
-        if samples.is_empty() {
-            count(diag, "resetWithoutTrack", times.len() as u64);
-            return None;
-        }
-        let cuts = sample(&mut samples, hz, boundaries, &times, diag);
-        let gaps: Vec<_> = times
-            .into_iter()
-            .filter(|&t| t > samples[0].t && cuts.binary_search(&t).is_err())
-            .collect();
-        count(diag, "resetGaps", gaps.len() as u64);
-        Some(Track {
-            p,
-            samples,
-            cuts,
-            gaps,
-        })
+            },
+        ))
     }
 }
 
@@ -250,6 +316,15 @@ fn parked(x: f64, z: f64) -> bool {
 fn jump(a: &Sample, b: &Sample) -> bool {
     let (x, y) = (a.pose.values(), b.pose.values());
     (0..3).map(|i| (x[i] - y[i]).powi(2)).sum::<f64>() >= 500. * 500.
+}
+
+pub(super) fn forced(a: &Sample, b: &Sample, cut: bool) -> bool {
+    cut || b.t - a.t > 1000 || jump(a, b)
+}
+
+pub(super) fn new_bin(a: u32, b: u32, hz: u16) -> bool {
+    let bin = |t: u32| u64::from(t) * u64::from(hz) / 1000;
+    bin(a) != bin(b)
 }
 
 fn sample(
@@ -274,7 +349,6 @@ fn sample(
     } else {
         vec![false; rows.len()]
     };
-    let bin = |t: u32| u64::from(t) * u64::from(hz) / 1000;
     let mut pending = resets.iter().copied().peekable();
     for (i, pair) in rows.windows(2).enumerate() {
         let (a, b) = (&pair[0], &pair[1]);
@@ -284,10 +358,10 @@ fn sample(
             cuts.push(b.t);
         }
         if hz > 0 {
-            if cut || b.t - a.t > 1000 || jump(a, b) {
+            if forced(a, b, cut) {
                 keep[i] = true;
                 keep[i + 1] = true;
-            } else if bin(a.t) != bin(b.t) {
+            } else if new_bin(a.t, b.t, hz) {
                 keep[i + 1] = true;
             }
         }
@@ -321,6 +395,30 @@ pub(super) struct Track {
 }
 
 impl Track {
+    pub(super) fn complete(
+        p: u32,
+        samples: Vec<Sample>,
+        cuts: Vec<u32>,
+        times: Vec<u32>,
+        diag: &mut Counters,
+    ) -> Option<Self> {
+        let Some(first) = samples.first() else {
+            count(diag, "resetWithoutTrack", times.len() as u64);
+            return None;
+        };
+        let gaps: Vec<_> = times
+            .into_iter()
+            .filter(|&t| t > first.t && cuts.binary_search(&t).is_err())
+            .collect();
+        count(diag, "resetGaps", gaps.len() as u64);
+        Some(Self {
+            p,
+            samples,
+            cuts,
+            gaps,
+        })
+    }
+
     pub fn len(&self) -> u64 {
         self.samples.len() as u64
     }

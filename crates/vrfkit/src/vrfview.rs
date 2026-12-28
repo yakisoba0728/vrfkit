@@ -14,6 +14,8 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
+#[cfg(feature = "vrfview-browser")]
+pub mod browser;
 mod combat;
 mod gear;
 mod model;
@@ -254,6 +256,15 @@ impl Source {
     }
 
     fn observe(&mut self, event: &ReplayEvent<'_>) -> Result<(), Error> {
+        self.observe_evidence(event)?;
+        if let ReplayEvent::Records(batch) = event {
+            self.movement
+                .observe(batch.movement, &mut self.timeline.diagnostics);
+        }
+        Ok(())
+    }
+
+    fn observe_evidence(&mut self, event: &ReplayEvent<'_>) -> Result<(), Error> {
         self.game.observe(event)?;
         self.economy.observe(event)?;
         self.scores.observe(event)?;
@@ -295,8 +306,6 @@ impl Source {
                 }
             }
         }
-        self.movement
-            .observe(batch.movement, &mut self.timeline.diagnostics);
         for (i, row) in batch.fields.iter().enumerate() {
             self.last_time = self.last_time.max(row.time_ms);
             let ordinal = self.fields + i as u64;
@@ -314,54 +323,166 @@ impl Source {
     }
 
     fn finish(self, r: &ReplaySummary, hz: u16) -> Result<Bundle, Error> {
+        let Prepared {
+            mut view,
+            movement,
+            lives,
+            builders,
+        } = self.prepare(r)?;
+        let tracks = movement.tracks(
+            &view.players,
+            &view.classes,
+            hz,
+            &view.boundaries(&lives),
+            lives.calls(),
+            &mut view.out.diagnostics,
+        );
+        let has_rounds = !view.game.rounds.starts.is_empty();
+        let (out, players) = view.render(&tracks, r, || builders.finish(r, has_rounds))?;
+        Ok(out.finish(players, tracks, r, hz))
+    }
+
+    fn prepare(self, r: &ReplaySummary) -> Result<Prepared, Error> {
         let game = self.game.finish(r)?;
         let scores = self.scores.finish(r, scores::Origin::FirstWrite)?;
         let mut out = self.timeline;
         let players = Players::new(&game.roster, &scores, &self.classes, &mut out.diagnostics)?;
         let lives = self.lives.finish(r)?;
         out.lives(&players, &lives);
-        let boundaries: Vec<_> = game
-            .rounds
-            .transitions
-            .iter()
-            .map(|v| v.time_ms)
-            .chain(game.rounds.starts.iter().map(|v| v.time_ms))
-            .chain(game.ledger.deaths.iter().map(|v| v.time_ms))
-            .chain(lives.calls().iter().map(|c| c.position.source.time_ms))
-            .collect();
-        let tracks = self.movement.tracks(
-            &players,
-            &self.classes,
-            hz,
-            &boundaries,
-            lives.calls(),
-            &mut out.diagnostics,
+
+        Ok(Prepared {
+            movement: self.movement,
+            lives,
+            builders: Builders {
+                economy: self.economy,
+                ultimates: self.ultimates,
+                abilities: self.abilities,
+                blinds: self.blinds,
+                firing: self.firing,
+            },
+            view: Projection {
+                game,
+                scores,
+                players,
+                out,
+                classes: self.classes,
+                gear: self.gear,
+                actions: self.actions,
+                last_time: self.last_time,
+            },
+        })
+    }
+}
+
+// Identity and life evidence precede movement. The remaining histories can
+// finish while A still has the registry, but their errors must stay behind
+// movement and round validation, just as on the native single-pass path.
+struct Prepared {
+    movement: Movement,
+    lives: lives::History,
+    builders: Builders,
+    view: Projection,
+}
+
+struct Builders {
+    economy: economy::Builder,
+    ultimates: ultimates::Builder,
+    abilities: abilities::Builder,
+    blinds: blinds::Builder,
+    firing: firing::Builder,
+}
+
+struct Histories {
+    economy: economy::History,
+    ultimates: ultimates::History,
+    abilities: Option<abilities::History>,
+    blinds: blinds::History,
+    firing: firing::History,
+}
+
+impl Builders {
+    fn finish(self, r: &ReplaySummary, has_rounds: bool) -> Result<Histories, Error> {
+        Ok(Histories {
+            economy: self.economy.finish(r)?,
+            ultimates: self.ultimates.finish(r, ultimates::Origin::FirstWrite)?,
+            abilities: has_rounds.then(|| self.abilities.finish(r)).transpose()?,
+            blinds: self.blinds.finish(r)?,
+            firing: self.firing.finish(r)?,
+        })
+    }
+}
+
+struct Projection {
+    game: gameplay::MatchSummary,
+    scores: scores::History,
+    players: Players,
+    out: Timeline,
+    classes: Classes,
+    gear: Gear,
+    actions: Vec<timeline::Action>,
+    last_time: u32,
+}
+
+impl Projection {
+    fn boundary_count(&self, lives: &lives::History) -> usize {
+        self.game.rounds.transitions.len()
+            + self.game.rounds.starts.len()
+            + self.game.ledger.deaths.len()
+            + lives.calls().len()
+    }
+
+    fn boundaries(&self, lives: &lives::History) -> Vec<u32> {
+        let mut boundaries = Vec::with_capacity(self.boundary_count(lives));
+        let game = &self.game;
+        boundaries.extend(
+            game.rounds
+                .transitions
+                .iter()
+                .map(|v| v.time_ms)
+                .chain(game.rounds.starts.iter().map(|v| v.time_ms))
+                .chain(game.ledger.deaths.iter().map(|v| v.time_ms))
+                .chain(lives.calls().iter().map(|c| c.position.source.time_ms)),
         );
+        boundaries
+    }
+
+    fn render(
+        self,
+        tracks: &[motion::Track],
+        r: &ReplaySummary,
+        histories: impl FnOnce() -> Result<Histories, Error>,
+    ) -> Result<(Timeline, Vec<Player>), Error> {
+        let Self {
+            game,
+            scores,
+            players,
+            mut out,
+            classes,
+            gear,
+            actions,
+            last_time,
+        } = self;
         let Some(first) = tracks.iter().map(motion::Track::first).min() else {
             return Err(Error::Movement);
         };
-        let last = self
-            .last_time
-            .max(tracks.iter().map(motion::Track::last).max().unwrap_or(0));
+        let last = last_time.max(tracks.iter().map(motion::Track::last).max().unwrap_or(0));
         out.rounds(&game.rounds, first, end_exclusive(r, last), &players)?;
-        out.counters(
-            &players,
-            &scores,
-            &self.economy.finish(r)?,
-            &self.ultimates.finish(r, ultimates::Origin::FirstWrite)?,
-        );
-        out.combat(&players, &self.classes, &scores, &game.ledger);
+        let histories = histories()?;
+        out.counters(&players, &scores, &histories.economy, &histories.ultimates);
+        drop((histories.economy, histories.ultimates));
+        out.combat(&players, &classes, &scores, &game.ledger);
         drop(scores);
-        if game.rounds.starts.is_empty() {
-            count(&mut out.diagnostics, "missingCastClock", 1);
+        if let Some(abilities) = histories.abilities {
+            out.casts(&players, &abilities, &game.rounds);
         } else {
-            out.casts(&players, &self.abilities.finish(r)?, &game.rounds);
+            count(&mut out.diagnostics, "missingCastClock", 1);
         }
-        out.blinds(&players, &self.blinds.finish(r)?);
-        out.firing(&players, &self.firing.finish(r)?);
-        out.objective(&players, &game.custody, self.actions);
-        self.gear
-            .finish(&players, &self.classes, &game.rounds.transitions, &mut out);
-        Ok(out.finish(players.rows, tracks, r, hz))
+        out.blinds(&players, &histories.blinds);
+        drop(histories.blinds);
+        out.firing(&players, &histories.firing);
+        drop(histories.firing);
+        out.objective(&players, &game.custody, actions);
+        gear.finish(&players, &classes, &game.rounds.transitions, &mut out);
+        Ok((out, players.rows))
     }
 }
