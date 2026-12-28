@@ -185,7 +185,9 @@ fn invalid_utf8_diagnostic_omits_argument_bytes() {
 /// An output under an existing file cannot be created; the message says where.
 #[test]
 fn output_errors_name_the_path() {
-    let dir = scratch("cli-messages", "output");
+    let scratch = scratch("cli-messages", "output");
+    // The diagnostic can name the resolved parent, including a Windows drive prefix.
+    let dir = fs::canonicalize(&scratch).unwrap();
     let input = dir.join("replay.vrf");
     fs::write(&input, replay()).unwrap();
     let blocker = dir.join("not-a-directory");
@@ -396,6 +398,7 @@ fn gated_help_and_gzip_options_obey_compiled_availability() {
             assert!(usage.contains("<file.vrf>"));
             if sub == "vrfview" {
                 assert!(usage.contains("--sample-hz <rate>") && usage.contains("--gzip"));
+                assert!(usage.contains("[--out <file> [--force]]"));
             } else {
                 assert!(usage.contains("--out <dir>"));
             }
@@ -424,4 +427,126 @@ fn gated_help_and_gzip_options_obey_compiled_availability() {
         };
         assert!(run.stderr.contains(expected), "{}", run.stderr);
     }
+}
+
+#[cfg(feature = "export")]
+#[test]
+fn viewer_file_arguments_have_exact_path_free_diagnostics() {
+    let dir = scratch("cli-messages", "private-canary");
+    let missing = dir.join("input-canary");
+    let path = path_arg(&missing);
+    let io = "I/O error: replay or output unavailable";
+    let file = "--out requires a file path";
+    let rate = "--sample-hz requires an integer in 0..=1000";
+    for (args, expected) in [
+        (vec![path, "--force"], "--force requires --out <file>"),
+        (vec![path, "--out"], file),
+        (vec![path, "--out="], file),
+        (vec![path, "--out", "--force"], file),
+        (vec![path, "--out", "--sample-hz=2"], file),
+        (vec![path, "--out", "--gzip"], file),
+        (vec![path, "--out", "--", "canary"], file),
+        (vec![path, "--sample-hz", "--out", "canary"], rate),
+        (vec![path, "--out", "canary", "--sample-hz=1001"], rate),
+        (
+            vec![path, "--out", "canary", "--out=canary"],
+            "duplicate option: --out",
+        ),
+        (
+            vec![path, "--force", "--force"],
+            "duplicate option: --force",
+        ),
+        (
+            vec![path, "--out=canary", "surplus-canary"],
+            "unknown vrfview option or surplus argument",
+        ),
+        (vec![path, "--out", "-h"], io),
+        (vec![path, "--out", "--version"], io),
+        (vec!["--out=canary", "--gzip", "--", path], io),
+    ] {
+        let run = vrfkit(&[&["vrfview"][..], &args].concat());
+        assert_eq!(run.code, Some(1), "{args:?}");
+        assert!(run.stdout.is_empty());
+        assert_eq!(run.stderr, format!("error: {expected}\n"), "{args:?}");
+    }
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+}
+
+#[cfg(feature = "export")]
+#[test]
+fn viewer_refuses_unsafe_destinations_and_preserves_prior_bytes_on_decode_error() {
+    let dir = scratch("cli-messages", "private-canary");
+    let input = dir.join("source-canary");
+    let bytes = replay();
+    fs::write(&input, &bytes).unwrap();
+    let out = dir.join("prior-canary.json");
+    fs::write(&out, b"complete").unwrap();
+    let second = dir.join("hidden-canary.json");
+    fs::write(&second, &bytes).unwrap();
+    let link = dir.join("hard-canary");
+    fs::hard_link(&input, &link).unwrap();
+
+    let refused = |dest: &std::path::Path, force, reason| {
+        let mut args = vec![
+            "vrfview",
+            "--gzip",
+            path_arg(&input),
+            "--out",
+            path_arg(dest),
+        ];
+        if force {
+            args.push("--force");
+        }
+        let run = vrfkit(&args);
+        assert_eq!(run.code, Some(1));
+        assert!(run.stdout.is_empty());
+        assert_eq!(run.stderr, format!("error: {reason}\n"));
+    };
+    let invalid = "--out must name a regular file, symbolic links are refused";
+    refused(&dir, true, invalid);
+    refused(
+        &out,
+        false,
+        "--out already exists, use --force to replace a regular file",
+    );
+    refused(&out, true, "no players with verified roster identities");
+    refused(
+        &dir.join("missing-canary/target"),
+        true,
+        "cannot access --out destination",
+    );
+    for dest in [
+        &input,
+        &second,
+        &link,
+        &dir.join("NEW.VrF. "),
+        &dir.join("new.Replay"),
+    ] {
+        refused(dest, true, "--out must not overwrite a replay");
+    }
+    #[cfg(windows)]
+    for name in [
+        "nul.json",
+        "LPT1",
+        "Com\u{b2}.gz",
+        "aux",
+        "private-canary:ads",
+        "bad.",
+        "bad?",
+    ] {
+        refused(&dir.join(name), true, invalid);
+    }
+    #[cfg(unix)]
+    for target in [&out, &input, &dir.join("missing-canary")] {
+        let symlink = dir.join("symbolic-canary");
+        std::os::unix::fs::symlink(target, &symlink).unwrap();
+        refused(&symlink, true, invalid);
+        assert_eq!(fs::read_link(&symlink).unwrap(), *target);
+        fs::remove_file(symlink).unwrap();
+    }
+    for path in [&input, &second, &link] {
+        assert_eq!(fs::read(path).unwrap(), bytes);
+    }
+    assert_eq!(fs::read(&out).unwrap(), b"complete");
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 4);
 }

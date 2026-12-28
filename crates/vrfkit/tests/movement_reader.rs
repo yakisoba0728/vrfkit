@@ -639,3 +639,87 @@ fn viewer_gzip_is_reproducible_anonymous_and_checks_the_trailer_and_flush() {
         "flush failed"
     );
 }
+
+#[cfg(feature = "export")]
+#[test]
+fn viewer_staged_output_matches_binary_pipes_and_replaces_only_on_request() {
+    use std::fs;
+    use std::process::Command;
+    let dir = scratch("vrfview", "private-canary");
+    let subject = [8, 4, 4, 4, 12].map(|n| "b".repeat(n)).join("-");
+    let source = dir.join("-source-canary");
+    let name = "bundle-canary.json.gz";
+    let dest = dir.join(name);
+    let data = with_roster(replay(&[]), CHARACTER, &subject);
+    fs::write(&source, &data).unwrap();
+    for (rate, gzip) in [(0, false), (12, true), (1000, false)] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_vrfkit"));
+        command
+            .current_dir(&dir)
+            .args(["vrfview", path_arg(&source)])
+            .arg(format!("--sample-hz={rate}"));
+        if gzip {
+            command.arg("--gzip");
+        }
+        let pipe = command.output().unwrap();
+        assert!(pipe.status.success() && pipe.stderr.is_empty());
+        assert_eq!(pipe.stdout.starts_with(b"\x1f\x8b"), gzip);
+        if rate == 0 {
+            command.arg(format!("--out={name}"));
+        } else {
+            command.args(["--out", name]);
+            let before = fs::read(&dest).unwrap();
+            let denied = command.output().unwrap();
+            assert_eq!(denied.status.code(), Some(1));
+            assert!(denied.stdout.is_empty());
+            assert_eq!(
+                denied.stderr,
+                b"error: --out already exists, use --force to replace a regular file\n"
+            );
+            assert_eq!(fs::read(&dest).unwrap(), before);
+            command.arg("--force");
+        }
+        let published = command.output().unwrap();
+        assert!(published.status.success(), "{:?}", published.stderr);
+        assert!(published.stdout.is_empty() && published.stderr.is_empty());
+        let written = fs::read(&dest).unwrap();
+        assert_eq!(written, pipe.stdout);
+        let text = if gzip {
+            use std::io::Read;
+            let mut member = flate2::bufread::GzDecoder::new(&written[..]);
+            assert_eq!(member.header().unwrap().filename(), None);
+            let mut json = String::new();
+            member.read_to_string(&mut json).unwrap();
+            assert!(member.into_inner().is_empty());
+            json
+        } else {
+            String::from_utf8(written).unwrap()
+        };
+        assert!(text.ends_with('\n'));
+        assert!(!text.contains("canary") && !text.contains(&subject));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&text).unwrap()["provenance"]["sampleHz"],
+            rate
+        );
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+    }
+
+    let prior = fs::read(&dest).unwrap();
+    let mut truncated = data;
+    truncated.extend(chunk(1, &[0; 24]));
+    truncated.pop();
+    fs::write(&source, truncated).unwrap();
+    let failed = vrfkit(&[
+        "vrfview",
+        "--out",
+        path_arg(&dest),
+        "--force",
+        "--gzip",
+        "--",
+        path_arg(&source),
+    ]);
+    assert_eq!(failed.code, Some(1));
+    assert!(failed.stdout.is_empty() && !failed.stderr.contains("canary"));
+    assert_eq!(fs::read(&dest).unwrap(), prior);
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+}
