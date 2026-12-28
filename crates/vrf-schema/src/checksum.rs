@@ -1,4 +1,4 @@
-//! Reflection checksums for ASCII declaration spellings at static index zero.
+//! Reflection checksums for ASCII declaration spellings and static indices.
 //! The width suffix distinguishes enum declarations. It consumes no payload bits.
 
 const TABLE: [u32; 256] = {
@@ -53,13 +53,32 @@ const fn spelling(mut crc: u32, text: &str) -> Option<u32> {
 /// ```
 #[must_use]
 pub const fn property_checksum(name: &str, cpp_type: &str, parent: u32) -> Option<u32> {
+    indexed_property_checksum(name, cpp_type, parent, 0)
+}
+
+/// Reproduce a property checksum for one element of a fixed-size field.
+/// The index is declaration metadata. Dynamic array edits all use the
+/// declaration's checksum regardless of their element indices.
+///
+/// ```
+/// use vrf_schema::indexed_property_checksum;
+/// let crc = indexed_property_checksum("GameFeatureFloatConfigValues", "float", 0, 30);
+/// assert_eq!(crc, Some(413_142_538));
+/// ```
+#[must_use]
+pub const fn indexed_property_checksum(
+    name: &str,
+    cpp_type: &str,
+    parent: u32,
+    static_index: u32,
+) -> Option<u32> {
     let Some(crc) = spelling(!parent, name) else {
         return None;
     };
     let Some(crc) = spelling(crc, cpp_type) else {
         return None;
     };
-    Some(!word(crc, 0))
+    Some(!word(crc, static_index))
 }
 
 /// Checksum with the observed enum suffix, for widths from 1 to 8 bits.
@@ -84,6 +103,19 @@ pub const fn enum_checksum(name: &str, cpp_type: &str, parent: u32, width: u8) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fixed_slot_is_neither_a_dynamic_index_nor_a_live_handle() {
+        let name = "GameFeatureFloatConfigValues";
+        let field = |i| indexed_property_checksum(name, "float", 0, i);
+        assert_eq!(field(0), property_checksum(name, "float", 0));
+        assert_eq!(field(30), Some(413_142_538));
+        for index in [0, 29, 31, 38, 286] {
+            assert_ne!(field(index), field(30));
+        }
+        assert_ne!(indexed_property_checksum(name, "float", 1, 30), field(30));
+        assert_eq!(indexed_property_checksum("", "float", 0, 30), None);
+    }
 
     #[test]
     fn enum_suffix_case_and_type_wrappers() {
