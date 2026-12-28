@@ -53,7 +53,7 @@ mod reader_input;
 mod report;
 mod sink;
 mod terminal;
-#[cfg(feature = "export")]
+#[cfg(feature = "vrfview")]
 pub mod vrfview;
 pub mod wire;
 

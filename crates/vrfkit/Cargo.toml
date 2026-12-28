@@ -12,14 +12,15 @@ name = "vrfkit"
 path = "src/main.rs"
 
 [features]
-# `export` is the only optional part: without it `inspect`, `validate`, `gameplay` and `diag`
-# remain available without Arrow, Parquet or zstd. The reader and diagnostics
-# still need the value decoders even when validation only walks framing.
+# Only the default `export` adds CLI exporters and the Parquet writer graph.
+# The viewer library can project JSON independently, with opt-in gzip or a
+# bounded browser reader. All configurations retain the core reader and CLI.
 default = ["export"]
+vrfview = ["dep:serde", "dep:serde_json"]
+vrfview-gzip = ["vrfview", "dep:flate2"]
+vrfview-browser = ["vrfview"]
 export = [
-    "dep:flate2",
-    "dep:serde",
-    "dep:serde_json",
+    "vrfview-gzip",
     "vrf-export/fields",
     "vrf-export/movement",
     "vrf-export/actors",

@@ -467,6 +467,7 @@ impl Bundle {
         serde_json::to_writer(writer, self)
     }
 
+    #[cfg(feature = "vrfview-gzip")]
     /// Write one newline-terminated JSON document as deterministic gzip.
     /// Check the trailer and flush without embedding a name or timestamp.
     pub fn write_gzip(&self, writer: impl std::io::Write) -> std::io::Result<()> {
