@@ -128,40 +128,52 @@ impl History {
             .filter(move |r| r.at.source.actor_net_guid == actor)
     }
 
-    /// Last independent amount and drain flag through a physical field row.
-    /// A broken write invalidates inherited state on that exact component.
+    /// Latest verified literal on this receiver through a main-stream field row.
+    /// A rejected write to that field clears the previous value. Missing
+    /// corroboration for a screen phase does not erase its actor's raw flag.
+    /// This is a historical reading, independent of receiver lifetime at `row`.
     #[must_use]
-    pub fn fuel_at(&self, actor: u32, component: u32, row: u64) -> Fuel {
-        let on_component = |p: Position| {
-            p.source.actor_net_guid == actor
-                && p.source.object_net_guid == Some(component)
-                && p.field_row_ordinal <= row
+    pub fn reading_at(
+        &self,
+        actor: u32,
+        component: Option<u32>,
+        field: Field,
+        row: u64,
+    ) -> Option<&Reading> {
+        let target = |at: Position| {
+            at.source.actor_net_guid == actor
+                && at.source.object_net_guid == component
+                && at.field_row_ordinal <= row
         };
-        let cut = self
+        let reading = self
+            .readings
+            .iter()
+            .rev()
+            .find(|r| r.field == field && target(r.at))?;
+        let invalidated = self
             .refused
             .iter()
             .rev()
-            .find(|r| on_component(r.first))
-            .map(|r| r.first.field_row_ordinal);
-        let mut found = Fuel::default();
-        for r in self.readings.iter().rev().filter(|r| on_component(r.at)) {
-            if cut.is_some_and(|ordinal| ordinal >= r.at.field_row_ordinal) {
-                break;
-            }
-            match (r.field, r.value) {
-                (Field::CurrentFuel, Value::Scalar(v)) if found.amount.is_none() => {
-                    found.amount = Some((r.at, v))
-                }
-                (Field::IsFuelDraining, Value::Flag(v)) if found.draining.is_none() => {
-                    found.draining = Some((r.at, v))
-                }
-                _ => {}
-            }
-            if found.amount.is_some() && found.draining.is_some() {
-                break;
-            }
+            .take_while(|r| r.first.field_row_ordinal >= reading.at.field_row_ordinal)
+            .any(|r| r.field == field && r.issue != Issue::ScreenPair && target(r.first));
+        (!invalidated).then_some(reading)
+    }
+
+    /// Last independent amount and drain flag through a physical field row.
+    /// An unreadable amount does not clear the drain flag or vice versa.
+    #[must_use]
+    pub fn fuel_at(&self, actor: u32, component: u32, row: u64) -> Fuel {
+        let latest = |field| self.reading_at(actor, Some(component), field, row);
+        Fuel {
+            amount: latest(Field::CurrentFuel).and_then(|r| match r.value {
+                Value::Scalar(v) => Some((r.at, v)),
+                _ => None,
+            }),
+            draining: latest(Field::IsFuelDraining).and_then(|r| match r.value {
+                Value::Flag(v) => Some((r.at, v)),
+                _ => None,
+            }),
         }
-        found
     }
 }
 

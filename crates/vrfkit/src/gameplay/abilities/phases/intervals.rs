@@ -241,6 +241,17 @@ impl History {
         })
     }
 
+    /// Complete intervals containing a replay time, including the opening
+    /// millisecond and excluding the closing one. Use [`Self::observed`] for
+    /// ordered writes within the same millisecond.
+    pub fn active_at(&self, actor: u32, time_ms: u32) -> impl Iterator<Item = &Span> {
+        self.spans.iter().filter(move |s| {
+            s.lifetime.actor == actor
+                && s.first.at.source.time_ms <= time_ms
+                && s.end.is_some_and(|e| time_ms < e.at.source.time_ms)
+        })
+    }
+
     pub(super) fn fold(&mut self, actors: &Actors, channels: &BTreeMap<u32, u32>) {
         let x = Index::new(self);
         for (i, e) in self.loops.iter().enumerate() {

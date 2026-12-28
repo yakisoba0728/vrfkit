@@ -294,6 +294,11 @@ class Span:
     def duration_ms(self):
         return None if self.end is None else self.end.at.time_ms - self.first.at.time_ms
 
+    @property
+    def same_loop(self) -> bool:
+        """True only when both edges resolve to the same command record."""
+        return self.end is not None and self.first.loop is not None and self.first.loop is self.end.loop
+
 
 class Trap(NamedTuple):
     """A state write or a transition request. Codes are receiver specific."""
@@ -468,6 +473,11 @@ class History:
         return (s for s in self.spans if s.lifetime.actor == actor and s.end
                 and s.first.at.row <= row < s.end.at.row)
 
+    def active_at(self, actor: int, time_ms: int):
+        """Complete spans including the first millisecond and excluding the last."""
+        return (s for s in self.spans if s.lifetime.actor == actor and s.end
+                and s.first.at.time_ms <= time_ms < s.end.at.time_ms)
+
     def command_stops(self):
         """Same-millisecond subsequent stops of a class-specific continuous effect."""
         by_actor = defaultdict(list)
@@ -481,15 +491,28 @@ class History:
                 if len(matching) == 1:
                     yield r, matching[0]
 
-    def fuel_at(self, actor: int, component: int, row: int) -> Fuel:
-        """Last independent values on this exact component through the given row."""
+    def reading_at(self, actor: int, component: int | None, role: str, row: int) -> Reading | None:
+        """Last verified literal through a main row, independent of current lifetime.
+
+        A broken write invalidates only that field. A failed screen transition
+        pairing does not invalidate a verified raw WallActivated write.
+        """
         def target(p):
             return p.actor == actor and p.component == component and p.row <= row
 
-        after = max((r.first.row for r in self.refused if target(r.first)), default=-1)
-        values = {r.role: r for r in self.readings if target(r.at) and r.at.row > after
-                  and r.role in ("CurrentFuel", "IsFuelDraining")}
-        return Fuel(values.get("CurrentFuel"), values.get("IsFuelDraining"))
+        reading = next((r for r in reversed(self.readings) if r.role == role and target(r.at)), None)
+        if reading is None:
+            return None
+        key = "200" if role == "SmokeState" else role
+        if any(r.role == key and r.reason != "screen_pair" and target(r.first)
+               and reading.at.row <= r.first.row for r in self.refused):
+            return None
+        return reading
+
+    def fuel_at(self, actor: int, component: int, row: int) -> Fuel:
+        """A broken write to one field leaves the other independent value intact."""
+        return Fuel(self.reading_at(actor, component, "CurrentFuel", row),
+                    self.reading_at(actor, component, "IsFuelDraining", row))
 
 
 _NAMES = pa.array([

@@ -142,6 +142,12 @@ fn screen_confirmation_may_be_later_but_owner_must_precede_the_pair() {
     assert_eq!(span.duration_ms(), Some(30));
     assert_eq!(h.observed(2, 3).count(), 1);
     assert_eq!(h.observed(2, 4).count(), 0);
+    assert_eq!(h.active_at(2, 99).count(), 0);
+    assert_eq!(h.active_at(2, 100).next(), Some(span));
+    assert_eq!(h.active_at(2, 129).next(), Some(span));
+    assert_eq!(h.active_at(2, 130).count(), 0);
+    assert_eq!(h.active_at(4, 100).count(), 0);
+    assert!(!span.same_loop());
     let [a, b, mut state] = screen_rows(true);
     let late = screen(&[a.clone(), b.clone(), owner.clone(), state.clone()], 2);
     assert!(late.transitions[0].primary.is_none());
@@ -176,6 +182,21 @@ fn an_unpaired_false_invalidates_an_open_span_without_an_end() {
     let span = &h.spans[0];
     assert_eq!(span.censored, Some(Censor::Invalidated));
     assert!(span.end.is_none());
+    assert_eq!(h.active_at(2, 100).count(), 0);
+    let off = h.reading_at(2, None, Field::WallActivated, 2).unwrap();
+    assert_eq!(off.value, Value::Flag(false));
+}
+
+#[test]
+fn ordering_of_same_millisecond_edges_needs_the_physical_row() {
+    let [mut off, mut confirm, _] = screen_rows(false);
+    off.time_ms = 100;
+    confirm.time_ms = 100;
+    let [on, initial, _] = screen_rows(true);
+    let h = screen(&[on, initial, off, confirm], 2);
+    assert_eq!(h.spans[0].duration_ms(), Some(0));
+    assert_eq!(h.observed(2, 1).count(), 1);
+    assert_eq!(h.active_at(2, 100).count(), 0);
 }
 
 #[test]
@@ -220,12 +241,20 @@ fn decreasing_fuel_or_zero_does_not_imply_a_drain_flag() {
         level(0.),
         row(2, Some(6), FUEL, flag, vec![0], 1),
         level(f64::INFINITY),
+        level(7.),
+        row(2, Some(6), FUEL, flag, vec![0], 2),
+        row(2, Some(6), FUEL, flag, vec![1], 1),
     ];
     let h = query(&c, &[open(2, PC)], &rows, "13.11");
     assert_eq!(h.fuel_at(2, 6, 1).amount.unwrap().1, 0.);
     assert!(h.fuel_at(2, 6, 1).draining.is_none());
     assert!(!h.fuel_at(2, 6, 2).draining.unwrap().1);
-    assert_eq!(h.fuel_at(2, 6, 3), Fuel::default());
+    assert!(h.fuel_at(2, 6, 3).amount.is_none());
+    assert_eq!(h.fuel_at(2, 6, 3).draining, h.fuel_at(2, 6, 2).draining);
+    assert_eq!(h.fuel_at(2, 6, 5).amount.unwrap().1, 7.);
+    assert!(h.fuel_at(2, 6, 5).draining.is_none());
+    assert!(h.fuel_at(2, 6, 6).draining.unwrap().1);
+    assert_eq!(h.fuel_at(4, 6, 6), Fuel::default());
     assert_eq!(h.fuel_at(2, 8, 2), Fuel::default());
 }
 
@@ -247,6 +276,11 @@ fn concussion_is_signed_and_a_wrongly_projected_double_fails() {
     bad.value = FieldValue::F64(0.25);
     let h = query(&c, &[open(2, PC)], &[signal, bad], "13.11");
     assert_eq!(h.readings[0].value, Value::Scalar(-0.25));
+    assert_eq!(
+        h.reading_at(2, Some(8), Field::ConcussLevel, 0),
+        Some(&h.readings[0])
+    );
+    assert!(h.reading_at(2, Some(8), Field::ConcussLevel, 1).is_none());
     assert_eq!(h.refused.len(), 1);
     assert!(h.spans.is_empty());
 }

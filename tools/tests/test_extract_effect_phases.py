@@ -78,6 +78,12 @@ class Screen(unittest.TestCase):
         self.assertEqual((span.duration_ms, span.end.at.row, span.censored), (50, 4, None))
         self.assertEqual(list(h.observed(2, 3)), [span])
         self.assertEqual(list(h.observed(2, 4)), [])
+        self.assertEqual(list(h.active_at(2, 99)), [])
+        self.assertEqual(list(h.active_at(2, 100)), [span])
+        self.assertEqual(list(h.active_at(2, 149)), [span])
+        self.assertEqual(list(h.active_at(2, 150)), [])
+        self.assertEqual(list(h.active_at(4, 100)), [])
+        self.assertFalse(span.same_loop)
         self.assertFalse(h.refused)
 
     def test_secondary_machine_duplicate_and_future_owner_are_independent(self):
@@ -98,6 +104,14 @@ class Screen(unittest.TestCase):
             self.assertIn("screen_pair", [r.reason for r in h.refused])
         h = scan([a, b, screen(False, time=150, packet=11)[0]])
         self.assertEqual((h.spans[0].end, h.spans[0].censored), (None, "invalidated"))
+        self.assertEqual(list(h.active_at(2, 100)), [])
+        self.assertIs(h.reading_at(2, None, "WallActivated", 2).value, False)
+
+    def test_submillisecond_order_needs_the_physical_row(self):
+        h = scan([*screen(True)[:2], *screen(False, packet=11)[:2]])
+        self.assertEqual(h.spans[0].duration_ms, 0)
+        self.assertEqual(list(h.observed(2, 1)), list(h.spans))
+        self.assertEqual(list(h.active_at(2, 100)), [])
 
     def test_declaration_width_projection_actor_channel_and_scope_must_agree(self):
         a, b, _ = screen(True)
@@ -133,10 +147,21 @@ class SparseEvents(unittest.TestCase):
                   row(fuel, 3, False, 2, 16, time=120, packet=12)], actors=[opened(2, PC)])
         self.assertEqual(h.fuel_at(2, 16, 0), (h.readings[0], None))
         self.assertEqual(h.fuel_at(2, 16, 1), (h.readings[0], h.readings[1]))
-        self.assertEqual(h.fuel_at(2, 16, 3), (None, None))
+        self.assertEqual(h.fuel_at(2, 16, 3), (None, h.readings[1]))
+        self.assertEqual(h.fuel_at(2, 18, 3), (None, None))
+        self.assertEqual(h.fuel_at(4, 16, 3), (None, None))
+        self.assertEqual(h.reading_at(2, 18, "ConcussLevel", 3), h.readings[2])
         self.assertIs(h.fuel_at(2, 16, 4).draining.value, False)
         self.assertEqual(h.readings[2].value, -0.125)
         self.assertEqual([(s.role, s.duration_ms) for s in h.spans], [("draining", 20)])
+
+    def test_invalid_drain_does_not_erase_amount_and_new_writes_recover(self):
+        fuel = phases.resources.FUEL
+        amount = row(fuel, 2, struct.pack("<d", 7.), 2, 16)
+        flag = row(fuel, 3, True, 2, 16)
+        h = scan([amount, flag, flag | {"bit_count": 2}, flag], actors=[opened(2, PC)])
+        self.assertEqual(h.fuel_at(2, 16, 2), (h.readings[0], None))
+        self.assertEqual(h.fuel_at(2, 16, 3), (h.readings[0], h.readings[2]))
 
     def test_trails_keep_sparse_indices_positive_no_edit_and_clear(self):
         actors = [opened(2, phases.GAME[0]), opened(4, phases.TRAIL_PATH)]
