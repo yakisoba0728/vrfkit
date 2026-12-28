@@ -67,6 +67,13 @@ class WheelTests(unittest.TestCase):
         package = resources.files("vrfkit")
         self.assertTrue(package.joinpath("py.typed").is_file())
         tree = ast.parse(package.joinpath("__init__.pyi").read_text(encoding="utf8"))
+        exports = next(
+            item.value
+            for item in tree.body
+            if isinstance(item, ast.Assign)
+            and getattr(item.targets[0], "id", None) == "__all__"
+        )
+        self.assertEqual(ast.literal_eval(exports), sdk.__all__)
         declared = set()
         for item in tree.body:
             if isinstance(item, ast.ClassDef):
