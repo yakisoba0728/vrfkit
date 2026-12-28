@@ -79,6 +79,41 @@ def units():
             raise AssertionError("published a ratio on a missing measurement")
 
 
+def comparison_controls(report):
+    """A/A bookkeeping with equal durations must yield one ratio of exactly one."""
+    data = deepcopy(report)
+    identity = data["identity"]
+    identity["candidate_first"] = True
+    identity["binary_sha256"]["candidate"] = identity["binary_sha256"]["baseline"]
+    data["samples"] = []
+    for item in report["samples"]:
+        samples = []
+        for variant in ("candidate", "baseline"):
+            sample = deepcopy(item)
+            sample.update(order=len(data["samples"]), variant=variant)
+            data["samples"].append(sample)
+            samples.append(sample)
+        data["comparison"].append(bench.comparison_for(item["mode"], samples, True))
+    data["performance_status"] = "inconclusive"
+    bench.validate(data, 1, 0, 1, True, True)
+    check(
+        "bench/reverse",
+        list(bench.schedule(0, 2, True, True)),
+        [
+            ("measured", 0, "candidate"),
+            ("measured", 0, "baseline"),
+            ("measured", 1, "baseline"),
+            ("measured", 1, "candidate"),
+        ],
+    )
+    invalid(bench.validate, data, 1, 0, 1, True)
+    tampered = deepcopy(data)
+    tampered["comparison"][0]["ratios"]["wall_seconds"]["mad"] = 0.10
+    invalid(bench.validate, tampered, 1, 0, 1, True, True)
+    data["samples"][0]["retained"]["sha256"] = "0" * 64
+    invalid(bench.validate, data, 1, 0, 1, True, True)
+
+
 def run_smoke(bin_dir, work):
     """Exercise the precise driver path, including process isolation and validation."""
     args = [
@@ -99,6 +134,7 @@ def run_smoke(bin_dir, work):
         bench.validate(data, 1, 0, 1, False)
 
     validate(report)
+    comparison_controls(report)
     check(
         "bench/observed",
         [report["work"][k] for k in ("motion", "rpcs", "checkpoints", "poses_at_12_hz")],
@@ -126,6 +162,20 @@ def run_smoke(bin_dir, work):
     data = deepcopy(report)
     data["samples"][0]["retained"]["rows"]["actors"] += 1
     invalid(validate, data)
+    for key, value in (("duration_ms", 32251), ("checkpoints", True), ("input_sha256", "Z" * 64)):
+        data = deepcopy(report)
+        data["work"][key] = value
+        invalid(validate, data)
+    for i, group, key, value in [
+        (0, "rates", "input_MB_s", 0),
+        (0, "rates", "snapshot_rows_s", 0),
+        (3, "retained", "rows", {"rounds": 1}),
+        (-1, "retained", "compression_ratio", 1),
+        (-1, "retained", "events", 99),
+    ]:
+        data = deepcopy(report)
+        data["samples"][i][group][key] = value
+        invalid(validate, data)
     # This command produces a valid prefix, then times out. A partial file
     # cannot be classified as a successful run by looking at its contents.
     temp = work / "timed"

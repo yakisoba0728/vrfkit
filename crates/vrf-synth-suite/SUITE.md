@@ -53,6 +53,7 @@ The checked-in JSON facts list 19 primary recipes and 12 controls. Tests generat
 
 * `tests/expectations.json` holds authored inventories, facts and required command refusals. `tests/oracles.py` computes round clocks and the common gameplay and viewer projections without loading a producer. A check must also reject its one-fact mutation. No snapshot-recording mode exists.
 * `tests/replay.rs` drives `ReplayReader`, `MatchBuilder`, `CheckpointReader`, typed histories and both memory and path viewer APIs. `tests/conformance.py` exercises the actual CLI. The six main Parquet tables must be byte-identical with checkpoint decoding enabled and disabled. The checkpoint export is the input to Python because several extractors require saved tables even on an empty checkpoint stream.
+* `tests/transport.py` pins column order, types and nullability for all 13 Parquet tables. It independently reconstructs raw movement rows, checks receipt hashes against the files before and after each report and verifies every player-round membership and role. The JSON readers reject duplicate fields, nonfinite numbers and malformed UTF-8.
 * All 28 exportable cases run `match_report.py`, `extract_rounds.py` and `to_valplay_bundle.py`. `tests/evidence.py` adds domain extractors and counterexamples that alter exactly one owner or one typed velocity in a separate export. A refused call, rejected report or absent file must match the expected route. `duel` supplies complete pairs for the strict damage exporter. The intentionally ambiguous S2 feed must fail it.
 * Native motion packets have packet IDs. The Valplay movement rows at 6,500 ms omit that ordering evidence. S1 tests both forms and an empty frame. A packetless event at 44,100 ms has ambiguous custody while the ordered interval track has a new holder. Browser rendering, browser caches and external packers live outside this repository.
 * Route support is pinned to this implementation. Both 13.11 Swiftplay profiles admit the reset. Global admits the resurrection and China reports an unknown revival. The sparse firing call is refused by the strict native route. Valplay retains its declared two projectiles and one observed vector. These differences are asserted separately.
@@ -60,6 +61,12 @@ The checked-in JSON facts list 19 primary recipes and 12 controls. Tests generat
 ### Privacy
 
 Use redacted inspection. The raw `validate` and `diag` commands echo the input argument on stderr and diagnostic JSON can identify the file. Tests run them on a byte-identical relative `input.vrf` inside the private temporary directory, then scan stdout, stderr and inflated viewer data for the canaries. A separate direct-path probe accounts for the known echoes and rejects additional disclosure. Full exports contain the invented identifiers needed for joins. Keep exports, logs and replays ephemeral.
+
+To verify a change to the shipping CLI, run the direct-path audit after building the binaries. This command returns a failing exit status while any of the known echoes remain. The audit prints only a count.
+
+```bash
+"$PYTHON" -B "$suite/tests/conformance.py" --audit-raw-paths "$bin/vrf-synth" "$bin/synth-consumer"
+```
 
 ## Performance runs
 
@@ -81,4 +88,4 @@ The driver checks two independent generations, then runs plain JSON controls and
 
 Each E0 (main export), EC (checkpoint export), ES (serial checkpoint export), G (gameplay), N0 and N12 (gzip viewer) run uses a fresh process with separate stdout and stderr. Times include CLI startup through exit. The driver verifies output and computes hashes after timing. Input MB/s uses decimal units and memory uses bytes and MiB. Motion and RPC rates always represent input work. No allocator or browser measurement is implied.
 
-For a paired comparison, add `--candidate /path/to/second/consumer --warmups 1 --repeats 7`. Passing the baseline executable itself with five repeats performs an A/A calibration. Each pair alternates order. Read the per-metric assessment alongside the semantic verdict. An alarm requires a second qualified run before attributing a regression. Shared CI should gate on correct work and positive resource measurements. Keep only the aggregate JSON.
+For a paired comparison, add `--candidate /path/to/second/consumer --warmups 1 --repeats 7`. Passing the baseline executable itself with five repeats performs an A/A calibration. Each pair alternates order. For the confirmation batch, add `--candidate-first` and use a new output filename. Read `performance_status` and the per-metric assessments alongside the semantic `verdict`. The report validator recomputes throughput and paired statistics from the samples. A noisy repeat is inconclusive. An alarm requires a second qualified run before attributing a regression. Shared CI should gate on correct work and positive resource measurements. Keep only the aggregate JSON.

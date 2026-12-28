@@ -11,6 +11,7 @@ import tempfile
 from pathlib import Path
 
 import pyarrow.parquet as pq
+import transport
 from benchmarks import run_smoke
 from evidence import evidence
 from oracles import (
@@ -18,6 +19,7 @@ from oracles import (
     CHECKS,
     CONTROLS,
     check,
+    decode,
     gameplay,
     round_table,
     rounds,
@@ -31,11 +33,11 @@ from benchmark import gunzip, resources
 
 
 def load(path):
-    return json.loads(path.read_bytes())
+    return decode(path.read_bytes())
 
 
 def lines(path):
-    return [json.loads(row) for row in path.read_bytes().splitlines()]
+    return [decode(row) for row in path.read_bytes().splitlines()]
 
 
 def require(ok, label):
@@ -133,16 +135,26 @@ def raw_filename_probe(program, work, original):
         safe(b"\n".join(log), "private/" + name + "/additional log fields")
         payload = result.stdout
         if name == "diag":
-            doc = json.loads(payload)
+            doc = decode(payload)
             if doc.get("file") == str(original):
                 disclosures += 1
                 del doc["file"]
             payload = json.dumps(doc).encode()
         safe(payload, "private/" + name + "/additional data fields")
-    print(
-        f"Raw filename disclosures in private probe: {disclosures}. Public alias leaks: 0.",
-        flush=True,
-    )
+    return disclosures
+
+
+def audit_raw_paths(generator, program):
+    """Standalone release probe. Exit nonzero on any direct argument echo."""
+    os.umask(0o077)
+    with tempfile.TemporaryDirectory(prefix=PATH_MARK + "-") as tmp:
+        root = Path(tmp)
+        run(root, [generator, "generate", "s8", root / "fixture"], "privacy generator")
+        original = root / (FILE_MARK + ".vrf")
+        (root / "fixture" / "s8.vrf").rename(original)
+        count = raw_filename_probe(program, root, original)
+        print(f"Raw filename disclosures in validate and diag: {count}.")
+        return int(count != 0)
 
 
 def failure_signature(case, name):
@@ -180,6 +192,11 @@ def native(program, work, case, source):
             work, [program, name, filename, *args], label + "/" + name, int(name in rejected)
         )
         safe(result.stdout + result.stderr, label + "/" + name)
+        is_json = name == "diag" or "--json" in args or name == "vrfview" and "--gzip" not in args
+        if name not in rejected and is_json:
+            # Inspect the decoded strings as well as literal bytes. A Unicode
+            # escape must never hide a marker from the publication gate.
+            safe(json.dumps(decode(result.stdout)).encode(), label + "/" + name + "/strings")
         if name in rejected:
             require(
                 failure_signature(case, name) in result.stderr + result.stdout,
@@ -193,7 +210,7 @@ def native(program, work, case, source):
     diag = read("diag")
     game = read("gameplay", "--json")
     if "inspect" not in rejected:
-        inspect = json.loads(inspected)
+        inspect = decode(inspected)
         info, header = inspect["replay_info"], inspect["header"]
         check(
             label + "/redaction",
@@ -217,8 +234,8 @@ def native(program, work, case, source):
     if case == "packet-cut":
         require(b"VERDICT: FAIL" in validate, label + "/packet-loss")
     if "diag" not in rejected:
-        diagnostics = json.loads(diag)
-        check(label + "/safe-input", diagnostics["file"], "input.vrf")
+        diagnostics = decode(diag)
+        check(label + "/safe-input", diagnostics.get("file") in (None, "input.vrf"), True)
         check(
             label + "/packet-errors",
             diagnostics["net_main"]["malformed_packets"],
@@ -242,7 +259,7 @@ def native(program, work, case, source):
             ],
             [f["rpcs"], f["checkpoints"], f["saved_motion"], 0, 2 if case == "s5" else 0],
         )
-        gameplay(case, json.loads(game))
+        gameplay(case, decode(game))
     if case in ("partial", "schema-loss", "s6"):
         cp = diagnostics["checkpoint_meta"]
         check(
@@ -265,7 +282,7 @@ def native(program, work, case, source):
             ],
             at=(2,),
         )
-        main = json.loads(game)
+        main = decode(game)
         check(
             label + "/main-isolation",
             [
@@ -277,17 +294,21 @@ def native(program, work, case, source):
             [0, 0, 3, 1],
         )
     if case == "packet-cut":
-        check(label + "/retained-verdict", json.loads(game)["coverage"]["block_verdict"], "failed")
+        check(label + "/retained-verdict", decode(game)["coverage"]["block_verdict"], "failed")
     if case == "clip":
-        check(label + "/clip", [r["round_number"] for r in json.loads(game)["rounds"]], [7])
+        check(label + "/clip", [r["round_number"] for r in decode(game)["rounds"]], [7])
     if case == "s8":
-        raw_filename_probe(program, work, original)
+        count = raw_filename_probe(program, work, original)
+        print(
+            f"Raw filename disclosures in private probe: {count}. Public alias leaks: 0.",
+            flush=True,
+        )
         # Prove both the extractor path and its synthetic account canary exist.
         require(CANARIES[2].encode() in original.read_bytes(), "friendly marker missing")
         require(
-            json.loads(
-                run(work, [program, "inspect", original, "--json"], "unredacted probe").stdout
-            )["replay_info"]["friendly_name"]
+            decode(run(work, [program, "inspect", original, "--json"], "unredacted probe").stdout)[
+                "replay_info"
+            ]["friendly_name"]
             == CANARIES[2],
             "ineffective inspect canary",
         )
@@ -298,13 +319,20 @@ def native(program, work, case, source):
         if "vrfview" in rejected:
             require(not plain and not zipped, label + "/partial viewer output")
             continue
+        check(
+            f"{case}/N{hz}/gzip-header",
+            list(zipped[:8]) + [zipped[9]],
+            [31, 139, 8, 0, 0, 0, 0, 0, 255],
+            at=(3,),
+        )
+        require(plain.endswith(b"\n") and plain.count(b"\n") == 1, label + "/JSON framing")
+        doc = decode(plain)
         uncompressed = gunzip(zipped)
         safe(uncompressed, label + "/inflated")
         require(plain == uncompressed, label + "/gzip divergence")
         if case in CASES:
-            viewer(case, hz, json.loads(plain))
+            viewer(case, hz, doc)
         if case == "no-reviver":
-            doc = json.loads(plain)
             check(
                 f"no-reviver/N{hz}/target",
                 [[e["t"], e["p"], "caster" in e] for e in doc["events"] if e["kind"] == "revive"],
@@ -315,7 +343,6 @@ def native(program, work, case, source):
                 f"no-reviver/N{hz}/coverage", doc["provenance"]["diagnostics"]["unknownReviver"], 1
             )
         if case in ("partial", "schema-loss"):
-            doc = json.loads(plain)
             check(
                 f"{case}/N{hz}/isolated",
                 [[r["p"], r["t"], r["credits"]] for r in doc["states"] if "credits" in r],
@@ -335,7 +362,9 @@ def native(program, work, case, source):
     if "export" in rejected:
         require(not (out / "manifest.json").exists(), label + "/published an invalid export")
         return None
+    transport.schemas(case, out)
     if case in CASES:
+        transport.raw_motion(case, out)
         main = work / "main-only"
         run(
             work,
@@ -421,6 +450,7 @@ def check_parquet(case, out):
 def python_rounds(case, work, out):
     rejected = CONTROLS.get(case, [])
     dest = work / "match"
+    before = transport.hashes(out, transport.REPORT_INPUTS)
     result = tool(
         work,
         "match_report",
@@ -430,6 +460,8 @@ def python_rounds(case, work, out):
         dest,
         fails="match_report" in rejected,
     )
+    if case not in ("clip", "conflict"):
+        transport.receipt(case, out, dest, before, load(dest / "receipt.json"))
     standalone = work / "standalone.parquet"
     tool(
         work,
@@ -493,6 +525,7 @@ def python_rounds(case, work, out):
     timelines = lines(dest / "rounds.ndjson")
     round_table(case, "NDJSON", timelines)
     match = load(dest / "match.json")
+    transport.published(case, dest, match)
     check(
         case + "/P/result-kinds",
         [
@@ -671,6 +704,14 @@ def main(generator, program):
     os.umask(0o077)
     with tempfile.TemporaryDirectory(prefix=PATH_MARK + "-") as tmp:
         root = Path(tmp)
+        for invalid in (b'{"p":1,"p":2}', b"[NaN]", b"[1e999]", b'["\xff"]'):
+            try:
+                decode(invalid)
+            except ValueError:
+                continue
+            raise AssertionError("accepted malformed JSON")
+        escaped = b'{"field":"\\u0053ynthPathCanary"}'
+        check("privacy/escaped", no_leak(json.dumps(decode(escaped)).encode()), False)
         paths = generate(generator, root)
         for case in (*CASES, *CONTROLS):
             work = root / case
@@ -689,4 +730,6 @@ def main(generator, program):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--audit-raw-paths"]:
+        raise SystemExit(audit_raw_paths(*(Path(arg).resolve() for arg in sys.argv[2:])))
     main(*(Path(arg).resolve() for arg in sys.argv[1:]))

@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-import json
 import shutil
 
 import pyarrow as pa
 import pyarrow.parquet as pq
-from oracles import FACTS, check
+from oracles import FACTS, check, decode
 
 
 def pick(rows, names):
@@ -15,11 +14,11 @@ def pick(rows, names):
 
 
 def lines(folder, name):
-    return [json.loads(line) for line in (folder / (name + ".ndjson")).read_bytes().splitlines()]
+    return [decode(line) for line in (folder / (name + ".ndjson")).read_bytes().splitlines()]
 
 
 def population(folder, keys, expected):
-    counters = json.loads((folder / "receipt.json").read_bytes())["counts"]
+    counters = decode((folder / "receipt.json").read_bytes())["counts"]
     check(
         folder.name + "/accounting",
         [counters[k] for k in ("rejected " + keys).split()],
@@ -36,7 +35,7 @@ def evidence(case, work, out, tool):
     def document(name):
         dest = work / (name + ".json")
         tool(work, "extract_" + name, "--export", out, "--out", dest)
-        return json.loads(dest.read_bytes())
+        return decode(dest.read_bytes())
 
     def table(name, *flags):
         dest = work / (name + ".parquet")
@@ -70,7 +69,7 @@ def evidence(case, work, out, tool):
         sparse = case == "sparse-ray"
         dest = work / "firing"
         tool(work, "extract_firing", "--export-dir", out, "--out-dir", dest, fails=sparse)
-        receipt = json.loads((dest / "receipt.json").read_bytes())
+        receipt = decode((dest / "receipt.json").read_bytes())
         check(
             case + "/P/refusal",
             [receipt["counts"][k] for k in ("shots", "projectiles", "rejected")]
@@ -468,7 +467,7 @@ def trajectory(work, out, tool):
     flight = []
     for r in select("ReplicatedMovement"):
         if r["actor_net_guid"] == 92:
-            m = json.loads(r["value_str"])
+            m = decode(r["value_str"])
             flight.append([r["time_ms"], m["location"]["x"], m["linear_velocity"]["x"]])
     check(
         "s5/flight",
@@ -488,10 +487,7 @@ def trajectory(work, out, tool):
     )
     check(
         "s5/context",
-        [
-            json.loads(r["value_str"])
-            for r in select("ClientPlayOneShotEffectAtLocation.ObjectValues")
-        ],
+        [decode(r["value_str"]) for r in select("ClientPlayOneShotEffectAtLocation.ObjectValues")],
         [[{"tag": 220, "value": 92}]] * 2,
     )
     check(

@@ -3,10 +3,32 @@
 from __future__ import annotations
 
 import json
+import math
 from copy import deepcopy
 from pathlib import Path
 
-FACTS = json.loads(Path(__file__).with_name("expectations.json").read_text(encoding="utf8"))
+
+def decode(data):
+    """Require UTF-8, unique object keys and finite numeric values."""
+
+    def unique(items):
+        record = dict(items)
+        if len(record) != len(items):
+            raise ValueError("duplicate JSON field")
+        return record
+
+    def finite(number):
+        value = float(number)
+        if not math.isfinite(value):
+            raise ValueError("nonfinite JSON number")
+        return value
+
+    if isinstance(data, bytes):
+        data = data.decode("utf8")
+    return json.loads(data, object_pairs_hook=unique, parse_float=finite, parse_constant=finite)
+
+
+FACTS = decode(Path(__file__).with_name("expectations.json").read_text(encoding="utf8"))
 CASES = {
     name: dict(zip(FACTS["columns"], values, strict=True))
     for name, values in FACTS["cases"].items()

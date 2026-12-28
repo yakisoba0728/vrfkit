@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import platform
 import subprocess
@@ -172,6 +173,36 @@ def gameplay(doc, n):
 
 def viewer(doc, blocks, hz):
     chosen = indices(blocks, hz)
+    provenance = doc["provenance"]
+    expect(
+        (doc["format"], doc["version"], provenance["redacted"]),
+        ("vrfview", 1, True),
+        "viewer contract",
+    )
+    expect(
+        [p["label"] for p in doc["players"]],
+        [f"Player {p}" for p in range(1, 11)],
+        "redacted roster",
+    )
+    work = expected_work(blocks)
+    expect(
+        provenance["tables"],
+        {
+            "fields": work["fields"],
+            "actors": work["actors"],
+            "movement": work["motion"],
+            "events": blocks + int(blocks >= 12),
+        },
+        "native source census",
+    )
+    expect(
+        [
+            provenance["manifest"][key]
+            for key in ("duration_ms", "frames", "replay_data_chunks", "decode_errors")
+        ],
+        [clock(1000 * blocks), work["ticks"], work["chunks"], 0],
+        "native input quality",
+    )
     expect([r["p"] for r in doc["tracks"]], list(range(1, 11)), "track owners")
     for p, track in enumerate(doc["tracks"]):
         expect(track.get("cuts", []) + track.get("gaps", []), [], "continuous track")
@@ -203,6 +234,16 @@ def viewer(doc, blocks, hz):
         [e["kind"] for e in doc["events"] if e["kind"] != "damage"],
         ["switch"] if blocks >= 12 else [],
         "native other events",
+    )
+    expect(
+        [e["t"] for e in doc["events"] if e["kind"] == "switch"],
+        [clock(11992)] if blocks >= 12 else [],
+        "switch clock",
+    )
+    expect(
+        [(s["t"], s["p"], s["credits"]) for s in doc["states"] if "credits" in s],
+        [(clock(1000 * b), p + 1, 800 + 100 * b + p) for b in range(blocks) for p in range(10)],
+        "ten fresh balances every round",
     )
     hits = [e for e in doc["events"] if e["kind"] == "damage"]
     expect(len(hits), blocks * 100, "damage population")
@@ -251,9 +292,9 @@ def pose_control(data, blocks, hz):
     raise Invariant("altered position was accepted")
 
 
-def generate(program, folder, blocks):
+def generate(program, folder, blocks, timeout):
     result = subprocess.run(
-        [program, "scale", str(blocks), folder], check=True, capture_output=True
+        [program, "scale", str(blocks), folder], check=True, capture_output=True, timeout=timeout
     )
     expect(json.loads(result.stdout), expected_work(blocks), "independent RPC and field census")
     return folder / "scale.vrf"
@@ -268,9 +309,11 @@ def export_check(directory, log, replay, n, saved):
     manifest = json.loads((directory / "manifest.json").read_bytes())
     q = manifest["quality"]
     expect(q["net"]["rpcs"], 17500 * n, "RPC count")
+    expect(q["net"]["unresolved_rpc_payloads_preserved"], 0, "unresolved main payload")
     expect(manifest["duration_ms"], clock(n * 1000), "duration")
     if saved:
         cp = q["checkpoints"]
+        expect(cp["net"]["unresolved_rpc_payloads_preserved"], 0, "unresolved saved payload")
         expect(
             (cp["checkpoint_chunks"], cp["checkpoint_movement_rows_dropped"]),
             (n, 10 * n),
@@ -377,10 +420,12 @@ def measure_mode(program, replay, directory, mode, blocks, timeout, fingerprints
     directory.mkdir()
     command = invocation(program, replay, mode, directory)
     result = measure_child(command, directory, timeout)
+    if result["status"] == "timeout":
+        raise Invariant(mode + " timeout")
     expect((result["status"], result["exit_code"]), ("completed", 0), mode + " child status")
     metrics = result["measurements"]
     resources.validate_measurements(metrics)
-    if not metrics["peak_rss_bytes"] or metrics["cpu_total_seconds"] is None:
+    if not metrics["peak_rss_bytes"] or not metrics["cpu_total_seconds"]:
         raise ValueError("missing child measurement")
     log = directory / ("stderr" if mode.startswith("E") else "stdout")
     seconds = metrics["wall_seconds"]
@@ -473,6 +518,38 @@ def source_fingerprint():
     return resources.json_hash({str(p.relative_to(HERE)): digest(p) for p in source})
 
 
+def schedule(warmups, repeats, paired_run, candidate_first=False):
+    for phase, number, variant in resources.plan(warmups, repeats):
+        if candidate_first:
+            variant = "baseline" if variant == "candidate" else "candidate"
+        if paired_run or variant == "baseline":
+            yield phase, number, variant
+
+
+def comparison_for(mode, samples, calibration):
+    ratios = paired(samples, calibration)
+    return {
+        "mode": mode,
+        "calibration": calibration,
+        "ratios": ratios,
+        "assessment": {k: assessment(k, v, calibration) for k, v in ratios.items()},
+    }
+
+
+def performance_status(comparison):
+    """A semantic pass alone never qualifies a timing claim."""
+    if not comparison:
+        return "baseline_only"
+    flags = {value for item in comparison for value in item["assessment"].values()}
+    if flags.intersection(("invalid", "noisy", "insufficient_pairs")):
+        return "inconclusive"
+    if "regression_candidate" in flags:
+        return "requires_confirmation"
+    if flags == {"calibrated"}:
+        return "calibrated"
+    return "inspect" if "inspect" in flags else "requires_calibration"
+
+
 def benchmark(args, root):
     n = args.blocks
     generator = args.bin_dir / ("vrf-synth" + EXT)
@@ -484,8 +561,8 @@ def benchmark(args, root):
         subprocess.run([generator, "identity"], capture_output=True, check=True, timeout=10).stdout
     )
     hashes = {key: digest(path) for key, path in binaries.items()}
-    replay = generate(generator, root / "first", n)
-    copy = generate(generator, root / "second", n)
+    replay = generate(generator, root / "first", n, args.timeout)
+    copy = generate(generator, root / "second", n, args.timeout)
     expect(replay.read_bytes(), copy.read_bytes(), "cross-process reproduction")
     original = digest(replay)
     controls = {}
@@ -503,9 +580,9 @@ def benchmark(args, root):
     samples, fingerprints, comparison = [], {}, []
     for mode in MODES:
         measured = []
-        for phase, number, variant in resources.plan(args.warmups, args.repeats):
-            if variant not in programs:
-                continue
+        for phase, number, variant in schedule(
+            args.warmups, args.repeats, bool(args.candidate), args.candidate_first
+        ):
             # Reuse one immutable replay. Discard each fresh export only after inspection.
             with tempfile.TemporaryDirectory(dir=root) as tmp:
                 sample = measure_mode(
@@ -523,20 +600,13 @@ def benchmark(args, root):
             measured.append(sample)
         if args.candidate:
             calibration = hashes["baseline"] == hashes["candidate"]
-            ratios = paired(measured, calibration)
-            comparison.append(
-                {
-                    "mode": mode,
-                    "calibration": calibration,
-                    "ratios": ratios,
-                    "assessment": {k: assessment(k, v, calibration) for k, v in ratios.items()},
-                }
-            )
+            comparison.append(comparison_for(mode, measured, calibration))
     expect(digest(replay), original, "unchanged replay")
     expect({k: digest(p) for k, p in binaries.items()}, hashes, "unchanged executables")
     return {
         "schema_version": 1,
         "verdict": "pass",
+        "performance_status": performance_status(comparison),
         "failed_checks": [],
         "scope": scope(n),
         "identity": {
@@ -563,6 +633,7 @@ def benchmark(args, root):
                 )
             ),
             "warmups": args.warmups,
+            "candidate_first": args.candidate_first,
             "repeats": args.repeats,
             "timeout_s": args.timeout,
             "measurement": "one child per worker with independent stdout and stderr",
@@ -589,15 +660,105 @@ def scope(n):
     return {1: "smoke", 5: "quarter", 10: "half", 20: "full"}.get(n, "custom")
 
 
-def validate(report, blocks, warmups, repeats, paired_run):
+def is_digest(value):
+    return (
+        isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+    )
+
+
+def verify_rates(sample, work):
+    """Reconstruct independent output totals before trusting a reported rate."""
+    mode = sample["mode"]
+    retained = sample["retained"]
+    blocks = work["blocks"]
+    seconds = sample["measurements"]["wall_seconds"]
+    totals = {
+        "input_MB_s": work["input_bytes"] / 1e6,
+        "output_MB_s": retained["output_bytes"] / 1e6,
+        "movement_rows_s": work["motion"],
+        "rpc_invocations_s": work["rpcs"],
+    }
+    if mode.startswith("E"):
+        saved = mode != "E0"
+        tables = table_counts(blocks, saved)
+        expect(retained["rows"], tables, "retained tables")
+        expect(is_digest(retained["manifest_sha256"]), True, "manifest digest")
+        expect(0 < retained["parquet_bytes"] < retained["output_bytes"], True, "table sizes")
+        totals["main_rows_s"] = sum(n for k, n in tables.items() if not k.startswith("checkpoint_"))
+        totals["snapshot_rows_s"] = (
+            sum(n for k, n in tables.items() if k.startswith("checkpoint_")) if saved else None
+        )
+    elif mode.startswith("N"):
+        poses = work["motion" if mode == "N0" else "poses_at_12_hz"]
+        events = work["damage"] + int(blocks >= 12)
+        expect(retained["retained_poses"], poses, "retained tracks")
+        expect(retained["retained_fraction"], poses / work["motion"], "retention fraction")
+        expect(retained["damage"], work["damage"], "retained hit count")
+        expect(retained["events"], events, "retained event count")
+        expect(retained["states"] >= work["life"] + work["damage"], True, "life observations")
+        expect(retained["json_bytes"] > 0, True, "viewer document size")
+        expect(
+            retained["compression_ratio"],
+            retained["json_bytes"] / retained["output_bytes"],
+            "compression ratio",
+        )
+        totals["retained_poses_s"] = poses
+        totals["viewer_rows_s"] = poses + retained["states"] + events
+    else:
+        rows = {
+            "players": 10,
+            "rounds": blocks,
+            "awarded": 0,
+            "deaths": 0,
+            "kill_data": 0,
+            "rewards": 0,
+        }
+        expect(retained["rows"], rows, "retained gameplay summary")
+        totals["summary_rows_s"] = blocks + 10
+    expect(sample["rates"].keys(), totals.keys(), "metric inventory")
+    for key, count in totals.items():
+        rate = sample["rates"][key]
+        if count is None:
+            expect(rate, None, "disabled metric")
+        else:
+            expect(
+                type(rate) in (int, float) and math.isclose(rate * seconds, count, rel_tol=1e-12),
+                True,
+                "rate/" + key,
+            )
+
+
+def validate(report, blocks, warmups, repeats, paired_run, candidate_first=False):
     """Recheck work and the full run plan before exposing any ratios."""
     expect(report["schema_version"], 1, "report schema")
     expect(report["scope"], scope(blocks), "report size")
     expect(report["failed_checks"], [], "failed checks")
     expect(report["verdict"], "pass", "verdict")
+    identity = report["identity"]
+    expect(tuple(identity["command_ids"]), MODES, "command inventory")
+    expect(
+        (identity["warmups"], identity["repeats"], identity["candidate_first"]),
+        (warmups, repeats, candidate_first),
+        "run plan",
+    )
+    hashes = identity["binary_sha256"]
+    expect(
+        set(hashes),
+        {"baseline", "generator"} | ({"candidate"} if paired_run else set()),
+        "binary inventory",
+    )
+    expect(
+        all(
+            is_digest(h)
+            for h in (*hashes.values(), identity["source_digest"], identity["lock_sha256"])
+        ),
+        True,
+        "build digests",
+    )
     work = report["work"]
+    expect(work["duration_ms"], clock(1000 * blocks), "input duration")
     for key, count in expected_work(blocks).items():
-        expect(work.get(key), count, "work/" + key)
+        expect(type(work.get(key)) is int and work[key] == count, True, "work/" + key)
     expect(work.get("poses_at_12_hz"), 10 * len(indices(blocks, 12)), "sample budget")
     expect(
         work["deterministic"] is True
@@ -607,15 +768,15 @@ def validate(report, blocks, warmups, repeats, paired_run):
         "work qualification",
     )
     expect(
-        len(work["input_sha256"]) == 64 and work["input_bytes"] > 0, True, "input digest and length"
+        is_digest(work["input_sha256"]) and work["input_bytes"] > 0, True, "input digest and length"
     )
     expected = [
         (mode, phase, number, variant)
         for mode in MODES
-        for phase, number, variant in resources.plan(warmups, repeats)
-        if paired_run or variant == "baseline"
+        for phase, number, variant in schedule(warmups, repeats, paired_run, candidate_first)
     ]
     samples = report["samples"]
+    outputs = {}
     expect(len(samples), len(expected), "sample population")
     for i, (sample, key) in enumerate(zip(samples, expected, strict=True)):
         expect(sample["order"], i, "sample order")
@@ -626,7 +787,7 @@ def validate(report, blocks, warmups, repeats, paired_run):
         m = sample["measurements"]
         resources.validate_measurements(m)
         expect(
-            m["peak_rss_bytes"] is not None and m["cpu_total_seconds"] is not None,
+            bool(m["peak_rss_bytes"] and m["cpu_total_seconds"]),
             True,
             "required metrics",
         )
@@ -635,23 +796,22 @@ def validate(report, blocks, warmups, repeats, paired_run):
         expect(sample["peak_rss_MiB"], m["peak_rss_bytes"] / 1024**2, "RSS conversion")
         mode = key[0]
         result = sample["retained"]
-        expect(result["output_bytes"] > 0 and len(result["sha256"]) == 64, True, "output identity")
-        if mode.startswith("E"):
-            expect(result["rows"], table_counts(blocks, mode != "E0"), "retained tables")
-        elif mode.startswith("N"):
-            expect(
-                result["retained_poses"],
-                work["motion" if mode == "N0" else "poses_at_12_hz"],
-                "retained tracks",
-            )
-            expect(result["damage"], work["damage"], "retained hit count")
-        else:
-            expect(result["rows"]["rounds"], blocks, "retained rounds")
-    expect(
-        [c["mode"] for c in report["comparison"]],
-        list(MODES) if paired_run else [],
-        "comparison inventory",
-    )
+        expect(result["output_bytes"] > 0 and is_digest(result["sha256"]), True, "output identity")
+        fingerprint = (result["sha256"], result.get("manifest_sha256"))
+        expect(
+            fingerprint,
+            outputs.setdefault("EC" if mode == "ES" else mode, fingerprint),
+            "output changed",
+        )
+        verify_rates(sample, work)
+    recalculated = []
+    if paired_run:
+        calibration = hashes["candidate"] == hashes["baseline"]
+        for mode in MODES:
+            series = [s for s in samples if s["mode"] == mode]
+            recalculated.append(comparison_for(mode, series, calibration))
+    expect(report["comparison"], recalculated, "paired statistics")
+    expect(report["performance_status"], performance_status(recalculated), "qualified status")
 
 
 def main():
@@ -663,6 +823,11 @@ def main():
     parser.add_argument(
         "--candidate", type=Path, help="second compatible consumer for alternating paired runs"
     )
+    parser.add_argument(
+        "--candidate-first",
+        action="store_true",
+        help="reverse the initial A/B pair order for a confirmation batch",
+    )
     parser.add_argument("--warmups", type=int, default=0)
     parser.add_argument("--repeats", type=int, default=1)
     parser.add_argument("--timeout", type=int, default=90, help="seconds per consumer child")
@@ -670,6 +835,8 @@ def main():
     args = parser.parse_args()
     if args.repeats < 1 or args.warmups < 0 or args.timeout < 1:
         parser.error("invalid run plan")
+    if args.candidate_first and not args.candidate:
+        parser.error("--candidate-first requires --candidate")
     args.bin_dir = args.bin_dir.resolve()
     if args.candidate:
         args.candidate = args.candidate.resolve()
@@ -679,7 +846,14 @@ def main():
     try:
         with tempfile.TemporaryDirectory(prefix="vrf-scale-") as folder:
             report = benchmark(args, Path(folder))
-        validate(report, args.blocks, args.warmups, args.repeats, args.candidate is not None)
+        validate(
+            report,
+            args.blocks,
+            args.warmups,
+            args.repeats,
+            args.candidate is not None,
+            args.candidate_first,
+        )
     except (
         Invariant,
         KeyError,
@@ -695,6 +869,7 @@ def main():
             "schema_version": 1,
             "scope": scope(args.blocks),
             "verdict": "failed",
+            "performance_status": "invalid",
             "failed_checks": [reason],
             "comparison": [],
             "samples": [],
