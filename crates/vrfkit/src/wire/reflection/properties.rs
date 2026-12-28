@@ -27,7 +27,7 @@ fn counter(schema: PacketSchema<'_>, b: &Binding) -> bool {
     schema.field(b.receiver, b.handle + 1) == Some(("Counter", expected))
 }
 
-pub(in crate::wire) fn status_context(
+pub(in crate::wire) fn scalar_context(
     version: &str,
     schema: PacketSchema<'_>,
     row: &FieldRecord,

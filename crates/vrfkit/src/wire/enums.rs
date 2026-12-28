@@ -192,11 +192,14 @@ impl<'a> Decoder<'a> {
         spec: Option<&'static Signature>,
     ) -> Result<Update, Error> {
         let field = schema.declaration(row).ok_or(Error::Declaration)?;
+        if spec.is_some_and(|s| !s.nested && !s.accepts(field.name)) {
+            return Err(Error::Declaration);
+        }
         if !self.context(schema, row, field, scope) {
             return Err(Error::Scope);
         }
         if let Some(signature) = spec {
-            if signature.nested || !signature.accepts(field.name) {
+            if signature.nested {
                 return Err(Error::Declaration);
             }
             let value =

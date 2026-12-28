@@ -37,7 +37,7 @@ pub use methods::{
     ParameterGroup, ParameterKind, ParameterValue,
 };
 pub use properties::ScalarUpdate;
-pub(super) use properties::status_context;
+pub(super) use properties::scalar_context;
 pub use table::{Argument, Binding};
 pub(crate) use table::{Coverage, rows};
 pub use views::{

@@ -1,8 +1,18 @@
 use super::*;
 use crate::FieldValue;
+use crate::gameplay::tests::group_sized;
 use crate::wire::tests::{declare, field};
 use vrf_schema::NetGuidCache;
 use vrf_testkit::{BitWrite, BitWriter};
+
+const SMOKES: [&str; 6] = [
+    "/Game/Characters/Iris/S0/Ability_E/GameObject_Iris_E_Smoke.GameObject_Iris_E_Smoke_C",
+    "/Game/Characters/Mage/S0/Ability_E/GameObject_Mage_E_WorldSmoke.GameObject_Mage_E_WorldSmoke_C",
+    "/Game/Characters/Sarge/S0/Ability_MapTargetSmoke/GameObject_Sarge_4_Smoke_ProductionNEW.GameObject_Sarge_4_Smoke_ProductionNEW_C",
+    "/Game/Characters/Smonk/S0/Ability_E/MapTargetSmoke/GameObject_Smonk_NewSmoke.GameObject_Smonk_NewSmoke_C",
+    "/Game/Characters/Smonk/S0/Ability_E/MapTargetSmoke/GameObject_Smonk_NewSmoke_PDS.GameObject_Smonk_NewSmoke_PDS_C",
+    "/Game/Characters/Wraith/S0/Ability_4/Zone_Wraith_4_Smoke.Zone_Wraith_4_Smoke_C",
+];
 
 const BUILD: &str = "++Ares-Core+release-13.11";
 
@@ -66,7 +76,7 @@ fn smoke_state_requires_the_numbered_name_on_the_exact_main_actor() {
     let check = |release: &str, path, name, slot, obj, scope, byte| {
         let branch = format!("++Ares-Core+release-{release}");
         let mut cache = NetGuidCache::new();
-        declare(&mut cache, 1, path, slot, &[(name, CRC)]);
+        group_sized(&mut cache, 1, path, 17, [(slot, name, CRC)]);
         let mut row = field(path, slot, name, CRC, &[byte]);
         row.bit_count = 3;
         row.object_net_guid = obj;
@@ -75,11 +85,14 @@ fn smoke_state_requires_the_numbered_name_on_the_exact_main_actor() {
             .decode(PacketSchema(&cache), &row, scope)
             .unwrap()
     };
-    for path in context::SMOKES {
+    for path in SMOKES {
         for branch in ["13.10", "13.11", "china-13.11"] {
-            let Update::Direct(code) =
-                check(branch, path, "200", 15, None, Scope::Main, 1).unwrap()
-            else {
+            let result = check(branch, path, "200", 15, None, Scope::Main, 1);
+            if branch == "china-13.11" && path == SMOKES[2] {
+                assert_eq!(result, Err(Error::Scope));
+                continue;
+            }
+            let Update::Direct(code) = result.unwrap() else {
                 panic!()
             };
             assert!(code.observed());
@@ -87,7 +100,7 @@ fn smoke_state_requires_the_numbered_name_on_the_exact_main_actor() {
             assert!(code.signature.verifies("200"));
         }
     }
-    let path = context::SMOKES[0];
+    let path = SMOKES[0];
     for (branch, group, name, slot, obj, scope, byte, error) in [
         ("13.09", path, "200", 15, None, Scope::Main, 1, Error::Scope),
         (
@@ -145,7 +158,7 @@ fn external_slot_distinguishes_absent_subobjects_and_unknown_codes() {
     const PATH: &str = "/Script/ShooterGame.ExternalResourceComponent";
     const CRC: u32 = 4_096_927_958;
     let mut cache = NetGuidCache::new();
-    declare(&mut cache, 1, PATH, 3, &[("ExternalSlot", CRC)]);
+    group_sized(&mut cache, 1, PATH, 5, [(3, "ExternalSlot", CRC)]);
     let schema = PacketSchema(&cache);
     let mut row = field(PATH, 3, "ExternalSlot", CRC, &[4]);
     for scope in [Scope::Main, Scope::Checkpoint] {
@@ -206,10 +219,37 @@ fn external_slot_distinguishes_absent_subobjects_and_unknown_codes() {
 }
 
 #[test]
+fn direct_codes_require_the_measured_group_bound() {
+    for (path, h, crc, name, obj, width) in [
+        (SMOKES[0], 15, 2250887200, "200", None, 3),
+        (
+            "/Script/ShooterGame.ExternalResourceComponent",
+            3,
+            4096927958,
+            "ExternalSlot",
+            Some(8),
+            8,
+        ),
+    ] {
+        let mut row = field(path, h, name, crc, &[1]);
+        row.bit_count = width;
+        row.object_net_guid = obj;
+        for count in [h + 1, h + 3] {
+            let mut cache = NetGuidCache::new();
+            group_sized(&mut cache, 1, path, count, [(h, name, crc)]);
+            assert_eq!(
+                decoder().decode(PacketSchema(&cache), &row, Scope::Main),
+                Some(Err(Error::Scope))
+            );
+        }
+    }
+}
+
+#[test]
 fn drift_in_a_numbered_name_is_still_counted() {
-    let group = context::SMOKES[3];
+    let group = SMOKES[3];
     let mut cache = NetGuidCache::new();
-    declare(&mut cache, 1, group, 15, &[("200", 42)]);
+    group_sized(&mut cache, 1, group, 17, [(15, "200", 42)]);
     let mut row = field(group, 15, "200", 42, &[1]);
     row.object_net_guid = None;
     let packet = ReplayRecords {

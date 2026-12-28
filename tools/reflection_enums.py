@@ -13,19 +13,7 @@ from export_scan import SAMPLED_29, release_builds
 from reflection_schema import declares, resolve
 from wire_bits import WireError, check_typed_column
 
-SMOKE_BUILDS = release_builds("13.10 13.11 china-13.11")
-RESOURCE_BUILDS = SMOKE_BUILDS | release_builds("13.02 13.04 13.05 13.06 13.08 13.09")
 LEGACY_STATISTIC = release_builds("11.06 11.07 11.08 11.09 11.10 11.11 12.00 12.01 12.02")
-RESOURCE = "/Script/ShooterGame.ExternalResourceComponent"
-SMOKES = frozenset({
-    "/Game/Characters/Iris/S0/Ability_E/GameObject_Iris_E_Smoke.GameObject_Iris_E_Smoke_C",
-    "/Game/Characters/Mage/S0/Ability_E/GameObject_Mage_E_WorldSmoke.GameObject_Mage_E_WorldSmoke_C",
-    "/Game/Characters/Sarge/S0/Ability_MapTargetSmoke/GameObject_Sarge_4_Smoke_ProductionNEW.GameObject_Sarge_4_Smoke_ProductionNEW_C",
-    "/Game/Characters/Smonk/S0/Ability_E/MapTargetSmoke/GameObject_Smonk_NewSmoke.GameObject_Smonk_NewSmoke_C",
-    "/Game/Characters/Smonk/S0/Ability_E/MapTargetSmoke/GameObject_Smonk_NewSmoke_PDS.GameObject_Smonk_NewSmoke_PDS_C",
-    "/Game/Characters/Wraith/S0/Ability_4/Zone_Wraith_4_Smoke.Zone_Wraith_4_Smoke_C",
-})
-
 STATE = EnumSignature("State", "TEnumAsByte<SmokeState>", 3, 0, 2250887200)
 EXTERNAL = EnumSignature("ExternalSlot", "EAresItemSlot", 8, 0, 4096927958)
 MISSION = EnumSignature("Status", "EMissionStatus", 8, 1190129640, 2280432031)
@@ -63,29 +51,17 @@ def status(row, build, declarations, *, saved):
     return spec, value
 
 
-def direct(row, build, members, *, saved):
+def direct(row, build, declarations, *, saved):
     """Return (property, unsigned code) or None for an unrelated source."""
-    if build not in SAMPLED_29:
-        return None
     crc = row["compatible_checksum"]
     if crc not in (STATE.checksum, EXTERNAL.checksum):
         return None
-    actor, obj = row["actor_net_guid"], row["object_net_guid"]
-    group = row["group_path"]
-    if type(actor) is not int or not 0 < actor < 2**32 or type(saved) is not bool:
-        raise WireError("enum_source")
-    if crc == STATE.checksum:
-        if build not in SMOKE_BUILDS or saved or obj is not None or group not in SMOKES:
-            raise WireError("smoke_scope")
-        descriptor, h, rendered = STATE, 15, "200"
-    else:
-        if (build not in RESOURCE_BUILDS or group != RESOURCE
-                or type(obj) is not int or not 0 < obj < 2**32 or obj == actor):
-            raise WireError("external_scope")
-        descriptor, h, rendered = EXTERNAL, 3, EXTERNAL.name
-    if (type(crc) is not int or type(row["handle"]) is not int
-            or (row["handle"], row["field_name"]) != (h, rendered)
-            or members.get(group, {}).get(h) != (rendered, crc)
+    binding = resolve("properties", row, build, declarations, saved=saved)
+    if binding is None:
+        return None
+    descriptor = STATE if crc == STATE.checksum else EXTERNAL
+    rendered = "200" if descriptor is STATE else descriptor.name
+    if (binding.name != rendered
             or compatible_enum_checksum(descriptor.name, descriptor.cpp_type, descriptor.width) != crc):
         raise WireError("enum_declaration")
     value = _byte(row["raw_bits"], row["bit_count"], descriptor.width)
