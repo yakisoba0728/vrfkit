@@ -15,6 +15,7 @@
 //! ```
 
 mod ledger;
+pub mod snapshots;
 mod source;
 #[cfg(test)]
 mod tests;

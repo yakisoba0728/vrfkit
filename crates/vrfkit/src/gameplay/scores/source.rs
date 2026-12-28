@@ -17,7 +17,7 @@ use crate::{FieldRecord, PacketSchema, ReplayRecords};
 
 const TEAM: &str = "/Script/ShooterGame.BombTeamComponent";
 const SCORE: &str = "/Script/ShooterGame.PlayerScoreComponent";
-const COUNTERS: &str = "/Script/ShooterGame.BasicCombatStatsComponent";
+pub(super) const COUNTERS: &str = "/Script/ShooterGame.BasicCombatStatsComponent";
 const AWAY: &str = "/Script/ShooterGame.RoundBasedAFKDetectionComponent";
 const PERCENTAGE: &str = "/Game/GameModes/Components/Comp_AFKDetection_RoundPercentage.Comp_AFKDetection_RoundPercentage_C";
 const RESPAWN: &str = "/Script/ShooterGame.AresGameStateBase:MulticastResetForRespawn";
@@ -47,7 +47,7 @@ impl Layout {
         })
     }
 
-    fn property(&self, f: &FieldRecord, name: &str) -> Option<(u32, &'static str, u32)> {
+    pub(super) fn property(&self, f: &FieldRecord, name: &str) -> Option<(u32, &'static str, u32)> {
         Some(match f.group_path.as_ref() {
             TEAM if f.handle == self.team || name == "241" => (self.team, "241", 965_928_656),
             AWAY | PERCENTAGE if f.handle == 2 || name == "bIsPenalizedForBeingAway" => {
@@ -73,7 +73,7 @@ impl Layout {
     }
 }
 
-fn owned(schema: PacketSchema<'_>, actor: u32, id: u32, name: &str) -> bool {
+pub(super) fn owned(schema: PacketSchema<'_>, actor: u32, id: u32, name: &str) -> bool {
     id != 0 && id != actor && id & 1 == 0 && schema.guid(id) == Some((name, Some(actor)))
 }
 
