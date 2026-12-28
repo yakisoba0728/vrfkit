@@ -168,6 +168,18 @@ class Selection:
         return cls(reports=True, spike=True, rewards=True, streaks=True, items=True, phases=True, blinds=True)
 
 
+class Identity(NamedTuple):
+    player: int
+    identity_row: int
+
+
+class Ownership(NamedTuple):
+    player: int
+    controller: int
+    owner_row: int
+    state_owner_row: int
+
+
 class Pair(NamedTuple):
     round_index: int
     report_index: int
@@ -179,6 +191,7 @@ class Pair(NamedTuple):
     received_regions: int
     assist_type: tuple[int, int] | None
     killer: tuple[int, int] | None
+    same_time_participant: Identity | None = None
 
 
 class Report(NamedTuple):
@@ -186,6 +199,7 @@ class Report(NamedTuple):
     position: Position
     reporter: int | None
     pairs: tuple[Pair, ...]
+    same_time_reporter: Ownership | None = None
 
 
 class Reports(NamedTuple):
@@ -314,6 +328,32 @@ class Saved(NamedTuple):
         cp = self.checkpoint(index)
         return cp if cp is not None and row in cp.fields else None
 
+    def pairs_for(self, interaction: combat_evidence.Interaction):
+        """Find unique saved component and slot observations, including changed values.
+
+        The same-time bindings may be recorded later in a checkpoint. They
+        never establish a player for a main event or date an earlier assist.
+        """
+        actor, obj, ri, rj, rk, _ = interaction.slot
+        for cp in self.checkpoints:
+            if cp.reports is None:
+                continue
+            rows = [w for w in cp.reports.windows if (w.position.actor, w.position.component) == (actor, obj)]
+            if len(rows) != 1:
+                continue
+            w, = rows
+            if (not w.same_time_reporter or w.same_time_reporter.player != interaction.reporter
+                    or w.reporter not in (None, interaction.reporter)):
+                continue
+            pairs = [p for p in w.pairs if (p.round_index, p.report_index, p.interaction_index) == (ri, rj, rk)]
+            if len(pairs) != 1:
+                continue
+            p, = pairs
+            if (p.round_number is not None and p.round_number == interaction.round_number
+                    and p.same_time_participant and p.same_time_participant.player == interaction.participant
+                    and p.participant in (None, interaction.participant)):
+                yield cp.index, w, p
+
 
 def _ranges(indices, count, expected):
     """Check coverage and order, allowing empty snapshots between runs."""
@@ -332,7 +372,46 @@ def _ranges(indices, count, expected):
     return bounds
 
 
-def _pair(view, change):
+class _Links:
+    """Same-millisecond role evidence. Never shared with a prior binding."""
+
+    def __init__(self, roster):
+        self.accounts, self.identities, self.owners, self.players = {}, {}, {}, {}
+
+        def unique(table, key, value):
+            table[key] = value if key not in table else None
+
+        for (actor, key), writes in roster.history.items():
+            for i, time, packet, value in writes:
+                live = roster.actors.at(actor, dict(time_ms=time, packet_id=packet))
+                if key == "UniqueId":
+                    unique(self.accounts, (time, actor), i)
+                    if live and value:
+                        unique(self.identities, (time, value), Identity(actor, i))
+                if key == "Owner":
+                    owner = (value, i) if live and value and value != actor and not value & 1 else None
+                    unique(self.owners, (time, actor), owner)
+                    if owner and actor in roster.states:
+                        unique(self.players, (time, value), actor)
+
+    def identity(self, time, subject):
+        found = self.identities.get((time, subject))
+        if found and self.accounts.get((time, found.player)) == found.identity_row:
+            return found
+        return None
+
+    def owner(self, time, actor):
+        owner = self.owners.get((time, actor))
+        if not owner:
+            return None
+        player = self.players.get((time, owner[0]))
+        other = self.owners.get((time, player))
+        if player and player != actor and other and other[0] == owner[0]:
+            return Ownership(player, owner[0], owner[1], other[1])
+        return None
+
+
+def _pair(view, change, links, subjects, time):
     number = view["round_num"]
     if number != view["round_number"] or number is not None and number < 0:
         number = None
@@ -346,12 +425,14 @@ def _pair(view, change):
     return Pair(view["round_index"], view["report_index"], change["interaction_index"], number,
                 change["participant_row_ordinal"], combat_evidence._state(change["participant"]),
                 dealt, len(change["regions"]) - dealt, member("type", "type"),
-                member("killer", "killer_player_state_net_guid"))
+                member("killer", "killer_player_state_net_guid"),
+                links.identity(time, subjects.get(change["participant_row_ordinal"])))
 
 
 def _reports(index, roster, rows):
     decoder = combat_reports.Decoder(roster.build, roster.declared, roster.actors, roster.resolve)
     history = combat_evidence._RoundHistory()
+    links = _Links(roster)
     group, windows, refused = [], [], []
     for i, row in rows:
         name = row["field_name"] or ""
@@ -367,9 +448,12 @@ def _reports(index, roster, rows):
             tree = decoder.decode(group, scope=index)
             views = history.apply(row, tree)
             reporter = roster.reporter(row["actor_net_guid"], row, group[0][0])
-            pairs = tuple(_pair(v, c) for v in views for c in v["interactions"])
+            # Only look up account values validated by this array decoder.
+            subjects = {j: r["value_str"] for j, r in group if r["value_str"] is not None}
+            pairs = tuple(_pair(v, c, links, subjects, row["time_ms"]) for v in views for c in v["interactions"])
+            current = links.owner(row["time_ms"], row["actor_net_guid"])
             windows.append(Report(range(group[0][0], i + 1), Position.read(i, row),
-                                  combat_evidence._state(reporter), pairs))
+                                  combat_evidence._state(reporter), pairs, current))
         except WireError:
             history.reject(row)
             refused.append(i)

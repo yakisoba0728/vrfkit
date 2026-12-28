@@ -109,8 +109,13 @@ impl Population {
         }
         let reports = self.reports.map(|mut b| {
             b.resolve(context);
+            let links = links::Links::new(context);
+            let windows = std::mem::take(&mut b.updates)
+                .into_iter()
+                .map(|w| links.window(w, &b))
+                .collect();
             Reports {
-                windows: b.updates.into_iter().map(Report::from).collect(),
+                windows,
                 refused: b.refused,
             }
         });
@@ -157,40 +162,6 @@ impl Population {
             phases: self.phases.map(|b| b.saved(context.actors())),
             blinds: self.blinds.map(|b| b.and_then(|b| b.finish(end))),
         })
-    }
-}
-
-impl From<combat::Report> for Report {
-    fn from(report: combat::Report) -> Self {
-        let pairs = report
-            .interactions
-            .into_iter()
-            .map(|p| {
-                let dealt_regions = p
-                    .regions
-                    .iter()
-                    .filter(|r| r.direction == combat::Direction::Dealt)
-                    .count();
-                Pair {
-                    round_index: p.round_index,
-                    report_index: p.report_index,
-                    interaction_index: p.interaction_index,
-                    round_number: p.round_number,
-                    participant_row: p.participant_row,
-                    participant: p.participant,
-                    dealt_regions,
-                    received_regions: p.regions.len() - dealt_regions,
-                    assist_type: p.assist_type,
-                    killer: p.killer,
-                }
-            })
-            .collect();
-        Self {
-            fields: report.fields,
-            position: report.position,
-            reporter: report.reporter,
-            pairs,
-        }
     }
 }
 

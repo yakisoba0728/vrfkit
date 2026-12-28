@@ -376,6 +376,10 @@ pub(in crate::gameplay) struct Reports {
 }
 
 impl Reports {
+    pub(in crate::gameplay::summary) fn participant_subject(&self, row: u64) -> Option<&Subject> {
+        self.subjects.get(&row).map(|(id, _)| id)
+    }
+
     pub fn snapshot() -> Self {
         Self {
             snapshot: true,

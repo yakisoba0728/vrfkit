@@ -19,6 +19,7 @@
 //! ```
 
 mod capture;
+mod links;
 #[cfg(test)]
 mod tests;
 
@@ -33,6 +34,7 @@ use crate::{
 };
 pub use capture::Builder;
 pub(in crate::gameplay) use capture::identity;
+pub use links::{Identity, Ownership};
 use std::ops::Range;
 
 /// Empty by default. Explicitly request [`Self::all`] for every property set.
@@ -89,7 +91,10 @@ pub struct Pair {
     pub interaction_index: u32,
     pub round_number: Option<u32>,
     pub participant_row: Option<u64>,
+    /// Only evidence preceding the array.
     pub participant: Option<u32>,
+    /// A unique account write in the same snapshot millisecond. It may be later.
+    pub same_time_participant: Option<Identity>,
     pub dealt_regions: usize,
     pub received_regions: usize,
     pub assist_type: Option<(u64, u8)>,
@@ -102,7 +107,10 @@ pub struct Pair {
 pub struct Report {
     pub fields: Range<u64>,
     pub position: Position,
+    /// Only evidence preceding the array.
     pub reporter: Option<u32>,
+    /// Unique common ownership in this snapshot millisecond, in either order.
+    pub same_time_reporter: Option<Ownership>,
     pub pairs: Vec<Pair>,
 }
 

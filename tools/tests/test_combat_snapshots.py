@@ -252,3 +252,59 @@ class SavedProperties(support.TempDirTestCase):
             self.assertEqual(len(refused.refused), 1)
         with self.assertRaises(InputError):
             saved._phases(1, r, [(60, dict(rows[0][1], object_net_guid=2))])
+
+
+class SnapshotPairs(unittest.TestCase):
+    @staticmethod
+    def evidence(*later, time=120):
+        decl = saved.Declarations(identities.declarations() | reports.declaration(False))
+        roster = saved.Roster(reports.BUILD, decl.members, {}, Actors(identities.ACTORS))
+        data = reports.fixture() + [row(30, "Owner", 150, time, 14), row(40, "Owner", 150, time, 14),
+                                    row(90, "UniqueId", reports.SUBJECT, time, 14), *later]
+        records = list(enumerate((snapshot(r, 0) for r in data), 75))
+        select = saved.Selection(reports=True)
+        cp = saved._checkpoint(select, 0, range(75, 75 + len(data)), range(len(identities.ACTORS)),
+                               decl, roster, records)
+        main = saved.combat_evidence.Interaction(99, 90, 2, 30, 90, 1, (40, 42, 0, 0, 0, 24),
+                                                None, None, {"type": 3}, ())
+        return saved.Saved(select, (cp,)), main
+
+    def test_later_identity_confirms_the_slot_without_repairing_prior_evidence(self):
+        history, main = self.evidence()
+        (index, w, p), = history.pairs_for(main)
+        self.assertEqual(index, 0)
+        self.assertIsNone(p.participant)
+        self.assertIsNone(w.reporter)
+        self.assertEqual(p.same_time_participant, saved.Identity(90, w.fields.stop + 2))
+        self.assertEqual(w.same_time_reporter, saved.Ownership(30, 150, w.fields.stop + 1, w.fields.stop))
+        self.assertEqual((p.assist_type[1], p.killer[1]), (0, 0))
+        self.assertEqual(main.assist, {"type": 3})
+
+    def test_same_clock_and_unique_reverse_ownership_and_account_are_required(self):
+        for time, extra in ((121, []), (120, [row(200, "Owner", 150, 120, 15)]),
+                            (120, [row(200, "UniqueId", reports.SUBJECT, 120, 15)])):
+            history, main = self.evidence(*extra, time=time)
+            self.assertFalse(list(history.pairs_for(main)))
+
+    def test_repeated_and_malformed_writes_invalidate_the_affected_role_only(self):
+        for actor, key, value in ((90, "UniqueId", reports.SUBJECT), (40, "Owner", 150), (30, "Owner", 150)):
+            duplicate = row(actor, key, value, 120, 15)
+            for extra in (duplicate, dict(duplicate, compatible_checksum=None)):
+                history, main = self.evidence(extra)
+                self.assertFalse(list(history.pairs_for(main)))
+                w, = history.checkpoint(0).reports.windows
+                self.assertEqual(w.same_time_reporter is not None, actor == 90)
+                self.assertEqual(w.pairs[0].same_time_participant is None, actor == 90)
+
+    def test_pair_identity_and_slot_are_checked_before_comparing_values(self):
+        history, main = self.evidence()
+        cp, = history.checkpoints
+        w, = cp.reports.windows
+        p, = w.pairs
+        for windows in ((w._replace(reporter=200),), (w._replace(pairs=(p._replace(participant=200),)),),
+                        (w, w._replace(reporter=200)), (w._replace(pairs=(p, p._replace(participant=200))),)):
+            changed = cp._replace(reports=saved.Reports(windows, ()))
+            self.assertFalse(list(history._replace(checkpoints=(changed,)).pairs_for(main)))
+        for change in (dict(participant=200), dict(reporter=200), dict(round_number=2),
+                       dict(slot=(40, 44, 0, 0, 0, 24)), dict(slot=(40, 42, 1, 0, 0, 24))):
+            self.assertFalse(list(history.pairs_for(replace(main, **change))))

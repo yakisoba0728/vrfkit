@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(in crate::gameplay) struct Context {
     pub stream: Stream,
     pub bindings: Vec<Evidence>,
-    accounts: Vec<(Position, Option<Subject>)>,
+    pub(super) accounts: Vec<(Position, Option<Subject>)>,
     states: BTreeSet<u32>,
     spawn: u32,
 }
