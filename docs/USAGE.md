@@ -1010,6 +1010,7 @@ and accepts only the measured packed zero velocity.
 | `movement_cues.py`, `movement_cue_routes.py` | Check one-shot and continuous effect containers, clock offsets and explicit recipient managers |
 | `check_effect_decoder.py` | Effect decoder (12 cases), run by `tools/tests/test_check_effect_decoder.py`; no command line of its own |
 | `check_ascii.py` | Rust source ASCII sweep |
+| `audit_release_hygiene.py` | Scan Git-tracked files for identifiers, secrets, client dumps and stray artifacts. Verify Apache-2.0, vendored notices and the locked registry inventory. Add `--check-graph` to compare the two default CLI dependency trees with Cargo. |
 | `check_docs.py` | Repository links, source references, registered builds, tables and test counts. See below |
 | `atomic_io.py` | Internal containment, recursive-removal, atomic-replacement, streamed JSON and Parquet-CLI helpers shared by mutating tools |
 
@@ -1747,7 +1748,7 @@ counters match ([resource comparisons](RESOURCE_BENCHMARKS.md)).
 See [CONTRIBUTING.md](../CONTRIBUTING.md#before-you-open-a-pr) for local
 and CI checks. On 64-bit targets the default workspace suite includes
 1956 Rust tests (Linux), 1936 Rust tests (Windows) or 1950 Rust tests (other Unix).
-The tools suite has 5478 Python tests. Run the example tests separately with
+The tools suite has 5495 Python tests. Run the example tests separately with
 `cargo +1.86.0 test -p vrfkit --examples --locked`.
 
 Keep Rust source and comments ASCII for compatibility with Windows
