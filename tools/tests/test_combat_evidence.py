@@ -113,6 +113,87 @@ class CombatEvidenceTests(unittest.TestCase):
         self.assertEqual(e._number([(101, 0), (121, 1)], 120), 0)
 
 
+class AssistMarkerTests(unittest.TestCase):
+    def test_damage_type_and_equipment_fields_survive_a_missing_report(self):
+        h, _, link = fatal()
+        earlier = dict(h, first_row_ordinal=1, last_row_ordinal=4, time_ms=100,
+                       parameters=dict(h["parameters"], bDamageKilledTarget=False,
+                                       DamageDealt=8., DamageTaken=5., DamagerPlayerState=6))
+        item, = link["assists"]
+        item.update(AssistTag=65535, AssistingEquippable=24, prior_damage_row_ordinals=[1, 5])
+        reader = SimpleNamespace(hits=[earlier, h], by_hit={5: link}, transitions=[], pairs=e._Reports())
+        a = e._Claims(reader, [(100, 2)]).assistant(h, link, 2, item, 2)
+        self.assertEqual((a.rpc_tag_index, a.rpc_tag, a.instance, a.equipment_class), (65535, None, 24, None))
+        self.assertTrue(a.has_positive_damage)
+        self.assertEqual(a.prior_hits, (e.PriorDamage(1, 8., 5.),))
+        self.assertFalse(replace(a, prior_hits=(e.PriorDamage(1, 8., 0.), e.PriorDamage(2, 0., 5.))).has_positive_damage)
+        self.assertEqual(a.report_status, "missing")
+
+    def test_instance_or_exact_static_class_and_package_are_needed(self):
+        actor = e.Associated(20, 7, "/Game/Example.Example_C")
+        a = e.Assist(6, 3, None, True, "missing")
+        self.assertIsNone(actor.agrees(a))
+        self.assertIsNone(actor.agrees(replace(a, instance=0)))
+        self.assertTrue(actor.agrees(replace(a, instance=20)))
+        self.assertFalse(actor.agrees(replace(a, instance=22)))
+        static = replace(a, equipment_class=3, equipment_path="Example_C")
+        self.assertIsNone(actor.agrees(static))
+        self.assertFalse(actor.agrees(replace(static, equipment_package="/Game/Other")))
+        self.assertTrue(actor.agrees(replace(static, equipment_package="/Game/Example")))
+
+    @staticmethod
+    def witnesses():
+        a = e.Assist(6, 2, None, False, "missing", instance=20)
+        hit = SimpleNamespace(dealer=2, time_ms=100, packet_id=10, hit_row=50, assists=(a,))
+        source = dict(player_state_net_guid=6, character_net_guid=12, player_state_row_ordinal=3,
+                      spawned_row_ordinal=4)
+        target = dict(source, player_state_net_guid=2, character_net_guid=10)
+        actors = SimpleNamespace(at=lambda *args: {"class_path": "/Game/Example.Example_C",
+                                                   "physical_row_ordinal": 7})
+        r = SimpleNamespace(current_body=lambda *args: target, actors=actors, registry={},
+                            body=lambda pawn, *args: {10: target, 12: source}.get(pawn))
+        changes, lives = [], []
+        for i, (label, package) in enumerate(e._MARKERS):
+            guid = 11 + 4 * i
+            r.registry[guid], r.registry[guid+2] = (label, guid+2), (package, None)
+            lives.append(SimpleNamespace(definition=guid, definition_path=label))
+            changes.append(SimpleNamespace(lifetime=i, source=12, associated=22-2*i,
+                                           at=e.Position(10+i, 80, 4, 2, 10, 4)))
+        effects = SimpleNamespace(lifetimes=lives, latest_before=lambda *_: enumerate(changes))
+        return hit, r, effects, changes
+
+    def test_multiple_markers_never_cast_a_vote_or_create_an_award(self):
+        h, r, effects, _ = self.witnesses()
+        markers = e.Markers(tuple(e._markers([h], effects, r)))
+        self.assertEqual([x.kind for x in markers.for_player(6)], ["heal", "resurrection"])
+        self.assertEqual([x.equipment_agrees for x in markers.for_assist(0, 0)], [False, True])
+        self.assertFalse(list(markers.for_assist(1, 0)))
+        self.assertFalse(list(markers.for_player(2)))
+        self.assertFalse(h.assists[0].opposed_credit)
+        self.assertIsNone(h.assists[0].consensus_type)
+
+    def test_conflicting_definition_newer_clock_wrong_body_and_changed_ownership(self):
+        for i in range(7):
+            h, r, effects, changes = self.witnesses()
+            changes.pop()
+            if i == 0:
+                r.registry[13] = ("/Game/Other", None)
+            elif i == 1:
+                r.registry[13] = (r.registry[13][0], 15)
+            elif i == 2:
+                changes[0].at = changes[0].at._replace(time_ms=101)
+            elif i == 3:
+                changes[0].at = changes[0].at._replace(packet_id=11)
+            elif i == 4:
+                changes[0].source = 10
+            elif i == 5:
+                target = r.current_body()
+                r.current_body = lambda *_: dict(target, spawned_row_ordinal=9)
+            else:
+                changes[0].source = None
+            self.assertFalse(list(e._markers([h], effects, r)))
+
+
 class SignalTests(unittest.TestCase):
     def setUp(self):
         h, _, link = fatal()

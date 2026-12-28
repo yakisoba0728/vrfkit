@@ -146,6 +146,42 @@ impl History {
         self.changes.as_deref()
     }
 
+    /// Last transmitted value of each uninterrupted generation on this
+    /// recipient, strictly before a main field. Returns change indices and
+    /// changes in reverse physical order. Deletion and interruption close
+    /// a generation independently of its replicated duration.
+    ///
+    /// Returns `None` unless collected with [`Builder::with_changes`].
+    pub fn latest_before(
+        &self,
+        recipient: u32,
+        row: u64,
+    ) -> Option<impl Iterator<Item = (usize, &Change)>> {
+        let changes = self.changes()?;
+        let end = changes.partition_point(|c| c.at.row_ordinal < row);
+        let mut seen = std::collections::BTreeSet::new();
+        Some(
+            changes[..end]
+                .iter()
+                .enumerate()
+                .rev()
+                .filter(move |(_, c)| {
+                    let life = &self.lifetimes[c.lifetime];
+                    life.actor_net_guid == recipient
+                        && seen.insert(c.lifetime)
+                        && match life.end {
+                            End::StreamEnd => true,
+                            End::Deleted(at) | End::DefinitionConflict(at) | End::KeyGap(at) => {
+                                at.row_ordinal >= row
+                            }
+                            End::RejectedWindow(i) => {
+                                self.refusals.get(i).is_some_and(|r| r.fields.start >= row)
+                            }
+                        }
+                }),
+        )
+    }
+
     /// All generations on this recipient, including interrupted histories.
     pub fn for_recipient(&self, actor: u32) -> impl Iterator<Item = (usize, &Lifetime)> {
         self.lifetimes

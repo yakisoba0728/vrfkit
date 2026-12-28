@@ -436,3 +436,54 @@ fn context_changes_keep_generation_and_do_not_manufacture_deletions() {
     );
     assert!(Fixture::new().finish().unwrap().changes().is_none());
 }
+
+#[test]
+fn latest_before_requires_selected_changes_and_strict_physical_order() {
+    let empty = Fixture::new().finish().unwrap();
+    assert!(empty.latest_before(2, 10).is_none());
+    let mut f = Fixture::using(Builder::with_changes());
+    f.write(
+        (2, 4),
+        Chained,
+        Ok(delta(0, 1, &[(8, 301, 0.), (9, 303, 0.)], &[])),
+    );
+    f.write((2, 4), Chained, Ok(delta(1, 2, &[(8, 301, 1.)], &[])));
+    f.write((2, 4), Chained, Ok(delta(2, 3, &[], &[8])));
+    let h = f.finish().unwrap();
+    let ids = |who, row| {
+        h.latest_before(who, row)
+            .unwrap()
+            .map(|(i, _)| i)
+            .collect::<Vec<_>>()
+    };
+    assert!(ids(2, 1).is_empty());
+    assert_eq!(ids(2, 3), [1, 0]);
+    assert_eq!(ids(2, 4), [2, 1]);
+    assert_eq!(ids(2, 5), [2, 1]);
+    assert_eq!(ids(2, 6), [1]);
+    assert!(ids(4, 6).is_empty());
+}
+
+#[test]
+fn all_three_interruption_kinds_cut_off_prior_changes_without_a_delete() {
+    let mut f = Fixture::using(Builder::with_changes());
+    let key = (2, 4);
+    f.write(key, Chained, Ok(delta(0, 1, &[(8, 301, 0.)], &[])));
+    f.write(key, Chained, Ok(delta(1, 2, &[(8, 303, 0.)], &[])));
+    f.write(key, Chained, Ok(delta(0, 3, &[(8, 303, 0.)], &[])));
+    f.write(key, Chained, Err(wire::Error::Declaration));
+    f.write(key, Chained, Ok(delta(0, 4, &[(8, 303, 0.)], &[])));
+    let h = f.finish().unwrap();
+    let generations = |row| {
+        h.latest_before(2, row)
+            .unwrap()
+            .map(|(_, v)| v.lifetime)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(generations(3), [0]);
+    assert_eq!(generations(5), [1]);
+    assert_eq!(generations(7), [2]);
+    assert!(generations(8).is_empty());
+    assert_eq!(generations(11), [3]);
+    assert_eq!(h.deletions().count(), 0);
+}

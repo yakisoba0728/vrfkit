@@ -9,11 +9,13 @@ from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import NamedTuple
 
 import pyarrow.compute as pc
 
+from ability_lineage import Position
 from combat_history import History as ReportHistory
 import combat_stream
 from combat_scores import _bomb
@@ -25,6 +27,12 @@ import life_stream
 import tactical_signals as signals
 from wire_bits import (FIELDS, PendingTuples, WireError, column_records, event_rows,
                        group_slots, read_parquet, text_mask)
+
+
+class PriorDamage(NamedTuple):
+    row: int
+    dealt: float
+    taken: float
 
 
 @dataclass(frozen=True)
@@ -39,6 +47,17 @@ class Assist:
     delayed_ms: int | None = None
     delayed_row: int | None = None
     delayed_type: int | None = None
+    rpc_tag_index: int | None = None
+    instance: int | None = None
+    equipment_class: int | None = None
+    equipment_path: str | None = None
+    equipment_package: str | None = None
+    prior_hits: tuple[PriorDamage, ...] = ()
+
+    @property
+    def has_positive_damage(self):
+        """Both positive amounts on a single earlier victim-life call."""
+        return any(h.dealt > 0 and h.taken > 0 for h in self.prior_hits)
 
     @property
     def consensus_type(self):
@@ -173,6 +192,47 @@ class Fatal:
         return None if self.side == "unknown" else self.side == "opposed"
 
 
+class Associated(NamedTuple):
+    actor: int
+    opening: int
+    path: str
+
+    def agrees(self, source: Assist) -> bool | None:
+        """Compare an instance or a static class with its package."""
+        if source.instance:
+            return self.actor == source.instance
+        if source.equipment_class and source.equipment_path and source.equipment_package:
+            package, _, name = self.path.rpartition(".")
+            if package and name:
+                return (package, name) == (source.equipment_package, source.equipment_path)
+        return None
+
+
+class Marker(NamedTuple):
+    death: int
+    assist: int
+    hit_row: int
+    lifetime: int
+    change: int
+    at: Position
+    kind: str
+    source: Body
+    recipient: Body
+    associated: Associated | None
+    equipment_agrees: bool | None
+
+
+class Markers(NamedTuple):
+    """Independent replicated heal and resurrection evidence, never credit."""
+    entries: tuple[Marker, ...]
+
+    def for_assist(self, death: int, assist: int):
+        return (m for m in self.entries if (m.death, m.assist) == (death, assist))
+
+    def for_player(self, state: int):
+        return (m for m in self.entries if m.source.player == state)
+
+
 @dataclass(frozen=True)
 class Evidence:
     coverage: str
@@ -181,6 +241,13 @@ class Evidence:
     counts: dict[str, int]
     interactions: tuple[Interaction, ...] = ()
     notifications: tuple[Notification, ...] = ()
+    assist_markers: Markers | None = None
+
+    def assist_evidence(self, death, index):
+        """Original assist at a death and wire-list index with its prior victim-life hits."""
+        if 0 <= death < len(self.deaths) and 0 <= index < len(self.deaths[death].assists):
+            return self.deaths[death].assists[index]
+        return None
 
     def confirmed_alarms(self):
         """Verified same-victim, same-ms calls in strictly earlier packets."""
@@ -534,6 +601,7 @@ class _Claims:
         self.reverse, self.marks, self.by_round = Counter(), Counter(), Counter()
         self.victims, self.harm = Counter(), defaultdict(list)
         self.lethals = Counter()
+        self.hits = {h["first_row_ordinal"]: h for h in reader.hits}
         for hit in reader.hits:
             ref, p = _state(hit["victim"]), hit["parameters"]
             if ref:
@@ -599,6 +667,18 @@ class _Claims:
         return time - hit["time_ms"], ordinal, code
 
     def assistant(self, hit, link, number, a, verified):
+        # The existing combat ledger groups by receiver, victim respawn,
+        # victim player and dealer. Retain each checked call separately.
+        prior = tuple(PriorDamage(i, h["parameters"]["DamageDealt"], h["parameters"]["DamageTaken"])
+                      for i in a.get("prior_damage_row_ordinals", ())
+                      if (h := self.hits.get(i)) and h["last_row_ordinal"] < hit["first_row_ordinal"]
+                      and h["time_ms"] <= hit["time_ms"] and h["packet_id"] <= hit["packet_id"])
+        return replace(self._report(hit, link, number, a, verified), rpc_tag_index=a.get("AssistTag"),
+                       instance=a.get("AssistingEquippable"), equipment_class=a.get("AssistingEquippableClass"),
+                       equipment_path=a.get("equippable_path"), equipment_package=a.get("equippable_package"),
+                       prior_hits=prior)
+
+    def _report(self, hit, link, number, a, verified):
         key = a["Assister"], _state(hit["victim"]), number, link["credit_player_state_net_guid"]
         rows = self.reader.pairs.tuples.get(key, ())
         current = [r for r in rows if r[1] == hit["time_ms"]]
@@ -680,11 +760,55 @@ class _Claims:
                 hit["last_row_ordinal"], reader.characters.get(i), hit["packet_id"], proof, alarm, notification)
 
 
-def build(directory: Path | str) -> Evidence:
+_MARKERS = {
+    ("Default__Buff_Assist_Heal_C", "/Game/Buffs/AssistBuffs/Buff_Assist_Heal"): "heal",
+    ("Default__Buff_Assist_Resurrection_C", "/Game/Buffs/AssistBuffs/Buff_Assist_Resurrection"): "resurrection",
+}
+
+
+def _marker(registry, life):
+    name, parent = registry.get(life.definition, (None, None))
+    package, outer = registry.get(parent, (None, None))
+    if (life.definition & 1 and parent and parent & 1 and outer is None and name == life.definition_path):
+        return _MARKERS.get((name, package))
+    return None
+
+
+def _markers(deaths, effects, roster):
+    for death, hit in enumerate(deaths):
+        if not hit.assists or not hit.dealer:
+            continue
+        at = dict(time_ms=hit.time_ms, packet_id=hit.packet_id)
+        target = Body.read(roster.current_body(hit.dealer, at, hit.hit_row))
+        if not target:
+            continue
+        for index, c in effects.latest_before(target.pawn, hit.hit_row):
+            life = effects.lifetimes[c.lifetime]
+            kind = _marker(roster.registry, life)
+            if not kind or not c.source or c.at.time_ms > hit.time_ms or c.at.packet_id > hit.packet_id:
+                continue
+            source = Body.read(roster.body(c.source, c.at.clock(), c.at.row))
+            recipient = Body.read(roster.body(c.at.actor, c.at.clock(), c.at.row))
+            if not source or recipient != target:
+                continue
+            associated = None
+            if c.associated and not c.associated & 1:
+                actor = roster.actors.at(c.associated, c.at.clock())
+                if actor:
+                    associated = Associated(c.associated, actor["physical_row_ordinal"], actor["class_path"])
+            for assist, entry in enumerate(hit.assists):
+                if source.player == entry.player:
+                    yield Marker(death, assist, hit.hit_row, c.lifetime, index, c.at, kind, source, recipient,
+                                 associated, associated.agrees(entry) if associated else None)
+
+
+def build(directory: Path | str, *, with_effects=False) -> Evidence:
     """Project main-stream credit from the same checked inputs as extract_combat.
 
     Report type, onset lag, source pawn, controller references and sightings
     remain independent. A candidate can be exposed even if its proof failed.
+    Select with_effects to corroborate heal and resurrection markers. Their
+    lifetime and change indices refer to extract_effect_phases.effect_changes.
     """
     directory = Path(directory)
     reader = _Pass(combat_stream.roster(directory))
@@ -700,5 +824,10 @@ def build(directory: Path | str) -> Evidence:
                      "verified": sum(d.verified_owner is not None for d in deaths)})
     scope = ("partial" if reader.failures or reader.pairs.broken else
              "observed" if deaths or reader.alarms else "unobserved")
+    markers = None
+    if with_effects:
+        from extract_effect_phases import effect_changes
+        effects = effect_changes(directory, roster=reader.roster)
+        markers = Markers(tuple(_markers(deaths, effects, reader.roster)))
     return Evidence(scope, deaths, tuple(reader.alarms), dict(counters), tuple(reader.pairs.interactions),
-                    tuple(reader.notifications))
+                    tuple(reader.notifications), markers)

@@ -69,6 +69,7 @@ class Effect:
     end_reason: str
     # A key gap, definition conflict or invalid update supplies no deletion.
     deletion: Position | None
+    interruption: Position | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,6 +83,23 @@ class Effects:
 
     def deletions(self):
         return ((i, e.deletion) for i, e in enumerate(self.lifetimes) if e.deletion is not None)
+
+    def latest_before(self, recipient: int, row: int):
+        """Last prior change per uninterrupted generation, newest first.
+
+        Return (change index, change) pairs. Replicated duration alone
+        supplies no end, and a definition change never carries state.
+        """
+        seen = set()
+        for i in range(len(self.changes) - 1, -1, -1):
+            change = self.changes[i]
+            if change.at.row >= row or change.at.actor != recipient or change.lifetime in seen:
+                continue
+            seen.add(change.lifetime)
+            life = self.lifetimes[change.lifetime]
+            boundary = life.deletion or life.interruption
+            if life.end_reason == "stream_end" or boundary is not None and boundary.row >= row:
+                yield i, change
 
 
 class _Effects(gas.Histories):
@@ -97,15 +115,16 @@ class _Effects(gas.Histories):
             item["actor_net_guid"], item["object_net_guid"], item["replication_id"],
             item["definition_net_guid"], item["definition_path"],
             item["first"], item["last"], item["observations"], item["start_time_changes"],
-            reason, delete)
+            reason, delete, self.current if reason not in ("deleted", "stream_end") else None)
 
     def update(self, record):
+        self.current = Position.read(record["physical_row_ordinal"], record["identity"])
         super().update(record)
         ordinal, delta = record["physical_row_ordinal"], record["delta"]
         if delta is None:
             self.refused.append((ordinal, record["status"]))
             return
-        at = Position.read(ordinal, record["identity"])
+        at = self.current
         active = self.open[at.actor, at.component]
         for change in delta["changed_items"]:
             item = active[change["replication_id"]]

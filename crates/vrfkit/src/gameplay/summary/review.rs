@@ -161,6 +161,8 @@ pub struct History {
     pub game: Option<Result<MatchSummary, MatchError>>,
     pub economy: Option<Result<economy::History, economy::Error>>,
     pub combat: Option<Result<combat::History, combat::Error>>,
+    /// Present when both combat and phase effect histories succeeded.
+    pub assist_markers: Option<combat::Markers>,
     pub spike: Option<spike::History>,
     pub ultimates: Option<ultimates::evidence::History>,
     pub orbs: Option<ultimates::orbs::History>,
@@ -379,12 +381,22 @@ impl Builder {
                 combat.as_ref().and_then(|c| c.as_ref().ok()),
             )
         });
+        let phases = self.phases.map(|b| b.finish(replay, &self.context));
+        let assist_markers = combat.as_ref().and_then(|c| {
+            combat::Markers::read(
+                c.as_ref().ok()?,
+                phases.as_ref()?.effects.as_ref().ok()?,
+                &self.context,
+                replay,
+            )
+        });
         Ok(History {
+            assist_markers,
             contacts: self.contacts.map(|b| b.finish(self.context.actors())),
             ability_damage: self
                 .ability_damage
                 .map(|b| b.and_then(|b| b.finish(replay, self.context.actors()))),
-            phases: self.phases.map(|b| b.finish(replay, &self.context)),
+            phases,
             walls: self.walls.map(|b| b.finish(self.context.actors())),
             lineage: self
                 .lineage

@@ -4,9 +4,11 @@
 //!
 //! See [`crate::gameplay::review::read_path`] and [`History::for_player`].
 mod claims;
+mod markers;
 mod reports;
 mod signals;
 
+pub use markers::{AssistEvidence, Associated, Marker, MarkerKind, Markers};
 pub(in crate::gameplay) use reports::Reports;
 pub use reports::{Direction, Flag, Interaction, Region, Report};
 pub use signals::{Notification, Sighting, Spotting};

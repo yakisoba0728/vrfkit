@@ -248,6 +248,31 @@ class EffectChanges(unittest.TestCase):
         self.assertFalse(list(h.deletions()))
         self.assertEqual(h.refused, ((8, "rejected"),))
 
+    def test_latest_before_does_not_read_the_requested_row_or_retain_an_old_context(self):
+        f = phases._Effects()
+        for record in (update(1), update(2, causer=None), update(3, delete=True), update(4)):
+            f.update(record)
+        history = f.result()
+        self.assertEqual(list(history.latest_before(2, 2)), [])
+        self.assertEqual(list(history.latest_before(2, 4)), [(0, history.changes[0])])
+        self.assertEqual(list(history.latest_before(2, 6)), [(1, history.changes[1])])
+        self.assertIsNone(history.changes[1].causer)
+        self.assertEqual(list(history.latest_before(2, 7)), [])
+        self.assertEqual(list(history.latest_before(2, 9)), [(2, history.changes[2])])
+        self.assertEqual(list(history.latest_before(4, 9)), [])
+
+    def test_prior_generation_ends_at_each_interruption_without_a_delete(self):
+        f = phases._Effects()
+        for record in (update(1), update(2, definition=15), update(3, base=0),
+                       update(4, invalid=True), update(5, base=0)):
+            f.update(record)
+        h = f.result()
+        self.assertEqual([item.interruption and item.interruption.row for item in h.lifetimes],
+                         [4, 6, 8, None])
+        self.assertFalse(list(h.deletions()))
+        for row, expected in ((4, [0]), (6, [1]), (8, [2]), (9, []), (11, [3])):
+            self.assertEqual([c.lifetime for _, c in h.latest_before(2, row)], expected)
+
     def test_regressing_packet_clock_fails_independently_of_array_keys(self):
         effects = phases._Effects()
         effects.update(update(2))
