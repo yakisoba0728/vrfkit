@@ -1,6 +1,27 @@
 //! Opt-in evidence from one replay. Failures within a selected family are
 //! returned alongside other families. No builder attaches to the reader by
 //! default. Checkpoint data never enters main-stream joins.
+//!
+//! `Selection::default()` starts with no families. `Builder::default()`
+//! explicitly requests [`Selection::all`]. For a reader shared with other
+//! projections, use [`Selection::extend_options`] and forward every callback
+//! to [`Builder::observe`] in delivery order.
+//!
+//! ```no_run
+//! use vrfkit::gameplay::review;
+//! # fn example(bytes: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
+//! let selection = review::Selection {
+//!     combat: true,
+//!     ultimates: true,
+//!     ..Default::default()
+//! };
+//! let (history, _) = review::read(bytes, selection)?;
+//! if let Some(Ok(combat)) = history.combat {
+//!     println!("{} conflicts", combat.conflicts().count());
+//! }
+//! # Ok(())
+//! # }
+//! ```
 
 pub(in crate::gameplay) mod array;
 mod context;
@@ -63,11 +84,27 @@ impl Selection {
         }
     }
 
+    /// Include the public outputs needed by other selections. Combat is
+    /// always explicit, even when a query can use its optional evidence.
+    #[must_use]
+    pub const fn resolved(mut self) -> Self {
+        self.items |= self.item_inputs;
+        self.orbs |= self.ultimates;
+        self.rewards |= self.ultimates;
+        self
+    }
+
+    /// Whether this selection also needs the match summary and life routes.
+    #[must_use]
+    pub const fn requires_match(self) -> bool {
+        self.combat || self.ultimates || self.items || self.item_inputs
+    }
+
     /// Existing route ordinals only. Callers may supply additional routes.
     #[must_use]
     pub fn wire_routes(self) -> Vec<Route> {
         let mut routes = Vec::new();
-        if self.combat || self.ultimates || self.items || self.item_inputs {
+        if self.requires_match() {
             routes.extend_from_slice(MatchBuilder::WIRE_ROUTES);
             routes.extend_from_slice(lives::Builder::WIRE_ROUTES);
         }
@@ -90,11 +127,16 @@ impl Selection {
         routes
     }
 
+    /// Preserve reader settings and independently selected routes.
+    #[must_use]
+    pub fn extend_options(self, options: ReadOptions) -> ReadOptions {
+        options.with_additional_wire_routes(&self.wire_routes())
+    }
+
+    /// Required wire routes, counting movement rows without materializing them.
     #[must_use]
     pub fn options(self) -> ReadOptions {
-        ReadOptions::default()
-            .with_movement_rows(false)
-            .with_wire_routes(&self.wire_routes())
+        self.extend_options(ReadOptions::default().with_movement_rows(false))
     }
 }
 
@@ -161,14 +203,13 @@ impl Default for Builder {
 impl Builder {
     #[must_use]
     pub fn new(selection: Selection) -> Self {
+        let selection = selection.resolved();
         Self {
             context: Context::default(),
             error: None,
             roster: RosterBuilder::default(),
-            game: (selection.combat
-                || selection.ultimates
-                || selection.items
-                || selection.item_inputs)
+            game: selection
+                .requires_match()
                 .then(|| Ok(MatchBuilder::without_roster())),
             economy: selection
                 .economy
@@ -178,9 +219,8 @@ impl Builder {
             ultimates: selection
                 .ultimates
                 .then(ultimates::evidence::Builder::default),
-            orbs: (selection.orbs || selection.ultimates).then(ultimates::orbs::Builder::default),
-            rewards: (selection.rewards || selection.ultimates)
-                .then(ultimates::rewards::Builder::default),
+            orbs: selection.orbs.then(ultimates::orbs::Builder::default),
+            rewards: selection.rewards.then(ultimates::rewards::Builder::default),
             streaks: selection.streaks.then(economy::streaks::Builder::default),
             lineage: selection.lineage.then(abilities::lineage::Builder::default),
             ability_damage: selection
@@ -191,7 +231,8 @@ impl Builder {
                 .then(abilities::contacts::Builder::default),
             phases: selection.phases.then(abilities::phases::Builder::default),
             walls: selection.walls.then(abilities::walls::Builder::default),
-            items: (selection.items || selection.item_inputs)
+            items: selection
+                .items
                 .then(|| items::Builder::new(selection.item_inputs)),
         }
     }
@@ -360,6 +401,45 @@ impl Builder {
     }
 }
 
+fn collect(
+    selection: Selection,
+    read: impl FnOnce(ReadOptions, &mut Builder) -> Result<ReplaySummary, ReadError<Error>>,
+) -> Result<(History, ReplaySummary), ReadError<Error>> {
+    let mut builder = Builder::new(selection);
+    let replay = read(selection.options(), &mut builder)?;
+    let history = builder.finish(&replay).map_err(ReadError::Consumer)?;
+    Ok((history, replay))
+}
+
+/// Read the selected projections from a replay slice in a single pass.
+///
+/// # Errors
+/// Returns reader or shared callback errors. Inspect each requested family
+/// for its own result, including unsupported evidence.
+pub fn read(
+    data: &[u8],
+    selection: Selection,
+) -> Result<(History, ReplaySummary), ReadError<Error>> {
+    collect(selection, |options, b| {
+        ReplayReader.read_with_options(data, options, |e| b.observe(&e))
+    })
+}
+
+/// Buffer at most `max_input_bytes` encoded bytes, then collect one replay.
+/// This limit has the same scope as [`ReplayReader::read_bounded`].
+///
+/// # Errors
+/// Returns I/O, input limit, reader or shared callback errors.
+pub fn read_bounded<R: std::io::Read + ?Sized>(
+    input: &mut R,
+    max_input_bytes: usize,
+    selection: Selection,
+) -> Result<(History, ReplaySummary), ReadError<Error>> {
+    collect(selection, |options, b| {
+        ReplayReader.read_bounded(input, max_input_bytes, options, |e| b.observe(&e))
+    })
+}
+
 /// Read the selected projections in a single main-stream pass.
 ///
 /// # Errors
@@ -369,17 +449,94 @@ pub fn read_path(
     path: impl AsRef<std::path::Path>,
     selection: Selection,
 ) -> Result<(History, ReplaySummary), ReadError<Error>> {
-    let mut builder = Builder::new(selection);
-    let replay =
-        ReplayReader.read_path_with_options(path, selection.options(), |e| builder.observe(&e))?;
-    let history = builder.finish(&replay).map_err(ReadError::Consumer)?;
-    Ok((history, replay))
+    collect(selection, |options, b| {
+        ReplayReader.read_path_with_options(path, options, |e| b.observe(&e))
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::gameplay::tests::{batch, sample, subject};
+
+    #[test]
+    fn slice_and_bounded_reads_preserve_input_failure_and_coverage() {
+        let bytes = vrf_testkit::replay_preamble();
+        let families = Selection::all();
+        let (direct, a) = read(&bytes, families).unwrap();
+        let (buffered, b) = read_bounded(&mut &bytes[..], bytes.len(), families).unwrap();
+        assert_eq!(direct, buffered);
+        assert_eq!(a.field_rows, b.field_rows);
+        assert!(matches!(
+            read_bounded(&mut &bytes[..], bytes.len() - 1, families),
+            Err(ReadError::InputLimit { limit }) if limit == bytes.len() - 1
+        ));
+        assert!(matches!(read(&[], families), Err(ReadError::Replay(_))));
+    }
+
+    #[test]
+    fn route_union_preserves_existing_requests_and_omits_movement_only_when_standalone() {
+        let selection = Selection::all();
+        let routes = selection.wire_routes();
+        let standalone = selection.options();
+        assert_eq!(routes.len(), standalone.wire_routes.len());
+        assert_eq!(routes.len(), 15);
+        assert!(standalone.omit_movement_rows && !standalone.checkpoints);
+        let options = ReadOptions::default()
+            .with_movement_wire(true)
+            .with_checkpoints(true)
+            .with_wire_routes(&[Route::BombBeep, Route::DamagePoint]);
+        let merged = selection.extend_options(options);
+        assert!(merged.movement_wire && !merged.omit_movement_rows && merged.checkpoints);
+        assert!(merged.wire_routes.contains(Route::BombBeep));
+        assert_eq!(merged.wire_routes.len(), routes.len() + 1);
+        assert!(routes.iter().all(|&r| merged.wire_routes.contains(r)));
+        assert_eq!(
+            merged.wire_routes,
+            selection.extend_options(merged).wire_routes
+        );
+        assert!(Selection::default().wire_routes().is_empty());
+    }
+
+    #[test]
+    fn implied_queries_do_not_opt_into_combat_or_the_other_ledgers() {
+        let bytes = vrf_testkit::replay_preamble();
+        let selected = Selection {
+            ultimates: true,
+            ..Selection::default()
+        };
+        let resolved = selected.resolved();
+        assert!(resolved.requires_match() && resolved.rewards && resolved.orbs);
+        assert_eq!(resolved.resolved(), resolved);
+        let (h, _) = read(&bytes, selected).unwrap();
+        assert!(h.game.is_some() && h.rewards.is_some() && h.orbs.is_some());
+        assert!(!h.ultimates.unwrap().combat_checked);
+        assert!(h.combat.is_none() && h.items.is_none() && h.economy.is_none());
+        let inputs = Selection {
+            item_inputs: true,
+            ..Selection::default()
+        };
+        assert!(inputs.requires_match() && inputs.resolved().items);
+        let (h, _) = read(&bytes, inputs).unwrap();
+        assert!(h.items.unwrap().input_coverage.is_some());
+        assert!(h.combat.is_none() && h.ultimates.is_none() && h.rewards.is_none());
+    }
+
+    #[test]
+    fn damage_only_selects_two_routes_without_a_roster_or_kill_ledger() {
+        let selection = Selection {
+            ability_damage: true,
+            ..Selection::default()
+        };
+        assert_eq!(
+            selection.wire_routes(),
+            [Route::DamageBase, Route::DamagePoint]
+        );
+        assert!(!selection.requires_match());
+        let (h, _) = read(&vrf_testkit::replay_preamble(), selection).unwrap();
+        assert!(h.ability_damage.is_some());
+        assert!(h.combat.is_none() && h.game.is_none() && h.contacts.is_none());
+    }
 
     #[test]
     fn an_unselected_family_cannot_require_its_routes() {
