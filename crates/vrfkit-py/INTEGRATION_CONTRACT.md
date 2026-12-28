@@ -126,8 +126,11 @@ Accept integer rates 0–1000, selecting gzip by the final destination suffix.
 import vrfkit
 
 info = vrfkit.abi_info()
-if (info["binding_api"] != 1 or info["vrfview_version"] != 1
-        or not {"vrfview", "gzip"}.issubset(info["capabilities"])):
+if (
+    info["binding_api"] != 1
+    or info["vrfview_version"] != 1
+    or not {"vrfview", "gzip"}.issubset(info["capabilities"])
+):
     raise RuntimeError("incompatible native viewer")
 result = vrfkit.to_vrfview_bytes(source, sample_hz=hz, gzip=use_gzip)
 ```

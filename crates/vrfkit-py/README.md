@@ -8,6 +8,7 @@ PyArrow, NumPy or Python runtime dependencies.
 from pathlib import Path
 import vrfkit
 
+
 def summarize(replay: Path) -> tuple[dict, bytes]:
     metadata = vrfkit.inspect(replay)
     payload = vrfkit.to_vrfview_bytes(replay, sample_hz=12, gzip=True)
