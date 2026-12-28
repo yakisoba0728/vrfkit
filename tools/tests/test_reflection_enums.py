@@ -96,3 +96,15 @@ class ReflectionEnums(unittest.TestCase):
         for raw, width in [(b"\x80", 7), (b"\1", 8), (b"\0\0", 7), (b"\0", True)]:
             with self.assertRaises(WireError):
                 enums.statistic(build, DECLARED, raw, width)
+
+    def test_compatibility_direct_and_inline_seeds_are_distinct(self):
+        path = "/Script/ShooterGame.SlotModifierComponent"
+        row, decl = source(path, 3, "AddedCompatibility", 916064802, b"\1", 8, 6)
+        decl.slots[path] = 6
+        for saved in (False, True):
+            self.assertEqual(enums.direct(row, RELEASE_PREFIX + "12.03", decl, saved=saved),
+                             ("AddedCompatibility", 1))
+            with self.assertRaises(WireError):
+                enums.direct(row, RELEASE_PREFIX + "12.04", decl, saved=saved)
+            self.assertIsNone(enums.direct(dict(row, compatible_checksum=615017706),
+                                           RELEASE_PREFIX + "12.03", decl, saved=saved))

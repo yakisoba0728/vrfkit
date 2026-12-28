@@ -16,6 +16,10 @@ from wire_bits import WireError, check_typed_column
 LEGACY_STATISTIC = release_builds("11.06 11.07 11.08 11.09 11.10 11.11 12.00 12.01 12.02")
 STATE = EnumSignature("State", "TEnumAsByte<SmokeState>", 3, 0, 2250887200)
 EXTERNAL = EnumSignature("ExternalSlot", "EAresItemSlot", 8, 0, 4096927958)
+COMPATIBILITY = EnumSignature("AddedCompatibility", "EAresItemSlot", 8, 0, 916064802)
+INLINE_SLOT = EnumSignature("TargetSlot", "EAresItemSlot", 8, 3445281665, 117149320)
+INLINE_COMPATIBILITY = EnumSignature("AddedCompatibility", "EAresItemSlot", 8, 3445281665, 615017706)
+_DIRECT = {s.checksum: s for s in (STATE, EXTERNAL, COMPATIBILITY)}
 MISSION = EnumSignature("Status", "EMissionStatus", 8, 1190129640, 2280432031)
 OBJECTIVE = EnumSignature("Status", "EObjectiveStatus", 8, 4138210737, 3401222917)
 DOOR = EnumSignature("DoorState", "EAresDoorState", 3, 1562472373, 1168757683)
@@ -70,12 +74,12 @@ def status(row, build, declarations, *, saved):
 def direct(row, build, declarations, *, saved):
     """Return (property, unsigned code) or None for an unrelated source."""
     crc = row["compatible_checksum"]
-    if crc not in (STATE.checksum, EXTERNAL.checksum):
+    descriptor = _DIRECT.get(crc)
+    if descriptor is None:
         return None
     binding = resolve("properties", row, build, declarations, saved=saved)
     if binding is None:
         return None
-    descriptor = STATE if crc == STATE.checksum else EXTERNAL
     rendered = "200" if descriptor is STATE else descriptor.name
     if (binding.name != rendered
             or compatible_enum_checksum(descriptor.name, descriptor.cpp_type, descriptor.width) != crc):

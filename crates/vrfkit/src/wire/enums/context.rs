@@ -45,8 +45,27 @@ impl Decoder<'_> {
                 );
         }
         match field.compatible_checksum {
-            2280432031 | 3401222917 | 2250887200 | 4096927958 => {
+            2280432031 | 3401222917 | 2250887200 | 4096927958 | 916064802 => {
                 super::super::reflection::scalar_context(self.version, schema, row, field, scope)
+            }
+            1595458491 if field.group_path == "/Script/ShooterGame.SlotModifierComponent" => {
+                self.modifiers == super::ModifierLayout::Components
+                    && row.actor_net_guid != 0
+                    && row
+                        .object_net_guid
+                        .is_some_and(|id| id != 0 && id != row.actor_net_guid)
+                    && schema.slot_count(field.group_path) == Some(6)
+                    && field.handle == 2
+            }
+            94312920 => {
+                self.modifiers != super::ModifierLayout::Components
+                    && super::super::reflection::array_context(
+                        self.version,
+                        schema,
+                        row,
+                        field,
+                        scope,
+                    )
             }
             crc if super::particle_time_dilation(crc).is_some() => {
                 super::super::reflection::array_context(self.version, schema, row, field, scope)
@@ -76,7 +95,6 @@ impl Decoder<'_> {
             (3396208747, TEAM) => h == 19,
             (17080206, TEAM) => h == 18,
             (1595458491, EQUIP) | (107481604, AUTO) => h == if early { 1 } else { 2 },
-            (1595458491, "/Script/ShooterGame.SlotModifierComponent") => h == 2,
             (43859490, "/Script/ShooterGame.FiniteSpeedMovementComponent") => h == 3,
             (
                 299573704,

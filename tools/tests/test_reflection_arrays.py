@@ -230,3 +230,27 @@ class ArrayDeclarations(unittest.TestCase):
         self.assertEqual((item.index, item.attachment_slot, item.sort_priority, item.time_dilation), (2, "", -1, 1))
         self.assertIsNone(item.first_person)
         self.assertIsNone(item.variant)
+
+    def test_slot_modifier_component_inline_and_shifted_layouts(self):
+        root = compatible_checksum("SlotModifiers", "TArray")
+        seed = compatible_checksum("SlotModifiers", "FSlotModifier", parent=root)
+        self.assertEqual((root, seed), (94312920, 3445281665))
+        for prop, crc in [("TargetSlot", 117149320), ("AddedCompatibility", 615017706)]:
+            self.assertEqual(compatible_enum_checksum(prop, "EAresItemSlot", 8, seed), crc)
+        for version, h, slots in [("12.03", 25, 32), ("12.04", 25, 33), ("13.09", 26, 34)]:
+            build = schema.RELEASE_PREFIX + version
+            for saved in (False, True):
+                b = binding(root, build, saved)
+                self.assertEqual((b.handle, b.slots), (h, slots))
+                if slots == 32:
+                    members, fields = [(h + 1, 8, packed(6))], [(1, "SlotModifiers", 92768346)]
+                    expected = (2, 6, None, None)
+                else:
+                    members, fields = [(h + 2, 8, bytes(1))], [(2, "AddedCompatibility", 615017706)]
+                    expected = (2, None, None, 0)
+                row, decl = fixture(b, array([(2, members)]), fields)
+                item, = arrays.array(row, build, decl, saved=saved).slot_modifiers()
+                self.assertEqual(item, expected)
+                decl.members[b.receiver][members[0][0]] = "AddedCompatibility", 916064802
+                with self.assertRaises(WireError):
+                    arrays.array(row, build, decl, saved=saved)

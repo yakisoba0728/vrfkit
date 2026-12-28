@@ -21,6 +21,7 @@ macro_rules! roots {
 }
 
 roots! {
+    94312920 => "SlotModifiers",
     2128990497 => "Begin VFX Particle Info",
     641767524 => "Duration VFX Particle Info",
     1307891182 => "End Ground VFX Particle Info",
@@ -210,6 +211,8 @@ impl Decoder<'_> {
         let expanded = self.rounds.expanded();
         let result = slot + if expanded { 10 } else { 3 };
         Some(match (parent, h) {
+            (94312920, _) if h == slot + 1 => 117149320,
+            (94312920, _) if h == slot + 2 => 615017706,
             (3363157907, 4) => 385022507,
             (385022507, 9) => 115065496,
             (385022507, 10) => 1722537436,

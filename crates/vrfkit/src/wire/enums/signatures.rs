@@ -100,6 +100,9 @@ macro_rules! signatures {
 
 #[rustfmt::skip]
 signatures! {
+    (916064802, "AddedCompatibility", "EAresItemSlot", 0, 8, false, 1),
+    (117149320, "TargetSlot", "EAresItemSlot", 3445281665, 8, true, 14..=16),
+    (615017706, "AddedCompatibility", "EAresItemSlot", 3445281665, 8, true, 0..=1),
     (3109464256, "TimeDilationOverrideBehaviour_91", "TEnumAsByte<EAres_ParticleTimeDilationOverrideBehaviour>", 2477473199, 2, true, 0),
     (1785262224, "TimeDilationOverrideBehaviour_91", "TEnumAsByte<EAres_ParticleTimeDilationOverrideBehaviour>", 507684172, 2, true, 0),
     (585227713, "TimeDilationOverrideBehaviour_91", "TEnumAsByte<EAres_ParticleTimeDilationOverrideBehaviour>", 3233482759, 2, true, 0),

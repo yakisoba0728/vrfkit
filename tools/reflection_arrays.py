@@ -13,7 +13,7 @@ from typing import NamedTuple
 from checksum_model import compatible_checksum, repeated_array_element
 from continuous_values import check_values
 from export_scan import is_u32
-from reflection_enums import particle_time_dilation
+from reflection_enums import INLINE_COMPATIBILITY, INLINE_SLOT, particle_time_dilation
 from reflection_schema import Binding, bindings, measured, resolve, rows, spelling as _spelling
 from reflection_values import Delta, Field, Name, delta
 from wire_bits import WireError
@@ -82,6 +82,13 @@ class Levitation(NamedTuple):
     player: int | None
     start: tuple | None
     floor: tuple | None
+
+
+class SlotModifierWrite(NamedTuple):
+    index: int
+    component: int | None
+    target_slot: int | None
+    added_compatibility: int | None
 
 
 class Particle(NamedTuple):
@@ -190,6 +197,10 @@ class ArrayUpdate(NamedTuple):
             out.append(row(edit.index, *(values.get(k) for k in keys)))
         return tuple(out)
 
+    def slot_modifiers(self):
+        """Legacy component references or inline edits. Omission remains None."""
+        return self._project(94312920, SlotModifierWrite, (92768346, 117149320, 615017706))
+
     def slow_time(self):
         return self._project(3189510968, SlowTime, (3168352887, 1517627611, 479789190, 2571548191))
 
@@ -248,6 +259,10 @@ def _member(fields, root, build, saved, parent, handle):
             return None
         if not _particle_member(parent.checksum, handle - parent.handle, label, crc):
             return None
+        if parent.checksum == 94312920 and crc != 92768346:
+            sig = INLINE_SLOT if handle == parent.handle + 1 else INLINE_COMPATIBILITY
+            if sig.classify(label, crc) != "accepted":
+                return None
         if kind == "array" and _resize(crc, build, saved):
             kind = "resize"
         return crc, kind

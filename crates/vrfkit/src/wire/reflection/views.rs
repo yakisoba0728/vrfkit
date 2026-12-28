@@ -62,6 +62,16 @@ pub struct SlowTime {
     pub requestor: Option<u32>,
 }
 
+/// A legacy slot modifier component reference or an inline edit.
+/// An omitted compatibility code is independent of an explicit zero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SlotModifierWrite {
+    pub index: u32,
+    pub component: Option<u32>,
+    pub target_slot: Option<u8>,
+    pub added_compatibility: Option<u8>,
+}
+
 /// Raw RoundInfos entries. Start values can be placeholder zeroes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RoundBalance {
@@ -222,6 +232,18 @@ impl ArrayUpdate {
             };
             Some((index, rule))
         }))
+    }
+
+    /// Component references through 12.03, then inline FSlotModifier fields.
+    pub fn slot_modifiers(&self) -> Option<impl ExactSizeIterator<Item = SlotModifierWrite> + '_> {
+        (self.binding.compatible_checksum == 94312920).then(|| {
+            self.delta.edits.iter().map(|e| SlotModifierWrite {
+                index: e.index,
+                component: member!(e, 92768346, NetGuid),
+                target_slot: member!(e, 117149320, Code),
+                added_compatibility: member!(e, 615017706, Code),
+            })
+        })
     }
 
     pub fn slow_time(&self) -> Option<impl ExactSizeIterator<Item = SlowTime> + '_> {

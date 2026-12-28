@@ -30,6 +30,7 @@ mod tests;
 
 use crate::{FieldRecord, PacketSchema, ReplayRecords};
 use smallvec::SmallVec;
+use vrf_decode::replicated::ModifierLayout;
 use vrf_decode::structs::RoundResultLayout;
 
 pub use coverage::Coverage;
@@ -127,6 +128,7 @@ impl From<vrf_bitio::BitError> for Error {
 pub struct Decoder<'a> {
     version: &'a str,
     rounds: RoundResultLayout,
+    modifiers: ModifierLayout,
     damage: Option<vrf_decode::damage_assists::Layout>,
 }
 
@@ -136,6 +138,7 @@ impl<'a> Decoder<'a> {
         Some(Self {
             version: vrf_decode::measured_version(branch)?,
             rounds: RoundResultLayout::for_branch(branch)?,
+            modifiers: ModifierLayout::for_branch(branch)?,
             damage: vrf_decode::damage_assists::Layout::for_branch(branch),
         })
     }
@@ -163,6 +166,11 @@ impl<'a> Decoder<'a> {
         scope: Scope,
     ) -> Option<Result<Update, Error>> {
         let crc = row.compatible_checksum?;
+        // Older inventory arrays carry component pointers. The codes are
+        // separate properties on those components until the inline layout.
+        if crc == 94312920 && self.modifiers == ModifierLayout::Components {
+            return None;
+        }
         let spec = signature(crc);
         if spec.is_none() && arrays::root(crc).is_none() {
             return None;

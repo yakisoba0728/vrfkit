@@ -500,3 +500,86 @@ fn particle_offsets_keep_an_empty_slot_negative_priority_and_unseen_code() {
     assert_eq!(item.time_dilation.unwrap().value, 1);
     assert!(!item.time_dilation.unwrap().observed());
 }
+
+#[test]
+fn slot_modifiers_change_from_references_to_inline_codes_then_move_one_slot() {
+    use crate::wire::enums;
+    let root = vrf_schema::property_checksum("SlotModifiers", "TArray", 0).unwrap();
+    let seed = vrf_schema::property_checksum("SlotModifiers", "FSlotModifier", root).unwrap();
+    assert_eq!((root, seed), (94312920, 3445281665));
+    for (version, slot, size) in [("12.03", 25, 32), ("12.04", 25, 33), ("13.09", 26, 34)] {
+        let branch = format!("++Ares-Core+release-{version}");
+        let codes = enums::Decoder::for_branch(&branch).unwrap();
+        for scope in [Scope::Main, Scope::Checkpoint] {
+            let b = binding(version, scope, root);
+            assert_eq!((b.handle, b.slots), (slot, size));
+            let (cache, row) = if size == 32 {
+                source(b, &one(slot + 1, &[12]), &[(1, "SlotModifiers", 92768346)])
+            } else {
+                source(
+                    b,
+                    &one(slot + 2, &[0]),
+                    &[(2, "AddedCompatibility", 615017706)],
+                )
+            };
+            let schema = PacketSchema(&cache);
+            let delta = decoder(version)
+                .array(schema, &row, scope)
+                .unwrap()
+                .unwrap();
+            let item = delta.slot_modifiers().unwrap().next().unwrap();
+            assert_eq!(item.index, 2);
+            assert_eq!(item.target_slot, None);
+            if size == 32 {
+                assert_eq!(item.component, Some(6));
+                assert_eq!(item.added_compatibility, None);
+                assert_eq!(codes.decode(schema, &row, scope), None);
+            } else {
+                assert_eq!(item.component, None);
+                assert_eq!(item.added_compatibility, Some(0));
+                let update = codes.decode(schema, &row, scope).unwrap().unwrap();
+                let code = update.codes().next().unwrap();
+                assert_eq!((code.signature.parent, code.value), (seed, 0));
+                let (cache, row) =
+                    source(b, &one(slot + 1, &[16]), &[(1, "TargetSlot", 117149320)]);
+                let update = codes
+                    .decode(PacketSchema(&cache), &row, scope)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(update.codes().next().unwrap().value, 16);
+            }
+            let (cache, row) = source(
+                b,
+                &one(slot + 2, &[0]),
+                &[(2, "AddedCompatibility", 916064802)],
+            );
+            assert!(
+                decoder(version)
+                    .array(PacketSchema(&cache), &row, scope)
+                    .unwrap()
+                    .is_err()
+            );
+        }
+    }
+}
+
+#[test]
+fn compatibility_code_on_the_old_component_requires_its_original_bound() {
+    use crate::wire::enums::{Decoder as EnumDecoder, Error as EnumError};
+    let early = EnumDecoder::for_branch("++Ares-Core+release-12.03").unwrap();
+    let late = EnumDecoder::for_branch("++Ares-Core+release-12.04").unwrap();
+    let b = decoder("12.03")
+        .scalar_bindings(916064802, Scope::Main)
+        .next()
+        .unwrap();
+    let (cache, row) = source(b, &[1], &[]);
+    let schema = PacketSchema(&cache);
+    for stream in [Scope::Main, Scope::Checkpoint] {
+        let update = early.decode(schema, &row, stream).unwrap().unwrap();
+        assert_eq!(update.codes().next().unwrap().value, 1);
+        assert_eq!(
+            late.decode(schema, &row, stream),
+            Some(Err(EnumError::Scope))
+        );
+    }
+}

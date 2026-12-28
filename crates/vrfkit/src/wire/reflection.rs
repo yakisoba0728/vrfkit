@@ -45,7 +45,7 @@ pub use table::{Argument, Binding};
 pub(crate) use table::{Coverage, rows};
 pub use views::{
     EffectWrite, LevelStatus, Levitation, Path, Point, ProjectilePoint, RoundBalance, Rule,
-    SlowTime, SpottedCharacter,
+    SlotModifierWrite, SlowTime, SpottedCharacter,
 };
 pub use vrf_decode::continuous_effects::SnapshotScope as Scope;
 pub use vrf_decode::replicated::delta::{Delta, Edit, Field, Member, Value as MemberValue};
