@@ -168,6 +168,7 @@ fn read<'a>(
     batch: ReplayRecords<'a>,
     index: usize,
     ordinal: u64,
+    snapshot: bool,
 ) -> Option<(Patch<'a>, u64)> {
     let row = &batch.fields[index];
     let object = row.object_net_guid?;
@@ -187,24 +188,36 @@ fn read<'a>(
         member(batch.schema, late, p, h)
     })?;
     let first = ordinal + 1 - rows.len() as u64;
-    if matches!(version, "12.10" | "12.11" | "13.00") && !round_start_only(&patch) {
+    if matches!(version, "12.10" | "12.11" | "13.00") && !round_start_only(&patch, snapshot) {
         return None;
     }
     validate(&patch).then_some((patch, first))
 }
 
-fn round_start_only(tree: &Patch<'_>) -> bool {
-    let [round] = tree.items.as_slice() else {
-        return false;
-    };
+fn round_start_only(tree: &Patch<'_>, snapshot: bool) -> bool {
+    // Main writes append one round. A snapshot repeats the full prefix
+    // of initial reports. Neither permits a player interaction layout.
+    if snapshot {
+        tree.size > 0
+            && tree.items.len() == tree.size as usize
+            && tree
+                .items
+                .iter()
+                .enumerate()
+                .all(|(i, r)| r.index as usize == i && initial(r))
+    } else {
+        matches!(tree.items.as_slice(), [r] if tree.size == r.index + 1 && initial(r))
+    }
+}
+
+fn initial(round: &Element<'_>) -> bool {
     let Some(reports) = round.nested(4) else {
         return false;
     };
     let [report] = reports.items.as_slice() else {
         return false;
     };
-    tree.size == round.index + 1
-        && round.fields.len() == 2
+    round.fields.len() == 2
         && round.child(3).and_then(|(_, r)| number(r)) == Some(round.index as i32)
         && reports.size == 1
         && report.index == 0
@@ -354,7 +367,8 @@ struct Round {
 }
 
 #[derive(Default)]
-pub(super) struct Reports {
+pub(in crate::gameplay) struct Reports {
+    snapshot: bool,
     components: BTreeMap<(u32, Option<u32>), Slots<Round>>,
     subjects: BTreeMap<u64, (Subject, Option<u32>)>,
     pub updates: Vec<Report>,
@@ -362,6 +376,13 @@ pub(super) struct Reports {
 }
 
 impl Reports {
+    pub fn snapshot() -> Self {
+        Self {
+            snapshot: true,
+            ..Self::default()
+        }
+    }
+
     pub fn observe(
         &mut self,
         context: &Context,
@@ -371,7 +392,7 @@ impl Reports {
     ) {
         let row = &batch.fields[index];
         let key = (row.actor_net_guid, row.object_net_guid);
-        let Some((tree, first)) = read(context, batch, index, ordinal) else {
+        let Some((tree, first)) = read(context, batch, index, ordinal, self.snapshot) else {
             self.components.remove(&key);
             self.refused.push(ordinal);
             return;
@@ -486,6 +507,79 @@ mod tests {
         assert!(!replace(&mut round, None));
         assert!(!replace(&mut round, Some(1)));
         assert!(replace(&mut round, Some(2)));
+    }
+
+    #[test]
+    fn short_build_snapshots_require_an_unbroken_prefix_of_initial_reports() {
+        use crate::{FieldValue, gameplay::tests::declaration};
+        let numbers = [0_i32, 1].map(|n| FieldRecord {
+            bit_count: 32,
+            raw_bits: Some(n.to_le_bytes().to_vec().into()),
+            value: FieldValue::I64(i64::from(n)),
+            ..declaration(0, 8, 4)
+        });
+        let none = declaration(0, 8, 0);
+        let alive = FieldRecord {
+            bit_count: 1,
+            raw_bits: Some(vec![0].into()),
+            value: FieldValue::Bool(false),
+            ..none.clone()
+        };
+        let round = |index: u32| {
+            let n = &numbers[index as usize];
+            let fields = (5..=9)
+                .chain(98..=108)
+                .map(|h| {
+                    let row = match h {
+                        98 => &none,
+                        103 => &alive,
+                        _ => n,
+                    };
+                    (h, Value::Child(u64::from(h), row))
+                })
+                .collect();
+            let reports = Patch {
+                size: 1,
+                items: vec![Element { index: 0, fields }],
+            };
+            Element {
+                index,
+                fields: vec![(3, Value::Child(0, n)), (4, Value::Nested(reports))],
+            }
+        };
+        let mut tree = Patch {
+            size: 2,
+            items: vec![round(0), round(1)],
+        };
+        assert!(round_start_only(&tree, true));
+        assert!(!round_start_only(&tree, false));
+        tree.items.swap(0, 1);
+        assert!(!round_start_only(&tree, true));
+        tree.items.pop();
+        assert!(round_start_only(&tree, false));
+        assert!(!round_start_only(&tree, true));
+        tree.items.insert(0, round(0));
+        tree.items[0].fields[0].1 = Value::Child(0, &numbers[1]);
+        assert!(!round_start_only(&tree, true));
+        tree.items[0] = round(0);
+        let Value::Nested(reports) = &mut tree.items[0].fields[1].1 else {
+            unreachable!()
+        };
+        reports.items[0].fields.push((
+            10,
+            Value::Nested(Patch {
+                size: 0,
+                items: vec![],
+            }),
+        ));
+        assert!(!round_start_only(&tree, true));
+        assert!(!round_start_only(
+            &Patch {
+                size: 0,
+                items: vec![]
+            },
+            true
+        ));
     }
 
     #[test]

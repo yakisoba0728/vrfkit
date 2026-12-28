@@ -7,6 +7,7 @@ mod claims;
 mod reports;
 mod signals;
 
+pub(in crate::gameplay) use reports::Reports;
 pub use reports::{Direction, Flag, Interaction, Region, Report};
 pub use signals::{Notification, Sighting, Spotting};
 

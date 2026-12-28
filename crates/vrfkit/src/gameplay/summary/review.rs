@@ -26,6 +26,7 @@
 pub(in crate::gameplay) mod array;
 mod context;
 pub(in crate::gameplay) mod rpc;
+pub mod saved;
 pub(in crate::gameplay) use context::{Context, Cursor};
 
 use super::{MatchBuilder, MatchError, MatchSummary, RosterBuilder, combat};

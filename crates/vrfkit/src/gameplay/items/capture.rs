@@ -520,3 +520,61 @@ impl Book {
         });
     }
 }
+
+/// Restrict checkpoints to the three passive fields. A saved last location
+/// is not a new throw, trajectory or proof of a body interval.
+#[derive(Default)]
+pub(in crate::gameplay) struct TargetCollector(Book);
+
+impl TargetCollector {
+    pub fn observe(
+        &mut self,
+        actors: &Actors,
+        batch: ReplayRecords<'_>,
+        first: u64,
+        version: &str,
+    ) {
+        for (i, f) in batch.fields.iter().enumerate() {
+            if f.group_path.as_ref() == PASSIVE && matches!(f.handle, 59..=61) {
+                let at = Position::new(f, first + i as u64);
+                if actors.class_at(f) != Some(PASSIVE) {
+                    self.0.output.refused.push(at.field_row_ordinal);
+                } else {
+                    self.0.field(actors, batch.schema, f, at, version);
+                }
+            }
+        }
+    }
+
+    pub fn finish(self, actors: &Actors) -> SavedTargets {
+        let history = self.0.output;
+        let mut refused = history.refused;
+        let mut check = |position: Position| {
+            if actors.consistent(position.source) {
+                return true;
+            }
+            refused.push(position.field_row_ordinal);
+            false
+        };
+        let mut usable_targets = history.usable_targets;
+        usable_targets.retain(|w| w.value.is_some() && check(w.position));
+        let mut pulled_writes = history.pulled_writes;
+        pulled_writes.retain(|w| w.value.is_some() && check(w.position));
+        let mut origins = self
+            .0
+            .origins
+            .into_values()
+            .flatten()
+            .filter(|o| check(o.position))
+            .collect::<Vec<_>>();
+        origins.sort_unstable_by_key(|o| o.position.field_row_ordinal);
+        refused.sort_unstable();
+        refused.dedup();
+        SavedTargets {
+            usable_targets,
+            origins,
+            pulled_writes,
+            refused,
+        }
+    }
+}

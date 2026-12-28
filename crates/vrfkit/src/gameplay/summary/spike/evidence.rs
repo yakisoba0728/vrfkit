@@ -461,6 +461,14 @@ impl Builder {
         Some(())
     }
 
+    pub(in crate::gameplay) fn saved(self) -> (Vec<Write>, Vec<Clock>, Vec<u64>) {
+        (
+            self.history.writes,
+            self.history.clocks,
+            self.history.refused,
+        )
+    }
+
     pub fn finish(mut self) -> History {
         self.history.windows = windows(&self.history.writes, &self.history.calls);
         self.history

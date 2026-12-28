@@ -140,7 +140,7 @@ FUEL_ACTORS = {
 }
 
 
-def fuel_write(row, roster) -> float | bool:
+def fuel_write(row, roster, *, scope=None) -> float | bool:
     """Read a declared CurrentFuel double or an independent IsFuelDraining bit.
 
     The row identifies which value was transmitted. A missing flag is unknown.
@@ -150,7 +150,7 @@ def fuel_write(row, roster) -> float | bool:
     opened = roster.actors.on_channel(row)
     slot = row["handle"]
     expected = FUEL_FIELDS.get(slot)
-    if (roster.build not in BUILDS or not field_scope(row, None) or not same_coordinates(row, row)
+    if (roster.build not in BUILDS or not field_scope(row, scope) or not same_coordinates(row, row)
             or not opened or opened["class_path"] not in FUEL_ACTORS or not actor or actor & 1
             or not obj or obj & 1 or obj == actor or roster.registry.get(obj) != ("Comp_AbilityFuelSystem", actor)
             or row["group_path"] != FUEL or not expected or roster.declared.get(FUEL, {}).get(slot) != expected

@@ -16,7 +16,7 @@ mod tests;
 
 pub use super::counters::Position;
 use super::{InputSummary, InputTimelineError, RoundPhase, lives};
-pub(in crate::gameplay) use capture::Builder;
+pub(in crate::gameplay) use capture::{Builder, TargetCollector};
 
 /// Opening and closing ordinals belong to the actor table. All other ordinals
 /// refer to main fields except the explicitly named native event ordinal.
@@ -205,6 +205,17 @@ pub struct Proxy {
 pub struct Origin {
     pub position: Position,
     pub location: [f64; 3],
+}
+
+/// Independent passive fields in a checkpoint. A location can accompany
+/// a null item. These observations cannot establish a lift or receipt.
+#[derive(Debug, Default, PartialEq)]
+#[non_exhaustive]
+pub struct SavedTargets {
+    pub usable_targets: Vec<Write>,
+    pub origins: Vec<Origin>,
+    pub pulled_writes: Vec<Write>,
+    pub refused: Vec<u64>,
 }
 
 /// Class of the live target of a checked telekinesis reference.

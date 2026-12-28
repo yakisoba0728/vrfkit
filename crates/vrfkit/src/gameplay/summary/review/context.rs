@@ -27,7 +27,14 @@ impl Context {
     }
 
     pub fn record(&mut self, batch: ReplayRecords<'_>) -> Option<u64> {
-        let first = self.stream.record(batch)?;
+        self.record_at(batch, 0)
+    }
+
+    /// Keep the actor and field offsets of the complete checkpoint export
+    /// while starting a new order and identity check for each snapshot.
+    pub(super) fn record_at(&mut self, batch: ReplayRecords<'_>, base: u64) -> Option<u64> {
+        let first = self.stream.record(batch)?.checked_add(base)?;
+        first.checked_add(batch.fields.len() as u64)?;
         let actors = &self.stream.actors;
         for (offset, row) in batch.fields.iter().enumerate() {
             let ordinal = first + offset as u64;

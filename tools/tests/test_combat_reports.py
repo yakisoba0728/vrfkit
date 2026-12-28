@@ -199,6 +199,35 @@ class NestedReportTests(unittest.TestCase):
             with self.assertRaises(WireError):
                 decode(fixture(), build=PREFIX + version)
 
+    def test_saved_round_prefix_must_have_all_initial_entries_in_order(self):
+        def part(index, **options):
+            rows, scope = round_start(index, **options)
+            return decode(rows, declared=scope).items[index]
+
+        first, last = part(0), part(1)
+        full = report.Patch(2, {0: first, 1: last})
+        self.assertTrue(report._round_start(full, snapshot=True))
+        self.assertFalse(report._round_start(full))
+        self.assertTrue(report._round_start(report.Patch(2, {1: last})))
+        for tree in (report.Patch(0, {}), report.Patch(2, {1: last}),
+                     report.Patch(2, {1: last, 0: first}), report.Patch(2, {0: first, 1: first}),
+                     report.Patch(2, {0: first, 1: part(1, died=True)}),
+                     report.Patch(2, {0: first, 1: part(1, omit=9)})):
+            self.assertFalse(report._round_start(tree, snapshot=True))
+
+    def test_snapshot_scope_cannot_be_used_to_skip_child_checks(self):
+        for version in ("12.10", "12.11", "13.00"):
+            rows, scope = round_start(0)
+            decoder = report.Decoder(PREFIX + version, scope, Actors([actor()]), resolve)
+            saved = [(i, dict(row, checkpoint_index=7, checkpoint_id="cp")) for i, row in enumerate(rows)]
+            self.assertEqual(decoder.decode(saved, scope=7).size, 1)
+            for other in (None, 6):
+                with self.assertRaises(WireError):
+                    decoder.decode(saved, scope=other)
+            saved[0][1]["checkpoint_id"] = "different"
+            with self.assertRaises(WireError):
+                decoder.decode(saved, scope=7)
+
     def test_five_arrays_all_children_both_directions_and_handles(self):
         for late in (False, True):
             for taken in (False, True):

@@ -158,14 +158,7 @@ impl Builder {
 
     fn checkpoint(&mut self, event: &CheckpointEvent<'_>) -> Result<(), Error> {
         let (identity, current) = self.current.as_mut().ok_or(Error::Incomplete)?;
-        let source = match event {
-            CheckpointEvent::GuidEntry(row) => &row.checkpoint,
-            CheckpointEvent::ExportGroup(row) => &row.checkpoint,
-            CheckpointEvent::ExportField(row) => &row.checkpoint,
-            CheckpointEvent::Records { checkpoint, .. } => &checkpoint.identity,
-            CheckpointEvent::Summary(end) => &end.metadata.identity,
-            _ => return Err(Error::Incomplete),
-        };
+        let source = crate::gameplay::review::saved::identity(event);
         let index = identity.checkpoint_index;
         if source.checkpoint_index != index || source.checkpoint_id != identity.checkpoint_id {
             return Err(Error::Incomplete);

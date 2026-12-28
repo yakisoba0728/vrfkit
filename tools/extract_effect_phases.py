@@ -644,8 +644,9 @@ def _before(a, b):
 
 
 class _Reader:
-    def __init__(self, roster):
+    def __init__(self, roster, *, scope=None):
         self.roster = roster
+        self.scope = scope
         self.version = roster.build.removeprefix(smoke_fields.PREFIX)
         self.declarations = Declarations(roster.declared)
         self.readings, self.refused, self.levitations, self.references = [], [], [], []
@@ -668,7 +669,7 @@ class _Reader:
         if n == "CurrentState" and r.registry.get(at.component, (None,))[0] != STATE_MACHINE:
             return
         try:
-            if (not cls or not field_scope(row, None) or not same_coordinates(row, row)
+            if (not cls or not field_scope(row, self.scope) or not same_coordinates(row, row)
                     or not at.actor or at.actor & 1):
                 raise WireError("phase_lifetime")
             last = self.clocks.get((at.actor, at.component))
@@ -688,9 +689,9 @@ class _Reader:
     def _read(self, row, at, cls, n, g):
         r = self.roster
         if n in ("CurrentFuel", "IsFuelDraining"):
-            return resources.fuel_write(row, r)
+            return resources.fuel_write(row, r, scope=self.scope)
         if n == "200":
-            return smoke_fields.opening_state(row, r)
+            return smoke_fields.opening_state(row, r, scope=self.scope)
         if n == "Owner":
             _object(r, row, cls)
             value = actor_ref(row, r.declared)
@@ -747,6 +748,12 @@ class _Reader:
                 return _flag(r, row, h, n, 2671071791)
             if n == "IsArmed":
                 return _flag(r, row, h+1, n, 3166326863)
+        if (self.scope is not None and g == levitation.ABILITY and r.build in levitation.BUILDS
+                and n in ("ProjectileThrown", "ProjectileStopped")):
+            # These two saved properties have their own one-bit windows.
+            # They can both be true without establishing a new cast.
+            h, crc = levitation.MEMBERS[g][n]
+            return _flag(r, row, h, n, crc)
         if g in (levitation.ABILITY, levitation.ZONE):
             value = levitation.decode(row, r.build, self.declarations)
             if n == levitation.PLAYERS:

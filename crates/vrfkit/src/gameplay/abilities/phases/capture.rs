@@ -101,7 +101,8 @@ fn state(s: PacketSchema<'_>, f: &FieldRecord) -> Result<Option<Value>, Issue> {
 }
 
 #[derive(Default)]
-pub(super) struct Collector {
+pub(in crate::gameplay) struct Collector {
+    snapshot: bool,
     programs: super::programs::Collector,
     arrays: StructArrayDecoder,
     channels: BTreeMap<u32, u32>,
@@ -114,6 +115,13 @@ pub(super) struct Collector {
 }
 
 impl Collector {
+    pub fn snapshot() -> Self {
+        Self {
+            snapshot: true,
+            ..Self::default()
+        }
+    }
+
     pub fn observe(
         &mut self,
         actors: &Actors,
@@ -130,8 +138,10 @@ impl Collector {
         }
         for (i, f) in batch.fields.iter().enumerate() {
             let Some(field) = Field::candidate(actors, batch.schema, f) else {
-                self.programs
-                    .observe(actors, batch.schema, f, first + i as u64, version);
+                if !self.snapshot {
+                    self.programs
+                        .observe(actors, batch.schema, f, first + i as u64, version);
+                }
                 continue;
             };
             let at = Position::new(f, first + i as u64);
@@ -203,7 +213,7 @@ impl Collector {
         Ok(Some(value))
     }
 
-    pub fn finish(mut self, actors: &Actors, history: &mut History) {
+    fn checked(mut self, actors: &Actors) -> Self {
         let mut trails = BTreeMap::<u32, Vec<Position>>::new();
         let mut valid = |at: Position, field: Field| {
             if actors.consistent(at.source) {
@@ -227,7 +237,6 @@ impl Collector {
             window.resolve(actors, &self.channels);
             true
         });
-        history.trail_windows = self.trail_windows;
         self.refs.retain_mut(|r| {
             if !valid(r.at, r.field) {
                 return false;
@@ -249,11 +258,28 @@ impl Collector {
                 });
             true
         });
-        history.programs = self.programs.finish(actors, &self.channels);
-        history.readings = self.readings;
-        history.references = self.refs;
-        history.levitations = self.heights;
-        history.refused = self.refused;
-        history.fold(actors, &self.channels);
+        self
+    }
+
+    pub fn saved(self, actors: &Actors) -> super::Properties {
+        let values = self.checked(actors);
+        super::Properties {
+            readings: values.readings,
+            references: values.refs,
+            trail_windows: values.trail_windows,
+            levitations: values.heights,
+            refused: values.refused,
+        }
+    }
+
+    pub fn finish(self, actors: &Actors, history: &mut History) {
+        let values = self.checked(actors);
+        history.programs = values.programs.finish(actors, &values.channels);
+        history.readings = values.readings;
+        history.references = values.refs;
+        history.trail_windows = values.trail_windows;
+        history.levitations = values.heights;
+        history.refused = values.refused;
+        history.fold(actors, &values.channels);
     }
 }

@@ -5,6 +5,7 @@
 //! No actor close supplies a missing deactivation time.
 
 mod capture;
+pub(in crate::gameplay) use capture::Collector as PropertyCollector;
 mod commands;
 mod intervals;
 mod loops;
@@ -23,6 +24,17 @@ use crate::{
     gameplay::{blinds, counters::Position, effects, review::Context},
     wire::Route,
 };
+
+/// Property snapshots have no command-derived windows or transitions.
+#[derive(Debug, Default, PartialEq)]
+#[non_exhaustive]
+pub struct Properties {
+    pub readings: Vec<Reading>,
+    pub references: Vec<Reference>,
+    pub trail_windows: Vec<TrailWindow>,
+    pub levitations: Vec<Levitation>,
+    pub refused: Vec<Refusal>,
+}
 
 /// Measured phase declarations. Identically numbered fields on different
 /// classes are not interchangeable.

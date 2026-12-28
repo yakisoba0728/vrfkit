@@ -205,11 +205,11 @@ OPENING_BUILDS = release_builds("13.10 13.11 china-13.11")
 OPENING_SLOT = ("200", 2250887200)
 
 
-def opening_state(row, roster) -> int:
+def opening_state(row, roster, *, scope=None) -> int:
     """Return the measured opening code. No end or opacity follows from this field."""
     path = row["group_path"]
     opened = roster.actors.on_channel(row)
-    if (roster.build not in OPENING_BUILDS or not field_scope(row, None) or not same_coordinates(row, row)
+    if (roster.build not in OPENING_BUILDS or not field_scope(row, scope) or not same_coordinates(row, row)
             or path not in OPENING_ZONES or not opened or opened["class_path"] != path
             or not row["actor_net_guid"] or row["actor_net_guid"] & 1 or row["object_net_guid"] is not None
             or row["handle"] != 15 or (row["field_name"], row["compatible_checksum"]) != OPENING_SLOT
