@@ -12,6 +12,7 @@
 
 mod arrays;
 mod calls;
+mod ground;
 mod methods;
 mod properties;
 mod table;
@@ -24,6 +25,7 @@ pub use calls::{
     AttributeChange, ForceModule, GunRequest, ItemPickup, KillNotice, NodeGrid, Placement,
     PlacementProjectile, Playspace, PredictionReset,
 };
+pub use ground::{Fragment, GroundEntry};
 pub use methods::{
     Body, Method, MethodCall, Parameter, ParameterBinding, ParameterGroup, ParameterKind,
     ParameterValue,

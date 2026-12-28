@@ -1,0 +1,14 @@
+# Scope per build in ascending release order, then China. M main, C checkpoint, B both, - unmeasured.
+# 11.06 11.07 11.08 11.09 11.10 11.11 12.00 12.01 12.02 12.03 12.04 12.05 12.06 12.07 12.08 12.09 12.10 12.11 13.00 13.01 13.02 13.04 13.05 13.06 13.08 13.09 13.10 13.11 china-13.11
+# receiver	handle	slots	coverage
+/Script/DynamicVolume.GroundVolumeComponent	0	46	---------------M---MMMM---MMM
+PatchVolume	0	40	MMMM-------------------------
+PatchVolume	0	44	---------MM------------------
+PatchVolume	0	45	-----------MMM---------------
+PatchVolume	0	46	--------------MM---MMMMMM-MMM
+PatchVolume	0	48	----MMMMM--------------------
+PatchVolume	4294967295	40	MMMM-------------------------
+PatchVolume	4294967295	44	---------MM------------------
+PatchVolume	4294967295	45	-----------MMM---------------
+PatchVolume	4294967295	46	--------------MM---MMMMMM-MMM
+PatchVolume	4294967295	48	----MMMMM--------------------
