@@ -137,15 +137,12 @@ def _finish(vote, teams):
     last = vote["states"][-1]
     decision = next((r for r in vote["states"] if r["code"] == 3), None)
     at = decision or last
-    time_ms = at["time_ms"]
     request = _prior(vote["requesters"], at)
     requester = request and request["player_state_net_guid"]
     roster = _prior(vote["rosters"], at)
     players = roster["players"] if roster else []
     _tallies(vote, at, players)
-    assigned = {p: teams[p] for p in players if p in teams and teams[p]["time_ms"] <= time_ms
-                and teams[p]["packet_id"] <= at["packet_id"]
-                and teams[p]["physical_row_ordinal"] < at["physical_row_ordinal"]}
+    assigned = {p: teams[p] for p in players if p in teams and _before(teams[p], at)}
     sides = {write["team"] for write in assigned.values()}
     valid = (requester in players and len(assigned) == len(players)
              and len(sides) == (2 if vote["kind"] == "draw" else 1))
