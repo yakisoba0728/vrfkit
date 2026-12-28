@@ -9,6 +9,9 @@ use vrf_bitio::{BitReader, MAX_ARCHIVE_FSTRING_BYTES};
 use crate::error::{ContainerError, ContainerReadError};
 use crate::io::{declared_range, le_u32, read_fstring, read_i32, read_u32};
 
+mod position;
+pub use position::CheckpointPosition;
+
 /// A parsed Checkpoint chunk header plus its still-compressed archive.
 #[derive(Debug, Clone)]
 pub struct CheckpointChunk<'a> {
@@ -16,7 +19,7 @@ pub struct CheckpointChunk<'a> {
     pub id: String,
     /// Wire group label.
     pub group: String,
-    /// Opaque metadata.
+    /// Original metadata. See [Self::position] for the measured decimal form.
     pub metadata: String,
     /// First chunk timestamp in milliseconds. The enclosed frame has its own clock.
     pub time1: u32,

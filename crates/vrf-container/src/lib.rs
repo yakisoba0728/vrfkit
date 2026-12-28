@@ -34,6 +34,8 @@ mod header;
 mod info;
 mod io;
 mod limits;
+#[cfg(any(feature = "checkpoint", feature = "event"))]
+mod measured;
 mod oodle;
 mod preamble;
 
@@ -56,16 +58,18 @@ pub use preamble::{Preamble, PreambleReadError, parse_preamble, read_preamble};
 
 #[cfg(feature = "checkpoint")]
 pub use checkpoint::{
-    CheckpointChunk, CheckpointHeader, decompress_checkpoint, decompress_checkpoint_into,
-    decompress_checkpoint_with_trailing, parse_checkpoint_chunk, parse_checkpoint_chunk_with_id,
-    read_checkpoint_header_with_id,
+    CheckpointChunk, CheckpointHeader, CheckpointPosition, decompress_checkpoint,
+    decompress_checkpoint_into, decompress_checkpoint_with_trailing, parse_checkpoint_chunk,
+    parse_checkpoint_chunk_with_id, read_checkpoint_header_with_id,
 };
 #[cfg(feature = "event")]
 pub use event::{
-    EVENT_PAYLOAD_TIME_TOLERANCE_MS, EventChunk, EventPayload, EventValidation,
-    EventValidationError, KNOWN_EVENT_GROUPS, KnownEventGroup, event_payload_seconds_matches_time,
-    known_event_payload_name, known_event_payload_tag, known_event_word_count, parse_event_chunk,
-    parse_event_payload, parse_known_event_payload, validate_known_event,
+    EVENT_PAYLOAD_TIME_TOLERANCE_MS, EventChunk, EventKind, EventObservation,
+    EventObservationError, EventPayload, EventTimeline, EventValidation, EventValidationError,
+    KNOWN_EVENT_GROUPS, KnownEventGroup, event_payload_seconds_matches_time,
+    known_event_payload_name, known_event_payload_tag, known_event_word_count,
+    measured_event_group, parse_event_chunk, parse_event_payload, parse_known_event_payload,
+    validate_known_event,
 };
 
 #[cfg(test)]
