@@ -356,3 +356,127 @@ fn invalid_frame_clocks_never_supply_gameplay_timestamps() {
     let end = ReplayEvent::Checkpoint(crate::CheckpointEvent::Summary(&snapshot));
     assert_eq!(targets.observe(&end), Err(targets::Error::Clock));
 }
+
+// Feeding the shared builder before either projection preserves the default
+// priority of roster errors over domain errors in a packet.
+#[test]
+fn shared_roster_matches_private_builders_and_keeps_missing_subjects() {
+    use super::{MatchBuilder, RosterBuilder, economy};
+    let mut replay = sample("13.11", &[]);
+    let fields = [
+        subject(2, "a"),
+        declaration(1, 2, 40),
+        declaration(1, 4, 42),
+    ];
+    replay.field_rows = fields.len() as u64;
+    let mut roster = RosterBuilder::default();
+    let mut matched = MatchBuilder::default();
+    let mut shared = MatchBuilder::without_roster();
+    let mut owned = economy::Builder::default();
+    let mut external = economy::Builder::without_roster();
+    for event in [
+        ReplayEvent::Metadata(&replay.metadata),
+        ReplayEvent::Records(ReplayRecords {
+            fields: &fields,
+            ..batch(&[], &[])
+        }),
+    ] {
+        roster.observe(&event).unwrap();
+        matched.observe(&event).unwrap();
+        shared.observe(&event).unwrap();
+        owned.observe(&event).unwrap();
+        external.observe(&event).unwrap();
+    }
+    let roster = roster.finish().unwrap();
+    assert_eq!(roster.states().count(), 2);
+    assert_eq!(roster.players().count(), 1);
+    assert_eq!(
+        matched.finish(&replay).unwrap(),
+        shared.finish_with_roster(&replay, &roster).unwrap(),
+    );
+    assert_eq!(
+        owned.finish(&replay).unwrap(),
+        external.finish_with_roster(&replay, &roster).unwrap(),
+    );
+}
+
+#[test]
+fn shared_roster_does_not_bypass_callback_coverage_or_error_order() {
+    use super::{MatchBuilder, MatchError, RosterBuilder, RosterError, economy};
+    let mut replay = sample("13.11", &[]);
+    let roster = RosterBuilder::default().finish().unwrap();
+    for shared in [false, true] {
+        let mut matched = if shared {
+            MatchBuilder::without_roster()
+        } else {
+            MatchBuilder::default()
+        };
+        let mut owned = if shared {
+            economy::Builder::without_roster()
+        } else {
+            economy::Builder::default()
+        };
+        let metadata = ReplayEvent::Metadata(&replay.metadata);
+        matched.observe(&metadata).unwrap();
+        owned.observe(&metadata).unwrap();
+        assert_eq!(matched.observe(&metadata), Err(MatchError::Incomplete));
+        assert_eq!(owned.observe(&metadata), Err(economy::Error::Incomplete));
+        replay.non_finite_frame_times = 1;
+        let game = if shared {
+            matched.finish_with_roster(&replay, &roster)
+        } else {
+            matched.finish(&replay)
+        };
+        let history = if shared {
+            owned.finish_with_roster(&replay, &roster)
+        } else {
+            owned.finish(&replay)
+        };
+        assert_eq!(game, Err(MatchError::Incomplete));
+        assert_eq!(history, Err(economy::Error::Incomplete));
+    }
+    replay.non_finite_frame_times = 0;
+    let metadata = ReplayEvent::Metadata(&replay.metadata);
+    let rows = [subject(2, "a"), subject(2, "b")];
+    let records = ReplayEvent::Records(ReplayRecords {
+        fields: &rows,
+        ..batch(&[], &[])
+    });
+    let mut matched = MatchBuilder::default();
+    let mut owned = economy::Builder::default();
+    let mut shared = RosterBuilder::default();
+    matched.observe(&metadata).unwrap();
+    owned.observe(&metadata).unwrap();
+    shared.observe(&metadata).unwrap();
+    let error = shared.observe(&records).unwrap_err();
+    assert_eq!(error, RosterError::Conflict);
+    assert_eq!(matched.observe(&records), Err(MatchError::Roster(error)));
+    assert_eq!(owned.observe(&records), Err(economy::Error::Roster(error)));
+    assert_eq!(shared.finish(), Err(error));
+}
+
+#[test]
+fn mismatched_roster_finish_mode_is_rejected() {
+    use super::{MatchBuilder, MatchError, RosterBuilder, economy};
+    let replay = sample("13.11", &[]);
+    let roster = RosterBuilder::default().finish().unwrap();
+    let metadata = ReplayEvent::Metadata(&replay.metadata);
+    let mut own = MatchBuilder::default();
+    let mut shared = MatchBuilder::without_roster();
+    let mut other = economy::Builder::default();
+    let mut external = economy::Builder::without_roster();
+    own.observe(&metadata).unwrap();
+    shared.observe(&metadata).unwrap();
+    other.observe(&metadata).unwrap();
+    external.observe(&metadata).unwrap();
+    assert_eq!(
+        own.finish_with_roster(&replay, &roster),
+        Err(MatchError::Incomplete)
+    );
+    assert_eq!(shared.finish(&replay), Err(MatchError::Incomplete));
+    assert_eq!(
+        other.finish_with_roster(&replay, &roster),
+        Err(economy::Error::Incomplete)
+    );
+    assert_eq!(external.finish(&replay), Err(economy::Error::Incomplete));
+}
