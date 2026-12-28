@@ -9,7 +9,7 @@ from __future__ import annotations
 import argparse
 from bisect import bisect_right
 from collections import defaultdict
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, contextmanager
 from itertools import chain
 import math
 from operator import itemgetter
@@ -109,6 +109,12 @@ def _key(batch, index):
     return tuple(batch[name][index].as_py() for name in _KEYS)
 
 
+@contextmanager
+def _open_run(path):
+    with path.open("rb") as source, pa.ipc.open_stream(source) as reader:
+        yield reader
+
+
 def _merge(paths):
     """Merge one batch per run. A physical ordinal makes every key unique."""
     with ExitStack() as files:
@@ -123,8 +129,7 @@ def _merge(paths):
                 ends[path] = _key(batch, -1)
 
         for path in paths:
-            source = files.enter_context(path.open("rb"))
-            readers[path] = files.enter_context(pa.ipc.open_stream(source))
+            readers[path] = files.enter_context(_open_run(path))
             advance(path)
         parts, size = [], 0
         while heads:
