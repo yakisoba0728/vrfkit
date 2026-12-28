@@ -173,7 +173,8 @@ jobs:
             ':(glob,icase,exclude)**/*.replay' \
             ':(glob,icase,exclude)**/*.parquet'
           git rev-parse HEAD > "$RUNNER_TEMP/source-commit.txt"
-          sha256sum "$RUNNER_TEMP/vrfkit-source.tar" > "$RUNNER_TEMP/source-sha256.txt"
+          # Keep the sidecar usable after downloading the artifact elsewhere.
+          (cd "$RUNNER_TEMP" && sha256sum vrfkit-source.tar > source-sha256.txt)
       - name: retain public source snapshot (replays and Parquet excluded)
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -199,6 +200,8 @@ jobs:
         run: cargo +1.86.0 test -p vrfkit --examples --locked
       - name: core-only runtime tests
         run: cargo +1.86.0 test -p vrfkit --no-default-features --locked
+      - name: container tests without the Oodle decoder
+        run: cargo +1.86.0 test -p vrf-container --no-default-features --locked
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.12'
@@ -290,12 +293,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-        python: ['3.12', '3.13']
-        include:
-          - os: ubuntu-latest
-            python: '3.11'
-          - os: windows-latest
-            python: '3.14'
+        python: ['3.11', '3.12', '3.13', '3.14']
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -439,6 +437,16 @@ jobs:
           python -W error tools/package_release.py verify --directory $dist --tag $tag --commit $env:GITHUB_SHA --expected-sha256 "$env:EXPECTED_SHA256"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Expand-Archive -LiteralPath (Join-Path $dist "vrfkit-$tag-windows-x64.zip") -DestinationPath (Join-Path $env:RUNNER_TEMP 'release-extracted')
+      - name: check the extracted CLI version and gameplay usage
+        shell: pwsh
+        run: |
+          $exe = Join-Path $env:RUNNER_TEMP 'release-extracted/vrfkit.exe'
+          $version = python -W error tools/package_release.py version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $reported = & $exe --version
+          if ($LASTEXITCODE -ne 0 -or "$reported" -cne "vrfkit $version") { throw 'Packaged CLI version mismatch' }
+          $usage = & $exe gameplay --help
+          if ($LASTEXITCODE -ne 0 -or -not ($usage -cmatch '^\s*vrfkit\s+gameplay(?:\s|$)')) { throw 'Missing gameplay usage' }
       - name: verify a public replay with the packaged binary
         shell: pwsh
         run: |
@@ -449,7 +457,13 @@ jobs:
           $replay = Join-Path $corpus 'public-12.10.vrf'
           Invoke-WebRequest -UseBasicParsing -MaximumRetryCount 3 -RetryIntervalSec 5 -Uri "$env:PUBLIC_REPLAYS/$env:FIXTURE_1210" -OutFile $replay
           if ((Get-FileHash -Algorithm SHA256 $replay).Hash.ToLowerInvariant() -ne $env:FIXTURE_1210_SHA256) { throw 'Public replay checksum mismatch' }
-          python -W error tools/verify_build_corpus.py --exe (Join-Path $env:RUNNER_TEMP 'release-extracted/vrfkit.exe') --corpus $corpus --work-dir (Join-Path $env:RUNNER_TEMP 'release-audit') --output (Join-Path $env:RUNNER_TEMP 'release-report.json') --jobs 1
+          $exe = Join-Path $env:RUNNER_TEMP 'release-extracted/vrfkit.exe'
+          $gameplay = & $exe gameplay $replay --json | ConvertFrom-Json -AsHashtable -NoEnumerate
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($gameplay -isnot [System.Collections.IDictionary] -or
+              $gameplay.schema_version -isnot [long] -or $gameplay.schema_version -ne 1 -or
+              $gameplay.coverage.block_verdict -cne 'passed') { throw 'Invalid gameplay report' }
+          python -W error tools/verify_build_corpus.py --exe $exe --corpus $corpus --work-dir (Join-Path $env:RUNNER_TEMP 'release-audit') --output (Join-Path $env:RUNNER_TEMP 'release-report.json') --jobs 1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: retain packaged-binary verification evidence
         if: ${{ always() }}

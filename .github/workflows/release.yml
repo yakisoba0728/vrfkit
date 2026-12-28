@@ -46,15 +46,19 @@ jobs:
         with:
           name: windows-release
           path: release-dist
-      - name: verify the assets and publish without rebuilding
+      - name: verify the downloaded assets against the packaging runner's digest
         shell: bash
         env:
           EXPECTED_SHA256: ${{ needs.verify.outputs.windows_zip_sha256 }}
+        run: |
+          python3 -W error tools/package_release.py verify --directory release-dist --tag "$GITHUB_REF_NAME" --commit "$GITHUB_SHA" --expected-sha256 "$EXPECTED_SHA256"
+      - name: check the remote tag and publish without rebuilding
+        shell: bash
+        env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
-          python3 -W error tools/package_release.py verify --directory release-dist --tag "$RELEASE_TAG" --commit "$GITHUB_SHA" --expected-sha256 "$EXPECTED_SHA256"
           archive="release-dist/vrfkit-$RELEASE_TAG-windows-x64.zip"
           flags=()
           version="${RELEASE_TAG%%+*}"
