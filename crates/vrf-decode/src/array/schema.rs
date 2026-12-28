@@ -131,64 +131,35 @@ pub static ABILITY_CASTS_SCHEMA: ArrayFieldSchema = ArrayFieldSchema {
     field_names: &[(13, "Effects")],
 };
 
-// `DamageableComponent`'s five life-change RPCs send one struct array of the
-// same four members. Each RPC numbers its own handles. The export checks
-// the parameter group and all four declarations before using these labels.
+// Every section array declares the same four names relative to its parent.
+macro_rules! life_changes {
+    ($parent:literal) => {
+        ArrayFieldSchema {
+            sub_arrays: &[],
+            field_names: &[
+                ($parent + 1, "ChangedComponent"),
+                ($parent + 2, "LifeResult"),
+                ($parent + 3, "DeltaLife"),
+                ($parent + 4, "bAliveAfterChange"),
+            ],
+        }
+    };
+}
 
 /// `MulticastNotifyDamage_Point` and `_Base`.
-pub static LIFE_CHANGE_DAMAGE_SCHEMA: ArrayFieldSchema = ArrayFieldSchema {
-    sub_arrays: &[],
-    field_names: &[
-        (10, "ChangedComponent"),
-        (11, "LifeResult"),
-        (12, "DeltaLife"),
-        (13, "bAliveAfterChange"),
-    ],
-};
+pub static LIFE_CHANGE_DAMAGE_SCHEMA: ArrayFieldSchema = life_changes!(9);
 
-/// 13.10 damage RPCs shift all four members one handle. The packed NetGUID at
-/// handle 11 resolves to damage section objects in the replay's GUID table.
-pub static LIFE_CHANGE_DAMAGE_SCHEMA_1310: ArrayFieldSchema = ArrayFieldSchema {
-    sub_arrays: &[],
-    field_names: &[
-        (11, "ChangedComponent"),
-        (12, "LifeResult"),
-        (13, "DeltaLife"),
-        (14, "bAliveAfterChange"),
-    ],
-};
+/// Damage with the additional icon parameter.
+pub static LIFE_CHANGE_DAMAGE_SCHEMA_1310: ArrayFieldSchema = life_changes!(10);
 
-/// `MulticastReceivePlayerTemporaryDeathEvent_Point.LifeChangeEvents` on
-/// 13.10: the RPC's two leading player references shift its member handles.
-pub static LIFE_CHANGE_TEMPORARY_DEATH_POINT_SCHEMA_1310: ArrayFieldSchema = ArrayFieldSchema {
-    sub_arrays: &[],
-    field_names: &[
-        (13, "ChangedComponent"),
-        (14, "LifeResult"),
-        (15, "DeltaLife"),
-        (16, "bAliveAfterChange"),
-    ],
-};
+/// Temporary-death and downed notifications with a parent at handle 11.
+pub(crate) static TEMPORARY: ArrayFieldSchema = life_changes!(11);
+
+/// Temporary-death and downed notifications with a parent at handle 12.
+pub static LIFE_CHANGE_TEMPORARY_DEATH_POINT_SCHEMA_1310: ArrayFieldSchema = life_changes!(12);
 
 /// `MulticastSectionLifeChange`, the round-reset broadcast.
-pub static LIFE_CHANGE_SECTION_SCHEMA: ArrayFieldSchema = ArrayFieldSchema {
-    sub_arrays: &[],
-    field_names: &[
-        (1, "ChangedComponent"),
-        (2, "LifeResult"),
-        (3, "DeltaLife"),
-        (4, "bAliveAfterChange"),
-    ],
-};
+pub static LIFE_CHANGE_SECTION_SCHEMA: ArrayFieldSchema = life_changes!(0);
 
-/// `MulticastNotifyHeal` and `MulticastNotifyOverhealDecay`, whose parameter
-/// is `LifeChangeBySection`.
-pub static LIFE_CHANGE_BY_SECTION_SCHEMA: ArrayFieldSchema = ArrayFieldSchema {
-    sub_arrays: &[],
-    field_names: &[
-        (2, "ChangedComponent"),
-        (3, "LifeResult"),
-        (4, "DeltaLife"),
-        (5, "bAliveAfterChange"),
-    ],
-};
+/// `MulticastNotifyHeal` and `MulticastNotifyOverhealDecay`.
+pub static LIFE_CHANGE_BY_SECTION_SCHEMA: ArrayFieldSchema = life_changes!(1);

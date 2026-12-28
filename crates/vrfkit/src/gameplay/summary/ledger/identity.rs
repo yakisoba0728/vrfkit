@@ -136,6 +136,9 @@ impl History {
         } else {
             Some(checked_guid(field).map_err(|_| err)?)
         };
+        if state == Some(field.actor_net_guid) {
+            return Err(err);
+        }
         let samples = self.samples.entry(field.group_path.clone()).or_default();
         let sample = samples
             .entry((field.time_ms, field.packet_id))

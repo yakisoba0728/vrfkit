@@ -132,12 +132,8 @@ const KNOWN_SUBOBJECT_CLASS_PATHS: &[(&str, &str, GroupKind)] = &[
     ("AresAttributeSet_2", "/Script/ShooterGame.AresAttributeSet", GroupKind::RepLayout),
 ];
 
-/// Everything a block's resolution reads that is not cache state. The channel,
-/// the actor and four header fields stay in the key though each branch ignores
-/// some, and the channel's archetype joins them: it is the one thing the
-/// resolution reads from `ChannelState`, so keying on it is what lets an actor
-/// open or close leave the memo standing. Dropping a field the resolution does
-/// read is silent byte movement, while an over-precise key costs entries.
+/// Resolution inputs outside the cache. Including the current archetype keeps
+/// a channel reopen from reusing an old actor's resolution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct BlockKey {
     channel_index: u32,
@@ -162,9 +158,7 @@ struct Resolution {
     count_source: &'static str,
 }
 
-/// Entries one table of the memo holds before it starts over: distinct keys
-/// number in the thousands, and the bound stops a
-/// hostile stream of fresh GUIDs from growing the table without limit.
+/// Independent count and path-byte limits for each table.
 const MAX_ENTRIES: usize = 16_384;
 const MAX_PATH_BYTES: usize = 8 * 1024 * 1024;
 
@@ -729,16 +723,11 @@ pub(super) fn retire_channel_archetype(state: &mut ChannelState, channel_index: 
 
 #[cfg(test)]
 mod tests {
-    #![allow(unused_must_use)]
-
     use super::*;
     use crate::sink::test_fixtures::{Rig, actor_block, channel_open};
     use vrf_decode::GroupHashState;
     use vrf_net::pipeline::ReplicationSink;
 
-    /// Build a cache holding `groups` as declared export groups and mapping
-    /// `guid` to `guid_path`, then run one actor content block through a sink
-    /// and report the group path it resolved to.
     fn actor_group_path_for(
         groups: &[&str],
         guid: u32,
@@ -747,12 +736,7 @@ mod tests {
     ) -> String {
         let mut rig = Rig::default();
         for (i, path) in groups.iter().enumerate() {
-            rig.cache
-                .add_export_group(vrf_schema::NetFieldExportGroup::new(
-                    (*path).to_owned(),
-                    i as u32 + 1,
-                    4,
-                ));
+            rig.declare_group(i as u32 + 1, *path, 4, []);
         }
         rig.cache.set_net_guid_path(guid, guid_path, None).unwrap();
         let mut sink = rig.sink();
@@ -762,8 +746,6 @@ mod tests {
         sink.current_group_path.to_string()
     }
 
-    /// An actor whose own NetGUID path is a unique leaf of a declared group
-    /// reaches that group, as the class and subobject paths do.
     #[test]
     fn an_actor_path_that_is_a_unique_leaf_reaches_its_declared_group() {
         assert_eq!(
@@ -777,9 +759,7 @@ mod tests {
         );
     }
 
-    /// A RepLayout declaration alone cannot frame an RPC. The armour section
-    /// also has an independent ClassNetCache mapping. Pin the permitted list to
-    /// catch accidental remaps such as the incomplete AbilitySystem table.
+    // Armor has independent RepLayout and ClassNetCache declarations.
     #[test]
     fn every_rep_layout_remap_reaches_its_group_and_only_from_rep_layout() {
         let mut rep_layout = 0;
@@ -830,18 +810,14 @@ mod tests {
             object_net_guid: NetworkGuid(12),
             ..ContentBlockHeader::default()
         };
-        rig.cache
-            .add_export_group(NetFieldExportGroup::new(NATIVE.into(), 1, 3))
-            .unwrap();
+        rig.declare_group(1, NATIVE, 3, []);
         {
             let mut sink = rig.sink();
             assert_eq!(sink.on_content_block(3, NetworkGuid(42), &block), 0);
             assert_eq!(&*sink.current_group_path, "AttachedDamageSection");
         }
         // A later Blueprint revision can have more slots than its parent.
-        rig.cache
-            .add_export_group(NetFieldExportGroup::new(BLUEPRINT.into(), 2, 5))
-            .unwrap();
+        rig.declare_group(2, BLUEPRINT, 5, []);
         let mut sink = rig.sink();
         for cached in [false, true] {
             assert_eq!(sink.on_content_block(3, NetworkGuid(42), &block), 5);
@@ -850,8 +826,6 @@ mod tests {
         }
     }
 
-    /// A component the table does not list keeps its bare path rather than
-    /// joining whichever native group looks close.
     #[test]
     fn an_unlisted_component_name_is_not_remapped() {
         assert_eq!(
@@ -865,8 +839,6 @@ mod tests {
         );
     }
 
-    /// Two declared groups sharing a leaf mark it `AMBIGUOUS_LEAF`: the actor
-    /// keeps its raw path rather than binding to whichever came first.
     #[test]
     fn an_ambiguous_actor_leaf_binds_to_nothing() {
         assert_eq!(
@@ -883,8 +855,6 @@ mod tests {
         );
     }
 
-    /// A ClassNetCache actor block is not captured by a RepLayout leaf; see the
-    /// `_ClassNetCache` guard in `resolve_actor_group_path`.
     #[test]
     fn a_class_net_cache_actor_block_is_not_captured_by_a_rep_layout_leaf() {
         assert_eq!(
@@ -971,12 +941,7 @@ mod tests {
     /// through its outer (GUID 9).
     fn smoke_rig() -> Rig {
         let mut rig = Rig::default();
-        rig.cache
-            .add_export_group(vrf_schema::NetFieldExportGroup::new(
-                "/Game/Effects/Smoke.Smoke_C".to_owned(),
-                1,
-                4,
-            ));
+        rig.declare_group(1, "/Game/Effects/Smoke.Smoke_C", 4, []);
         rig.cache
             .set_net_guid_path(8, "Default__Smoke_C", Some(NetworkGuid(9)))
             .unwrap();
@@ -1024,8 +989,6 @@ mod tests {
         assert!(missed);
     }
 
-    /// A static actor on a recycled channel is not decoded under the previous
-    /// actor's archetype; see [`ChannelArchetype`].
     #[test]
     fn a_reused_channel_does_not_inherit_the_previous_actors_archetype() {
         let mut rig = smoke_rig();
@@ -1056,8 +1019,6 @@ mod tests {
         );
     }
 
-    /// A dormant close keeps the channel's archetype entry, so only the actor
-    /// stamp stops a different actor reopening there from taking its class.
     #[test]
     fn a_different_actor_after_a_dormant_close_does_not_inherit_the_archetype() {
         let mut rig = smoke_rig();
@@ -1082,8 +1043,6 @@ mod tests {
         );
     }
 
-    /// ...while the *same* actor waking from dormancy without re-sending its
-    /// archetype keeps its class.
     #[test]
     fn the_same_actor_reopening_without_an_archetype_keeps_its_class() {
         let mut rig = smoke_rig();
@@ -1102,22 +1061,14 @@ mod tests {
         );
     }
 
-    /// The memo never answers for a block whose inputs moved: a GUID path
-    /// declared through `register_path`, or written by frame-level ExportData
-    /// straight into the cache between two sinks, moves only
-    /// `NetGuidCache::guid_generation`.
+    // Exercise both the sink and frame-level export paths.
     #[test]
     fn a_guid_path_registration_invalidates_the_memo() {
         use vrf_net::net_guid::GuidPathSink;
 
         for through_sink in [true, false] {
             let mut rig = Rig::default();
-            rig.cache
-                .add_export_group(vrf_schema::NetFieldExportGroup::new(
-                    "/Script/ShooterGame.AresWorldSettings".to_owned(),
-                    1,
-                    4,
-                ));
+            rig.declare_group(1, "/Script/ShooterGame.AresWorldSettings", 4, []);
             let header = actor_block(true);
             let mut sink = rig.sink();
             sink.on_content_block(3, NetworkGuid(42), &header);
@@ -1166,9 +1117,6 @@ mod tests {
         assert_eq!(memo.provisional_bytes, 0);
     }
 
-    /// A repeat registration that changes nothing leaves the memo standing (if
-    /// every re-declaration moved a stamp, the hit rate would collapse). The
-    /// asserts read the memo's hit flag, so they hold whichever stamp moves.
     #[test]
     fn a_redundant_registration_leaves_the_memo_alone() {
         use vrf_net::net_guid::GuidPathSink;
@@ -1273,9 +1221,6 @@ mod tests {
         ]
     }
 
-    /// The memoised resolution equals a full one after every kind of change to
-    /// its inputs, and the memo still keeps what an insert or an actor
-    /// open/close cannot have changed.
     #[test]
     fn the_memo_matches_a_full_resolution_across_every_input_change() {
         use vrf_net::net_guid::GuidPathSink;
@@ -1367,12 +1312,7 @@ mod tests {
 
         // A schema change discards it too, and a group declared late is found.
         assert_eq!(all(&mut rig, "settled"), [true; 6]);
-        rig.cache
-            .add_export_group(vrf_schema::NetFieldExportGroup::new(
-                "/Game/Effects/Other.Smoke_C".to_owned(),
-                2,
-                4,
-            ));
+        rig.declare_group(2, "/Game/Effects/Other.Smoke_C", 4, []);
         assert_eq!(all(&mut rig, "schema update"), [false; 6]);
         rig.cache
             .set_net_guid_path(90, "SomeStaticProp", None)
@@ -1392,9 +1332,7 @@ mod tests {
         let run = |group: Option<&str>| -> (String, &'static str) {
             let mut rig = Rig::default();
             if let Some(group) = group {
-                rig.cache
-                    .add_export_group(NetFieldExportGroup::new(group.to_owned(), 1, 4))
-                    .unwrap();
+                rig.declare_group(1, group, 4, []);
             }
             rig.cache
                 .set_net_guid_path(8, &archetype, Some(NetworkGuid(9)))

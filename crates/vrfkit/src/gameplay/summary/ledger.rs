@@ -174,7 +174,7 @@ impl Builder {
         let row = fields.last().ok_or(MatchError::KillData)?;
         let object = row
             .object_net_guid
-            .filter(|&id| id != 0)
+            .filter(|&id| id != 0 && id != row.actor_net_guid)
             .ok_or(MatchError::KillData)?;
         if row.group_path.as_ref() != KILL_DATA_GROUP
             || row.handle != 2

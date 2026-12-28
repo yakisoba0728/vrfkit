@@ -45,47 +45,51 @@ const MAX_NET_GUID_RECURSION: u32 = 16;
 /// keeps a corrupt count from sizing an allocation.
 pub(crate) const MAX_FIELDS_PER_GROUP: u32 = 65_536;
 
-/// A byte-aligned FName as sent, with the name the schema stores.
-#[cfg_attr(not(feature = "checkpoint"), allow(dead_code))]
 pub(crate) struct FName {
-    /// The index in decimal, or [`render_fname`] of `base` and `number`.
     pub(crate) rendered: String,
-    pub(crate) kind: u8,
-    // render_fname only appends a suffix, leaving this UTF-8 prefix intact.
-    base_len: usize,
-    pub(crate) index: Option<u32>,
-    pub(crate) number: Option<i32>,
+    #[cfg(any(feature = "checkpoint", test))]
+    form: Form,
+}
+
+#[cfg(any(feature = "checkpoint", test))]
+enum Form {
+    Indexed { kind: u8, index: u32 },
+    Named { base_len: usize, number: i32 },
 }
 
 #[cfg(any(feature = "checkpoint", test))]
 impl FName {
-    pub(crate) fn base(&self) -> Option<&str> {
-        self.number.map(|_| &self.rendered[..self.base_len])
+    /// Checkpoint columns in wire order: kind, base, index and number.
+    pub(crate) fn parts(&self) -> (u8, Option<&str>, Option<u32>, Option<i32>) {
+        match self.form {
+            Form::Indexed { kind, index } => (kind, None, Some(index), None),
+            // render_fname only appends a suffix to the original UTF-8 base.
+            Form::Named { base_len, number } => {
+                (0, Some(&self.rendered[..base_len]), None, Some(number))
+            }
+        }
     }
 }
 
-/// A u8 kind, then an IntPacked index (nonzero kind) or an FString and i32
-/// number (kind 0).
 pub(crate) fn read_fname(reader: &mut BitReader<'_>) -> Result<FName> {
     let kind = reader.read_u8()?;
     if kind != 0 {
         let index = reader.read_int_packed()?;
         return Ok(FName {
             rendered: index.to_string(),
-            kind,
-            base_len: 0,
-            index: Some(index),
-            number: None,
+            #[cfg(any(feature = "checkpoint", test))]
+            form: Form::Indexed { kind, index },
         });
     }
     let base = reader.read_fstring(MAX_ARCHIVE_FSTRING_BYTES)?;
     let number = reader.read_i32()?;
     Ok(FName {
-        base_len: base.len(),
+        #[cfg(any(feature = "checkpoint", test))]
+        form: Form::Named {
+            base_len: base.len(),
+            number,
+        },
         rendered: render_fname(base, number),
-        kind,
-        index: None,
-        number: Some(number),
     })
 }
 
@@ -501,8 +505,6 @@ mod tests {
         assert_eq!(group.populated_fields().count(), 0);
     }
 
-    /// Positive control for the test above: without it, a counter that moved
-    /// on every field would pass the drop test.
     #[test]
     fn in_range_handle_is_placed_and_not_counted() {
         let mut w = BitWriter::new();
@@ -525,12 +527,22 @@ mod tests {
             let bytes = pack(&w);
             let name = read_fname(&mut BitReader::new(&bytes)).unwrap();
             assert_eq!(name.rendered, format!("V_1_\u{03bb}{suffix}"));
-            assert_eq!(name.base(), Some("V_1_\u{03bb}"));
-            assert_eq!(name.number, Some(number));
+            assert_eq!(name.parts(), (0, Some("V_1_\u{03bb}"), None, Some(number)));
         }
     }
 
-    /// The number is part of the name: 0 renders bare, 1 renders `_0`.
+    #[test]
+    fn fname_index_keeps_the_exact_nonzero_kind_and_has_no_string_or_number() {
+        for (kind, index) in [(1, 0), (2, 127), (255, u32::MAX)] {
+            let mut w = BitWriter::new();
+            w.u8(kind).int_packed(index);
+            let bytes = pack(&w);
+            let name = read_fname(&mut BitReader::new(&bytes)).unwrap();
+            assert_eq!(name.rendered, index.to_string());
+            assert_eq!(name.parts(), (kind, None, Some(index), None));
+        }
+    }
+
     #[test]
     fn fname_numbers_disambiguate_two_fields_with_one_base_name() {
         let mut w = BitWriter::new();

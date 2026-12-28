@@ -1,5 +1,4 @@
-//! Decoder tests: build a whole RPC payload bit by bit with vrf-testkit's
-//! writer, not `vrf-bitio`, so a bug mirrored in both cannot cancel out.
+//! Build movement RPCs with a bit writer independent of the decoder.
 use vrf_bitio::BitReader;
 use vrf_testkit::{BitWrite, BitWriter, pack};
 
@@ -15,24 +14,17 @@ use crate::types::{MovementContext, MovementMove, MovementWire, RpcDecodeResult}
 fn native_unused_bit_count_above_seven_is_not_a_clean_movement_rpc() {
     let mut payload = section(&[build_move(true, 7, 1.0, 2.0, 3.0)], &[]);
     payload.u16((payload.len() + 24) as u16).u8(0xA3).u8(0xA4);
-    let unused = (8 - payload.len() % 8) % 8;
-    payload.repeat(false, unused);
-    let mut stream = BitWriter::new();
-    stream
-        .i32((payload.len() / 8) as i32)
-        .extend_bits(&payload)
-        .u8(8);
-    let (result, _) = decode(&build_rpc_payload(77, &stream));
-    assert!(
-        result.error_count > 0,
-        "an invalid native bit count must retain the raw RPC"
-    );
+    let mut stream = native_envelope(&payload);
+    stream.truncate(stream.len() - 8);
+    stream.u8(8);
+    let (result, moves) = decode(&build_rpc_payload(77, &stream));
+    assert_eq!((result.error_count, result.component_errors), (1, 1));
+    assert!(moves.is_empty());
 }
 
 #[test]
 fn native_structural_errors_and_unknown_bodies_do_not_hide_or_drop_later_updates() {
-    let movement = build_move(true, 7, 1.0, 2.0, 3.0);
-    let mut payload = section(&[movement.clone()], &[]);
+    let mut payload = section(&[build_move(true, 7, 1.0, 2.0, 3.0)], &[]);
     let terminator = payload.len() - 3;
     let boundary = payload.len();
     let input_start = boundary + 16;
@@ -61,65 +53,31 @@ fn native_structural_errors_and_unknown_bodies_do_not_hide_or_drop_later_updates
     let mut huge = valid.clone();
     huge[..31].fill(true);
     cases.push(("unbacked large count", huge, 0, false));
+    let mut invalid = |name, body: &[bool]| cases.push((name, native_envelope(body), 1, true));
     let mut missing_zero = payload.clone();
     missing_zero[terminator] = true;
-    cases.push((
-        "missing zero terminator",
-        native_envelope(&missing_zero),
-        1,
-        true,
-    ));
+    invalid("missing zero terminator", &missing_zero);
     let mut bad_boundary = payload.clone();
     bad_boundary[boundary..boundary + 16].fill(false);
-    cases.push((
-        "input boundary before header",
-        native_envelope(&bad_boundary),
-        1,
-        true,
-    ));
+    invalid("input boundary before header", &bad_boundary);
     let mut far_boundary = payload.clone();
     far_boundary[boundary..boundary + 16].fill(true);
-    cases.push((
-        "input boundary past payload",
-        native_envelope(&far_boundary),
-        1,
-        true,
-    ));
+    invalid("input boundary past payload", &far_boundary);
     let mut input_magic = payload.clone();
     input_magic[input_start] = false; // A3 -> A2
-    cases.push((
-        "unknown input magic",
-        native_envelope(&input_magic),
-        1,
-        true,
-    ));
+    invalid("unknown input magic", &input_magic);
     let mut discrepancy_magic = payload.clone();
     discrepancy_magic[input_end] = true; // A4 -> A5
-    cases.push((
-        "unknown discrepancy magic",
-        native_envelope(&discrepancy_magic),
-        1,
-        true,
-    ));
+    invalid("unknown discrepancy magic", &discrepancy_magic);
     let mut input_body = payload.clone();
     input_body.insert(input_end, true);
     for bit in 0..16 {
         input_body[boundary + bit] = ((input_end + 1) >> bit) & 1 != 0;
     }
-    cases.push((
-        "unrepresented input body",
-        native_envelope(&input_body),
-        1,
-        true,
-    ));
+    invalid("unrepresented input body", &input_body);
     let mut discrepancy_body = payload.clone();
     discrepancy_body.bit(true);
-    cases.push((
-        "unrepresented discrepancy body",
-        native_envelope(&discrepancy_body),
-        1,
-        true,
-    ));
+    invalid("unrepresented discrepancy body", &discrepancy_body);
 
     for (name, failed, prefix_moves, valid_envelope) in cases {
         let rpc = wrap_updates_array(&updates_array(&[
@@ -177,7 +135,7 @@ fn unused_high_bits_are_outside_the_logical_payload_not_a_zero_padding_requireme
     let (original, original_moves) = decode(&build_rpc_payload(11, &stream));
     let (changed, changed_moves) = decode(&build_rpc_payload(11, &nonzero_padding));
     assert_eq!(changed.error_count, 0);
-    assert_eq!(format!("{original:?}"), format!("{changed:?}"));
+    assert_eq!(original, changed);
     assert_eq!(
         movement_values(original_moves[0]),
         movement_values(changed_moves[0])
@@ -188,7 +146,7 @@ fn decode_with_context(rpc: &[bool]) -> (RpcDecodeResult, Vec<(MovementMove, Mov
     let bytes = pack(rpc);
     let mut reader = BitReader::with_bit_len(&bytes, rpc.len() as u64).unwrap();
     let mut moves = Vec::new();
-    let result = crate::decode_movement_rpc_with_context(&mut reader, |movement, context| {
+    let result = decode_movement_rpc_with_context(&mut reader, |movement, context| {
         moves.push((movement, context));
     })
     .unwrap();
@@ -214,14 +172,11 @@ fn movement_values(movement: MovementMove) -> (u32, [u64; 8], u32, [u8; 2]) {
     )
 }
 
-/// One move record: movementState 3, position `(x, y, z)` as 3 x f32, and for
-/// variant 1 the velocity (4, 5, 6) at scale 10.
+/// State 3, raw f32 position and variant-1 velocity (4, 5, 6) at scale 10.
 fn build_move(variant1: bool, timestamp: u32, x: f32, y: f32, z: f32) -> BitWriter {
     build_move_with(variant1, timestamp, x, y, z, &WireExtras::default())
 }
 
-/// The wire fields a [`MovementMove`] drops, as `build_move_with` writes them.
-#[derive(Clone)]
 struct WireExtras {
     rotation_words: [u16; 3],
     yaw_multiplier: u8,
@@ -256,8 +211,6 @@ fn build_move_with(
     extras: &WireExtras,
 ) -> BitWriter {
     let mut w = BitWriter::new();
-    // Header (moveType, rotationYawMultiplier, movementState, unusedByte),
-    // rotationInput, timestamp, then the position: by default info 0, 3 x f32.
     w.bit(variant1)
         .u8(extras.yaw_multiplier)
         .u8(3)
@@ -274,14 +227,12 @@ fn build_move_with(
             .bits(z, 10),
         None => w.serialized_int(0, 128).f32(x).f32(y).f32(z),
     };
-    // hasOptionalByte (and the byte), flag48, packedAngles.
     match extras.optional_byte {
         Some(byte) => w.bit(true).u8(byte),
         None => w.bit(false),
     };
     w.bit(extras.flag48).u32(0);
     if variant1 {
-        // variant1Flag, then info componentBits 10 | extraInfo 1 and 40, 50, 60.
         w.bit(extras.variant1_flag)
             .serialized_int(10 | (1 << 6), 128);
         w.bits(40, 10).bits(50, 10).bits(60, 10);
@@ -293,8 +244,6 @@ fn build_move_with(
     w
 }
 
-/// A movement section: the magic, `moves` under markers 1 to 7 (then 1
-/// again), a `000` terminator, then `tail`.
 fn section(moves: &[BitWriter], tail: &[bool]) -> BitWriter {
     let mut section = BitWriter::new();
     section.u8(MOVEMENT_MAGIC);
@@ -305,8 +254,6 @@ fn section(moves: &[BitWriter], tail: &[bool]) -> BitWriter {
     section
 }
 
-/// A direct component stream: `movementBitCount` is the section's length when
-/// `sized`, else 0 (the window runs to the end).
 fn component_stream(section: &[bool], sized: bool) -> BitWriter {
     let mut stream = BitWriter::new();
     stream.u16(if sized { section.len() as u16 } else { 0 });
@@ -314,7 +261,6 @@ fn component_stream(section: &[bool], sized: bool) -> BitWriter {
     stream
 }
 
-/// A native i32-sized byte array and its unused-bit byte.
 fn native_envelope(payload: &[bool]) -> BitWriter {
     let unused = (8 - payload.len() % 8) % 8;
     let mut stream = BitWriter::new();
@@ -325,8 +271,6 @@ fn native_envelope(payload: &[bool]) -> BitWriter {
     stream
 }
 
-/// Observed replay form: explicit movement terminator, absolute input end,
-/// header-only input component and optional discrepancy component.
 fn native_stream(moves: &[BitWriter], discrepancy: bool) -> BitWriter {
     let mut payload = section(moves, &[]);
     let end_bit = (payload.len() + 24) as u16;
@@ -341,27 +285,32 @@ fn real_stream(moves: &[BitWriter]) -> BitWriter {
     native_stream(moves, true)
 }
 
-/// A valid native envelope whose movement magic is wrong.
 fn bad_magic_stream() -> BitWriter {
     native_envelope(&[false; 8])
 }
 
-/// One update: the shooter GUID field (handle 2, 32 bits), then `stream` as
-/// the ComponentDataStream (handle 3).
-fn update_with_stream(shooter_guid: u32, stream: &[bool]) -> BitWriter {
-    let mut update = BitWriter::new();
+fn write_guid(update: &mut BitWriter, guid: u32, width: u32) {
     update
         .int_packed(SHOOTER_CHARACTER_NET_GUID_HANDLE + 1)
-        .int_packed(32)
-        .u32(shooter_guid)
+        .int_packed(width)
+        .bits(u64::from(guid), width);
+}
+
+fn write_component(update: &mut BitWriter, stream: &[bool]) {
+    update
         .int_packed(COMPONENT_DATA_STREAM_HANDLE + 1)
         .int_packed(stream.len() as u32)
-        .extend_bits(stream)
-        .int_packed(0);
+        .extend_bits(stream);
+}
+
+fn update_with_stream(shooter_guid: u32, stream: &[bool]) -> BitWriter {
+    let mut update = BitWriter::new();
+    write_guid(&mut update, shooter_guid, 32);
+    write_component(&mut update, stream);
+    update.int_packed(0);
     update
 }
 
-/// An updates array declaring `updates.len()` and holding them in order.
 fn updates_array(updates: &[BitWriter]) -> BitWriter {
     let mut array = BitWriter::new();
     array.int_packed(updates.len() as u32);
@@ -372,24 +321,26 @@ fn updates_array(updates: &[BitWriter]) -> BitWriter {
     array
 }
 
-/// A RemoteCharacterUpdates array in the RPC envelope. The framing tests
-/// deform the array itself and call this directly.
 fn wrap_updates_array(array: &[bool]) -> BitWriter {
+    wrap_arrays(&[array])
+}
+
+fn wrap_arrays(arrays: &[&[bool]]) -> BitWriter {
     let mut rpc = BitWriter::new();
-    rpc.bit(false) // first bit, discarded
-        .int_packed(REMOTE_CHARACTER_UPDATES_HANDLE + 1)
-        .int_packed(array.len() as u32)
-        .extend_bits(array)
-        .int_packed(0);
+    rpc.bit(false);
+    for array in arrays {
+        rpc.int_packed(REMOTE_CHARACTER_UPDATES_HANDLE + 1)
+            .int_packed(array.len() as u32)
+            .extend_bits(array);
+    }
+    rpc.int_packed(0);
     rpc
 }
 
-/// A whole RPC with one update carrying `stream`.
 fn build_rpc_payload(shooter_guid: u32, stream: &[bool]) -> BitWriter {
     wrap_updates_array(&updates_array(&[update_with_stream(shooter_guid, stream)]))
 }
 
-/// Decode a built payload, returning the result and the moves it emitted.
 fn decode(rpc: &[bool]) -> (RpcDecodeResult, Vec<MovementMove>) {
     let bytes = pack(rpc);
     let mut reader = BitReader::with_bit_len(&bytes, rpc.len() as u64).unwrap();
@@ -470,8 +421,6 @@ fn noncanonical_guid_fields_and_long_indices_still_emit_the_same_move() {
 
 #[test]
 fn an_out_of_range_update_index_is_counted_not_discarded_in_silence() {
-    // updateCount 1, index 2, then a well-formed update only the index check
-    // refuses; uncounted, the lost update looks like none was sent.
     let stream = real_stream(&[build_move(true, 7, 1.0, 2.0, 3.0)]);
     let mut array = BitWriter::new();
     let update = update_with_stream(1111, &stream);
@@ -486,8 +435,6 @@ fn an_out_of_range_update_index_is_counted_not_discarded_in_silence() {
 
 #[test]
 fn a_field_longer_than_the_update_window_is_counted() {
-    // The framing no longer describes the payload, and the second declared
-    // update goes with the window.
     let mut array = BitWriter::new();
     // updateCount 2, index 0, then handle 5 declaring 128 bits with 8 left.
     array
@@ -506,19 +453,12 @@ fn a_field_longer_than_the_update_window_is_counted() {
 
 #[test]
 fn a_shooter_guid_field_not_32_bits_wide_and_its_orphaned_stream_are_counted() {
-    // Too narrow for its u32, or wider (a u32 read would keep the low 32
-    // bits): no GUID, so the stream after it is consumed undecoded.
     let stream = real_stream(&[build_move(false, 7, 1.0, 2.0, 3.0)]);
     for width in [31, 33] {
         let mut update = BitWriter::new();
-        update
-            .int_packed(SHOOTER_CHARACTER_NET_GUID_HANDLE + 1)
-            .int_packed(width)
-            .bits(0, width)
-            .int_packed(COMPONENT_DATA_STREAM_HANDLE + 1)
-            .int_packed(stream.bit_len())
-            .extend_bits(&stream)
-            .int_packed(0);
+        write_guid(&mut update, 0, width);
+        write_component(&mut update, &stream);
+        update.int_packed(0);
 
         let (result, moves) = decode(&wrap_updates_array(&updates_array(&[update])));
 
@@ -529,17 +469,11 @@ fn a_shooter_guid_field_not_32_bits_wide_and_its_orphaned_stream_are_counted() {
 
 #[test]
 fn a_component_stream_ahead_of_its_guid_is_counted() {
-    // Handle 3 before handle 2: a single pass cannot rewind to the GUID.
     let stream = real_stream(&[build_move(false, 7, 1.0, 2.0, 3.0)]);
     let mut update = BitWriter::new();
-    update
-        .int_packed(COMPONENT_DATA_STREAM_HANDLE + 1)
-        .int_packed(stream.bit_len())
-        .extend_bits(&stream)
-        .int_packed(SHOOTER_CHARACTER_NET_GUID_HANDLE + 1)
-        .int_packed(32)
-        .u32(4321)
-        .int_packed(0);
+    write_component(&mut update, &stream);
+    write_guid(&mut update, 4321, 32);
+    update.int_packed(0);
 
     let (result, moves) = decode(&wrap_updates_array(&updates_array(&[update])));
 
@@ -551,22 +485,12 @@ fn a_component_stream_ahead_of_its_guid_is_counted() {
 fn a_malformed_repeated_guid_invalidates_only_later_component_attribution() {
     let stream = real_stream(&[build_move(false, 7, 1.0, 2.0, 3.0)]);
     for width in [0, 31, 33, 64] {
-        let mut update = update_with_stream(11, &stream);
-        update.truncate(update.len() - 8); // continue this update before its zero handle
-        update
-            .int_packed(SHOOTER_CHARACTER_NET_GUID_HANDLE + 1)
-            .int_packed(width)
-            .bits(0, width)
-            .int_packed(COMPONENT_DATA_STREAM_HANDLE + 1)
-            .int_packed(stream.bit_len())
-            .extend_bits(&stream)
-            .int_packed(SHOOTER_CHARACTER_NET_GUID_HANDLE + 1)
-            .int_packed(32)
-            .u32(22)
-            .int_packed(COMPONENT_DATA_STREAM_HANDLE + 1)
-            .int_packed(stream.bit_len())
-            .extend_bits(&stream)
-            .int_packed(0);
+        let mut update = BitWriter::new();
+        for (guid, bits) in [(11, 32), (0, width), (22, 32)] {
+            write_guid(&mut update, guid, bits);
+            write_component(&mut update, &stream);
+        }
+        update.int_packed(0);
 
         let (result, moves) = decode_with_context(&wrap_updates_array(&updates_array(&[update])));
 
@@ -588,8 +512,6 @@ fn a_malformed_repeated_guid_invalidates_only_later_component_attribution() {
 
 #[test]
 fn a_stream_that_fails_to_decode_does_not_drop_the_updates_after_it() {
-    // The decoder is past the whole length-delimited stream before reading
-    // it, so a failure inside costs only that stream.
     let short_header = BitWriter::new().u8(0x52).clone(); // under 32 bits
     let good = real_stream(&[build_move(true, 7, 1.0, 2.0, 3.0)]);
     for (name, bad) in [
@@ -613,7 +535,6 @@ fn a_stream_that_fails_to_decode_does_not_drop_the_updates_after_it() {
 
 #[test]
 fn bits_after_the_updates_array_terminator_are_counted() {
-    // No padding byte has been observed after the zero index.
     let stream = real_stream(&[build_move(true, 7, 1.0, 2.0, 3.0)]);
     let mut update = BitWriter::new();
     update
@@ -691,8 +612,7 @@ fn empty_rpc_returns_zero() {
 
 #[test]
 fn unobserved_direct_and_sized_windows_are_refused_instead_of_losing_tails() {
-    // Retain the previously accepted synthetic shapes as negative grammar
-    // regressions. None has the wire's native 32-bit byte-array envelope.
+    // The old synthetic 16-bit envelopes must remain negative cases.
     let mv = || build_move(true, 10, 1.0, 2.0, 3.0);
     let sized = |s: &[bool]| component_stream(s, true);
     let open = |s: &[bool]| component_stream(s, false);
@@ -754,11 +674,10 @@ fn native_envelopes_and_unused_bits_are_counted_even_when_inner_parsing_fails() 
     let unused: u64 = streams
         .iter()
         .map(|s| {
-            let bits = &s[s.len() - 8..];
-            bits.iter()
-                .enumerate()
-                .map(|(i, b)| u64::from(*b) << i)
-                .sum::<u64>()
+            s[s.len() - 8..]
+                .iter()
+                .rev()
+                .fold(0, |acc, &bit| acc * 2 + u64::from(bit))
         })
         .sum();
     assert_eq!(result.component_unused_bits, unused);
@@ -769,23 +688,12 @@ fn movement_context_distinguishes_repeated_arrays_and_sparse_update_indices() {
     let stream = real_stream(&[build_move(true, 17, 1.0, -2.0, 3.0)]);
     let update = update_with_stream(53, &stream);
     let mut array = BitWriter::new();
-    array
-        .int_packed(8)
-        .int_packed(5)
-        .extend_bits(&update)
-        .int_packed(5)
-        .extend_bits(&update)
-        .int_packed(2)
-        .extend_bits(&update)
-        .int_packed(0);
-    let mut rpc = BitWriter::new();
-    rpc.bit(false);
-    for _ in 0..2 {
-        rpc.int_packed(REMOTE_CHARACTER_UPDATES_HANDLE + 1)
-            .int_packed(array.bit_len())
-            .extend_bits(&array);
+    array.int_packed(8);
+    for index in [5, 5, 2] {
+        array.int_packed(index).extend_bits(&update);
     }
-    rpc.int_packed(0);
+    array.int_packed(0);
+    let rpc = wrap_arrays(&[&array, &array]);
 
     let (result, moves) = decode_with_context(&rpc);
     let actual: Vec<_> = moves.iter().map(|(_, context)| *context).collect();
@@ -809,17 +717,11 @@ fn movement_context_distinguishes_repeated_arrays_and_sparse_update_indices() {
     assert_eq!(result.error_count, 0);
 
     let (legacy_result, legacy_moves) = decode(&rpc);
-    assert_eq!(format!("{result:?}"), format!("{legacy_result:?}"));
-    assert_eq!(
-        moves
-            .into_iter()
-            .map(|(movement, _)| movement_values(movement))
-            .collect::<Vec<_>>(),
-        legacy_moves
-            .into_iter()
-            .map(movement_values)
-            .collect::<Vec<_>>()
-    );
+    assert_eq!(result, legacy_result);
+    let contextual = moves
+        .into_iter()
+        .map(|(movement, _)| movement_values(movement));
+    assert!(contextual.eq(legacy_moves.into_iter().map(movement_values)));
 }
 
 #[test]
@@ -828,19 +730,10 @@ fn movement_context_counts_empty_failed_and_orphaned_components() {
     let empty = real_stream(&[]);
     let bad = bad_magic_stream();
     let mut update = BitWriter::new();
-    update
-        .int_packed(COMPONENT_DATA_STREAM_HANDLE + 1)
-        .int_packed(good.bit_len())
-        .extend_bits(&good);
-    update
-        .int_packed(SHOOTER_CHARACTER_NET_GUID_HANDLE + 1)
-        .int_packed(32)
-        .u32(53);
+    write_component(&mut update, &good);
+    write_guid(&mut update, 53, 32);
     for stream in [&bad, &empty, &good, &good] {
-        update
-            .int_packed(COMPONENT_DATA_STREAM_HANDLE + 1)
-            .int_packed(stream.bit_len())
-            .extend_bits(stream);
+        write_component(&mut update, stream);
     }
     update.int_packed(0);
     let (result, moves) = decode_with_context(&wrap_updates_array(&updates_array(&[update])));
@@ -891,6 +784,58 @@ fn movement_context_move_index_does_not_wrap_with_markers() {
 }
 
 #[test]
+fn nonfinite_movement_retains_the_prefix_and_following_update_and_requires_raw() {
+    use crate::RpcDecodeReport;
+
+    let valid = build_move(true, 7, 1.0, 2.0, 3.0);
+    let mut bad_velocity = valid.clone();
+    let mut velocity = BitWriter::new();
+    velocity
+        .serialized_int(64, 128)
+        .bits(0, 64)
+        .bits(f64::MAX.to_bits(), 64)
+        .bits(0, 64);
+    let end = bad_velocity.len() - 1; // Sentinel follows the velocity.
+    bad_velocity.splice(end - (7 + 3 * 10)..end, velocity);
+    for invalid in [
+        build_move(false, 8, f32::NAN, 2.0, 3.0),
+        build_move(true, 8, 1.0, 2.0, f32::INFINITY),
+        bad_velocity,
+    ] {
+        let failed = real_stream(&[valid.clone(), invalid, valid.clone()]);
+        let good = real_stream(std::slice::from_ref(&valid));
+        let rpc = wrap_updates_array(&updates_array(&[
+            update_with_stream(11, &failed),
+            update_with_stream(22, &good),
+        ]));
+        let (bytes, bits) = rpc.finish();
+        let r = BitReader::with_bit_len(&bytes, bits.into()).unwrap();
+        let mut rows = Vec::new();
+        let plain = RpcDecodeReport::decode(&mut r.clone(), |m, c| {
+            rows.push((m.shooter_character_net_guid, c.update_index, c.move_index));
+        });
+        let mut detailed = Vec::new();
+        let raw = RpcDecodeReport::decode_raw(&mut r.clone(), |m, c| {
+            detailed.push((
+                m.movement.shooter_character_net_guid,
+                c.update_index,
+                c.move_index,
+            ));
+        });
+        assert_eq!(rows, [(11, 0, 0), (22, 1, 0)]);
+        assert_eq!(detailed, rows);
+        for report in [plain, raw] {
+            assert!(report.requires_raw());
+            assert!(report.failure.is_none());
+            assert_eq!(report.counts.total_moves, 2);
+            assert_eq!(report.counts.component_complete, 1);
+            assert_eq!(report.counts.component_errors, 1);
+            assert_eq!(report.counts.error_count, 1);
+        }
+    }
+}
+
+#[test]
 fn movement_context_retains_a_decoded_prefix_before_a_component_error() {
     let good_move = build_move(true, 17, 1.0, 2.0, 3.0);
     let mut bad_move = build_move(true, 18, 4.0, 5.0, 6.0);
@@ -898,15 +843,9 @@ fn movement_context_retains_a_decoded_prefix_before_a_component_error() {
     let failed = real_stream(&[good_move.clone(), bad_move]);
     let good = real_stream(&[good_move]);
     let mut update = BitWriter::new();
-    update
-        .int_packed(SHOOTER_CHARACTER_NET_GUID_HANDLE + 1)
-        .int_packed(32)
-        .u32(53);
+    write_guid(&mut update, 53, 32);
     for stream in [&failed, &good] {
-        update
-            .int_packed(COMPONENT_DATA_STREAM_HANDLE + 1)
-            .int_packed(stream.bit_len())
-            .extend_bits(stream);
+        write_component(&mut update, stream);
     }
     update.int_packed(0);
     let (result, moves) = decode_with_context(&wrap_updates_array(&updates_array(&[update])));
@@ -918,9 +857,6 @@ fn movement_context_retains_a_decoded_prefix_before_a_component_error() {
     assert!(moves.iter().all(|(_, context)| context.move_index == 0));
 }
 
-/// The raw decode reads, not skips, the six dropped wire fields, and leaves
-/// everything else as the plain decode has it: the same moves in the same
-/// order with the same context, and every counter equal.
 #[test]
 fn the_raw_decode_exposes_the_dropped_wire_fields_and_changes_nothing_else() {
     let extras = WireExtras {
@@ -945,22 +881,19 @@ fn the_raw_decode_exposes_the_dropped_wire_fields_and_changes_nothing_else() {
         build_move(true, 10, 1.5, 2.5, 3.5),
     ];
     let rpc = build_rpc_payload(77, &real_stream(&moves));
+    let (plain_result, plain) = decode_with_context(&rpc);
     let bytes = pack(&rpc);
-
-    let mut plain = Vec::new();
-    let mut reader = BitReader::with_bit_len(&bytes, rpc.len() as u64).unwrap();
-    let plain_result =
-        decode_movement_rpc_with_context(&mut reader, |m, c| plain.push((m, c))).unwrap();
     let mut raw = Vec::new();
     let mut reader = BitReader::with_bit_len(&bytes, rpc.len() as u64).unwrap();
     let raw_result = decode_movement_rpc_raw(&mut reader, |m, c| raw.push((m, c))).unwrap();
 
     assert_eq!(plain.len(), 4);
-    assert_eq!(format!("{plain_result:?}"), format!("{raw_result:?}"));
+    assert_eq!(plain_result, raw_result);
+    assert_eq!(raw.len(), plain.len());
     for ((plain_move, plain_context), (raw_move, raw_context)) in plain.iter().zip(&raw) {
         assert_eq!(
-            format!("{plain_move:?}"),
-            format!("{:?}", raw_move.movement)
+            movement_values(*plain_move),
+            movement_values(raw_move.movement)
         );
         assert_eq!(plain_context, raw_context);
     }
@@ -980,7 +913,6 @@ fn the_raw_decode_exposes_the_dropped_wire_fields_and_changes_nothing_else() {
             variant1_flag: Some(false),
         }
     );
-    // A variant-0 move has no variant-1 flag at all: absent, not false.
     assert_eq!(wire[1].variant1_flag, None);
     assert_eq!(wire[1].optional_byte, Some(0xAB));
     assert_eq!(
@@ -998,10 +930,11 @@ fn the_raw_decode_exposes_the_dropped_wire_fields_and_changes_nothing_else() {
         wire[0].rotation_input_bytes(),
         [0x23, 0x01, 0xEF, 0xBE, 0xFF, 0xFF]
     );
+    assert_eq!(wire[0].rotation_input_words(), extras.rotation_words);
+    assert_eq!(wire[2].rotation_input_words(), [1, 2, 3]);
     assert_eq!(wire[3].rotation_input, rotation([0x8000; 3]));
 }
 
-/// Real positions arrive scaled: hundredths, where a velocity is in tenths.
 #[test]
 fn a_scaled_position_is_divided_by_one_hundred() {
     let extras = WireExtras {
@@ -1054,8 +987,9 @@ fn decoded_move_prefixes_and_counters_agree_at_every_bit_cut() {
             raw.push((movement_values(m.movement), c, m.wire));
         })
         .unwrap();
-        assert_eq!(format!("{plain:?}"), format!("{context:?}"), "cut {cut}");
-        assert_eq!(format!("{plain:?}"), format!("{detailed:?}"), "cut {cut}");
+        assert_eq!(plain, context, "cut {cut}");
+        assert_eq!(plain, detailed, "cut {cut}");
+        assert!(reader.at_end(), "cut {cut}");
         assert_eq!(raw, expected[..count], "cut {cut}");
         assert_eq!((moves.len(), located.len()), (count, count));
         for (i, (m, context)) in located.into_iter().enumerate() {
@@ -1087,16 +1021,13 @@ fn only_a_complete_sentinel_releases_the_move_before_a_missing_terminator() {
             emitted.push(mv.timestamp);
         })
         .unwrap_err();
-        let MovementError::Bit(error) = error else {
-            panic!("expected EOF at {length} bits, got {error:?}");
-        };
         assert_eq!(
             error,
-            BitError::Eof {
+            MovementError::Bit(BitError::Eof {
                 position,
                 length,
                 requested
-            }
+            })
         );
         assert_eq!(reader.position(), position);
         assert_eq!(emitted, &[7][..usize::from(length >= end)]);
@@ -1137,38 +1068,23 @@ fn the_first_move_probe_commits_only_a_matching_header() {
     for (length, position, requested) in
         [(0, 0, 8), (7, 0, 8), (10, 8, 3), (11, 11, 25), (35, 11, 25)]
     {
-        let Err(Bit(e)) = read(MOVEMENT_MAGIC, 1, length, position) else {
-            panic!("expected EOF at {length} bits");
-        };
         assert_eq!(
-            e,
-            BitError::Eof {
+            read(MOVEMENT_MAGIC, 1, length, position),
+            Err(Bit(BitError::Eof {
                 position,
                 length,
                 requested
-            }
+            }))
         );
     }
 }
 
-/// The array's own window bounds the damage of a cut capacity or index read,
-/// whether it stops on a byte boundary or inside one.
 #[test]
 fn a_truncated_updates_array_loses_only_its_own_rest() {
     let stream = real_stream(&[build_move(true, 7, 1.0, 2.0, 3.0)]);
     let good = updates_array(&[update_with_stream(11, &stream)]);
-    // Bits kept of the first array, and the components decoded from it.
     for (kept, first) in [(0, 0), (4, 0), (good.len() - 8, 1), (good.len() - 4, 1)] {
-        let mut cut = good.clone();
-        cut.truncate(kept);
-        let mut rpc = BitWriter::new();
-        rpc.bit(false);
-        for array in [&cut, &good] {
-            rpc.int_packed(REMOTE_CHARACTER_UPDATES_HANDLE + 1)
-                .int_packed(array.bit_len())
-                .extend_bits(array);
-        }
-        rpc.int_packed(0);
+        let rpc = wrap_arrays(&[&good[..kept], &good]);
         let bytes = pack(&rpc);
         let mut reader = BitReader::with_bit_len(&bytes, rpc.len() as u64).unwrap();
         let mut moves = 0;
@@ -1191,11 +1107,16 @@ fn an_updates_array_declaring_more_than_the_capacity_limit_is_refused() {
         let bytes = pack(&rpc);
         let mut reader = BitReader::with_bit_len(&bytes, rpc.len() as u64).unwrap();
         let result = decode_movement_rpc(&mut reader, |_| {});
-        assert_eq!(
-            matches!(result, Err(crate::MovementError::TooManyUpdates(257))),
-            refused,
-            "{capacity}"
-        );
+        if refused {
+            assert_eq!(result, Err(crate::MovementError::TooManyUpdates(257)));
+        } else {
+            let expected = RpcDecodeResult {
+                update_count: capacity,
+                ..Default::default()
+            };
+            assert_eq!(result, Ok(expected));
+            assert!(reader.at_end());
+        }
     }
 }
 
@@ -1248,8 +1169,6 @@ fn a_nonempty_rpc_must_end_with_its_own_zero_handle() {
     assert_eq!(result.component_complete, 1);
     assert_eq!(result.error_count, 1, "the RPC itself is incomplete");
 
-    // The fast-forward property also needs a terminator. Zero payload
-    // bits remain the separately supported empty RPC.
     let mut only_flag = BitWriter::new();
     only_flag.bit(false).int_packed(1).int_packed(1).bit(true);
     let flags = decode(&only_flag).0;
@@ -1265,10 +1184,7 @@ fn null_character_references_cannot_attribute_a_component() {
     for previous in [false, true] {
         let mut update = BitWriter::new();
         if previous {
-            update
-                .int_packed(SHOOTER_CHARACTER_NET_GUID_HANDLE + 1)
-                .int_packed(32)
-                .u32(22);
+            write_guid(&mut update, 22, 32);
         }
         update.extend_bits(&update_with_stream(0, &stream));
         let array = updates_array(&[update, update_with_stream(44, &stream)]);
@@ -1303,6 +1219,7 @@ fn reports_keep_prefixes_while_the_result_api_still_returns_the_outer_error() {
     });
     assert_eq!(rows.len(), 1);
     assert_eq!(wire_rows, rows);
+    assert_eq!(plain, raw);
     for report in [plain, raw] {
         assert!(report.requires_raw());
         assert!(matches!(

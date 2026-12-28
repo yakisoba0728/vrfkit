@@ -77,6 +77,13 @@ impl Roster {
         self.states().filter(|p| p.subject.is_some())
     }
 
+    /// Players with an agreed team, in the same order as [`Self::players`].
+    /// Repeated reports count once per PlayerState. Conflicts stay unassigned.
+    pub fn players_with_team(&self) -> impl Iterator<Item = (&Player, super::Team)> {
+        self.players()
+            .filter_map(|p| p.team().map(|team| (p, team)))
+    }
+
     /// Also includes PlayerStates that wrote a body without a subject.
     pub fn states(&self) -> impl Iterator<Item = &Player> {
         self.states.values()
@@ -151,9 +158,10 @@ impl RosterBuilder {
     ///
     /// Returns the first invalid evidence error, including on subsequent calls.
     pub fn observe(&mut self, event: &ReplayEvent<'_>) -> Result<(), RosterError> {
-        if let Some(error) = self.error {
-            return Err(error);
-        }
+        checked_observation!(self, self.record(event))
+    }
+
+    fn record(&mut self, event: &ReplayEvent<'_>) -> Result<(), RosterError> {
         if let ReplayEvent::Metadata(metadata) = event {
             self.teams.coverage.supported = ArrayRoutePlan::supports_combat_participants(
                 &metadata.header.replay_version.branch,
@@ -165,7 +173,7 @@ impl RosterBuilder {
                 }
             }
             for (index, row) in records.fields.iter().enumerate() {
-                let result = if self.teams.coverage.supported
+                if self.teams.coverage.supported
                     && row.field_name.as_deref() == Some("Rounds")
                     && row.group_path.as_ref() == BOMB_COMBAT_REPORT
                 {
@@ -175,11 +183,7 @@ impl RosterBuilder {
                     )
                 } else {
                     self.field(row)
-                };
-                if let Err(error) = result {
-                    self.error = Some(error);
-                    return Err(error);
-                }
+                }?;
             }
             self.fields += records.fields.len() as u64;
         }

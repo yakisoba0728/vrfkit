@@ -6,24 +6,14 @@ use vrf_export::FieldValue;
 
 use super::rules::Leaf;
 
-/// The measured array routes require three finite doubles. The general
-/// VectorDouble decoder also accepts non-finite values. Checking all three
-/// components here suffices when the formatted value would be discarded.
+/// Count-only validation skips formatting but checks the same coordinates.
 pub(in crate::sink) fn finite_vector(field: &FlattenedField, retain: bool) -> Option<FieldValue> {
-    if field.bit_count != 192 || field.raw_bits.len() != 24 {
-        return None;
-    }
-    for chunk in field.raw_bits.chunks_exact(8) {
-        if !f64::from_le_bytes(chunk.try_into().ok()?).is_finite() {
-            return None;
-        }
-    }
-    if !retain {
-        return Some(FieldValue::None);
-    }
-    let value =
-        vrf_decode::decode_field(FieldType::VectorDouble, &field.raw_bits, field.bit_count).ok()?;
-    Some(FieldValue::from_columns(value.into_columns()))
+    let v = vrf_decode::FVector::from_finite_doubles(&field.raw_bits, field.bit_count)?;
+    Some(if retain {
+        FieldValue::from_columns(vrf_decode::DecodedValue::from(v).into_columns())
+    } else {
+        FieldValue::None
+    })
 }
 
 /// Decode a typed leaf. A failure is counted and leaves the value absent.

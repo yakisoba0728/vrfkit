@@ -1,9 +1,4 @@
-//! Dynamic-actor spawn data: archetype, level, transform and velocity.
-//!
-//! The block Unreal writes right after the actor GUID when a channel opens for
-//! a *dynamic* (even, non-zero GUID) actor: rare (open counts:
-//! docs/PERFORMANCE_NOTES.md#measured-rates-reference-replay-02d4d478), but
-//! its bit width decides everything after it in the same bunch.
+//! Dynamic actor spawn data follows the actor GUID and precedes any channel payload.
 
 use vrf_bitio::BitReader;
 

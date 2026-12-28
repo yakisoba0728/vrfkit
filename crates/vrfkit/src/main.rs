@@ -21,8 +21,8 @@ fn main() -> ExitCode {
     // `std::env::args()` panics on a non-UTF-8 argument; refuse it instead.
     let args = match utf8_args(std::env::args_os()) {
         Ok(args) => args,
-        Err(bad) => {
-            status!("error: argument is not valid UTF-8: {bad:?}");
+        Err(_) => {
+            status!("error: argument is not valid UTF-8");
             return ExitCode::from(EXIT_BAD_ARGS);
         }
     };

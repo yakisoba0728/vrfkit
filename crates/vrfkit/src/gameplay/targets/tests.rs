@@ -1,19 +1,11 @@
 use super::source::{CHILD, CHILDREN, FLAG, ID, PARENT, POINT, POINTS, SEEKER, SKELETAL};
 use super::*;
-use crate::ReplayReader;
-use crate::gameplay::tests::{batch, declaration, group, packed};
+use crate::gameplay::tests::{declaration, group, open, packed, packet, sample};
 use crate::{
-    ActorRecord, CheckpointSummary, FieldRecord, FieldValue, NetGuidRecord, PacketSchema,
-    ReplayRecords,
+    ActorRecord, CheckpointSummary, FieldRecord, FieldValue, NetGuidRecord, ReplayRecords,
 };
 use vrf_schema::{NetGuidCache, NetworkGuid};
-use vrf_testkit::{
-    chunk,
-    replay::{checkpoint, checkpoint_tables},
-    replay_preamble,
-};
 
-const BRANCH: &str = "++Ares-Core+release-13.05";
 const POINT_KIND: Kind = Kind::Points {
     point_net_guid: 20_000,
 };
@@ -27,10 +19,7 @@ struct Fixture {
 
 impl Fixture {
     fn new(kind: Kind, actor: u32, id: u8, packet: u32) -> Self {
-        let mut summary = ReplayReader
-            .read(&replay_preamble(), |_| Ok::<_, ()>(()))
-            .unwrap();
-        summary.metadata.header.replay_version.branch = BRANCH.into();
+        let mut summary = sample("13.05", &[]);
         summary.packets = packet + 5;
         let (class, path) = match kind {
             Kind::Skeletal => ("/Game/Characters/Test_PC.Test_PC_C", SKELETAL),
@@ -39,13 +28,10 @@ impl Fixture {
         };
         let channel = 7;
         let open = ActorRecord {
-            actor_net_guid: actor,
             channel_index: channel,
             time_ms: packet * 100,
             packet_id: packet,
-            event: "open",
-            class_path: Some(class.into()),
-            ..ActorRecord::default()
+            ..open(actor, class)
         };
         let mut cache = NetGuidCache::new();
         group(&mut cache, 1, path, &[PARENT, CHILDREN, CHILD, FLAG, ID]);
@@ -121,12 +107,7 @@ impl Fixture {
     }
 
     fn packet(&self) -> ReplayRecords<'_> {
-        ReplayRecords {
-            schema: PacketSchema(&self.cache),
-            fields: &self.fields,
-            actors: &self.actors,
-            ..batch(&[], &[])
-        }
+        packet(&self.cache, &self.actors, &self.fields)
     }
 
     fn observe(&self) -> Result<Builder, Error> {
@@ -338,6 +319,38 @@ fn unmeasured_widths_and_contradictory_actor_roles_are_refused() {
 }
 
 #[test]
+fn registry_duplicates_cannot_compensate_for_an_unregistered_replacement() {
+    for duplicate in [false, true] {
+        let mut a = Fixture::new(Kind::Skeletal, 2, 1, 1);
+        a.close(2);
+        let mut b = Fixture::new(Kind::Skeletal, 4, 1, 3);
+        if duplicate {
+            b.summary.net_guids[0] = a.summary.net_guids[0].clone();
+            assert_eq!(a.replacement(&b).unwrap_err(), Error::Component);
+        } else {
+            let history = a.replacement(&b).unwrap();
+            assert_eq!(history.registrations().len(), 2);
+        }
+    }
+}
+
+#[test]
+fn registry_order_and_uniqueness_apply_to_snapshots_too() {
+    let f = Fixture::new(Kind::Skeletal, 2, 0, 1);
+    for duplicate in [true, false] {
+        let mut b = f.observe().unwrap();
+        let mut cp = snapshot(&f, 0);
+        if duplicate {
+            cp.net_guids.push(cp.net_guids[1].clone());
+        } else {
+            cp.net_guids.swap(0, 1);
+        }
+        assert_eq!(observe_snapshot(&mut b, &f, &cp), Err(Error::Component));
+        assert_eq!(b.finish(&f.summary).unwrap_err(), Error::Component);
+    }
+}
+
+#[test]
 fn a_component_cannot_also_identify_an_actor_in_the_population() {
     for i in 0..3 {
         let mut f = Fixture::new(POINT_KIND, 2, 23, 1);
@@ -351,26 +364,8 @@ fn a_component_cannot_also_identify_an_actor_in_the_population() {
     }
 }
 
-// Obtain the independent summary from a real empty snapshot callback, then
-// replace only the row counts and final registry for a synthetic packet.
 fn snapshot(f: &Fixture, index: u32) -> CheckpointSummary {
-    let mut data = replay_preamble();
-    data.extend(chunk(2, &checkpoint(0, &checkpoint_tables(&[]), 0)));
-    let mut result = None;
-    ReplayReader
-        .read_with_options(
-            &data,
-            ReadOptions::default().with_checkpoints(true),
-            |event| {
-                if let ReplayEvent::Checkpoint(CheckpointEvent::Summary(summary)) = event {
-                    result = Some(summary.clone());
-                }
-                Ok::<(), ()>(())
-            },
-        )
-        .unwrap();
-    let mut summary = result.unwrap();
-    summary.metadata.identity.checkpoint_index = index;
+    let mut summary = crate::gameplay::tests::empty_snapshot(index);
     summary.net_guids.clone_from(&f.summary.net_guids);
     summary.actor_rows = f.summary.actor_rows;
     summary.field_rows = f.summary.field_rows;

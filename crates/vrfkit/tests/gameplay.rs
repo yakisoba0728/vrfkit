@@ -34,15 +34,17 @@ fn payload(tag: u32, words: &[u32], name: &str, seconds: f32, wide: bool) -> Vec
     bytes
 }
 
-/// An Event chunk body around `bytes`; `EventChunk` is non-exhaustive, so a
-/// fixture comes from the container parser like a reader's would.
 fn event_body(group: &str, bytes: &[u8]) -> Vec<u8> {
+    event_data(group, bytes, "wire-metadata", 1260)
+}
+
+fn event_data(group: &str, bytes: &[u8], metadata: &str, time2: u32) -> Vec<u8> {
     let mut body = Vec::new();
     add_fstring(&mut body, "synthetic-native-event");
     add_fstring(&mut body, group);
-    add_fstring(&mut body, "wire-metadata");
+    add_fstring(&mut body, metadata);
     add_u32(&mut body, 1250);
-    add_u32(&mut body, 1260);
+    add_u32(&mut body, time2);
     add_i32(&mut body, bytes.len() as i32);
     body.extend(bytes);
     body
@@ -54,7 +56,7 @@ fn event(body: &[u8]) -> EventChunk<'_> {
     raw
 }
 
-fn phase_field() -> FieldRecord {
+fn phase_field(byte: u8) -> FieldRecord {
     FieldRecord {
         time_ms: 1200,
         packet_id: 17,
@@ -66,8 +68,8 @@ fn phase_field() -> FieldRecord {
         field_name: Some("MulticastSetPhase.NewPhase".into()),
         compatible_checksum: Some(3_954_716_686),
         bit_count: 8,
-        raw_bits: Some(smallvec![3]),
-        value: FieldValue::I64(3),
+        raw_bits: Some(smallvec![byte]),
+        value: FieldValue::I64(byte.into()),
     }
 }
 
@@ -263,18 +265,14 @@ fn all_phase_bytes_round_trip_without_inventing_transitions() {
         (5, RoundPhase::UnnamedPostRound),
         (6, RoundPhase::SideSwitch),
     ] {
-        let mut field = phase_field();
-        field.value = FieldValue::I64(i64::from(byte));
-        field.raw_bits = Some(smallvec![byte]);
+        let field = phase_field(byte);
         assert_eq!(
             round_phase_event(&field).unwrap().unwrap().kind,
             GameplayKind::RoundPhaseObserved(expected)
         );
     }
     for byte in 0..=255_u8 {
-        let mut field = phase_field();
-        field.value = FieldValue::I64(i64::from(byte));
-        field.raw_bits = Some(smallvec![byte]);
+        let field = phase_field(byte);
         let projected = round_phase_event(&field).unwrap().unwrap();
         assert_eq!(
             projected.evidence(),
@@ -301,27 +299,20 @@ fn all_phase_bytes_round_trip_without_inventing_transitions() {
 
 #[test]
 fn phase_schema_identity_is_not_inferred_from_field_name() {
-    let original = phase_field();
-    let mut cases = Vec::new();
-    let mut changed = original.clone();
-    changed.group_path = "/Game/Unrelated".into();
-    cases.push(changed);
-    let mut changed = original.clone();
-    changed.object_net_guid = Some(0);
-    cases.push(changed);
-    let mut changed = original.clone();
-    changed.compatible_checksum = None;
-    cases.push(changed);
-    let mut changed = original.clone();
-    changed.compatible_checksum = Some(1);
-    cases.push(changed);
-    for field in cases {
+    for change in 0..4 {
+        let mut field = phase_field(3);
+        match change {
+            0 => field.group_path = "/Game/Unrelated".into(),
+            1 => field.object_net_guid = Some(0),
+            2 => field.compatible_checksum = None,
+            _ => field.compatible_checksum = Some(1),
+        }
         assert_eq!(
             round_phase_event(&field).unwrap_err(),
             GameplayError::PhaseIdentity
         );
     }
-    let mut other = original;
+    let mut other = phase_field(3);
     other.field_name = Some("CurrentPhase".into());
     assert!(round_phase_event(&other).unwrap().is_none());
     other.field_name = None;
@@ -330,21 +321,20 @@ fn phase_schema_identity_is_not_inferred_from_field_name() {
 
 #[test]
 fn phase_overlay_must_be_present_unique_and_in_byte_range() {
-    for value in [None, Some(-1), Some(256), Some(i64::MAX)] {
-        let mut field = phase_field();
-        field.value = value.map_or(FieldValue::None, FieldValue::I64);
-        assert_eq!(
-            round_phase_event(&field).unwrap_err(),
-            GameplayError::PhaseValue
-        );
-    }
-    for column in 0..3 {
-        let mut field = phase_field();
-        match column {
-            0 => field.value = FieldValue::F64(3.0),
-            1 => field.value = FieldValue::Bool(true),
-            _ => field.value = FieldValue::Str("3".into()),
-        }
+    use FieldValue::*;
+    for value in [
+        None,
+        I64(-1),
+        I64(256),
+        I64(i64::MAX),
+        F64(3.0),
+        Bool(true),
+        Str("3".into()),
+    ] {
+        let field = FieldRecord {
+            value,
+            ..phase_field(3)
+        };
         assert_eq!(
             round_phase_event(&field).unwrap_err(),
             GameplayError::PhaseValue
@@ -355,7 +345,7 @@ fn phase_overlay_must_be_present_unique_and_in_byte_range() {
 #[test]
 fn phase_raw_window_must_equal_the_overlay_exactly() {
     for bits in [0, 7, 9, u32::MAX] {
-        let mut field = phase_field();
+        let mut field = phase_field(3);
         field.bit_count = bits;
         assert_eq!(
             round_phase_event(&field).unwrap_err(),
@@ -368,7 +358,7 @@ fn phase_raw_window_must_equal_the_overlay_exactly() {
         Some(smallvec![4]),
         Some(smallvec![3, 0]),
     ] {
-        let mut field = phase_field();
+        let mut field = phase_field(3);
         field.raw_bits = raw;
         assert_eq!(
             round_phase_event(&field).unwrap_err(),
@@ -379,12 +369,10 @@ fn phase_raw_window_must_equal_the_overlay_exactly() {
 
 #[test]
 fn swiftplay_phase_rows_use_the_same_measured_identity() {
-    let mut field = phase_field();
+    let mut field = phase_field(4);
     field.group_path = "/Game/GameModes/_Development/Swiftplay_EndOfRoundCredits/\
 Swiftplay_EoRCredits_GameState.Swiftplay_EoRCredits_GameState_C_ClassNetCache"
         .into();
-    field.value = FieldValue::I64(4);
-    field.raw_bits = Some(smallvec![4]);
     let projected = round_phase_event(&field).unwrap().unwrap();
     assert_eq!(
         projected.kind,
@@ -403,15 +391,7 @@ Swiftplay_EoRCredits_GameState.Swiftplay_EoRCredits_GameState_C_ClassNetCache"
 }
 
 fn native_chunk(group: &str, bytes: &[u8]) -> Vec<u8> {
-    let mut body = Vec::new();
-    add_fstring(&mut body, "synthetic-native-event");
-    add_fstring(&mut body, group);
-    add_fstring(&mut body, "");
-    add_u32(&mut body, 1250);
-    add_u32(&mut body, 1250);
-    add_i32(&mut body, bytes.len() as i32);
-    body.extend(bytes);
-    chunk(3, &body)
+    chunk(3, &event_data(group, bytes, "", 1250))
 }
 
 #[test]
@@ -481,12 +461,6 @@ fn supported_malformed_event_can_stop_consumer_without_changing_raw_reader() {
     assert_eq!(seen, 1);
 }
 
-// ---- Typed projections of decoded records ----------------------------------
-//
-// Synthetic values exercise observed column shapes. A populated RoundInfos
-// start balance models builds through 12.03. From 12.04 through 13.11 both
-// start members were zero, including on exports with nonzero end balances.
-
 const DAMAGE: &str = "/Script/ShooterGame.DamageableComponent_ClassNetCache";
 const BOMB_STATE: &str = "/Game/GameModes/Bomb/BombGameState.BombGameState_C";
 const KILLS: &str = "/Script/ShooterGame.PlayerMatchStatsComponent";
@@ -532,69 +506,35 @@ fn text_row(at: Where, group: &str, name: &str, value: &str) -> FieldRecord {
     row(at, group, name, 0, FieldValue::Str(value.into()))
 }
 
-/// The leading members of a `MulticastNotifyDamage_Point` invocation.
 fn damage_point(at: Where) -> Vec<FieldRecord> {
-    let n = |member: &str| format!("MulticastNotifyDamage_Point.{member}");
+    use FieldValue::*;
+    let field = |member: &str, bits, value| {
+        row(
+            at,
+            DAMAGE,
+            &format!("MulticastNotifyDamage_Point.{member}"),
+            bits,
+            value,
+        )
+    };
     vec![
-        row(at, DAMAGE, &n("DamageTaken"), 32, FieldValue::F64(30.0)),
-        row(at, DAMAGE, &n("DamageDealt"), 32, FieldValue::F64(25.0)),
-        row(
-            at,
-            DAMAGE,
-            &n("bDamageKilledTarget"),
-            1,
-            FieldValue::Bool(false),
-        ),
-        row(
-            at,
-            DAMAGE,
-            &n("bAliveAfterDamage"),
-            1,
-            FieldValue::Bool(true),
-        ),
-        int_row(at, DAMAGE, &n("EventInstigator"), 72),
-        row(at, DAMAGE, &n("DamageCauser"), 16, FieldValue::I64(4_186)),
-        row(at, DAMAGE, &n("EquippableUsed"), 16, FieldValue::I64(3_298)),
-        row(at, DAMAGE, &n("LifeChangeEvents"), 338, FieldValue::None),
-        row(
-            at,
-            DAMAGE,
-            &n("LifeChangeEvents[0].ChangedComponent"),
-            16,
-            FieldValue::I64(1_224),
-        ),
-        row(
-            at,
-            DAMAGE,
-            &n("LifeChangeEvents[0].LifeResult"),
-            32,
-            FieldValue::F64(0.0),
-        ),
-        row(
-            at,
-            DAMAGE,
-            &n("LifeChangeEvents[0].bAliveAfterChange"),
-            1,
-            FieldValue::Bool(true),
-        ),
-        row(
-            at,
-            DAMAGE,
-            &n("LifeChangeEvents[1].LifeResult"),
-            32,
-            FieldValue::F64(55.5),
-        ),
-        int_row(at, DAMAGE, &n("DamagerPlayerState"), 96),
-        int_row(at, DAMAGE, &n("KillCreditPlayerState"), 0),
-        int_row(at, DAMAGE, &n("Character"), 1_148),
-        text_row(at, DAMAGE, &n("DamagedBone"), "L_Shoulder"),
-        row(
-            at,
-            DAMAGE,
-            &n("bIsWallPenetration"),
-            1,
-            FieldValue::Bool(false),
-        ),
+        field("DamageTaken", 32, F64(30.0)),
+        field("DamageDealt", 32, F64(25.0)),
+        field("bDamageKilledTarget", 1, Bool(false)),
+        field("bAliveAfterDamage", 1, Bool(true)),
+        field("EventInstigator", 8, I64(72)),
+        field("DamageCauser", 16, I64(4_186)),
+        field("EquippableUsed", 16, I64(3_298)),
+        field("LifeChangeEvents", 338, None),
+        field("LifeChangeEvents[0].ChangedComponent", 16, I64(1_224)),
+        field("LifeChangeEvents[0].LifeResult", 32, F64(0.0)),
+        field("LifeChangeEvents[0].bAliveAfterChange", 1, Bool(true)),
+        field("LifeChangeEvents[1].LifeResult", 32, F64(55.5)),
+        field("DamagerPlayerState", 8, I64(96)),
+        field("KillCreditPlayerState", 8, I64(0)),
+        field("Character", 8, I64(1_148)),
+        field("DamagedBone", 0, Str("L_Shoulder".into())),
+        field("bIsWallPenetration", 1, Bool(false)),
     ]
 }
 
@@ -605,7 +545,6 @@ fn damage_events_read_each_invocation_whole_and_keep_absence_visible() {
         ..DAMAGE_AT
     };
     let mut rows = damage_point(DAMAGE_AT);
-    // An unrelated row between them, another group and an unread member.
     rows.push(int_row(DAMAGE_AT, BOMB_STATE, "Unrelated", 1));
     rows.push(row(
         second,
@@ -640,14 +579,12 @@ fn damage_events_read_each_invocation_whole_and_keep_absence_visible() {
         point.damager_player_state.map(|r| r.status()),
         Some(ActorReferenceStatus::Unresolved)
     );
-    // One entry per index; members the wire omitted are None, not zero.
     assert_eq!(point.life_changes.len(), 2);
     assert_eq!(point.life_changes[0].life_result, Some(0.0));
     assert_eq!(point.life_changes[0].delta_life, None);
     assert_eq!(point.life_changes[1].index, 1);
     assert_eq!(point.life_changes[1].changed_component, None);
     assert_eq!(point.life_changes[1].life_result, Some(55.5));
-    // Members never sent stay absent.
     assert_eq!(point.event_instigator_pawn, None);
 
     let base = &found.items[1];
@@ -660,12 +597,9 @@ fn damage_events_read_each_invocation_whole_and_keep_absence_visible() {
 
 #[test]
 fn a_repeated_member_or_a_changed_key_starts_a_new_damage_event() {
-    // Two invocations in one packet: DamageTaken repeats.
     let mut rows = damage_point(DAMAGE_AT);
     rows.extend(damage_point(DAMAGE_AT));
     assert_eq!(damage_events(&rows).items.len(), 2);
-    // The other members under one changed key are another event even without a
-    // repeat.
     let (mut packet, mut channel, mut actor, mut object) =
         (DAMAGE_AT, DAMAGE_AT, DAMAGE_AT, DAMAGE_AT);
     packet.packet += 1;
@@ -702,26 +636,18 @@ fn a_repeated_member_or_a_changed_key_starts_a_new_damage_event() {
 
 #[test]
 fn damage_events_refuse_whole_frames_and_other_identities() {
-    // A member of the wrong type refuses the frame and counts it.
+    for (i, value) in [(0, 30), (4, -1)] {
+        let mut rows = damage_point(DAMAGE_AT);
+        rows[i].value = FieldValue::I64(value);
+        let found = damage_events(&rows);
+        assert_eq!((found.items.len(), found.refused), (0, 1));
+    }
     let mut rows = damage_point(DAMAGE_AT);
-    rows[0].value = FieldValue::I64(30);
-    let found = damage_events(&rows);
-    assert_eq!((found.items.len(), found.refused), (0, 1));
-    // A negative reference is not a GUID.
-    let mut rows = damage_point(DAMAGE_AT);
-    rows[4].value = FieldValue::I64(-1);
-    assert_eq!(damage_events(&rows).refused, 1);
-    // The same names under another group are not this RPC's.
-    let rows: Vec<_> = damage_point(DAMAGE_AT)
-        .into_iter()
-        .map(|mut row| {
-            row.group_path = "/Script/ShooterGame.SomethingElse".into();
-            row
-        })
-        .collect();
+    for row in &mut rows {
+        row.group_path = "/Script/ShooterGame.SomethingElse".into();
+    }
     let found = damage_events(&rows);
     assert_eq!((found.items.len(), found.refused), (0, 0));
-    // A name that merely starts like a prefix is not matched.
     let mut rows = damage_point(DAMAGE_AT);
     for row in &mut rows {
         row.field_name = row.field_name.as_deref().map(|name| {
@@ -735,24 +661,37 @@ fn damage_events_refuse_whole_frames_and_other_identities() {
     assert_eq!(damage_events(&rows).items.len(), 0);
 }
 
-fn round_result_rows(at: Where) -> Vec<FieldRecord> {
-    let mut rows = vec![row(at, BOMB_STATE, "RoundResults", 0, FieldValue::None)];
+const ROUND_AT: Where = Where {
+    packet: 26_601,
+    channel: 43,
+    actor: 268,
+    object: None,
+};
+const OWNER_AT: Where = Where {
+    packet: 28_377,
+    channel: 21,
+    actor: 150,
+    object: None,
+};
+
+fn round_result_rows(group: &str) -> Vec<FieldRecord> {
+    let mut rows = vec![row(ROUND_AT, group, "RoundResults", 0, FieldValue::None)];
     for (round, winner, role, reason) in [
         (0, "Red", "attacker", "elimination"),
         (1, "Blue", "defender", "defuse"),
     ] {
         let p = |member: &str| format!("RoundResults[{round}].{member}");
         rows.extend([
-            int_row(at, BOMB_STATE, &p("RoundNumber"), round),
-            text_row(at, BOMB_STATE, &p("WinningTeam"), winner),
-            text_row(at, BOMB_STATE, &p("WinningTeamRole"), role),
-            text_row(at, BOMB_STATE, &p("RoundResult"), reason),
-            int_row(at, BOMB_STATE, &p("WinningTeamMode"), 1),
-            text_row(at, BOMB_STATE, &p("TeamResults[0].TeamName"), winner),
-            int_row(at, BOMB_STATE, &p("TeamResults[0].TeamNumber"), 2),
-            text_row(at, BOMB_STATE, &p("TeamResults[0].TeamRole"), role),
-            int_row(at, BOMB_STATE, &p("TeamResults[0].TeamOutcome"), 1),
-            text_row(at, BOMB_STATE, &p("TeamResults[1].TeamName"), "Other"),
+            int_row(ROUND_AT, group, &p("RoundNumber"), round),
+            text_row(ROUND_AT, group, &p("WinningTeam"), winner),
+            text_row(ROUND_AT, group, &p("WinningTeamRole"), role),
+            text_row(ROUND_AT, group, &p("RoundResult"), reason),
+            int_row(ROUND_AT, group, &p("WinningTeamMode"), 1),
+            text_row(ROUND_AT, group, &p("TeamResults[0].TeamName"), winner),
+            int_row(ROUND_AT, group, &p("TeamResults[0].TeamNumber"), 2),
+            text_row(ROUND_AT, group, &p("TeamResults[0].TeamRole"), role),
+            int_row(ROUND_AT, group, &p("TeamResults[0].TeamOutcome"), 1),
+            text_row(ROUND_AT, group, &p("TeamResults[1].TeamName"), "Other"),
         ]);
     }
     rows
@@ -760,13 +699,7 @@ fn round_result_rows(at: Where) -> Vec<FieldRecord> {
 
 #[test]
 fn round_results_keep_each_element_and_its_team_entries() {
-    let at = Where {
-        packet: 26_601,
-        channel: 43,
-        actor: 268,
-        object: None,
-    };
-    let rows = round_result_rows(at);
+    let rows = round_result_rows(BOMB_STATE);
     let found = round_result_events(&rows);
     assert_eq!((found.items.len(), found.refused), (2, 0));
     let first = &found.items[0];
@@ -779,27 +712,18 @@ fn round_results_keep_each_element_and_its_team_entries() {
     assert_eq!(first.teams.len(), 2);
     assert_eq!(first.teams[0].team_number, Some(2));
     assert_eq!(first.teams[0].team_outcome, Some(1));
-    // A team entry the wire sent partly: the rest is None.
     assert_eq!(first.teams[1].team_name.as_deref(), Some("Other"));
     assert_eq!(first.teams[1].team_number, None);
     assert_eq!(found.items[1].round_number, Some(1));
     assert_eq!(found.items[1].result.as_deref(), Some("defuse"));
     assert_eq!(first.source.object_net_guid, None);
 
-    // A wrong-typed member refuses that element only.
-    let mut rows = round_result_rows(at);
+    let mut rows = round_result_rows(BOMB_STATE);
     rows[1].value = FieldValue::Str("zero".into());
     let found = round_result_events(&rows);
     assert_eq!((found.items.len(), found.refused), (1, 1));
     assert_eq!(found.items[0].index, 1);
-    // Another group's `RoundResults` is not read.
-    let rows: Vec<_> = round_result_rows(at)
-        .into_iter()
-        .map(|mut row| {
-            row.group_path = KILLS.into();
-            row
-        })
-        .collect();
+    let rows = round_result_rows(KILLS);
     assert_eq!(round_result_events(&rows), Default::default());
 }
 
@@ -807,19 +731,7 @@ fn round_results_keep_each_element_and_its_team_entries() {
 fn swiftplay_canonical_bomb_game_state_rows_are_matched() {
     let swiftplay = "/Game/GameModes/_Development/Swiftplay_EndOfRoundCredits/\
 Swiftplay_EoRCredits_GameState.Swiftplay_EoRCredits_GameState_C";
-    let at = Where {
-        packet: 26_601,
-        channel: 43,
-        actor: 268,
-        object: None,
-    };
-    let rows: Vec<_> = round_result_rows(at)
-        .into_iter()
-        .map(|mut row| {
-            row.group_path = swiftplay.into();
-            row
-        })
-        .collect();
+    let rows = round_result_rows(swiftplay);
     let found = round_result_events(&rows);
     assert_eq!(found.items.len(), 2);
     let first = &found.items[0];
@@ -836,7 +748,7 @@ Swiftplay_EoRCredits_GameState.Swiftplay_EoRCredits_GameState_C";
         ("TeamEconomy[0].AverageLoadoutValue", 800),
     ]
     .into_iter()
-    .map(|(name, value)| int_row(at, swiftplay, name, value))
+    .map(|(name, value)| int_row(ROUND_AT, swiftplay, name, value))
     .collect();
     let found = team_economy_events(&economy);
     assert_eq!(found.items.len(), 1);
@@ -846,12 +758,7 @@ Swiftplay_EoRCredits_GameState.Swiftplay_EoRCredits_GameState_C";
 
 #[test]
 fn a_parent_row_after_children_ends_the_invocation_even_with_disjoint_members() {
-    let at = Where {
-        packet: 28_377,
-        channel: 21,
-        actor: 150,
-        object: None,
-    };
+    let at = OWNER_AT;
     let rows = vec![
         int_row(at, OWNER_INFO, "RoundInfos[0].RoundNumber", 0),
         row(at, OWNER_INFO, "RoundInfos", 0, FieldValue::None),
@@ -1038,18 +945,16 @@ fn team_economy_round_infos_and_kills_read_their_own_members() {
     assert_eq!(found.items[0].loadout_value, Some(4_000));
     assert_eq!(found.items[0].average_loadout_value, Some(800));
     assert_eq!(found.items[0].replication_id, None);
-    // Zero on the wire is a value; an unsent member is not.
+    assert_eq!(found.items[0].team_component_net_guid(), None);
+    assert_eq!(found.items[1].replication_id, Some(7));
+    assert_eq!(found.items[1].team_component_net_guid(), None);
     assert_eq!(found.items[1].loadout_value, Some(0));
     assert_eq!(found.items[1].average_loadout_value, None);
     assert_eq!(found.items[1].index, Some(1));
     assert_eq!(found.items[1].element, 1);
 
-    let owner = Where {
-        packet: 28_377,
-        channel: 21,
-        actor: 150,
-        object: None,
-    };
+    // Earlier builds can send a nonzero start balance.
+    let owner = OWNER_AT;
     let rows: Vec<_> = [
         ("RoundInfos", None),
         ("RoundInfos[0].RoundNumber", Some(0)),
@@ -1081,53 +986,30 @@ fn team_economy_round_infos_and_kills_read_their_own_members() {
         actor: 260,
         object: Some(406),
     };
-    let float = |name: &str, value| row(stats, KILLS, name, 32, FieldValue::F64(value));
+    let member =
+        |name: &str, bits, value| row(stats, KILLS, &format!("KillData[0].{name}"), bits, value);
+    let theme = "/Game/Themes/Theme_Galaxis_PrimaryAsset.Theme_Galaxis_PrimaryAsset_C";
     let rows = vec![
         row(stats, KILLS, "KillData", 0, FieldValue::None),
-        int_row(stats, KILLS, "KillData[0].Victim", 96),
-        row(
-            stats,
-            KILLS,
-            "KillData[0].KillingEquippableClass",
-            16,
-            FieldValue::I64(3_941),
+        member("Victim", 8, FieldValue::I64(96)),
+        member("KillingEquippableClass", 16, FieldValue::I64(3_941)),
+        member("WeaponTheme", 0, FieldValue::Str(theme.into())),
+        member("DamageTaken", 32, FieldValue::F64(22.0)),
+        member("DamageRegion", 8, FieldValue::I64(1)),
+        member("GameTimeElapsed", 32, FieldValue::F64(82.5)),
+        member("RoundTimestamp", 32, FieldValue::F64(73.0)),
+        member("RoundNumber", 8, FieldValue::I64(0)),
+        member("bDidKillTriggerFinisher", 1, FieldValue::Bool(false)),
+        member("AssistingPlayers", 56, FieldValue::None),
+        member(
+            "AssistingPlayers[1].AssistingPlayers",
+            8,
+            FieldValue::I64(98),
         ),
-        text_row(
-            stats,
-            KILLS,
-            "KillData[0].WeaponTheme",
-            "/Game/Themes/Theme_Galaxis_PrimaryAsset.Theme_Galaxis_PrimaryAsset_C",
-        ),
-        float("KillData[0].DamageTaken", 22.0),
-        int_row(stats, KILLS, "KillData[0].DamageRegion", 1),
-        float("KillData[0].GameTimeElapsed", 82.5),
-        float("KillData[0].RoundTimestamp", 73.0),
-        int_row(stats, KILLS, "KillData[0].RoundNumber", 0),
-        row(
-            stats,
-            KILLS,
-            "KillData[0].bDidKillTriggerFinisher",
-            1,
-            FieldValue::Bool(false),
-        ),
-        row(
-            stats,
-            KILLS,
-            "KillData[0].AssistingPlayers",
-            56,
-            FieldValue::None,
-        ),
-        int_row(
-            stats,
-            KILLS,
-            "KillData[0].AssistingPlayers[1].AssistingPlayers",
-            98,
-        ),
-        int_row(
-            stats,
-            KILLS,
-            "KillData[0].AssistingPlayers[0].AssistingPlayers",
-            97,
+        member(
+            "AssistingPlayers[0].AssistingPlayers",
+            8,
+            FieldValue::I64(97),
         ),
         int_row(stats, KILLS, "KillData[1].Victim", 0),
     ];
@@ -1141,13 +1023,7 @@ fn team_economy_round_infos_and_kills_read_their_own_members() {
     assert_eq!(kill.round_number, Some(0));
     assert_eq!(kill.damage_region, Some(1));
     assert_eq!(kill.triggered_finisher, Some(false));
-    assert!(
-        kill.weapon_theme
-            .as_deref()
-            .unwrap()
-            .ends_with("Galaxis_PrimaryAsset_C")
-    );
-    // Assist order follows the wire index, not the row order.
+    assert_eq!(kill.weapon_theme.as_deref(), Some(theme));
     assert_eq!(
         kill.assisting_players,
         [
@@ -1160,8 +1036,7 @@ fn team_economy_round_infos_and_kills_read_their_own_members() {
         Some(ActorReferenceStatus::Null)
     );
     assert_eq!(found.items[1].damage_taken, None);
-    // A mistyped assist reference refuses its element.
-    let mut bad = rows.clone();
+    let mut bad = rows;
     bad[11].value = FieldValue::F64(1.0);
     let found = kill_events(&bad);
     assert_eq!((found.items.len(), found.refused), (1, 1));
@@ -1236,8 +1111,6 @@ fn sparse_life_change_indices_sort_and_skip_future_only_members() {
     }
 }
 
-/// A replay whose one actor receives `MulticastNotifyDamage_Point` with the
-/// parameter walks `calls`, typed by the declarations the sink reads them with.
 fn damage_replay(calls: &[&[bool]]) -> Vec<u8> {
     const ACTOR: u32 = 3;
     const CLASS: &str = "/Script/ShooterGame.DamageableComponent";
@@ -1272,8 +1145,7 @@ fn damage_replay(calls: &[&[bool]]) -> Vec<u8> {
     data
 }
 
-/// The two named parameters of the call above, declared in the frame that
-/// carries it. `rpc` is padded to the 119 bits that make its block two words.
+// Padding to 119 bits keeps the content block exactly two words.
 fn damage_rpc(tail: impl FnOnce(&mut BitWriter)) -> BitWriter {
     let mut rpc = BitWriter::new();
     rpc.bit(false) // property checksum
@@ -1364,16 +1236,13 @@ fn missing_or_short_rpc_bytes_cannot_clear_a_refusal() {
 
 #[test]
 fn a_damage_call_the_sink_could_not_walk_whole_is_refused_not_projected() {
-    // A parameter longer than what is left, and bits after the terminator:
-    // the sink keeps the parameters it read and adds the whole call as a raw
-    // row. Without it, `DamageDealt` would read as not sent.
+    // The trailing raw call distinguishes incomplete walks from absent members.
     let truncated = damage_rpc(|rpc| {
         rpc.int_packed(2).int_packed(10_000);
     });
     let suffixed = damage_rpc(|rpc| {
         rpc.int_packed(0);
     });
-    // The complete walk of the same call, for contrast.
     let whole = damage_rpc(|rpc| {
         rpc.int_packed(2)
             .int_packed(32)
@@ -1647,16 +1516,17 @@ fn gameplay_cli_publishes_only_completed_reports_and_omits_native_identifiers() 
     ] {
         assert_eq!(json_u64(header, key), 0);
     }
-    assert!(run.stdout.contains("\"custody\": []"));
-    assert!(run.stdout.contains("\"plant_custody_index\": null"));
-    assert!(run.stdout.contains("\"rewards\": []"));
-    assert!(run.stdout.contains("\"round_number\": 17"));
-    assert!(run.stdout.contains("\"kill_data_supported\": false"));
-    assert!(run.stdout.contains("\"team_reports_supported\": false"));
-    assert!(
-        run.stdout
-            .contains("\"round_status\": \"event_time_round_boundary\"")
-    );
+    for expected in [
+        r#""custody": []"#,
+        r#""plant_custody_index": null"#,
+        r#""rewards": []"#,
+        r#""round_number": 17"#,
+        r#""kill_data_supported": false"#,
+        r#""team_reports_supported": false"#,
+        r#""round_status": "event_time_round_boundary""#,
+    ] {
+        assert!(run.stdout.contains(expected), "{expected}");
+    }
     #[cfg(feature = "export")]
     {
         let doc: serde_json::Value = serde_json::from_str(&run.stdout).unwrap();
@@ -1666,7 +1536,7 @@ fn gameplay_cli_publishes_only_completed_reports_and_omits_native_identifiers() 
     let text = vrfkit(&["gameplay", path_arg(&input)]);
     assert_eq!(text.code, Some(0));
     assert_eq!(line_value(&text.stdout, "Played rounds"), "1");
-    assert_eq!(line_value(&text.stdout, "Teams observed"), "0");
+    assert_eq!(line_value(&text.stdout, "Players with team"), "0");
     assert_eq!(line_value(&text.stdout, "Spike intervals"), "0");
     assert_eq!(std::fs::read(&input).unwrap(), bytes);
     for data in [
@@ -1715,4 +1585,77 @@ fn a_match_builder_cannot_publish_after_an_ignored_error() {
     let meta = ReplayEvent::Metadata(&replay.metadata);
     other.observe(&meta).unwrap();
     assert_eq!(other.observe(&meta), Err(MatchError::Incomplete));
+}
+
+#[test]
+fn opt_in_activity_events_check_both_clocks_words_names_and_exact_payloads() {
+    use vrfkit::gameplay::native_event_with_activity as project;
+    let uses = "characterUltimateUsed";
+    let switches = "switchTeams";
+    for (group, tag, word, name, expected) in [
+        (
+            uses,
+            11,
+            24,
+            "CharacterUltimateUsed",
+            GameplayKind::CharacterUltimateUsed {
+                character: ActorReference { net_guid: 24 },
+            },
+        ),
+        (
+            switches,
+            3,
+            25,
+            "SwitchTeams",
+            GameplayKind::SwitchTeams {
+                completed_round: 25,
+            },
+        ),
+    ] {
+        let name = format!("EReplayEventGroup::{name}");
+        let bytes = payload(tag, &[word], &name, 1.25, false);
+        let body = event_body(group, &bytes);
+        let mut raw = event(&body);
+        raw.metadata = word.to_string();
+        assert_eq!(project(&raw).unwrap_err(), GameplayError::ActivityTime);
+        raw.time2 = raw.time1;
+        assert_eq!(project(&raw).unwrap().unwrap().kind, expected);
+        assert!(native_event(&raw).unwrap().is_none());
+        if group == switches {
+            for invalid in ["", "1", "025", "+25", "25 "] {
+                raw.metadata = invalid.into();
+                assert_eq!(project(&raw).unwrap_err(), GameplayError::ActivityWord);
+            }
+            raw.metadata = word.to_string();
+        }
+        use GameplayError::{PayloadLayout as Layout, PayloadTime as Time};
+        for (invalid, expected) in [
+            (payload(tag + 1, &[word], &name, 1.25, false), Layout),
+            (payload(tag, &[], &name, 1.25, false), Layout),
+            (payload(tag, &[word], &name[1..], 1.25, false), Layout),
+            (payload(tag, &[word], &name, f32::NAN, false), Time),
+            (payload(tag, &[word], &name, 1.26, false), Time),
+            ([&bytes[..], &[0]].concat(), Layout),
+        ] {
+            let mut bad = raw.clone();
+            bad.size_in_bytes = invalid.len() as i32;
+            bad.payload = &invalid;
+            assert_eq!(project(&bad).unwrap_err(), expected);
+        }
+        raw.trailing_bytes = 1;
+        assert_eq!(project(&raw).unwrap_err(), GameplayError::TrailingBytes);
+    }
+    for bad in [0, 7] {
+        let bytes = payload(
+            11,
+            &[bad],
+            "EReplayEventGroup::CharacterUltimateUsed",
+            1.25,
+            false,
+        );
+        let body = event_body(uses, &bytes);
+        let mut raw = event(&body);
+        raw.time2 = raw.time1;
+        assert_eq!(project(&raw).unwrap_err(), GameplayError::ActivityWord);
+    }
 }

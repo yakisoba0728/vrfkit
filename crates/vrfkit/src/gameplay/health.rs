@@ -67,13 +67,7 @@ impl Call {
     /// distinguish an omitted list from a refusal.
     #[must_use]
     pub fn changes(&self) -> &[Change] {
-        match self.update() {
-            Some(Update::Damage(d)) => d.life_changes.as_deref().unwrap_or_default(),
-            Some(Update::Heal(h)) => std::slice::from_ref(&h.change),
-            Some(Update::OverhealDecay(d)) => std::slice::from_ref(&d.change),
-            Some(Update::SectionLifeChange(s)) => &s.changes,
-            None => &[],
-        }
+        self.update().map_or(&[], Update::changes)
     }
 
     /// The victim's respawn number on damage or the section broadcast's own.
@@ -214,6 +208,8 @@ impl History {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
+    #[error("non-finite replay frame time")]
+    Clock,
     #[error("health call layout not measured on this branch")]
     Unsupported,
     #[error("health wire routes were not all selected")]
@@ -246,28 +242,11 @@ impl Builder {
     ///
     /// A callback failure poisons subsequent observations and completion.
     pub fn observe(&mut self, event: &ReplayEvent<'_>) -> Result<(), Error> {
-        if let Some(error) = self.error {
-            return Err(error);
-        }
-        let result = self.add(event);
-        self.error = result.err();
-        result
-    }
-
-    fn add(&mut self, event: &ReplayEvent<'_>) -> Result<(), Error> {
-        match (&self.branch, event) {
-            (None, ReplayEvent::Metadata(m)) => {
-                let branch = &m.header.replay_version.branch;
-                self.spawn =
-                    spawn_slot(vrf_decode::measured_version(branch).ok_or(Error::Unsupported)?);
-                self.branch = Some(branch.clone());
-                self.history.coverage.wire.routes = Routes::only(Self::WIRE_ROUTES);
-                Ok(())
-            }
-            (Some(_), ReplayEvent::Records(batch)) => self.records(*batch),
-            (Some(_), ReplayEvent::ContainerEvent(_) | ReplayEvent::Checkpoint(_)) => Ok(()),
-            _ => Err(Error::Incomplete),
-        }
+        main_observation!(self, event, self.branch, |branch| {
+            self.spawn =
+                spawn_slot(vrf_decode::measured_version(branch).ok_or(Error::Unsupported)?);
+            self.history.coverage.wire.routes = Routes::only(Self::WIRE_ROUTES);
+        })
     }
 
     fn records(&mut self, batch: ReplayRecords<'_>) -> Result<(), Error> {
@@ -303,9 +282,8 @@ impl Builder {
             .iter()
             .filter(|v| Self::WIRE_ROUTES.contains(&v.route))
         {
-            let rows = batch
-                .fields
-                .get(obs.fields.clone())
+            let rows = obs
+                .source(batch.fields)
                 .filter(|r| !r.is_empty() && obs.fields.start >= end)
                 .ok_or(Error::Incomplete)?;
             end = obs.fields.end;
@@ -357,13 +335,12 @@ impl Builder {
         mut self,
         replay: &ReplaySummary,
     ) -> Result<(History, Actors), Error> {
-        if let Some(error) = self.error {
-            return Err(error);
-        }
+        super::check_clock(self.error, replay.non_finite_frame_times, Error::Clock)?;
         let counts = replay.wire_counts.as_ref().ok_or(Error::MissingWire)?;
         if self.branch.as_ref() != Some(&replay.metadata.header.replay_version.branch)
             || self.fields != replay.field_rows
             || self.actors.rows != replay.actor_rows
+            || (!self.history.calls.is_empty() && !super::ordered_registry(&replay.net_guids))
             || self.packet.is_some_and(|p| p >= replay.packets)
             || Self::WIRE_ROUTES.iter().any(|&r| {
                 !counts.routes.contains(r) || counts.get(r) != self.history.coverage.wire.get(r)

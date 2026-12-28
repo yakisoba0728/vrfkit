@@ -28,8 +28,8 @@
 //!
 //! Disable default features to omit Arrow, Parquet and Zstd. The reader still
 //! performs the complete main-stream and optional checkpoint decode. The
-//! optional `export` feature enables the CLI's Parquet writers; it does not
-//! change reader semantics.
+//! optional `export` feature enables the CLI's Parquet writers and the
+//! `vrfview` v1 JSON exporter.
 
 #![forbid(unsafe_code)]
 
@@ -53,13 +53,20 @@ mod reader_input;
 mod report;
 mod sink;
 mod terminal;
+#[cfg(feature = "export")]
+pub mod vrfview;
 pub mod wire;
 
-pub use checkpoints::{CheckpointEvent, CheckpointMetadata, CheckpointSummary, CheckpointTotals};
+pub use checkpoints::{
+    ActorListComparator, ActorListComparison, ActorListHistory, ActorListState,
+    CheckpointComparator, CheckpointComparison, CheckpointEvent, CheckpointMetadata,
+    CheckpointSummary, CheckpointTotals, ComparisonError,
+};
 pub use error::CliError as ReplayError;
 pub use oracle::Verdict as ValidationVerdict;
 pub use reader::{
-    PacketSchema, ReadError, ReadOptions, ReplayEvent, ReplayReader, ReplayRecords, ReplaySummary,
+    FieldDeclaration, PacketSchema, ReadError, ReadOptions, ReplayEvent, ReplayReader,
+    ReplayRecords, ReplaySummary,
 };
 pub use reader_input::index::{CheckpointLocation, CheckpointReader};
 pub use vrf_container::{EventChunk, Preamble};
@@ -70,7 +77,7 @@ pub use vrf_export::{
     MovementRecord, MovementSource, NetGuidRecord, PartialRecord,
     UNRESOLVED_CLASS_NET_CACHE_PAYLOAD_FIELD_NAME,
 };
-pub use vrf_frame::FrameSkips;
+pub use vrf_frame::{FrameSkips, FrameTimeRange};
 pub use vrf_movement::MovementWire;
 pub use vrf_net::stats::{FramingResiduals, NetStats};
 pub use vrf_schema::{CheckpointTables, SchemaError, SchemaLimits};

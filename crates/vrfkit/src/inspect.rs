@@ -58,10 +58,15 @@ pub fn run(path: &str, redact_identifiers: bool, json: bool) -> Result<(), CliEr
     // The preamble and each chunk header are read from the file; no payload is.
     let (preamble, input) = FileInput::open(Path::new(path))?;
     let file_size = input.len();
+    // Plain text historically prints the header even when a later chunk fails.
+    let counts = if redact_identifiers {
+        Ok(count_chunks(input)?)
+    } else {
+        count_chunks(input)
+    };
     let mut out = io::stdout();
     if json {
-        let counts = count_chunks(input)?;
-        let text = inspect_json(&preamble, file_size, &counts, redact_identifiers);
+        let text = inspect_json(&preamble, file_size, &counts?, redact_identifiers);
         out.write_all(text.as_bytes())?;
         out.flush()?;
         return Ok(());
@@ -72,7 +77,7 @@ pub fn run(path: &str, redact_identifiers: bool, json: bool) -> Result<(), CliEr
     let ver = &header.replay_version;
 
     writeln!(out, "=== Replay Info ===")?;
-    writeln!(out, "  File size:        {} bytes", input.len())?;
+    writeln!(out, "  File size:        {} bytes", file_size)?;
     writeln!(out, "  Duration:         {} ms", info.length_in_ms)?;
     writeln!(out, "  Compressed:       {}", info.compressed)?;
     writeln!(out, "  Encrypted:        {}", info.encrypted)?;
@@ -121,7 +126,7 @@ pub fn run(path: &str, redact_identifiers: bool, json: bool) -> Result<(), CliEr
 
     writeln!(out)?;
     writeln!(out, "=== Chunks ===")?;
-    let counts = count_chunks(input)?;
+    let counts = counts?;
     let (replay_data_count, total_replay_data_bytes) =
         (counts.replay_data, counts.replay_data_bytes);
     let (checkpoint_count, event_count) = (counts.checkpoint, counts.event);

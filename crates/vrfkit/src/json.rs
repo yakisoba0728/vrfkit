@@ -1,10 +1,5 @@
-//! JSON rendering for `inspect --json`, `diag` and `manifest.json`.
-//!
-//! One escape table, two policies. Both escape `"`, `\` and U+0000..U+001F as
-//! RFC 8259 requires; they differ only above U+007E. The manifest passes those
-//! characters through into its UTF-8 file (the game-specific blob and player
-//! names carry real text). `diag` and `inspect --json` use UTF-16 escapes for
-//! non-ASCII console output, including surrogate pairs.
+//! The manifest preserves UTF-8. `diag` and `inspect --json` use ASCII
+//! with UTF-16 escapes for all characters above U+007E.
 
 use std::fmt::{self, Display, Write};
 
@@ -21,7 +16,6 @@ pub(crate) fn hex_digits(bytes: &[u8]) -> impl Iterator<Item = char> {
     })
 }
 
-/// Write lowercase hex directly into the JSON string.
 pub(crate) struct Hex<'a>(pub &'a [u8]);
 
 impl Display for Hex<'_> {
@@ -98,10 +92,7 @@ impl Display for Quoted<'_> {
     }
 }
 
-/// A JSON object written straight into the caller's buffer, one member per
-/// line at `level + 1` (two spaces a level); `"key": value`, the separator the
-/// integration tests search for. Nothing is rendered into a temporary string
-/// and re-copied: a nested object or array writes in place.
+/// Write one member per line, indenting by two spaces per level.
 pub(crate) struct Object<'a> {
     out: &'a mut String,
     level: usize,
@@ -109,7 +100,6 @@ pub(crate) struct Object<'a> {
 }
 
 impl<'a> Object<'a> {
-    /// Open an object at `level`; [`Self::finish`] closes it.
     pub(crate) fn begin(out: &'a mut String, level: usize) -> Self {
         out.push('{');
         Self {
@@ -119,8 +109,7 @@ impl<'a> Object<'a> {
         }
     }
 
-    /// The separator, indentation and `"key": ` of the next member.
-    /// Returns the buffer for writing a custom member value in place.
+    /// Write an unescaped internal key and return the buffer for its value.
     pub(crate) fn key(&mut self, key: impl Display) -> &mut String {
         self.out
             .push_str(if self.members == 0 { "\n" } else { ",\n" });
@@ -130,7 +119,7 @@ impl<'a> Object<'a> {
         self.out
     }
 
-    /// `value` must already be JSON: numbers and bools print as themselves.
+    /// `value` must render valid JSON.
     pub(crate) fn add(&mut self, key: impl Display, value: impl Display) -> &mut Self {
         let _ = write!(self.key(key), "{value}");
         self
@@ -160,7 +149,6 @@ impl<'a> Object<'a> {
             .add("build_config", header.build_config)
             .add("build_target_type", header.build_target_type)
             .add(trailing_key, header.trailing_bytes);
-        // The wire can contain non-finite floats. JSON represents those as null.
         for (key, value) in [
             ("min_record_hz", header.min_record_hz),
             ("max_record_hz", header.max_record_hz),
@@ -181,7 +169,6 @@ impl<'a> Object<'a> {
         );
     }
 
-    /// A nested object member, filled by `fill`.
     pub(crate) fn object(
         &mut self,
         key: impl Display,
@@ -194,8 +181,7 @@ impl<'a> Object<'a> {
         self
     }
 
-    /// An array member: `write` renders each item, given the indentation
-    /// level its own members would use as an object.
+    /// Pass the indentation level of each array item to `write`.
     pub(crate) fn array<T>(
         &mut self,
         key: impl Display,
@@ -224,8 +210,7 @@ pub(crate) fn push_indent(out: &mut String, level: usize) {
     }
 }
 
-/// A JSON array of items rendered by `write`, one per line; `[]` when empty.
-/// The array sits at `level`, its items one level in.
+/// Render one item per line, or `[]` when empty.
 pub(crate) fn write_array<T>(
     out: &mut String,
     level: usize,

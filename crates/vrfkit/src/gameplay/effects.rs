@@ -137,6 +137,8 @@ impl History {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
+    #[error("non-finite replay frame time")]
+    Clock,
     #[error("gameplay effect observations were not enabled")]
     MissingWire,
     #[error("incomplete or inconsistent gameplay effect callbacks")]
@@ -150,8 +152,7 @@ pub enum Error {
 #[derive(Default)]
 pub struct Builder {
     branch: Option<String>,
-    fields: u64,
-    packet: Option<u32>,
+    order: crate::reader::RecordOrder,
     components: BTreeMap<(u32, u32), Component>,
     history: History,
     error: Option<Error>,
@@ -166,20 +167,18 @@ impl Builder {
     ///
     /// An invalid callback poisons the builder.
     pub fn observe(&mut self, event: &ReplayEvent<'_>) -> Result<(), Error> {
-        if let Some(error) = self.error {
-            return Err(error);
-        }
-        let result = match (&self.branch, event) {
-            (None, ReplayEvent::Metadata(m)) => {
-                self.branch = Some(m.header.replay_version.branch.clone());
-                Ok(())
+        checked_observation!(
+            self,
+            match (&self.branch, event) {
+                (None, ReplayEvent::Metadata(m)) => {
+                    self.branch = Some(m.header.replay_version.branch.clone());
+                    Ok(())
+                }
+                (Some(_), ReplayEvent::Records(batch)) => self.records(*batch),
+                (Some(_), ReplayEvent::ContainerEvent(_) | ReplayEvent::Checkpoint(_)) => Ok(()),
+                _ => Err(Error::Incomplete),
             }
-            (Some(_), ReplayEvent::Records(batch)) => self.records(*batch),
-            (Some(_), ReplayEvent::ContainerEvent(_) | ReplayEvent::Checkpoint(_)) => Ok(()),
-            _ => Err(Error::Incomplete),
-        };
-        self.error = result.err();
-        result
+        )
     }
 
     fn records(&mut self, batch: ReplayRecords<'_>) -> Result<(), Error> {
@@ -187,16 +186,7 @@ impl Builder {
             return Err(Error::MissingWire);
         }
         let observations = batch.wire_values.ok_or(Error::MissingWire)?;
-        if let Some(row) = batch.fields.first() {
-            if self.packet.is_some_and(|p| p >= row.packet_id) {
-                return Err(Error::Incomplete);
-            }
-            self.packet = Some(row.packet_id);
-        }
-        let next = self
-            .fields
-            .checked_add(batch.fields.len() as u64)
-            .ok_or(Error::Incomplete)?;
+        let ordinal = self.order.record(batch).ok_or(Error::Incomplete)?;
         let mut end = 0;
         for obs in observations
             .iter()
@@ -205,15 +195,11 @@ impl Builder {
             if obs.fields.start < end {
                 return Err(Error::Incomplete);
             }
-            let rows = batch
-                .fields
-                .get(obs.fields.clone())
-                .ok_or(Error::Incomplete)?;
+            let rows = obs.source(batch.fields).ok_or(Error::Incomplete)?;
             end = obs.fields.end;
-            let start = self.fields + obs.fields.start as u64;
+            let start = ordinal + obs.fields.start as u64;
             self.window(batch.schema, rows, start, &obs.value)?;
         }
-        self.fields = next;
         Ok(())
     }
 
@@ -274,19 +260,22 @@ impl Builder {
     ///
     /// Rejects missing callbacks, missing routes or conflicting definitions.
     pub fn finish(mut self, replay: &ReplaySummary) -> Result<History, Error> {
-        if let Some(error) = self.error {
-            return Err(error);
-        }
+        super::check_clock(self.error, replay.non_finite_frame_times, Error::Clock)?;
         let counts = replay
             .wire_counts
             .as_ref()
             .filter(|c| c.routes.contains(Route::GameplayEffects))
             .ok_or(Error::MissingWire)?;
         if self.branch.as_ref() != Some(&replay.metadata.header.replay_version.branch)
-            || self.fields != replay.field_rows
+            || !self
+                .order
+                .covers(replay.field_rows, replay.actor_rows, replay.packets)
             || &self.history.coverage.wire != counts.get(Route::GameplayEffects)
         {
             return Err(Error::Incomplete);
+        }
+        if !self.history.lifetimes.is_empty() && !super::ordered_registry(&replay.net_guids) {
+            return Err(Error::Definition);
         }
         for item in &self.history.lifetimes {
             let index = replay

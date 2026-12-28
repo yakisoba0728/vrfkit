@@ -87,7 +87,7 @@ fn emit(rig: &mut Rig, cp: bool, items: &[Members]) -> Result<Value, Error> {
     sink.current_actor_guid = 22;
     sink.current_object_guid = Some(42);
     let (raw, n) = array(items).finish();
-    sink.on_field(2, n, BitReader::with_bit_len(&raw, n.into()).unwrap());
+    sink.test_field(2, &raw, n);
     sink.records.finish_wire_block(sink.cache);
     let fields = &sink.records.fields;
     assert_eq!(

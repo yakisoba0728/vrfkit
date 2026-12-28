@@ -56,6 +56,7 @@ pub(crate) struct Pass<'a> {
     /// Packets walked, and so the next packet's id.
     pub packets: u32,
     pub frames: u32,
+    pub frame_times: Option<vrf_frame::FrameTimeRange>,
     pub frame_skips: FrameSkips,
     pub non_finite_frame_times: u64,
     /// The snapshot's block rows' checkpoint and
@@ -83,6 +84,7 @@ impl<'a> Pass<'a> {
             buffers: RecordBuffers::default(),
             packets: 0,
             frames: 0,
+            frame_times: None,
             frame_skips: FrameSkips::default(),
             non_finite_frame_times: 0,
             block_scope: None,
@@ -204,6 +206,9 @@ impl<'a> Pass<'a> {
                 counter: "frame count",
             })?;
         self.frame_skips.absorb(walk.skipped);
+        if let Some(times) = walk.frame_times {
+            self.frame_times = Some(self.frame_times.map_or(times, |range| range.union(times)));
+        }
         self.non_finite_frame_times += u64::from(walk.non_finite_times);
         Ok(())
     }

@@ -1,5 +1,4 @@
-//! Start with artificial array bits, let the ordinary sink project the
-//! children and then give the same callbacks to the ability reader.
+//! Exercise the ordinary sink and ability reader with synthetic arrays.
 
 mod effects;
 mod healing;
@@ -7,17 +6,18 @@ mod snapshots;
 mod windows;
 
 use super::*;
-use crate::ReplayReader;
-use crate::gameplay::tests::{batch, declaration, group, subject};
+use crate::gameplay::tests::{
+    batch, count_wire, declaration, group, open as actor, packet, refused, sample, subject, unique,
+};
 use crate::groups::{ARES_INVENTORY, BOMB_PLAYER_STATE as STATE};
 use crate::sink::{ArrayRoutePlan, ChannelState, ExportSink, ExportStats, RecordBuffers};
 use crate::wire::{self, Observation, Routes, Value};
-use crate::{ActorRecord, FieldRecord, FieldValue, PacketSchema};
+use crate::{ActorRecord, FieldRecord, FieldValue};
 use vrf_bitio::BitReader;
 use vrf_container::parse_event_chunk;
 use vrf_net::field::FieldSink;
 use vrf_schema::{NetFieldExport, NetFieldExportGroup, NetGuidCache, NetworkGuid};
-use vrf_testkit::{BitWrite, BitWriter, pack, replay_preamble, unpack};
+use vrf_testkit::{BitWrite, BitWriter, pack, unpack};
 
 const HERO: &str = "/Game/Characters/Vampire/Vampire_PC.Vampire_PC_C";
 const ABILITY: &str =
@@ -50,8 +50,12 @@ fn array(capacity: u32, writes: impl IntoIterator<Item = (u32, Members)>) -> Bit
     bits
 }
 
+fn first_slot(members: Members) -> BitWriter {
+    array(1, [(0, members)])
+}
+
 fn one(h: u32, bits: BitWriter) -> BitWriter {
-    array(1, [(0, vec![(h, bits)])])
+    first_slot(vec![(h, bits)])
 }
 
 fn amount(n: f32) -> BitWriter {
@@ -104,26 +108,13 @@ fn cast(total: f32) -> Members {
     let mut members = initial();
     members.insert(6, (9, one(10, point())));
     let mut e = effect(total);
-    e.push((
-        18,
-        array(1, [(0, vec![(19, guid(12)), (20, amount(total))])]),
-    ));
-    members.push((13, array(1, [(0, e)])));
+    e.push((18, first_slot(vec![(19, guid(12)), (20, amount(total))])));
+    members.push((13, first_slot(e)));
     members
 }
 
 fn target(n: f32) -> BitWriter {
     one(13, one(18, one(20, amount(n))))
-}
-
-fn actor(id: u32, class: &str) -> ActorRecord {
-    ActorRecord {
-        actor_net_guid: id,
-        channel_index: id,
-        class_path: Some(class.into()),
-        event: "open",
-        ..Default::default()
-    }
 }
 
 fn field(actor: u32, class: &str, (h, name, crc): (u32, &str, u32), value: u32) -> FieldRecord {
@@ -137,12 +128,8 @@ fn field(actor: u32, class: &str, (h, name, crc): (u32, &str, u32), value: u32) 
 }
 
 fn account(state: u32, digit: &str) -> FieldRecord {
-    let row = subject(state, digit);
-    let mut raw = vec![0xf8, 5, 0, 0, 0];
-    raw.extend(b"Riot\0");
-    raw.extend(row.raw_bits.unwrap());
     FieldRecord {
-        raw_bits: Some(raw.into()),
+        raw_bits: Some(unique(digit).into()),
         value: FieldValue::None,
         bit_count: 408,
         ..field(state, STATE, (20, "UniqueId", 1496955607), 0)
@@ -181,14 +168,7 @@ impl Fixture {
         Self::schema(|_| {})
     }
     fn schema(edit: impl FnOnce(&mut NetFieldExportGroup)) -> Self {
-        let mut summary = ReplayReader
-            .read_with_options(
-                &replay_preamble(),
-                ReadOptions::default().with_wire_routes(contexts::Builder::WIRE_ROUTES),
-                |_| Ok::<_, ()>(()),
-            )
-            .unwrap();
-        summary.metadata.header.replay_version.branch = "++Ares-Core+release-13.11".into();
+        let summary = sample("13.11", contexts::Builder::WIRE_ROUTES);
         let mut cache = NetGuidCache::new();
         let mut stats = NetFieldExportGroup::new(window::GROUP.into(), 1, 25);
         for handle in 2..=20 {
@@ -276,12 +256,9 @@ impl Fixture {
         observe(&ReplayEvent::Metadata(&self.summary.metadata))?;
         let first = self.actors.partition_point(|a| a.packet_id == 0);
         let records = ReplayRecords {
-            schema: PacketSchema(&self.cache),
-            actors: &self.actors[..first],
-            fields: &self.fields,
             wire_routes: Routes::only(contexts::Builder::WIRE_ROUTES),
             wire_values: Some(&self.calls),
-            ..batch(&[], &[])
+            ..packet(&self.cache, &self.actors[..first], &self.fields)
         };
         let event = ReplayEvent::Records(records);
         if let Err(e) = observe(&event) {
@@ -303,12 +280,7 @@ impl Fixture {
             ))?;
         }
         for obs in &self.calls {
-            self.summary
-                .wire_counts
-                .as_mut()
-                .unwrap()
-                .get_mut(obs.route)
-                .observe(&self.fields[obs.fields.clone()], &obs.value);
+            count_wire(&mut self.summary, &self.fields, obs);
         }
         self.summary.field_rows = self.fields.len() as u64;
         self.summary.actor_rows = self.actors.len() as u64;
@@ -330,7 +302,7 @@ impl Fixture {
 #[test]
 fn actual_sink_children_preserve_ordinals_and_only_written_values_change() {
     let mut f = Fixture::new();
-    let parent = f.add(array(1, [(0, cast(5.))]));
+    let parent = f.add(first_slot(cast(5.)));
     let next = f.add(target(0.));
     let last = f.add(one(12, unpack(&0_i32.to_le_bytes())));
     let h = f.collect().unwrap();
@@ -390,12 +362,12 @@ fn actual_sink_children_preserve_ordinals_and_only_written_values_change() {
 #[test]
 fn replacement_clears_descendants_and_an_empty_update_drops_the_previous_cast() {
     let mut f = Fixture::new();
-    f.add(array(1, [(0, cast(4.))]));
+    f.add(first_slot(cast(4.)));
     let mut second = initial();
-    second.push((13, array(1, [(0, effect(4.))])));
-    f.add(array(1, [(0, second)]));
+    second.push((13, first_slot(effect(4.))));
+    f.add(first_slot(second));
     f.add(array(0, []));
-    f.add(array(1, [(0, initial())]));
+    f.add(first_slot(initial()));
     let h = f.collect().unwrap();
     assert_eq!(h.updates[2].frames, 2..2);
     assert_eq!(h.coverage.empty_updates, 1);
@@ -411,14 +383,14 @@ fn replacement_clears_descendants_and_an_empty_update_drops_the_previous_cast() 
 
     for clear in [true, false] {
         let mut f = Fixture::new();
-        f.add(array(1, [(0, cast(3.))]));
+        f.add(first_slot(cast(3.)));
         if clear {
             f.add(array(0, []));
             f.add(target(4.));
         } else {
             let mut full = initial();
             full.push((13, one(16, amount(5.))));
-            f.add(array(1, [(0, full)]));
+            f.add(first_slot(full));
         }
         assert_eq!(f.collect(), Err(Error::Baseline));
     }
@@ -428,7 +400,7 @@ fn replacement_clears_descendants_and_an_empty_update_drops_the_previous_cast() 
 fn equal_identifiers_match_by_rank_from_the_end_and_follow_positions() {
     let mut f = Fixture::new();
     f.add(array(2, [(0, cast(2.)), (1, cast(6.))]));
-    f.add(array(1, [(0, cast(7.))]));
+    f.add(first_slot(cast(7.)));
     let h = f.collect().unwrap();
     assert_eq!(
         h.casts,
@@ -454,7 +426,7 @@ fn equal_identifiers_match_by_rank_from_the_end_and_follow_positions() {
 fn ambiguous_effect_or_target_never_supplies_a_predecessor() {
     for duplicate_effect in [false, true] {
         let mut f = Fixture::new();
-        f.add(array(1, [(0, cast(3.))]));
+        f.add(first_slot(cast(3.)));
         let mut e = effect(4.);
         let vals = vec![(19, guid(12)), (20, amount(4.))];
         let mut targets = vec![(0, vals.clone())];
@@ -467,7 +439,7 @@ fn ambiguous_effect_or_target_never_supplies_a_predecessor() {
             effects.push((1, e))
         }
         f.add(one(13, array(effects.len() as u32, effects)));
-        f.add(array(1, [(0, cast(5.))]));
+        f.add(first_slot(cast(5.)));
         let h = f.collect().unwrap();
         assert_eq!(h.changes.len(), if duplicate_effect { 4 } else { 3 });
         for change in &h.changes[1..] {
@@ -496,7 +468,7 @@ fn player_and_body_are_independent_and_only_earlier_claims_count() {
             3 => f.fields.push(field(2, HERO, PLAYER, 0)),
             _ => f.fields[0].time_ms = 1200,
         }
-        f.add(array(1, [(0, cast(3.))]));
+        f.add(first_slot(cast(3.)));
         if let Some(row) = later {
             f.fields.push(row)
         }
@@ -518,7 +490,10 @@ fn player_and_body_are_independent_and_only_earlier_claims_count() {
 fn a_controlled_pawn_requires_its_own_state_instigator_and_all_three_owners() {
     const PAWN: &str = "/Game/Characters/Rift/S0/Ability_X/WorldTargeting/Rift_TargetingForm_PC.Rift_TargetingForm_PC_C";
     const BODY: &str = "/Game/Characters/Rift/Rift_PC.Rift_PC_C";
-    for invalid in 0..=5 {
+    for (invalid, owner) in (0..5)
+        .map(|i| (Some(i), 6))
+        .chain([0, 2, 3, 12, 14, 6].map(|owner| (None, owner)))
+    {
         let mut f = Fixture::new();
         group(&mut f.cache, 8, PAWN, &[PLAYER, INSTIGATOR, OWNER]);
         group(&mut f.cache, 9, BODY, &[PLAYER, OWNER]);
@@ -529,19 +504,24 @@ fn a_controlled_pawn_requires_its_own_state_instigator_and_all_three_owners() {
         let mut writes = [
             field(2, PAWN, PLAYER, 12),
             field(2, PAWN, INSTIGATOR, 14),
-            field(2, PAWN, OWNER, 6),
-            field(14, BODY, OWNER, 6),
-            field(12, STATE, OWNER, 6),
+            field(2, PAWN, OWNER, owner),
+            field(14, BODY, OWNER, owner),
+            field(12, STATE, OWNER, owner),
         ];
-        if invalid < writes.len() {
-            let row = &mut writes[invalid];
+        if let Some(index) = invalid {
+            let row = &mut writes[index];
             row.value = FieldValue::I64(0);
             row.raw_bits = Some(vec![0].into());
         }
         f.fields.extend(writes);
-        f.add(array(1, [(0, cast(1.))]));
+        f.add(first_slot(cast(1.)));
+        if owner & 1 != 0 {
+            assert_eq!(f.collect(), Err(Error::Actor));
+            continue;
+        }
         let h = f.collect().unwrap();
-        if invalid < 5 {
+        if invalid.is_some() || owner != 6 {
+            assert_eq!(h.coverage.controlled_updates, 0, "{owner} {invalid:?}");
             assert!(h.updates[0].possession.is_none());
             assert!(h.frames[0].source.is_none());
         } else {
@@ -566,5 +546,254 @@ fn a_controlled_pawn_requires_its_own_state_instigator_and_all_three_owners() {
             );
             assert_eq!(h.frames[0].source.unwrap().character_net_guid, 14);
         }
+    }
+}
+
+#[test]
+fn generated_enum_checksums_use_complete_live_member_names() {
+    for h in [4, 6] {
+        let (name, crc) = window::signature(h, false).unwrap();
+        let signature = crate::wire::enums::signature(crc).unwrap();
+        assert!(signature.verifies(name));
+        assert!(!signature.verifies(signature.property));
+    }
+}
+
+#[test]
+fn statistic_identity_requires_the_code_full_table_and_wire_key() {
+    use Statistic as S;
+    const GLOBAL: &str =
+        "/Game/Characters/Global/StringTables/Characters_Global_Strings.Characters_Global_Strings";
+    const REPORT: &str =
+        "/Game/UI/InGame/CombatReport/AbilityEffects_Strings.AbilityEffects_Strings";
+    const MATCH: &str =
+        "/Game/UI/Screens/OutOfGame/MainMenu/MatchDetails/UI_Match_Strings.UI_Match_Strings";
+    #[rustfmt::skip]
+    let expected = [
+        (0, S::EnemiesBlinded, GLOBAL, "EnemiesBlinded"),
+        (1, S::DamageDealt, REPORT, "DamageDealt"),
+        (2, S::Kills, REPORT, "Kills"),
+        (3, S::Assists, MATCH, "Assists"),
+        (4, S::EnemiesDazed, REPORT, "EnemiesDazed"),
+        (5, S::EnemiesDisplaced, REPORT, "EnemiesDisplaced"),
+        (6, S::EnemiesRevealed, REPORT, "EnemiesRevealed"),
+        (7, S::EnemiesBlocked, REPORT, "EnemiesBlocked"),
+        (8, S::EnemiesNearsighted, GLOBAL, "EnemiesNearsighted"),
+        (9, S::HealingDone, REPORT, "HealingDone"),
+        (10, S::AlliesStimmed, REPORT, "AlliesStimmed"),
+        (12, S::EnemiesSlowed, REPORT, "EnemiesSlowed"),
+        (13, S::DamageReceived, MATCH, "DamageReceived"),
+        (14, S::BoostKills, REPORT, "BoostKills"),
+        (15, S::EnemiesSpotted, REPORT, "EnemiesSpotted"),
+        (16, S::EnemiesVulnerabled, GLOBAL, "EnemiesVulnerabled"),
+        (17, S::AlliesBlinded, GLOBAL, "AlliesBlinded"),
+        (18, S::EnemiesDetained, REPORT, "EnemiesDetained"),
+        (19, S::EnemiesSuppressed, GLOBAL, "EnemiesSuppressed"),
+        (25, S::ShotsFired, GLOBAL, "AbilityStat_ShotsFired"),
+        (27, S::TimeSprinting, REPORT, "TimeSprinting"),
+        (35, S::EnemiesMarked, REPORT, "EnemiesMarked"),
+        (36, S::EnemiesSeized, REPORT, "EnemiesSeized"),
+        (50, S::AlliesConcussed, REPORT, "AlliesConcussed"),
+        (51, S::AlliesSeized, REPORT, "AlliesSeized"),
+        (53, S::AlliesMarked, REPORT, "AlliesMarked"),
+        (56, S::AlliesSlowed, GLOBAL, "AlliesSlowed"),
+        (57, S::EnemiesJammed, GLOBAL, "EnemiesJammed"),
+        (62, S::UtilDestroyed, GLOBAL, "UtilDestroyed"),
+        (65, S::DebuffResisted, GLOBAL, "DebuffResisted"),
+        (67, S::AlliesHealed, GLOBAL, "AlliesHealed"),
+        (68, S::EnemiesHealed, GLOBAL, "EnemiesHealed"),
+        (73, S::AlliesDetained, GLOBAL, "AlliesDetained"),
+    ];
+    assert_eq!(expected.len(), 33);
+    assert_eq!(S::ALL, expected.map(|(_, kind, _, _)| kind));
+    for code in 0..=u8::MAX {
+        let kind = expected.iter().find(|e| e.0 == code).map(|e| e.1);
+        assert_eq!(S::from_code(code), kind, "code {code}");
+    }
+    for (code, kind, table, key) in expected {
+        assert_eq!((kind.code(), kind.table(), kind.key()), (code, table, key));
+        let mut label = Label {
+            table,
+            key: key.into(),
+        };
+        assert_eq!(S::resolve(code, &label), Some(kind));
+        assert_eq!(S::resolve(code ^ 1, &label), None);
+        label.table = if table == GLOBAL { REPORT } else { GLOBAL };
+        assert_eq!(S::resolve(code, &label), None);
+        label.table = table.rsplit('.').next().unwrap();
+        assert_eq!(S::resolve(code, &label), None);
+        label.table = table;
+        label.key = key.to_ascii_lowercase().into();
+        assert_eq!(S::resolve(code, &label), None);
+    }
+}
+
+#[test]
+fn statistics_queries_retain_unknown_labels_and_sparse_changes() {
+    let mut f = Fixture::bound();
+    f.add(first_slot(cast(2.)));
+    f.add(target(3.));
+    f.add(one(13, one(15, text(window::GLOBAL, "HealingDone"))));
+    let h = f.collect().unwrap();
+    assert_eq!(h.changes().len(), 3);
+    let results = h
+        .changes_for(Statistic::HealingDone)
+        .map(|(change, effect)| (change.frame, effect.targets[0].value.value))
+        .collect::<Vec<_>>();
+    assert_eq!(results, [(0, 2.), (1, 3.)]);
+    assert_eq!(h.changes_for(Statistic::EnemiesHealed).count(), 0);
+    let mut change = h.changes()[2].clone();
+    let effect = h.effect(&change).unwrap();
+    assert_eq!(effect.statistic_kind(), None);
+    assert_eq!(effect.statistic.value, 9);
+    assert_eq!(effect.label.value.table, window::GLOBAL);
+    change.effect = u8::MAX;
+    assert_eq!(h.effect(&change), None);
+    change.frame = usize::MAX;
+    assert_eq!(h.effect(&change), None);
+}
+
+#[test]
+fn empty_targets_are_a_change_once_and_replacement_drops_presence() {
+    let mut f = Fixture::new();
+    let mut start = initial();
+    start.push((13, first_slot(effect(4.))));
+    f.add(first_slot(start.clone()));
+    f.add(one(13, one(18, array(0, []))));
+    f.add(one(13, one(18, array(0, []))));
+    f.add(one(12, unpack(&3_i32.to_le_bytes())));
+    f.add(first_slot(start));
+    f.add(one(13, array(0, [])));
+    f.add(first_slot(initial()));
+    let h = f.collect().unwrap();
+    assert!(h.changes().iter().map(|c| c.frame).eq([0, 1, 4]));
+    for c in &h.changes()[1..] {
+        assert_eq!(c.delta.difference(), Some(0.));
+        assert!(c.targets.is_empty());
+    }
+    for i in 0..7 {
+        let p = h.presence(i).unwrap();
+        assert_eq!(p.effects, i != 6);
+        assert!(!p.locations);
+        assert_eq!(p.targets(0), (1..=3).contains(&i));
+        assert!(!p.targets(usize::MAX));
+    }
+    assert!(h.presence(7).is_none());
+}
+
+#[test]
+fn trimming_an_effect_drops_target_presence_before_an_append() {
+    let mut f = Fixture::new();
+    let mut second = effect(5.);
+    second[0].1 = unpack(&[1])[..7].to_vec();
+    second[1].1 = text(window::REPORT, "DamageDealt");
+    let mut with_targets = second.clone();
+    with_targets.push((18, array(0, [])));
+    let mut start = initial();
+    start.push((13, array(2, [(0, effect(3.)), (1, with_targets)])));
+    f.add(first_slot(start));
+    f.add(one(13, one(16, amount(4.))));
+    f.add(one(13, array(2, [(1, second)])));
+    let h = f.collect().unwrap();
+    assert!(h.presence(0).unwrap().targets(1));
+    assert!(!h.presence(1).unwrap().targets(1));
+    assert!(!h.presence(2).unwrap().targets(1));
+}
+
+pub(crate) fn example_cast(phase: u8, offset: f32) -> (History, crate::gameplay::RoundTable) {
+    use crate::gameplay::{PhaseTransition, PlayedRound, RoundPhase, RoundTable};
+    let mut f = Fixture::new();
+    let mut members = cast(1.);
+    members[3] = (6, unpack(&[phase]));
+    members[4] = (7, amount(offset));
+    f.add(first_slot(members));
+    let h = f.collect().unwrap();
+    let declaration = h.rounds()[0];
+    let round = PlayedRound {
+        declaration: Some(declaration),
+        open_ms: 90,
+        reset_ms: Some(90),
+        start_ms: Some(100),
+        buy_end_ms: Some(201),
+        post_round_ms: Some(1000),
+        ..Default::default()
+    };
+    let transitions = [(0, 90, 2), (1, 100, 3), (2, 201, 4), (4, 1000, 5)]
+        .map(|(field_row_ordinal, time_ms, value)| PhaseTransition {
+            field_row_ordinal,
+            time_ms,
+            phase: RoundPhase::from_wire(value),
+        })
+        .to_vec();
+    (
+        h,
+        RoundTable {
+            played: vec![round],
+            starts: vec![declaration],
+            transitions,
+            ..Default::default()
+        },
+    )
+}
+
+#[test]
+fn cast_estimates_keep_phases_separate_and_round_only_the_sum() {
+    use crate::gameplay::RoundPhase;
+    for code in 0..=255 {
+        assert_eq!(RoundPhase::from_wire(code).wire_value(), code);
+    }
+    for (phase, origin) in [(2, 90), (3, 100), (4, 201), (5, 1000)] {
+        let (h, table) = example_cast(phase, 0.0625);
+        let clock = h.cast_clock(0, &table).unwrap();
+        assert_eq!(clock.reported_phase.wire_value(), phase);
+        assert_eq!(clock.before_update.unwrap().phase, RoundPhase::BuyPhaseEnd);
+        assert_eq!(
+            clock.through_ms.unwrap().phase,
+            RoundPhase::UnnamedPostRound
+        );
+        assert_eq!(clock.observed_ms, 1000);
+        assert_eq!(clock.buy_end.unwrap().time_ms, 263.5);
+        let estimate = clock.reported.unwrap();
+        assert_eq!(estimate.origin_ms, origin);
+        assert_eq!(estimate.time_ms, f64::from(origin) + 62.5);
+        assert_eq!(estimate.observation_lag_ms, 937.5 - f64::from(origin));
+        assert_eq!(clock.agreed_ms(), (phase == 4).then_some(264));
+    }
+    for (origin, offset, expected) in [
+        (200, 0.0625, Some(262)),
+        (201, 0.0625, Some(264)),
+        (u32::MAX - 125, 0.125, Some(u32::MAX)),
+        (u32::MAX - 124, 0.125, None),
+    ] {
+        let (h, mut table) = example_cast(4, offset);
+        table.played[0].buy_end_ms = Some(origin);
+        let clock = h.cast_clock(0, &table).unwrap();
+        assert_eq!(clock.agreed_ms(), expected, "{origin} {offset}");
+    }
+}
+
+#[test]
+fn cast_estimates_refuse_ambiguous_or_missing_origins_and_unusable_offsets() {
+    let (h, mut table) = example_cast(3, 0.);
+    table.played[0].buy_end_ms = None;
+    let clock = h.cast_clock(0, &table).unwrap();
+    assert_eq!(clock.reported.unwrap().time_ms, 100.);
+    assert_eq!(clock.buy_end, None);
+    assert_eq!(clock.agreed_ms(), None);
+    assert_eq!(h.cast_clock(1, &table), None);
+    table.played.push(table.played[0].clone());
+    assert_eq!(h.cast_clock(0, &table), None);
+    table.played.pop();
+    table.played[0].declaration.as_mut().unwrap().time_ms += 1;
+    assert_eq!(h.cast_clock(0, &table), None);
+    for phase in [6, 255] {
+        let (h, table) = example_cast(phase, 0.);
+        let clock = h.cast_clock(0, &table).unwrap();
+        assert!(clock.reported.is_none() && clock.buy_end.is_some());
+        assert_eq!(clock.agreed_ms(), None);
+    }
+    for (offset, expected) in [(0., Some(201)), (-0.0625, None), (5_000_000., None)] {
+        let (h, table) = example_cast(4, offset);
+        assert_eq!(h.cast_clock(0, &table).unwrap().agreed_ms(), expected);
     }
 }

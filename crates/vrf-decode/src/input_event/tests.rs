@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_bits::field;
 use vrf_testkit::{BitWrite, BitWriter};
 
 const EARLY: &str = "++Ares-Core+release-13.05";
@@ -13,6 +14,18 @@ fn window(tag: u32, body: &[bool], trailer: u8) -> BitWriter {
     b
 }
 
+fn timed(pressed: bool, code: u64, time: f32) -> BitWriter {
+    window(0, BitWriter::new().bit(pressed).bits(code, 4).f32(time), 0)
+}
+
+fn item(tag: u32, guid: u32, trailer: u8) -> BitWriter {
+    window(tag, BitWriter::new().int_packed(guid), trailer)
+}
+
+fn interaction(code: u8, pressed: bool, trailer: u8) -> BitWriter {
+    window(10, BitWriter::new().u8(code).bit(pressed), trailer)
+}
+
 fn read(w: &BitWriter) -> Result<InputEvent, Error> {
     let (data, width) = w.finish();
     decode(&data, width, EARLY)
@@ -22,7 +35,7 @@ fn read(w: &BitWriter) -> Result<InputEvent, Error> {
 fn timed_button_is_a_code_and_clock_even_on_a_release_run() {
     let mut prior = None;
     for code in 0..15 {
-        let w = window(0, BitWriter::new().bit(false).bits(code, 4).f32(32.25), 0);
+        let w = timed(false, code, 32.25);
         let (bytes, width) = w.finish();
         assert_eq!(width, 64);
         assert_eq!(
@@ -41,12 +54,7 @@ fn timed_button_is_a_code_and_clock_even_on_a_release_run() {
         prior = Some(old);
     }
     assert_eq!(
-        read(&window(
-            0,
-            BitWriter::new().bit(true).bits(0, 4).f32(-1.0),
-            0
-        ))
-        .unwrap(),
+        read(&timed(true, 0, -1.0)).unwrap(),
         InputEvent::TimedButton {
             pressed: true,
             code: 0,
@@ -59,7 +67,7 @@ fn timed_button_is_a_code_and_clock_even_on_a_release_run() {
 fn packed_references_start_before_the_legacy_flag_bit() {
     for guid in [0, 802, 40_000] {
         for trailer in [0, 1] {
-            let event = read(&window(4, BitWriter::new().int_packed(guid), trailer)).unwrap();
+            let event = read(&item(4, guid, trailer)).unwrap();
             assert_eq!(
                 event,
                 InputEvent::Equip {
@@ -70,7 +78,7 @@ fn packed_references_start_before_the_legacy_flag_bit() {
         }
         if guid != 0 {
             assert_eq!(
-                read(&window(8, BitWriter::new().int_packed(guid), 0)).unwrap(),
+                read(&item(8, guid, 0)).unwrap(),
                 InputEvent::Relinquish {
                     item_net_guid: guid
                 }
@@ -84,31 +92,26 @@ fn shifted_slot_selection_reads_the_second_item_instead_of_a_plausible_third() {
     for pressed in [false, true] {
         let bits = window(1, BitWriter::new().bit(pressed).bits(13, 8).bits(1, 2), 0);
         let (bytes, n) = bits.finish();
-        assert_eq!(
-            decode(&bytes, n, SHIFTED).unwrap(),
-            InputEvent::SlotButton {
-                pressed,
-                slot: 13,
-                item_index: 1
-            }
-        );
-        assert_eq!(
-            decode(&bytes, n, EARLY).unwrap(),
-            InputEvent::SlotButton {
-                pressed,
-                slot: 13,
-                item_index: 2
-            }
-        );
+        for (branch, item_index) in [(SHIFTED, 1), (EARLY, 2)] {
+            assert_eq!(
+                decode(&bytes, n, branch),
+                Ok(InputEvent::SlotButton {
+                    pressed,
+                    slot: 13,
+                    item_index
+                })
+            );
+        }
     }
 }
 
 #[test]
 fn every_ten_bit_selection_needs_the_measured_build_slot_and_index() {
     let early = [(12, 1), (12, 2), (13, 1), (13, 2), (13, 3)];
-    let late = [(13, 1), (13, 2), (14, 1), (14, 2)];
+    let late = [(13, 1), (13, 2), (14, 1), (14, 2), (14, 3)];
     for (branch, stride, pairs) in [
         (EARLY, 128, early.as_slice()),
+        ("++Ares-Core+release-13.10", 256, &late[..4]),
         (SHIFTED, 256, late.as_slice()),
         ("++Ares-Core+release-13.09", 0, &[][..]),
         ("++Ares-Core+release-china-13.11", 0, &[][..]),
@@ -123,12 +126,14 @@ fn every_ten_bit_selection_needs_the_measured_build_slot_and_index() {
                     .find(|&(slot, index)| word == u64::from(slot) + stride * u64::from(index))
             });
             assert_eq!(
-                decode(&bytes, n, branch).ok(),
-                expected.map(|(slot, item_index)| InputEvent::SlotButton {
-                    pressed: true,
-                    slot,
-                    item_index
-                }),
+                decode(&bytes, n, branch),
+                expected
+                    .map(|(slot, item_index)| InputEvent::SlotButton {
+                        pressed: true,
+                        slot,
+                        item_index
+                    })
+                    .ok_or(Error::Unsupported),
                 "{branch} word {word}"
             );
         }
@@ -136,9 +141,35 @@ fn every_ten_bit_selection_needs_the_measured_build_slot_and_index() {
 }
 
 #[test]
+fn fourth_item_is_scoped_to_both_edges_of_slot_14_on_13_11() {
+    for pressed in [false, true] {
+        let (bytes, n) =
+            window(1, BitWriter::new().bit(pressed).bits(14, 8).bits(3, 2), 0).finish();
+        assert_eq!(
+            decode(&bytes, n, SHIFTED),
+            Ok(InputEvent::SlotButton {
+                pressed,
+                slot: 14,
+                item_index: 3
+            })
+        );
+        for build in [
+            EARLY,
+            "++Ares-Core+release-13.10",
+            "++Ares-Core+release-china-13.11",
+        ] {
+            assert_eq!(decode(&bytes, n, build), Err(Error::Unsupported));
+        }
+    }
+}
+
+#[test]
 fn unknown_builds_and_unmeasured_relinquish_calls_fail_closed() {
-    let (raw, n) = window(8, BitWriter::new().int_packed(666), 0).finish();
-    assert!(decode(&raw, n, SHIFTED).is_ok());
+    let (raw, n) = item(8, 666, 0).finish();
+    assert_eq!(
+        decode(&raw, n, SHIFTED),
+        Ok(InputEvent::Relinquish { item_net_guid: 666 })
+    );
     for branch in [
         "13.11",
         "++Ares-Core+release-14.11",
@@ -146,7 +177,7 @@ fn unknown_builds_and_unmeasured_relinquish_calls_fail_closed() {
         "++Ares-Core+release-12.11",
         "++Ares-Core+release-13.00",
     ] {
-        assert!(matches!(decode(&raw, n, branch), Err(Error::Unsupported)));
+        assert_eq!(decode(&raw, n, branch), Err(Error::Unsupported));
     }
 }
 
@@ -167,17 +198,13 @@ fn slot_jump_and_interaction_have_different_bit_orders() {
             InputEvent::Jump { pressed }
         );
         for code in [1, 254] {
-            let payload = BitWriter::new().bits(code, 8).bit(pressed).clone();
             assert_eq!(
-                read(&window(10, &payload, 0)).unwrap(),
-                InputEvent::Interaction {
-                    code: code as u8,
-                    pressed
-                }
+                read(&interaction(code, pressed, 0)),
+                Ok(InputEvent::Interaction { code, pressed })
             );
         }
     }
-    let clear = window(10, BitWriter::new().bits(255, 8).bit(false), 0);
+    let clear = interaction(255, false, 0);
     assert_eq!(
         read(&clear).unwrap(),
         InputEvent::Interaction {
@@ -189,58 +216,67 @@ fn slot_jump_and_interaction_have_different_bit_orders() {
 
 #[test]
 fn reject_wrong_width_noncanonical_reference_and_unseen_fields() {
+    use Error::{Framing, Reference, Unsupported};
     for time in [f32::NAN, f32::INFINITY, -0.5] {
-        assert!(
-            read(&window(
-                0,
-                BitWriter::new().bit(true).bits(1, 4).f32(time),
-                0
-            ))
-            .is_err()
-        );
+        assert_eq!(read(&timed(true, 1, time)), Err(Error::Time));
     }
-    for bad in [
-        window(2, &[true, false], 0),
-        window(3, &[true, true], 0),
-        window(3, &[true], 0),
-        window(3, &[true, false], 1),
-        window(1, BitWriter::new().bit(true).bits(32, 7).bits(0, 3), 0),
-        window(1, BitWriter::new().bit(true).bits(1, 7).bits(1, 3), 0),
-        window(8, BitWriter::new().int_packed(0), 0),
-        window(8, BitWriter::new().int_packed(802), 1),
-        window(4, BitWriter::new().int_packed(801), 0),
-        window(4, BitWriter::new().int_packed(802), 2),
-        window(4, BitWriter::new().bits(1, 8).bits(0, 8), 0),
-        window(4, BitWriter::new().int_packed(802).bits(0, 8), 0),
-        window(10, BitWriter::new().bits(254, 8).bit(true), 1),
-        window(10, BitWriter::new().bits(255, 8).bit(true), 0),
-        window(10, BitWriter::new().bits(0, 8).bit(false), 0),
+    for (bad, error) in [
+        (window(2, &[true, false], 0), Unsupported),
+        (window(3, &[true, true], 0), Unsupported),
+        (window(3, &[true], 0), Unsupported),
+        (window(3, &[true, false], 1), Framing),
+        (
+            window(1, BitWriter::new().bit(true).bits(32, 7).bits(0, 3), 0),
+            Unsupported,
+        ),
+        (
+            window(1, BitWriter::new().bit(true).bits(1, 7).bits(1, 3), 0),
+            Unsupported,
+        ),
+        (item(8, 0, 0), Unsupported),
+        (item(8, 802, 1), Framing),
+        (item(4, 801, 0), Reference),
+        (item(4, 802, 2), Framing),
+        (
+            window(4, BitWriter::new().bits(1, 8).bits(0, 8), 0),
+            Reference,
+        ),
+        (
+            window(4, BitWriter::new().int_packed(802).bits(0, 8), 0),
+            Reference,
+        ),
+        (interaction(254, true, 1), Framing),
+        (interaction(255, true, 0), Unsupported),
+        (interaction(0, false, 0), Unsupported),
     ] {
-        assert!(read(&bad).is_err());
+        assert_eq!(read(&bad), Err(error));
     }
 }
 
 #[test]
 fn padding_prefix_and_every_truncation_are_checked() {
     for mut bits in [
-        window(0, BitWriter::new().bit(true).bits(6, 4).f32(0.25), 0),
+        timed(true, 6, 0.25),
         window(1, BitWriter::new().bit(true).bits(4, 7).bits(0, 3), 0),
         window(3, &[true, false], 0),
-        window(4, BitWriter::new().int_packed(4_400), 1),
-        window(8, BitWriter::new().int_packed(40_000), 0),
-        window(10, BitWriter::new().bits(1, 8).bit(true), 0),
+        item(4, 4_400, 1),
+        item(8, 40_000, 0),
+        interaction(1, true, 0),
     ] {
         assert!(read(&bits).is_ok());
         let (mut bytes, full) = bits.finish();
         for n in 0..full {
-            assert!(decode(&bytes[..(n as usize).div_ceil(8)], n, EARLY).is_err());
+            assert_eq!(
+                decode(&bytes[..(n as usize).div_ceil(8)], n, EARLY),
+                Err(Error::Framing)
+            );
         }
         bytes.push(0);
-        assert!(decode(&bytes, full, EARLY).is_err());
-        assert!(decode(&bytes, full + 8, EARLY).is_err());
+        assert_eq!(decode(&bytes, full, EARLY), Err(Error::Framing));
+        assert_eq!(decode(&bytes, full + 8, EARLY), Err(Error::Framing));
         for i in 8 + usize::from(bytes[0] >> 1)..bits.len() - 8 {
             bits[i] = true;
-            assert!(read(&bits).is_err(), "pad bit {i}");
+            assert_eq!(read(&bits), Err(Error::Framing), "pad bit {i}");
             bits[i] = false;
         }
         bits[0] = true;
@@ -276,14 +312,10 @@ fn malformed_prefix_and_body_error_variants_are_preserved() {
 
 fn capture(data: &BitWriter, player_id: i32) -> BitWriter {
     let mut rpc = BitWriter::new();
-    rpc.bit(false)
-        .int_packed(1)
-        .int_packed(32)
-        .i32(player_id)
-        .int_packed(2)
-        .int_packed(data.bit_len())
-        .extend_bits(data)
-        .int_packed(0);
+    rpc.bit(false);
+    field(&mut rpc, 0, BitWriter::new().i32(player_id));
+    field(&mut rpc, 1, data);
+    rpc.int_packed(0);
     rpc
 }
 
@@ -327,13 +359,13 @@ fn input_call_checks_every_header_bit_and_consumes_exactly_one_rpc() {
 fn full_input_calls_and_standalone_windows_agree_at_every_bit_alignment() {
     let layout = Layout::for_branch(EARLY).unwrap();
     for data in [
-        window(0, BitWriter::new().bit(false).bits(6, 4).f32(-1.0), 0),
+        timed(false, 6, -1.0),
         window(1, BitWriter::new().bit(true).bits(12 + 128, 10), 0),
         window(3, &[true, false], 0),
-        window(4, BitWriter::new().int_packed(0), 1),
-        window(4, BitWriter::new().int_packed(128), 0),
-        window(8, BitWriter::new().int_packed(65_536), 0),
-        window(10, BitWriter::new().u8(254).bit(true), 0),
+        item(4, 0, 1),
+        item(4, 128, 0),
+        item(8, 65_536, 0),
+        interaction(254, true, 0),
     ] {
         for offset in 0..8 {
             let rpc = capture(&data, i32::MIN);

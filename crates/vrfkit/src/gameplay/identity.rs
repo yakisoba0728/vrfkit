@@ -33,11 +33,10 @@ pub struct SpawnedCharacterObservation<'a> {
 
 /// Project the proven PlayerState `SpawnedCharacter` relation.
 ///
-/// The existing Python `player_identity` tool establishes this body criterion;
-/// `Owner`, `PossessedCharacter` and a pawn's `PlayerState` do not establish it.
-/// This helper accepts BombPlayerState and its canonical Swiftplay alias, the
-/// measured checksum, an actor field, one u32 integer overlay and a completely
-/// consumed, minimally packed GUID equal to that overlay. Other names return `Ok(None)`.
+/// Requires an actor field on BombPlayerState or its Swiftplay alias, the
+/// measured checksum and a minimally packed GUID matching the u32 overlay.
+/// A zero GUID clears the relation. A nonzero body must differ from the state.
+/// Other names return `Ok(None)`.
 ///
 /// # Errors
 ///
@@ -56,11 +55,13 @@ pub fn spawned_character_observation(
     {
         return Err(IdentityError::FieldIdentity);
     }
+    let net_guid = checked_guid(field)?;
+    if net_guid == field.actor_net_guid {
+        return Err(IdentityError::FieldIdentity);
+    }
     Ok(Some(SpawnedCharacterObservation {
         player_state_net_guid: field.actor_net_guid,
-        character: ActorReference {
-            net_guid: checked_guid(field)?,
-        },
+        character: ActorReference { net_guid },
         source: field,
     }))
 }
@@ -100,7 +101,7 @@ pub(super) fn checked_guid(field: &FieldRecord) -> Result<u32, IdentityError> {
 #[derive(Debug, Clone, Copy, Error, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum IdentityError {
-    #[error("SpawnedCharacter has an unsupported group, subobject, actor or checksum")]
+    #[error("SpawnedCharacter has an unsupported declaration or references its own state")]
     FieldIdentity,
     #[error("SpawnedCharacter lacks one unambiguous u32 integer overlay")]
     FieldValue,

@@ -1,5 +1,4 @@
-//! Exact NetGUID windows and measured inventory, reward, voice, force-module
-//! and ability tuning arrays.
+//! Exact NetGUID windows and measured sparse or dense property and RPC arrays.
 //!
 //! The caller verifies the enclosing property or RPC, branch and live
 //! declarations before decoding. Handles here are zero-based. A refusal
@@ -9,8 +8,16 @@
 use crate::wire;
 use vrf_bitio::{BitError, BitReader};
 
+mod recon;
+mod references;
 mod rewards;
+mod rift;
+mod selection;
+pub use recon::{RevealDelta, RevealDuration, RevealLayout, RevealWrite};
+pub use references::ReferenceList;
 pub use rewards::{RewardWrite, TrackedRewards, tracked_rewards};
+pub use rift::{RiftTimer, RiftUpdate};
+pub use selection::{Selection, SelectionAttachment, SelectionLayout};
 
 #[cfg(test)]
 mod tests;
@@ -35,11 +42,11 @@ pub enum Error {
 
 type Result<T> = std::result::Result<T, Error>;
 
-fn expect(r: &mut BitReader<'_>, key: u8) -> Result<()> {
+pub(crate) fn expect(r: &mut BitReader<'_>, key: u8) -> Result<()> {
     wire::expect_small(r, key, Error::Layout)
 }
 
-fn packed(r: &mut BitReader<'_>) -> Result<u32> {
+pub(crate) fn packed(r: &mut BitReader<'_>) -> Result<u32> {
     r.read_minimal_int_packed()?.ok_or(Error::Window)
 }
 
@@ -65,13 +72,13 @@ fn dense<T>(
     )
 }
 
-fn member<'a>(r: &mut BitReader<'a>, handle: u8) -> Result<BitReader<'a>> {
+pub(crate) fn member<'a>(r: &mut BitReader<'a>, handle: u8) -> Result<BitReader<'a>> {
     expect(r, handle + 1)?;
     let bits = packed(r)?;
     Ok(r.sub_reader(bits.into())?)
 }
 
-fn fixed(r: &mut BitReader<'_>, handle: u8, bits: u8) -> Result<()> {
+pub(crate) fn fixed(r: &mut BitReader<'_>, handle: u8, bits: u8) -> Result<()> {
     expect(r, handle + 1)?;
     expect(r, bits)
 }
@@ -202,24 +209,30 @@ fn sparse<T>(
     raw: &[u8],
     bits: u32,
     max: u8,
-    mut row: impl FnMut(&mut BitReader<'_>, u8) -> Result<T>,
+    row: impl FnMut(&mut BitReader<'_>, u8) -> Result<T>,
 ) -> Result<(u8, Vec<T>)> {
     let mut r = wire::window(raw, bits, Error::Window)?;
-    let capacity = packed(&mut r)?;
+    let result = sparse_reader(&mut r, max, row)?;
+    r.at_end().then_some(result).ok_or(Error::Window)
+}
+
+fn sparse_reader<T>(
+    r: &mut BitReader<'_>,
+    max: u8,
+    mut row: impl FnMut(&mut BitReader<'_>, u8) -> Result<T>,
+) -> Result<(u8, Vec<T>)> {
+    let capacity = packed(r)?;
     if capacity > u32::from(max) {
         return Err(Error::Layout);
     }
     let mut writes = Vec::new();
     let mut next = 0;
-    while let Some(index) = packed(&mut r)?.checked_sub(1) {
+    while let Some(index) = packed(r)?.checked_sub(1) {
         if index < next || index >= capacity {
             return Err(Error::Layout);
         }
         next = index + 1;
-        writes.push(row(&mut r, index as u8)?);
-    }
-    if !r.at_end() {
-        return Err(Error::Window);
+        writes.push(row(r, index as u8)?);
     }
     Ok((capacity as u8, writes))
 }

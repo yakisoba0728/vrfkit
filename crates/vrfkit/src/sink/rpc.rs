@@ -16,6 +16,9 @@ use vrf_decode::{
 };
 use vrf_schema::{NetFieldExportGroup, NetGuidCache};
 
+use crate::groups::{
+    BOMB_STATE_CNC, DOWNED_BASE, DOWNED_POINT, SWIFT_STATE_CNC, TEMPORARY_BASE, TEMPORARY_POINT,
+};
 use vrf_export::FieldValue;
 
 use super::field_names::ParamInfo;
@@ -122,9 +125,6 @@ const PROJECTILE_PATH_BLOCK_GROUP: &str =
     "/Script/ShooterGame.PrecalculatedProjectileMovementComponent_ClassNetCache";
 /// The spike-alarm RPC whose `SpottedCharactersOnDeath` struct array is expanded.
 const ALARM_FUNCTION: &str = "SoundTheAlarm";
-const ALARM_BLOCK_GROUP: &str = "/Game/GameModes/Bomb/BombGameState.BombGameState_C_ClassNetCache";
-const ALARM_SWIFT_BLOCK_GROUP: &str = "/Game/GameModes/_Development/Swiftplay_EndOfRoundCredits\
-/Swiftplay_EoRCredits_GameState.Swiftplay_EoRCredits_GameState_C_ClassNetCache";
 
 /// Which life-change struct array an RPC parameter is, before the branch picks
 /// its member layout.
@@ -167,15 +167,17 @@ pub(crate) fn declares_life_change(
     const BASE: [u32; 5] = [771135212, 1477578271, 1537455328, 4098809706, 3883502598];
     const SECTION: [u32; 5] = [785272984, 1916404200, 2548634715, 1295195562, 68895389];
     const HEAL: [u32; 5] = [163390906, 432306714, 1180204994, 3211876783, 2136162893];
-    const DOWN: [u32; 5] = [1586954979, 2985638132, 2384793873, 1890135745, 592661714];
     let checksums = match group.path.as_str() {
         "/Script/ShooterGame.DamageableComponent:MulticastNotifyDamage_Point" => POINT,
         "/Script/ShooterGame.DamageableComponent:MulticastNotifyDamage_Base" => BASE,
         "/Script/ShooterGame.DamageableComponent:MulticastSectionLifeChange" => SECTION,
         "/Script/ShooterGame.DamageableComponent:MulticastNotifyHeal"
         | "/Script/ShooterGame.DamageableComponent:MulticastNotifyOverhealDecay" => HEAL,
-        "/Script/ShooterGame.ShooterGameState:MulticastReceivePlayerTemporaryDeathEvent_Point" => {
-            DOWN
+        TEMPORARY_POINT | DOWNED_POINT => {
+            [1586954979, 2985638132, 2384793873, 1890135745, 592661714]
+        }
+        TEMPORARY_BASE | DOWNED_BASE => {
+            [3810534704, 3104845624, 3993067715, 3252486140, 3294617829]
         }
         _ => return false,
     };
@@ -680,8 +682,8 @@ impl ExportSink<'_> {
         // Swiftplay's game state under the same parameter group.
         let spotted_characters_array = route.spotted_characters
             && self.admits(MeasuredArrayRoute::SpottedCharactersOnDeath)
-            && (self.current_group_path.as_ref() == ALARM_BLOCK_GROUP
-                || self.current_group_path.as_ref() == ALARM_SWIFT_BLOCK_GROUP)
+            && (self.current_group_path.as_ref() == BOMB_STATE_CNC
+                || self.current_group_path.as_ref() == SWIFT_STATE_CNC)
             && self.declares_spotted_members(call);
         if spotted_characters_array {
             let emitted = self.emit_strict_array_leaves(
@@ -878,25 +880,43 @@ impl ExportSink<'_> {
         scratch: &mut String,
         names: &mut super::intern::NameInterner,
     ) -> Option<Arc<str>> {
-        if let Some(base) = current_group_path.strip_suffix(vrf_schema::CLASS_NET_CACHE_SUFFIX) {
-            let candidate = super::paths::joined_path(scratch, [base, ":", function_name]);
-            if cache.get_group_by_path(&candidate).is_some() {
-                return Some(names.intern(&candidate));
-            }
-        }
-
-        // Most groups have no colon here. Test that byte before comparing
-        // the whole function name, even when the name itself contains ':'.
-        let width = function_name.len() + 1;
-        let mut matches = cache.groups().iter().filter(|group| {
-            let path = group.path.as_bytes();
-            path.len() >= width
-                && path[path.len() - width] == b':'
-                && path.ends_with(function_name.as_bytes())
-        });
-        let only = matches.next()?;
-        matches.next().is_none().then(|| names.intern(&only.path))
+        rpc_parameter_group(
+            cache,
+            current_group_path,
+            function_name,
+            scratch,
+            |name, _| names.intern(name),
+        )
     }
+}
+
+/// Keep the queried spelling for the row path, and the actual group for
+/// packet-local lookups, even when the cache resolves a direct alias.
+pub(crate) fn rpc_parameter_group<'a, T>(
+    cache: &'a NetGuidCache,
+    current_group_path: &str,
+    function_name: &str,
+    scratch: &mut String,
+    select: impl FnOnce(&str, &'a NetFieldExportGroup) -> T,
+) -> Option<T> {
+    if let Some(base) = current_group_path.strip_suffix(vrf_schema::CLASS_NET_CACHE_SUFFIX) {
+        let candidate = super::paths::joined_path(scratch, [base, ":", function_name]);
+        if let Some(group) = cache.get_group_by_path(&candidate) {
+            return Some(select(&candidate, group));
+        }
+    }
+
+    // Most groups have no colon here. Test that byte before comparing
+    // the whole function name, even when the name itself contains ':'.
+    let width = function_name.len() + 1;
+    let mut matches = cache.groups().iter().filter(|group| {
+        let path = group.path.as_bytes();
+        path.len() >= width
+            && path[path.len() - width] == b':'
+            && path.ends_with(function_name.as_bytes())
+    });
+    let only = matches.next()?;
+    matches.next().is_none().then(|| select(&only.path, only))
 }
 
 /// Handle, admitted bit widths, path suffix and type for one RPC array member.
@@ -1005,8 +1025,8 @@ pub(super) fn copy_raw_bits(
 /// members sit at 10-13, 1-4 or 2-5. The damage RPCs on 13.10 shift their
 /// four members to 11-14 ([`LifeChangeKind::schema`]). `MulticastNotifyHeal`
 /// and `MulticastNotifyOverhealDecay` name theirs `LifeChangeBySection`.
-/// Temporary-death Point is admitted on 13.10 and 13.11 only; earlier
-/// temporary-death and Downed routes stay raw.
+/// Only late temporary-death Point calls gain exported children. The
+/// opt-in wire decoder reads the other layouts from the original parent.
 fn life_change_kind_for_param(
     function_name: &str,
     param_name: Option<&str>,
@@ -1026,11 +1046,7 @@ fn life_change_kind_for_param(
     }
 }
 
-/// The member type of a life-change leaf, matched on the schema's name (handles
-/// move between functions, names do not). `ChangedComponent` resolves through
-/// `net_guids` to a `*DamageSection` actor on >99.98% of rows, `sum(DeltaLife)`
-/// matches the RPC's own scalar total on every call, and `bAliveAfterChange`
-/// is one bit on every row and agrees with the sibling `bAliveAfterDamage`.
+/// The four section names are stable across RPC-specific handle shifts.
 fn life_change_member_type(path: &str) -> Option<FieldType> {
     if path.ends_with("ChangedComponent") {
         Some(FieldType::ObjectNetGuid)
@@ -1085,6 +1101,7 @@ fn effect_error_kind(err: &EffectBlobError) -> DecodeErrorKind {
 
 #[cfg(test)]
 mod tests {
+    use crate::sink::{ExportStats, RecordBuffers, test_fixtures::Rig};
     use std::collections::BTreeSet;
     use std::sync::Arc;
 
@@ -1314,7 +1331,6 @@ mod tests {
 
     #[test]
     fn life_change_cannot_relabel_a_shifted_or_retyped_declaration() {
-        use crate::sink::test_fixtures::{Rig, rpc_parameter};
         let function = "MulticastNotifyDamage_Point";
         let mut array = BitWriter::new();
         array.int_packed(1).int_packed(1);
@@ -1342,18 +1358,13 @@ mod tests {
                         (14, "bAliveAfterChange", 3_155_865_075),
                     ],
                 );
-                let (raw, width) = rpc_parameter(10, &array);
                 let mut sink = rig.sink();
                 sink.set_retain_rows(retain);
                 sink.enable_measured_array_routes(&format!("++Ares-Core+release-{branch}"));
                 sink.set_current_group_path(Arc::from(
                     "/Script/ShooterGame.DamageableComponent_ClassNetCache",
                 ));
-                assert!(sink.try_parse_rpc_params(
-                    8,
-                    vrf_bitio::BitReader::with_bit_len(&raw, width.into()).unwrap(),
-                    Some(function)
-                ));
+                sink.test_parameter(8, function, 10, &array);
                 let refused = u64::from(count == 1);
                 assert_eq!(sink.stats.fields_emitted, count);
                 assert_eq!(sink.stats.array_leaf_refusals, refused);
@@ -1386,14 +1397,13 @@ mod tests {
         bits
     }
 
-    fn parse_temporary_death(
-        branch: &str,
-        function: &str,
-        param: &str,
-        array: &BitWriter,
-    ) -> (crate::sink::RecordBuffers, crate::sink::ExportStats) {
-        parse_array_parameter(branch, function, param, array, true)
-    }
+    const POINT: &str = "MulticastReceivePlayerTemporaryDeathEvent_Point";
+    const CHANGES: &str = "LifeChangeEvents";
+    const LATE: [&str; 3] = [
+        "++Ares-Core+release-13.10",
+        "++Ares-Core+release-13.11",
+        "++Ares-Core+release-china-13.11",
+    ];
 
     fn parse_array_parameter(
         branch: &str,
@@ -1401,9 +1411,7 @@ mod tests {
         param: &str,
         array: &BitWriter,
         retain: bool,
-    ) -> (crate::sink::RecordBuffers, crate::sink::ExportStats) {
-        use crate::sink::test_fixtures::{Rig, rpc_parameter};
-
+    ) -> (RecordBuffers, ExportStats) {
         let mut rig = Rig::default();
         rig.declare_group(
             7,
@@ -1417,38 +1425,40 @@ mod tests {
                 (16, "bAliveAfterChange", 592_661_714),
             ],
         );
-        let (raw, width) = rpc_parameter(12, array);
-        let stats = {
-            let mut sink = rig.sink();
-            sink.set_retain_rows(retain);
-            sink.enable_measured_array_routes(branch);
-            sink.set_current_group_path(Arc::from(
-                "/Game/GameModes/Bomb/BombGameState.BombGameState_C_ClassNetCache",
-            ));
-            assert!(sink.try_parse_rpc_params(
-                8,
-                vrf_bitio::BitReader::with_bit_len(&raw, u64::from(width)).unwrap(),
-                Some(function),
-            ));
-            sink.stats.clone()
-        };
-        (rig.records, stats)
+        let mut sink = rig.sink();
+        sink.set_retain_rows(retain);
+        sink.enable_measured_array_routes(branch);
+        sink.set_current_group_path(
+            "/Game/GameModes/Bomb/BombGameState.BombGameState_C_ClassNetCache".into(),
+        );
+        sink.test_parameter(8, function, 12, array);
+        (rig.records, rig.stats)
+    }
+
+    fn parse_both(
+        function: &str,
+        param: &str,
+        array: &BitWriter,
+    ) -> (RecordBuffers, ExportStats, ExportStats) {
+        let run = |retain| parse_array_parameter(LATE[0], function, param, array, retain);
+        let (rows, retained) = run(true);
+        let (empty, checked) = run(false);
+        assert!(empty.fields.is_empty());
+        assert_eq!(checked.counters(), retained.counters());
+        let parent = rows.fields.last().unwrap();
+        assert_eq!(
+            parent.raw_bits.as_deref(),
+            Some(array.finish().0.as_slice())
+        );
+        assert_eq!(parent.bit_count, array.bit_len());
+        (rows, retained, checked)
     }
 
     #[test]
     fn temporary_death_measured_point_adds_typed_children_and_keeps_raw_parent() {
-        for branch in [
-            "++Ares-Core+release-13.10",
-            "++Ares-Core+release-13.11",
-            "++Ares-Core+release-china-13.11",
-        ] {
+        for branch in LATE {
             let array = temporary_death_array(32);
-            let (records, stats) = parse_temporary_death(
-                branch,
-                "MulticastReceivePlayerTemporaryDeathEvent_Point",
-                "LifeChangeEvents",
-                &array,
-            );
+            let (records, stats) = parse_array_parameter(branch, POINT, CHANGES, &array, true);
             assert_eq!(records.fields.len(), 5);
             let children = &records.fields[..4];
             let parent = &records.fields[4];
@@ -1493,38 +1503,18 @@ mod tests {
     fn temporary_death_array_expansion_requires_the_measured_branch_rpc_and_param() {
         let array = temporary_death_array(32);
         for (branch, function, param) in [
+            ("++Ares-Core+release-13.08", POINT, CHANGES),
+            ("++Ares-Core+release-13.09", POINT, CHANGES),
+            ("++Ares-Core+release-13.12", POINT, CHANGES),
             (
-                "++Ares-Core+release-13.08",
-                "MulticastReceivePlayerTemporaryDeathEvent_Point",
-                "LifeChangeEvents",
-            ),
-            (
-                "++Ares-Core+release-13.09",
-                "MulticastReceivePlayerTemporaryDeathEvent_Point",
-                "LifeChangeEvents",
-            ),
-            (
-                "++Ares-Core+release-13.12",
-                "MulticastReceivePlayerTemporaryDeathEvent_Point",
-                "LifeChangeEvents",
-            ),
-            (
-                "++Ares-Core+release-13.10",
+                LATE[0],
                 "MulticastReceivePlayerTemporaryDeathEvent_Base",
-                "LifeChangeEvents",
+                CHANGES,
             ),
-            (
-                "++Ares-Core+release-13.10",
-                "MulticastReceivePlayerDownedEvent_Point",
-                "LifeChangeEvents",
-            ),
-            (
-                "++Ares-Core+release-13.10",
-                "MulticastReceivePlayerTemporaryDeathEvent_Point",
-                "LifeChangeBySection",
-            ),
+            (LATE[0], "MulticastReceivePlayerDownedEvent_Point", CHANGES),
+            (LATE[0], POINT, "LifeChangeBySection"),
         ] {
-            let (records, stats) = parse_temporary_death(branch, function, param, &array);
+            let (records, stats) = parse_array_parameter(branch, function, param, &array, true);
             assert_eq!(records.fields.len(), 1, "{branch} {function} {param}");
             assert_eq!(
                 records.fields[0].raw_bits.as_deref(),
@@ -1534,27 +1524,14 @@ mod tests {
         }
     }
 
-    /// The sink reads the layout family from the branch for every registered
-    /// build: the temporary-death children appear on exactly the builds pinned
-    /// to the 13.10 layout, and on none of the others.
     #[test]
     fn temporary_death_children_follow_the_pinned_layout_of_every_supported_branch() {
         let array = temporary_death_array(32);
         let mut expanded = Vec::new();
         for version in vrf_transform::ALL_VERSIONS {
             let branch = version.branch();
-            let (records, stats) = parse_temporary_death(
-                branch,
-                "MulticastReceivePlayerTemporaryDeathEvent_Point",
-                "LifeChangeEvents",
-                &array,
-            );
-            let release_1310 = [
-                "++Ares-Core+release-13.10",
-                "++Ares-Core+release-13.11",
-                "++Ares-Core+release-china-13.11",
-            ]
-            .contains(&branch);
+            let (records, stats) = parse_array_parameter(branch, POINT, CHANGES, &array, true);
+            let release_1310 = LATE.contains(&branch);
             assert_eq!(
                 records.fields.len(),
                 if release_1310 { 5 } else { 1 },
@@ -1570,43 +1547,17 @@ mod tests {
 
     #[test]
     fn temporary_death_array_malformed_windows_keep_raw_and_count_failures() {
-        let parse = |array: &BitWriter, retain| {
-            parse_array_parameter(
-                "++Ares-Core+release-13.10",
-                "MulticastReceivePlayerTemporaryDeathEvent_Point",
-                "LifeChangeEvents",
-                array,
-                retain,
-            )
-        };
-
         let mut truncated = temporary_death_array(32);
         truncated.truncate(truncated.len() - 20);
-        let (rows, retained) = parse(&truncated, true);
-        let (empty, checked) = parse(&truncated, false);
-        assert!(empty.fields.is_empty());
-        assert_eq!(checked.counters(), retained.counters());
+        let (rows, retained, _) = parse_both(POINT, CHANGES, &truncated);
         assert_eq!(rows.fields.len(), 1, "only the raw parent");
-        let parent = &rows.fields[0];
-        assert_eq!(
-            parent.raw_bits.as_deref(),
-            Some(truncated.finish().0.as_slice())
-        );
-        assert_eq!(parent.bit_count, truncated.bit_len());
         assert!(!retained.array.is_clean());
         assert_eq!(retained.array.errors, 1);
         assert_eq!(retained.array.fields_emitted, 3, "attempted leaves");
         assert_eq!(retained.array_leaf_decode_errors, 0);
 
-        let bad = temporary_death_array(31);
-        let (rows, retained) = parse(&bad, true);
-        let (empty, checked) = parse(&bad, false);
-        assert!(empty.fields.is_empty());
-        assert_eq!(checked.counters(), retained.counters());
+        let (rows, retained, _) = parse_both(POINT, CHANGES, &temporary_death_array(31));
         assert_eq!(rows.fields.len(), 5, "four framed children and parent");
-        let parent = rows.fields.last().unwrap();
-        assert_eq!(parent.raw_bits.as_deref(), Some(bad.finish().0.as_slice()));
-        assert_eq!(parent.bit_count, bad.bit_len());
         assert!(retained.array.is_clean());
         assert_eq!(retained.array.fields_emitted, 4);
         assert_eq!(retained.array_leaf_decode_errors, 1);
@@ -1626,26 +1577,8 @@ mod tests {
             .extend_bits(body)
             .extend_bits(body)
             .int_packed(0);
-        let parse = |retain| {
-            parse_array_parameter(
-                "++Ares-Core+release-13.10",
-                "MulticastReceivePlayerTemporaryDeathEvent_Point",
-                "LifeChangeEvents",
-                &array,
-                retain,
-            )
-        };
-        let (rows, retained) = parse(true);
-        let (empty, checked) = parse(false);
-        assert!(empty.fields.is_empty());
-        assert_eq!(checked.counters(), retained.counters());
+        let (rows, retained, _) = parse_both(POINT, CHANGES, &array);
         assert_eq!(rows.fields.len(), 1, "only the raw parent");
-        let parent = &rows.fields[0];
-        assert_eq!(
-            parent.raw_bits.as_deref(),
-            Some(array.finish().0.as_slice())
-        );
-        assert_eq!(parent.bit_count, array.bit_len());
         assert!(retained.array.is_clean());
         assert_eq!(retained.array.fields_emitted, 8, "attempted leaves");
         assert_eq!(retained.array_leaf_decode_errors, 1);
@@ -1675,22 +1608,10 @@ mod tests {
             let (blob, width) = float_effect(value);
             let mut bits = vrf_testkit::unpack(&blob);
             bits.truncate(width as usize);
-            let parse = |retain| {
-                parse_array_parameter(
-                    "++Ares-Core+release-13.10",
-                    "PlayEffect",
-                    "FloatValues",
-                    &bits,
-                    retain,
-                )
-            };
-            let (rows, retained) = parse(true);
-            let (empty, checked) = parse(false);
-            assert!(empty.fields.is_empty());
+            let (rows, retained, checked) = parse_both("PlayEffect", "FloatValues", &bits);
             assert_eq!(rows.fields.len(), 1);
             assert_eq!(rows.fields[0].raw_bits.as_deref(), Some(blob.as_slice()));
             assert_eq!(rows.fields[0].value_str().is_some(), expected.is_none());
-            assert_eq!(checked.counters(), retained.counters());
             for stats in [checked, retained] {
                 assert_eq!(stats.effect_blobs_decoded, u64::from(expected.is_none()));
                 assert_eq!(stats.overlay.decoded_err, u64::from(expected.is_some()));
@@ -1755,14 +1676,9 @@ mod tests {
         assert!(memo.0.contains_key(empty.as_slice()));
     }
 
-    /// Effect-blob failures share the overlay's error report, so each cause
-    /// prints its own label. Every variant has a case, checked against the list
-    /// the variant match below is generated from: the match has no wildcard, so
-    /// a new variant does not compile until listed, and a listed variant without
-    /// a case fails here.
     #[test]
     fn effect_failures_print_the_label_of_their_cause() {
-        // Generated from one list, so the list and the match cannot disagree.
+        // The exhaustive match makes new error variants a compile-time failure.
         macro_rules! variants {
             ($($variant:ident),+ $(,)?) => {
                 (
@@ -1794,9 +1710,10 @@ mod tests {
             MissingTerminator,
             NonZeroTerminator,
         );
+        use EffectBlobError::*;
         let cases = [
             (
-                EffectBlobError::BitIo(BitError::Eof {
+                BitIo(BitError::Eof {
                     position: 0,
                     length: 8,
                     requested: 8,
@@ -1804,75 +1721,62 @@ mod tests {
                 "EOF",
             ),
             (
-                EffectBlobError::BitIo(BitError::MalformedIntPacked { position: 0 }),
+                BitIo(BitError::MalformedIntPacked { position: 0 }),
                 "Malformed",
             ),
+            (BitIo(BitError::InvalidString { position: 0 }), "Malformed"),
+            (MissingTerminator { context: "array" }, "EOF"),
             (
-                EffectBlobError::BitIo(BitError::InvalidString { position: 0 }),
-                "Malformed",
-            ),
-            (
-                EffectBlobError::MissingTerminator { context: "array" },
-                "EOF",
-            ),
-            (
-                EffectBlobError::PayloadOverread {
+                PayloadOverread {
                     declared: 16,
                     consumed: 32,
                 },
                 "EOF",
             ),
-            (EffectBlobError::ResidualBits { remaining: 16 }, "Residual"),
+            (ResidualBits { remaining: 16 }, "Residual"),
             (
-                EffectBlobError::PayloadUnderread {
+                PayloadUnderread {
                     declared: 32,
                     consumed: 16,
                 },
                 "Residual",
             ),
-            (EffectBlobError::NonFiniteFloat { index: 0 }, "Rejected"),
+            (NonFiniteFloat { index: 0 }, "Rejected"),
             (
-                EffectBlobError::ArrayCountTooLarge {
+                ArrayCountTooLarge {
                     count: 300,
                     max: 256,
                 },
                 "Rejected",
             ),
-            (EffectBlobError::NonZeroTerminator { value: 1 }, "Malformed"),
-            (EffectBlobError::ElementFieldCount { found: 3 }, "Malformed"),
-            // A declared width past the window is an overlong length prefix,
-            // `Malformed` like an overlay string's, not an EOF.
+            (NonZeroTerminator { value: 1 }, "Malformed"),
+            (ElementFieldCount { found: 3 }, "Malformed"),
+            // An excessive declared width invalidates the length prefix.
             (
-                EffectBlobError::PayloadTooLarge {
+                PayloadTooLarge {
                     bits: 64,
                     remaining: 32,
                 },
                 "Malformed",
             ),
+            (IndexOutOfBounds { index: 2, count: 2 }, "Malformed"),
             (
-                EffectBlobError::IndexOutOfBounds { index: 2, count: 2 },
-                "Malformed",
-            ),
-            (
-                EffectBlobError::NonAscendingIndex {
+                NonAscendingIndex {
                     index: 0,
                     previous: 0,
                 },
                 "Malformed",
             ),
+            (TooManyFields { context: "element" }, "Malformed"),
             (
-                EffectBlobError::TooManyFields { context: "element" },
-                "Malformed",
-            ),
-            (
-                EffectBlobError::BitLengthExceedsBuffer {
+                BitLengthExceedsBuffer {
                     bits: 64,
                     available: 32,
                 },
                 "Malformed",
             ),
             (
-                EffectBlobError::UnexpectedPayloadWidth {
+                UnexpectedPayloadWidth {
                     context: "float value",
                     expected: 32,
                     found: 16,
@@ -1880,30 +1784,23 @@ mod tests {
                 "Malformed",
             ),
             (
-                EffectBlobError::NonAdjacentHandles {
+                NonAdjacentHandles {
                     first: 1,
                     second: 3,
                 },
                 "Malformed",
             ),
             (
-                EffectBlobError::InconsistentHandleBase {
+                InconsistentHandleBase {
                     expected: 1,
                     found: 3,
                 },
                 "Malformed",
             ),
         ];
-        let printed: Vec<(String, String)> = cases
-            .iter()
-            .map(|(err, _)| (format!("{err:?}"), effect_error_kind(err).to_string()))
-            .collect();
-        let wanted: Vec<(String, String)> = cases
-            .iter()
-            .map(|(err, want)| (format!("{err:?}"), (*want).to_owned()))
-            .collect();
-        assert_eq!(printed, wanted);
-
+        for (err, label) in &cases {
+            assert_eq!(effect_error_kind(err).to_string(), *label, "{err:?}");
+        }
         let reached: BTreeSet<&str> = cases.iter().map(|(err, _)| variant_of(err)).collect();
         assert_eq!(
             reached,

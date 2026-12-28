@@ -66,6 +66,10 @@ pub struct Inventory {
 }
 
 impl Inventory {
+    pub(crate) fn slot_checksum(slot: usize) -> Option<u32> {
+        SLOT_CHECKSUMS.get(slot).copied()
+    }
+
     pub(in crate::gameplay) fn contents(
         &self,
         actor: u32,
@@ -125,10 +129,8 @@ impl InputSummary {
             return Ok(());
         }
         let slot = row.handle.checked_sub(2).ok_or(Error::Inventory)? as usize;
-        if slot >= SLOT_CHECKSUMS.len()
-            || slot == 16 && layout != ModifierLayout::Shifted
-            || row.compatible_checksum != Some(SLOT_CHECKSUMS[slot])
-        {
+        let crc = Inventory::slot_checksum(slot).ok_or(Error::Inventory)?;
+        if slot == 16 && layout != ModifierLayout::Shifted || row.compatible_checksum != Some(crc) {
             return Err(Error::Inventory);
         }
         let binding = SlotSelection {

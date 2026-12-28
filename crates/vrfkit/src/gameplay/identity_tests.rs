@@ -18,19 +18,31 @@ fn actor(packet: u32, guid: u32, channel: u32, event: &'static str) -> ActorReco
     }
 }
 
+impl MainIdentityTimeline {
+    #[track_caller]
+    fn step(&mut self, packet: u32, events: &[(u32, u32, &'static str)], claims: &[(u32, u32)]) {
+        let actors: Vec<_> = events
+            .iter()
+            .map(|&(guid, channel, event)| actor(packet, guid, channel, event))
+            .collect();
+        let fields: Vec<_> = claims
+            .iter()
+            .map(|&(state, pawn)| declaration(packet, state, pawn))
+            .collect();
+        self.observe_packet(packet, &actors, &fields).unwrap();
+    }
+}
+
 fn known() -> MainIdentityTimeline {
     let mut timeline = MainIdentityTimeline::new();
-    timeline
-        .observe_packet(
-            1,
-            &[actor(1, STATE, STATE, "open"), actor(1, BODY, BODY, "open")],
-            &[declaration(1, STATE, BODY)],
-        )
-        .unwrap();
+    timeline.step(
+        1,
+        &[(STATE, STATE, "open"), (BODY, BODY, "open")],
+        &[(STATE, BODY)],
+    );
     timeline
 }
 
-/// The outcome with its exact unresolved reason: the reasons are the contract.
 fn status(timeline: &MainIdentityTimeline, guid: u32, packet: u32) -> &'static str {
     match timeline.resolve_before_packet(ActorReference { net_guid: guid }, packet) {
         IdentityResolution::Null => "null",
@@ -107,57 +119,59 @@ fn body_projection_preserves_complete_borrowed_evidence_and_null() {
 }
 
 #[test]
+fn a_player_state_cannot_declare_itself_as_its_spawned_body() {
+    let mut timeline = known();
+    let field = declaration(2, STATE, STATE);
+    assert_eq!(
+        spawned_character_observation(&field).unwrap_err(),
+        IdentityError::FieldIdentity
+    );
+    assert_eq!(
+        timeline.observe_packet(2, &[], &[field]),
+        Err(IdentityError::FieldIdentity)
+    );
+    assert_eq!(status(&timeline, BODY, 3), "invalid");
+    let mut fresh = known();
+    fresh.step(2, &[], &[(STATE, 0)]);
+    assert_eq!(status(&fresh, BODY, 3), "no reference");
+}
+
+#[test]
 fn identity_and_overlay_mutations_are_rejected_without_changing_raw() {
     let original = declaration(1, STATE, BODY);
-    let mut variants = Vec::new();
-    let mut row = original.clone();
-    row.group_path = "/Game/Other.Other_C".into();
-    variants.push(row);
-    let mut row = original.clone();
-    row.object_net_guid = Some(0);
-    variants.push(row);
-    let mut row = original.clone();
-    row.actor_net_guid = 0;
-    variants.push(row);
-    let mut row = original.clone();
-    row.compatible_checksum = None;
-    variants.push(row);
-    let mut row = original.clone();
-    row.compatible_checksum = Some(17);
-    variants.push(row);
-    for row in variants {
+    for case in 0..5 {
+        let mut row = original.clone();
+        match case {
+            0 => row.group_path = "/Game/Other.Other_C".into(),
+            1 => row.object_net_guid = Some(0),
+            2 => row.actor_net_guid = 0,
+            3 => row.compatible_checksum = None,
+            _ => row.compatible_checksum = Some(17),
+        }
         assert_eq!(
             spawned_character_observation(&row).unwrap_err(),
             IdentityError::FieldIdentity
         );
         assert_eq!(row.raw_bits, original.raw_bits);
     }
-    for value in [None, Some(-1), Some(i64::from(u32::MAX) + 1)] {
-        let mut row = original.clone();
-        row.value = value.map_or(FieldValue::None, FieldValue::I64);
+    for value in [
+        FieldValue::None,
+        FieldValue::I64(-1),
+        FieldValue::I64(i64::from(u32::MAX) + 1),
+        FieldValue::Bool(false),
+        FieldValue::F64(51.),
+        FieldValue::Str("51".into()),
+    ] {
+        let row = FieldRecord {
+            value,
+            ..original.clone()
+        };
         assert_eq!(
             spawned_character_observation(&row).unwrap_err(),
             IdentityError::FieldValue
         );
+        assert_eq!(row.raw_bits, original.raw_bits);
     }
-    let mut row = original.clone();
-    row.value = FieldValue::Bool(false);
-    assert_eq!(
-        spawned_character_observation(&row).unwrap_err(),
-        IdentityError::FieldValue
-    );
-    row.value = FieldValue::None;
-    row.value = FieldValue::F64(51.0);
-    assert_eq!(
-        spawned_character_observation(&row).unwrap_err(),
-        IdentityError::FieldValue
-    );
-    row.value = FieldValue::None;
-    row.value = FieldValue::Str("51".into());
-    assert_eq!(
-        spawned_character_observation(&row).unwrap_err(),
-        IdentityError::FieldValue
-    );
 }
 
 #[test]
@@ -200,17 +214,9 @@ fn packed_guid_negative_controls_require_exact_value_width_and_termination() {
 #[test]
 fn later_evidence_never_backfills_earlier_or_same_packet_boundaries() {
     let mut timeline = MainIdentityTimeline::new();
-    timeline
-        .observe_packet(
-            1,
-            &[actor(1, STATE, STATE, "open"), actor(1, BODY, BODY, "open")],
-            &[],
-        )
-        .unwrap();
+    timeline.step(1, &[(STATE, STATE, "open"), (BODY, BODY, "open")], &[]);
     assert_eq!(status(&timeline, BODY, 2), "no reference");
-    timeline
-        .observe_packet(2, &[], &[declaration(2, STATE, BODY)])
-        .unwrap();
+    timeline.step(2, &[], &[(STATE, BODY)]);
     assert_eq!(status(&timeline, BODY, 1), "no reference");
     assert_eq!(status(&timeline, BODY, 2), "no reference");
     assert_eq!(status(&timeline, BODY, 3), "resolved");
@@ -237,31 +243,19 @@ fn timeline_owns_reused_callback_buffers_and_requires_observed_lifetimes() {
     assert_eq!(status(&timeline, BODY, 2), "lifecycle");
     field.raw_bits.as_mut().unwrap()[0] = 0;
     field.value = FieldValue::I64(0);
-    timeline
-        .observe_packet(
-            2,
-            &[actor(2, STATE, STATE, "open"), actor(2, BODY, BODY, "open")],
-            &[],
-        )
-        .unwrap();
+    timeline.step(2, &[(STATE, STATE, "open"), (BODY, BODY, "open")], &[]);
     assert_eq!(status(&timeline, BODY, 3), "previous lifetime"); // State lifetime starts after the write.
-    timeline
-        .observe_packet(3, &[], &[declaration(3, STATE, BODY)])
-        .unwrap();
+    timeline.step(3, &[], &[(STATE, BODY)]);
     assert_eq!(status(&timeline, BODY, 4), "resolved");
 }
 
 #[test]
 fn null_then_reconnect_keeps_historical_relation_without_current_backfill() {
     let mut timeline = known();
-    timeline
-        .observe_packet(2, &[], &[declaration(2, STATE, 0)])
-        .unwrap();
+    timeline.step(2, &[], &[(STATE, 0)]);
     assert_eq!(status(&timeline, BODY, 2), "resolved");
     assert_eq!(status(&timeline, BODY, 3), "no reference");
-    timeline
-        .observe_packet(3, &[actor(3, 75, 75, "open")], &[declaration(3, STATE, 75)])
-        .unwrap();
+    timeline.step(3, &[(75, 75, "open")], &[(STATE, 75)]);
     assert_eq!(status(&timeline, BODY, 4), "no reference");
     assert_eq!(status(&timeline, 75, 4), "resolved");
     assert_eq!(status(&timeline, 75, 2), "no reference");
@@ -271,9 +265,7 @@ fn null_then_reconnect_keeps_historical_relation_without_current_backfill() {
 #[test]
 fn conflicting_states_are_explicit_and_preserve_both_source_declarations() {
     let mut timeline = known();
-    timeline
-        .observe_packet(2, &[actor(2, 19, 19, "open")], &[declaration(2, 19, BODY)])
-        .unwrap();
+    timeline.step(2, &[(19, 19, "open")], &[(19, BODY)]);
     let IdentityResolution::Ambiguous { declarations } =
         timeline.resolve_before_packet(ActorReference { net_guid: BODY }, 3)
     else {
@@ -287,9 +279,7 @@ fn conflicting_states_are_explicit_and_preserve_both_source_declarations() {
         [(STATE, 1), (19, 2)]
     );
     assert_eq!(status(&timeline, BODY, 2), "resolved");
-    timeline
-        .observe_packet(3, &[actor(3, 19, 19, "close")], &[])
-        .unwrap();
+    timeline.step(3, &[(19, 19, "close")], &[]);
     assert_eq!(status(&timeline, BODY, 4), "resolved");
 }
 
@@ -318,9 +308,7 @@ fn ambiguity_orders_live_states_and_excludes_earlier_ended_or_retired_writes() {
     );
     let closes = [30, 40].map(|g| actor(3, g, g, "close"));
     timeline.observe_packet(3, &closes, &[]).unwrap();
-    timeline
-        .observe_packet(4, &[actor(4, 40, 40, "open")], &[])
-        .unwrap();
+    timeline.step(4, &[(40, 40, "open")], &[]);
     assert_eq!(order(&timeline, 5), [(7, 2), (STATE, 1), (19, 2)]);
     assert_eq!(status(&timeline, BODY, 2), "resolved");
 }
@@ -328,16 +316,10 @@ fn ambiguity_orders_live_states_and_excludes_earlier_ended_or_retired_writes() {
 #[test]
 fn dormancy_and_dormant_channel_reuse_do_not_destroy_identity() {
     let mut timeline = known();
-    timeline
-        .observe_packet(2, &[actor(2, BODY, BODY, "dormant")], &[])
-        .unwrap();
-    timeline
-        .observe_packet(3, &[actor(3, 99, BODY, "open")], &[])
-        .unwrap();
+    timeline.step(2, &[(BODY, BODY, "dormant")], &[]);
+    timeline.step(3, &[(99, BODY, "open")], &[]);
     assert_eq!(status(&timeline, BODY, 4), "resolved");
-    timeline
-        .observe_packet(4, &[actor(4, BODY, 72, "open")], &[])
-        .unwrap();
+    timeline.step(4, &[(BODY, 72, "open")], &[]);
     assert_eq!(status(&timeline, BODY, 5), "resolved");
     let IdentityResolution::Resolved(body) =
         timeline.resolve_before_packet(ActorReference { net_guid: BODY }, 5)
@@ -354,13 +336,9 @@ fn close_and_active_channel_replacement_retire_lifetimes() {
         timeline.observe_packet(2, &[event], &[]).unwrap();
         assert_eq!(status(&timeline, BODY, 2), "resolved");
         assert_eq!(status(&timeline, BODY, 3), "lifecycle");
-        timeline
-            .observe_packet(3, &[actor(3, BODY, 72, "open")], &[])
-            .unwrap();
+        timeline.step(3, &[(BODY, 72, "open")], &[]);
         assert_eq!(status(&timeline, BODY, 4), "previous lifetime");
-        timeline
-            .observe_packet(4, &[], &[declaration(4, STATE, BODY)])
-            .unwrap();
+        timeline.step(4, &[], &[(STATE, BODY)]);
         assert_eq!(status(&timeline, BODY, 5), "resolved");
     }
 }
@@ -368,32 +346,18 @@ fn close_and_active_channel_replacement_retire_lifetimes() {
 #[test]
 fn same_packet_close_reopen_and_unknown_earlier_close_cannot_reuse_a_reference() {
     let mut timeline = known();
-    timeline
-        .observe_packet(
-            2,
-            &[actor(2, BODY, BODY, "close"), actor(2, BODY, BODY, "open")],
-            &[declaration(2, STATE, BODY)],
-        )
-        .unwrap();
+    timeline.step(
+        2,
+        &[(BODY, BODY, "close"), (BODY, BODY, "open")],
+        &[(STATE, BODY)],
+    );
     assert_eq!(status(&timeline, BODY, 3), "previous lifetime");
-    timeline
-        .observe_packet(3, &[], &[declaration(3, STATE, BODY)])
-        .unwrap();
+    timeline.step(3, &[], &[(STATE, BODY)]);
     assert_eq!(status(&timeline, BODY, 4), "resolved");
     let mut timeline = MainIdentityTimeline::new();
-    timeline
-        .observe_packet(
-            1,
-            &[actor(1, STATE, STATE, "open")],
-            &[declaration(1, STATE, BODY)],
-        )
-        .unwrap();
-    timeline
-        .observe_packet(2, &[actor(2, BODY, BODY, "close")], &[])
-        .unwrap();
-    timeline
-        .observe_packet(3, &[actor(3, BODY, BODY, "open")], &[])
-        .unwrap();
+    timeline.step(1, &[(STATE, STATE, "open")], &[(STATE, BODY)]);
+    timeline.step(2, &[(BODY, BODY, "close")], &[]);
+    timeline.step(3, &[(BODY, BODY, "open")], &[]);
     assert_eq!(status(&timeline, BODY, 4), "previous lifetime");
 }
 
@@ -401,9 +365,7 @@ fn same_packet_close_reopen_and_unknown_earlier_close_cannot_reuse_a_reference()
 fn repeated_open_without_dormancy_is_unresolved_on_same_or_other_channel() {
     for channel in [BODY, 99] {
         let mut timeline = known();
-        timeline
-            .observe_packet(2, &[actor(2, BODY, channel, "open")], &[])
-            .unwrap();
+        timeline.step(2, &[(BODY, channel, "open")], &[]);
         assert_eq!(status(&timeline, BODY, 2), "resolved");
         assert_eq!(status(&timeline, BODY, 3), "lifecycle");
     }
@@ -412,70 +374,33 @@ fn repeated_open_without_dormancy_is_unresolved_on_same_or_other_channel() {
 #[test]
 fn closed_player_state_declaration_is_a_lifecycle_absence_not_no_reference() {
     let mut timeline = known();
-    timeline
-        .observe_packet(2, &[actor(2, STATE, STATE, "close")], &[])
-        .unwrap();
+    timeline.step(2, &[(STATE, STATE, "close")], &[]);
     assert_eq!(status(&timeline, BODY, 2), "resolved");
-    // The declaration exists; only the PlayerState lifetime holding it ended.
     assert_eq!(status(&timeline, BODY, 3), "lifecycle");
-    // A body nobody declared is still no reference beside it.
     assert_eq!(status(&timeline, 75, 3), "no reference");
 }
 
 #[test]
 fn a_closed_actor_leaves_no_stale_channel_to_end_its_next_lifetime() {
     let mut timeline = known();
-    timeline
-        .observe_packet(2, &[actor(2, BODY, BODY, "close")], &[])
-        .unwrap();
-    timeline
-        .observe_packet(
-            3,
-            &[actor(3, BODY, 72, "open")],
-            &[declaration(3, STATE, BODY)],
-        )
-        .unwrap();
+    timeline.step(2, &[(BODY, BODY, "close")], &[]);
+    timeline.step(3, &[(BODY, 72, "open")], &[(STATE, BODY)]);
     assert_eq!(status(&timeline, BODY, 4), "resolved");
-    // Another actor opening on the closed lifetime's old channel must not
-    // close the reopened body on channel 72.
-    timeline
-        .observe_packet(4, &[actor(4, 99, BODY, "open")], &[])
-        .unwrap();
+    // Reusing the old channel must leave channel 72 intact.
+    timeline.step(4, &[(99, BODY, "open")], &[]);
     assert_eq!(status(&timeline, BODY, 5), "resolved");
 }
 
 #[test]
 fn conflicting_opens_close_every_channel_before_a_fresh_lifetime() {
     let mut timeline = known();
-    timeline
-        .observe_packet(2, &[actor(2, BODY, BODY, "dormant")], &[])
-        .unwrap();
-    timeline
-        .observe_packet(
-            3,
-            &[actor(3, BODY, 72, "open"), actor(3, BODY, 74, "open")],
-            &[],
-        )
-        .unwrap();
+    timeline.step(2, &[(BODY, BODY, "dormant")], &[]);
+    timeline.step(3, &[(BODY, 72, "open"), (BODY, 74, "open")], &[]);
     assert_eq!(status(&timeline, BODY, 4), "lifecycle");
-    timeline
-        .observe_packet(4, &[actor(4, BODY, 72, "close")], &[])
-        .unwrap();
-    timeline
-        .observe_packet(
-            5,
-            &[actor(5, BODY, 73, "open")],
-            &[declaration(5, STATE, BODY)],
-        )
-        .unwrap();
+    timeline.step(4, &[(BODY, 72, "close")], &[]);
+    timeline.step(5, &[(BODY, 73, "open")], &[(STATE, BODY)]);
     assert_eq!(status(&timeline, BODY, 6), "resolved");
-    timeline
-        .observe_packet(
-            6,
-            &[actor(6, 99, 72, "open"), actor(6, 98, 74, "open")],
-            &[],
-        )
-        .unwrap();
+    timeline.step(6, &[(99, 72, "open"), (98, 74, "open")], &[]);
     assert_eq!(status(&timeline, BODY, 7), "resolved");
     let IdentityResolution::Resolved(body) =
         timeline.resolve_before_packet(ActorReference { net_guid: BODY }, 7)
@@ -545,7 +470,7 @@ fn movement_joins_exact_aligned_source_without_controller_or_timestamp_guess() {
 fn movement_same_packet_or_partial_interval_changes_remain_unresolved() {
     for initial in [2, 3] {
         let mut timeline = known();
-        timeline.observe_packet(2, &[], &[]).unwrap();
+        timeline.step(2, &[], &[]);
         let moves = [movement(3)];
         let provenance = [provenance(initial, 3)];
         let fields = [declaration(3, STATE, 0)];
@@ -560,9 +485,7 @@ fn movement_same_packet_or_partial_interval_changes_remain_unresolved() {
         ));
     }
     let mut timeline = known();
-    timeline
-        .observe_packet(2, &[actor(2, BODY, BODY, "close")], &[])
-        .unwrap();
+    timeline.step(2, &[(BODY, BODY, "close")], &[]);
     let moves = [movement(3)];
     let provenance = [provenance(2, 3)];
     let records = batch(&moves, &provenance);
@@ -605,7 +528,7 @@ fn movement_missing_misaligned_or_impossible_source_is_an_error() {
             IdentityError::MovementProvenance
         );
     }
-    timeline.observe_packet(3, &[], &[]).unwrap();
+    timeline.step(3, &[], &[]);
     assert_eq!(
         timeline.movement_identity(&records, 0).unwrap_err(),
         IdentityError::MovementProvenance
@@ -624,9 +547,7 @@ fn a_wake_with_a_different_class_invalidates_an_existing_body() {
             &[declaration(1, STATE, BODY)],
         )
         .unwrap();
-    timeline
-        .observe_packet(2, &[actor(2, BODY, BODY, "dormant")], &[])
-        .unwrap();
+    timeline.step(2, &[(BODY, BODY, "dormant")], &[]);
     let mut wake = actor(3, BODY, 72, "open");
     wake.class_path = Some("/Game/Characters/Other.Other_C".into());
     timeline.observe_packet(3, &[wake], &[]).unwrap();
@@ -751,8 +672,7 @@ mod roster {
     }
 
     fn observed_teams(build: &str) -> RosterBuilder {
-        let mut meta = vrf_container::parse_preamble(&vrf_testkit::replay_preamble()).unwrap();
-        meta.header.replay_version.branch = format!("++Ares-Core+release-{build}");
+        let meta = crate::gameplay::tests::sample(build, &[]).metadata;
         let mut b = RosterBuilder::default();
         b.observe(&ReplayEvent::Metadata(&meta)).unwrap();
         b
@@ -760,7 +680,7 @@ mod roster {
 
     fn reporter(b: &mut RosterBuilder, event: &'static str, class: &str, channel: u32) {
         let mut actor = actor(1, 80, channel, event);
-        actor.class_path = Some(class.into());
+        actor.class_path = (!class.is_empty()).then(|| class.into());
         b.observe(&ReplayEvent::Records(ReplayRecords {
             actors: &[actor],
             ..batch(&[], &[])
@@ -798,7 +718,6 @@ mod roster {
             bit_count: bits.len() as u32,
             ..who.clone()
         };
-        // Build the three nested RepLayout arrays around the two writes.
         let mut inner = Vec::new();
         inner
             .int_packed(4)
@@ -860,6 +779,15 @@ mod roster {
         assert_eq!(player.team(), Some(Team::Red));
         assert_eq!(roster.state(74).unwrap().team(), Some(Team::Blue));
         assert_eq!(roster.state(76).unwrap().team(), None);
+        assert_eq!(roster.players().count(), 4);
+        assert_eq!(roster.players_with_team().count(), 3);
+        assert_eq!(
+            roster
+                .players_with_team()
+                .filter(|&(_, t)| t == Team::Red)
+                .count(),
+            2
+        );
         assert!(std::sync::Arc::ptr_eq(
             &player.team_reports,
             &roster.state(70).unwrap().team_reports
@@ -887,6 +815,7 @@ mod roster {
         assert_eq!(p.team(), None);
         assert_eq!(p.reports_for(Team::Red), 2);
         assert_eq!(p.reports_for(Team::Blue), 1);
+        assert_eq!(roster.players_with_team().count(), 0);
     }
 
     #[test]

@@ -3,9 +3,8 @@ use SnapshotScope::{Checkpoint, Main};
 use vrf_testkit::effects::{Members, active, array, pair};
 use vrf_testkit::{BitWrite, BitWriter};
 
-fn layout(version: &str) -> Layout {
-    Layout::for_branch(&format!("++Ares-Core+release-{version}")).unwrap()
-}
+use super::super::tests::layout;
+use crate::test_bits::overlong;
 
 fn decode(version: &str, scope: SnapshotScope, items: &[Members]) -> Result<Vec<ActiveEffect>> {
     let (raw, bits) = array(items).finish();
@@ -34,14 +33,12 @@ fn full_snapshots_keep_each_source_form_and_signed_zero() {
             assert_eq!(e.handles().collect::<Vec<_>>(), slots);
             assert_eq!(e.leaf_count(), 15);
             assert_eq!(e.effect_id, 123);
-            assert_eq!(
-                e.source_id,
-                Some(if indexed {
-                    EffectSource::IndexedZero
-                } else {
-                    EffectSource::DedicatedServerWorld
-                })
-            );
+            let source = if indexed {
+                EffectSource::IndexedZero
+            } else {
+                EffectSource::DedicatedServerWorld
+            };
+            assert_eq!(e.source_id, Some(source));
             assert_eq!((e.local, e.transient), (Some(false), Some(false)));
             assert_eq!(e.effect_type_net_guid, 501);
             assert_eq!(e.wait_on_actor_net_guid, Some(0));
@@ -55,15 +52,11 @@ fn full_snapshots_keep_each_source_form_and_signed_zero() {
                     [0.125, -0.0, -1.5].map(f64::to_bits)
                 );
             }
-            assert_eq!(
-                e.objects.as_deref(),
-                Some(
-                    &[Tagged {
-                        tag_index: 5,
-                        value: 456
-                    }][..]
-                )
-            );
+            let object = Tagged {
+                tag_index: 5,
+                value: 456,
+            };
+            assert_eq!(e.objects.as_deref(), Some([object].as_slice()));
             assert_eq!(e.socket, Some(EffectSocket::Inline("Head".into())));
             assert_eq!((e.start_time_stamp, e.alliance_filter), (7.25, Some(3)));
             assert!(decode(version, scope, &[active(!first, indexed)]).is_err());
@@ -146,7 +139,8 @@ fn a_sparse_first_item_requires_the_exact_1304_checkpoint_shape() {
 
 #[test]
 fn every_cut_extra_bit_overlong_header_or_stale_padding_fails() {
-    let (raw, n) = array(&[active(false, false)]).finish();
+    let bits = array(&[active(false, false)]);
+    let (raw, n) = bits.finish();
     let read = |bytes: &[u8], bits| layout("13.11").decode_active(bytes, bits, Main);
     for i in 0..n {
         assert!(
@@ -158,21 +152,17 @@ fn every_cut_extra_bit_overlong_header_or_stale_padding_fails() {
     let mut longer = raw.clone();
     longer.push(0);
     for i in n..=n + 8 {
-        assert!(read(&longer, i).is_err());
+        assert_eq!(read(&longer, i), Err(Error::Framing));
     }
-    assert!(read(&raw, n + 1).is_err());
+    assert_eq!(read(&raw, n + 1), Err(Error::Framing));
     if n % 8 != 0 {
         let mut stale = raw.clone();
         *stale.last_mut().unwrap() |= 0x80;
-        assert!(read(&stale, n).is_err());
+        assert_eq!(read(&stale, n), Err(Error::Framing));
     }
-    let bits = array(&[active(false, false)]);
     for i in [0, 8, 16, 24, bits.len() - 16, bits.len() - 8] {
-        let mut bad = bits.clone();
-        bad[i] = true;
-        bad.splice(i + 8..i + 8, [false; 8]);
-        let (raw, n) = bad.finish();
-        assert!(read(&raw, n).is_err(), "header {i}");
+        let (raw, n) = overlong(&bits, i).finish();
+        assert_eq!(read(&raw, n), Err(Error::Framing), "header {i}");
     }
 }
 
@@ -197,19 +187,19 @@ fn noncanonical_lists_corrupt_members_and_nonfinite_values_are_atomic() {
     let mut reversed = good.clone();
     reversed.swap(4, 5);
     rejects(reversed);
-    let wrong = |slot, value: &BitWriter| {
+    let wrong = |slot, value: &[bool]| {
         let mut bad = good.clone();
-        *at(&mut bad, slot) = value.clone();
+        *at(&mut bad, slot) = value.to_vec();
         rejects(bad)
     };
     for slot in [9, 13, 17] {
         wrong(slot, &array(&[]));
-        wrong(slot, &vec![false; 8]);
+        wrong(slot, &[false; 8]);
     }
     for id in [0, u64::MAX] {
         wrong(3, BitWriter::new().bits(id, 64));
     }
-    wrong(6, &vec![true]);
+    wrong(6, &[true]);
     wrong(7, BitWriter::new().int_packed(500));
     wrong(8, BitWriter::new().int_packed(2));
     wrong(17, &array(&[pair(17, 5, BitWriter::new().u8(3).u8(0))]));
@@ -242,10 +232,7 @@ fn noncanonical_lists_corrupt_members_and_nonfinite_values_are_atomic() {
     swapped.swap(0, 1);
     wrong(9, &array(&[swapped]));
     wrong(9, &array(&[vec![first[0].clone()]]));
-    let mut bad_nested = array(&[first]);
-    bad_nested[8] = true;
-    bad_nested.splice(16..16, [false; 8]);
-    wrong(9, &bad_nested);
+    wrong(9, &overlong(&array(&[first]), 8));
 }
 
 #[test]
@@ -255,24 +242,27 @@ fn counts_are_bounded_before_optional_decoding() {
         let mut items = vec![item.clone(); max];
         assert_eq!(decode("13.11", scope, &items).unwrap().len(), max);
         items.push(item);
-        assert_eq!(
-            decode("13.11", scope, &items).map(|items| items.len()),
-            Err(Error::Framing)
-        );
+        assert_eq!(decode("13.11", scope, &items), Err(Error::Framing));
     }
-    for (slot, max) in [(9, 3), (13, 1), (17, 2)] {
-        let value = match slot {
-            9 => vec![false; 32],
-            13 => vec![false; 192],
-            _ => vec![false; 8],
-        };
+    for (slot, max, width) in [(9, 3, 32), (13, 1, 192), (17, 2, 8)] {
+        let value = vec![false; width];
         let mut pairs = Vec::new();
         let mut item = active(false, false);
         for tag in 0..=max {
             pairs.push(pair(slot, tag, &value));
             *at(&mut item, slot) = array(&pairs);
             let result = decode("13.11", Main, std::slice::from_ref(&item));
-            assert_eq!(result.is_ok(), tag < max, "slot {slot} count {}", tag + 1);
+            if tag < max {
+                let item = &result.unwrap()[0];
+                let n = match slot {
+                    9 => item.floats.as_ref().unwrap().len(),
+                    13 => item.vectors.as_ref().unwrap().len(),
+                    _ => item.objects.as_ref().unwrap().len(),
+                };
+                assert_eq!(n, pairs.len());
+            } else {
+                assert_eq!(result, Err(Error::Framing));
+            }
         }
     }
 }
@@ -282,6 +272,10 @@ fn unsupported_class_reference_widths_are_refused() {
     for guid in [1, 127, 16_385, u32::MAX] {
         let mut item = active(false, false);
         *at(&mut item, 7) = BitWriter::new().int_packed(guid).clone();
-        assert!(decode("13.11", Main, &[item]).is_err(), "guid {guid}");
+        assert_eq!(
+            decode("13.11", Main, &[item]),
+            Err(Error::Framing),
+            "guid {guid}"
+        );
     }
 }

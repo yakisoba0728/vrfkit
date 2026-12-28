@@ -17,18 +17,16 @@ use std::io::Read;
 /// Parsed metadata from a ReplayData chunk's inner framing.
 #[derive(Debug, Clone)]
 pub struct ReplayDataMeta {
-    /// Chunk start time in ms; chunks are contiguous and the last `time2` is the
-    /// info's `length_in_ms`.
+    /// Chunk start time in milliseconds.
     pub time1: u32,
-    /// Chunk end time in ms.
+    /// Chunk end time in milliseconds.
     pub time2: u32,
-    /// On-disk (compressed) size.
+    /// Declared on-disk size, excluding the prologue.
     pub size_in_bytes: i32,
     /// Decompressed size.
     pub memory_size_in_bytes: i32,
-    /// Payload bytes past the declared archive (`payload.len() - 16 - SizeInBytes`,
-    /// floored at 0; a larger `SizeInBytes` is truncation). `compressed_size` is
-    /// pinned to `SizeInBytes - 8`, so this one count covers the archive too.
+    /// Bytes after the declared payload. A short body or a negative size
+    /// reports zero here and is validated during decompression.
     pub trailing_bytes: usize,
 }
 
@@ -38,17 +36,15 @@ const REPLAY_DATA_PROLOGUE_BYTES: usize = 16;
 /// Bytes of Oodle archive header: decompressed size then compressed size.
 const OODLE_HEADER_BYTES: usize = 8;
 
-/// Parse the inner framing of a ReplayData chunk payload: the region
-/// `data[chunk.data_offset .. + chunk.size_in_bytes]` of a [`RawChunk`](crate::RawChunk)
-/// of type [`ChunkType::ReplayData`](crate::ChunkType::ReplayData).
+/// Parse a [`ReplayData`](crate::ChunkType::ReplayData) prologue.
 ///
 /// | Offset | Type | Field |
 /// |--------|------|-------|
 /// | 0 | u32 | Time1 |
 /// | 4 | u32 | Time2 |
-/// | 8 | i32 | SizeInBytes (compressed payload) |
+/// | 8 | i32 | SizeInBytes (on-disk payload) |
 /// | 12 | i32 | MemorySizeInBytes (decompressed) |
-/// | 16 | [u8] | compressed data |
+/// | 16 | `[u8]` | plain data or Oodle archive |
 pub fn parse_replay_data_meta(payload: &[u8]) -> Result<ReplayDataMeta, ContainerError> {
     parse_meta(payload, payload.len())
 }
@@ -72,8 +68,6 @@ fn parse_meta(payload: &[u8], payload_size: usize) -> Result<ReplayDataMeta, Con
         });
     }
 
-    // A negative `size_in_bytes` yields zero: the decompressor rejects it, and
-    // calling the whole payload "trailing" would be a second wrong answer.
     let available = payload_size - REPLAY_DATA_PROLOGUE_BYTES;
     let trailing_bytes =
         usize::try_from(size_in_bytes).map_or(0, |declared| available.saturating_sub(declared));
@@ -87,20 +81,16 @@ fn parse_meta(payload: &[u8], payload_size: usize) -> Result<ReplayDataMeta, Con
     })
 }
 
-/// Decompress a ReplayData chunk payload (from Time1 on). `compressed` is the
-/// preamble's `ReplayInfo::compressed`: without it the data is returned as-is,
-/// after checking `SizeInBytes == MemorySizeInBytes`; with it the data is an
-/// Oodle archive:
+/// Decode one ReplayData payload. Plain chunks require `SizeInBytes == MemorySizeInBytes`.
+/// Compressed chunks begin with this archive after the prologue.
 ///
 /// | Offset (relative to data start) | Type | Field |
 /// |---|---|---|
 /// | 0 | i32 | decompressed_size (must == MemorySizeInBytes) |
 /// | 4 | i32 | compressed_size (must == SizeInBytes - 8) |
-/// | 8 | [u8] | Oodle-compressed bytes |
+/// | 8 | `[u8]` | Oodle-compressed bytes |
 ///
-/// This form **drops** the count [`decompress_replay_data_with_trailing`]
-/// returns, the payload bytes no reader consumed; expected 0, but a caller
-/// that ignores it cannot notice a framing change.
+/// Use [`decompress_replay_data_with_trailing`] to detect unread bytes.
 pub fn decompress_replay_data(
     payload: &[u8],
     compressed: bool,
@@ -109,9 +99,8 @@ pub fn decompress_replay_data(
     decompress_replay_data_with_trailing(payload, compressed, encrypted).map(|(plain, _)| plain)
 }
 
-/// As [`decompress_replay_data`], also returning the payload bytes no reader
-/// consumed: [`ReplayDataMeta::trailing_bytes`] plus the archive bytes the
-/// codec never read. Both 0 in every measured ReplayData archive.
+/// Return the plaintext and the sum of [`ReplayDataMeta::trailing_bytes`]
+/// and unread archive bytes.
 pub fn decompress_replay_data_with_trailing(
     payload: &[u8],
     compressed: bool,
@@ -122,11 +111,8 @@ pub fn decompress_replay_data_with_trailing(
     Ok((plain, unread))
 }
 
-/// As [`decompress_replay_data_with_trailing`], writing the plaintext into
-/// `out` instead of a new `Vec` so a caller can reuse one buffer across
-/// chunks. `out` holds exactly the plaintext on success and nothing on error.
-/// Before sizing the output, this releases excess capacity retained beyond
-/// 16 MiB from an earlier chunk.
+/// Like [`decompress_replay_data_with_trailing`], reusing a buffer and clearing it
+/// on error. Output capacity above 16 MiB is released before resizing.
 pub fn decompress_replay_data_into(
     payload: &[u8],
     compressed: bool,
@@ -279,32 +265,9 @@ fn archive_sizes(
     Ok((compressed_size as usize, decompressed_size as usize))
 }
 
-/// Run the Oodle codec over `input`, filling `out` with exactly
-/// `decompressed_size` bytes and advancing `input` by the bytes consumed.
-/// [`zero_into`] gives the codec the same initial bytes for fresh and reused
-/// output buffers.
-///
-/// The framing is checked before `out` is sized: every 256 KiB of output
-/// starts with a 2-byte block header the codec must read, so an input shorter
-/// than that, or opening with a header no decoder accepts, cannot produce
-/// `decompressed_size` bytes and is refused without allocating it. The
-/// reservation is fallible, so a size the allocator cannot provide is an
-/// error rather than an abort.
-///
-/// A codec can panic on malformed streams (asserts, `unwrap`, slice
-/// indexing), so the call
-/// runs inside `catch_unwind` and a panic becomes
-/// [`ContainerError::OodleDecompression`]. The panic hook is left alone: the
-/// process-global hook belongs to the application, so the default one still
-/// prints the codec's panic message to stderr before the error is returned.
-/// Under `panic = "abort"` there is nothing to catch and the process exits.
-///
-/// The vendored decoder separately limits nested compressed entropy blocks to
-/// eight per call path. It returns an ordinary decompression error before
-/// entering another block. Stack exhaustion cannot be caught by unwinding.
-///
-/// We assert unwind safety for the codec's borrow of `out` because the public
-/// readers clear it on every error, including a caught panic or framing error.
+/// Check block framing before sizing the output. The codec must fill it exactly.
+/// Public callers clear the output on errors, including caught codec panics.
+/// The process panic hook still runs. An aborting panic cannot be caught.
 #[cfg(feature = "oodle")]
 fn inflate_into(
     input: &mut impl Read,
@@ -324,17 +287,9 @@ fn inflate_into(
     .inspect_err(|_| out.clear())
 }
 
-/// Make `out` exactly `size` zero bytes, or fail if the allocator cannot
-/// provide them. The codec grows overlapping matches from emitted history.
-/// Starting from zeros also keeps untouched output independent of the
-/// previous archive if a decoder ever leaves a hole.
-///
-/// A buffer too small is replaced by a fresh zeroed allocation, which the OS
-/// serves as untouched pages that become resident only as the codec fills them;
-/// `resize` would instead touch all of them up front, and with a
-/// decompression thread running one chunk ahead that raised the peak resident
-/// size of `validate` on a 48 MB replay from 31 to 39 MiB. The reservation is
-/// probed first because `vec!` aborts where `try_reserve_exact` reports.
+/// Zero reused storage to keep overlapping matches independent of the previous chunk.
+/// For a larger buffer, probe the reservation first. A fresh zeroed allocation
+/// allows lazy page commitment but can still abort if memory availability changes.
 #[cfg(feature = "oodle")]
 fn zero_into(out: &mut Vec<u8>, size: usize) -> Result<(), ContainerError> {
     if out.capacity() >= size {
@@ -342,7 +297,6 @@ fn zero_into(out: &mut Vec<u8>, size: usize) -> Result<(), ContainerError> {
         out.resize(size, 0);
         return Ok(());
     }
-    // The old buffer goes first: holding both would put two chunks resident.
     *out = Vec::new();
     let mut probe = Vec::<u8>::new();
     probe.try_reserve_exact(size).map_err(|_| {
@@ -355,16 +309,14 @@ fn zero_into(out: &mut Vec<u8>, size: usize) -> Result<(), ContainerError> {
     Ok(())
 }
 
-/// Smallest input that can hold `decompressed_size` output bytes, and a first
-/// block header `oozextract` accepts (`b1 & 0xF == 0xC`, bits 4-5 clear;
-/// `b2 & 0x7F` one of the five decoder types).
+/// Each 256 KiB of output needs a two-byte block header. Check the first
+/// header's tag, reserved bits and decoder before allocating.
 #[cfg(feature = "oodle")]
 fn check_block_framing(
     header: &[u8],
     compressed_size: usize,
     decompressed_size: usize,
 ) -> Result<(), ContainerError> {
-    /// Output bytes per block header.
     const BLOCK_BYTES: usize = 0x40000;
     if decompressed_size == 0 {
         return Ok(());
@@ -387,9 +339,7 @@ fn check_block_framing(
     Ok(())
 }
 
-/// The panic boundary of [`inflate_into`], separate so a test can drive a closure
-/// that is known to panic: whether a given corrupt stream makes the codec
-/// panic or return `Err` is the codec's choice and may change between versions.
+/// Keep the panic boundary independently testable.
 #[cfg(feature = "oodle")]
 pub(crate) fn catch_codec_panic<T>(
     decode: impl FnOnce() -> Result<T, ContainerError> + std::panic::UnwindSafe,
@@ -411,11 +361,8 @@ pub(crate) fn catch_codec_panic<T>(
 
 #[cfg(feature = "oodle")]
 fn inflate_unguarded(input: &mut impl Read, output: &mut [u8]) -> Result<(), ContainerError> {
-    // Keep the codec workspace scoped to this archive. Adaptive
-    // small-block models are reset at the start of every read.
+    // Adaptive models belong to one archive.
     let mut extractor = oozextract::Extractor::new();
-    // Count unconsumed bytes on the input reader after this call. The
-    // codec may stop as soon as the declared output is full.
     let n = extractor
         .read(input, output)
         .map_err(|e| ContainerError::OodleDecompression(format!("{e:?}")))?;

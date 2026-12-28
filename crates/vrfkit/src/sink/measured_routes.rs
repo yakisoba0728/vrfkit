@@ -1,12 +1,6 @@
-//! Which checksum-gated structured-array routes a replay branch admits.
-//!
-//! A [`MeasuredArrayRoute`] expands one exact (group, parent, checksum) identity
-//! into additive child rows and types children through handle-keyed member
-//! tables, so where a build moved a member the route refuses (counted) or
-//! leaves children untyped: the gate is per build AND per route. A route is
-//! admitted only where it was observed on that build's replays with every array
-//! counter at zero and an independent decoder matched every child; unobserved
-//! is not verified and stays off. Measurements: docs/LEGACY_BUILD_SUPPORT.md.
+//! Per-branch admissions for checksum-gated structured arrays.
+
+use vrf_decode::continuous_effects::Layout as EffectLayout;
 
 /// Which walker can accept this declaration. An RPC parameter or nested
 /// member must never become a flattened property on a checksum match.
@@ -132,13 +126,7 @@ impl MeasuredArrayRoute {
     }
 }
 
-/// Which nested-array wire layout family a replay branch uses.
-///
-/// Releases 13.10 and later move the members of the combat-round and
-/// life-change struct arrays, so those arrays decode with a second schema
-/// ([`Self::Release1310`]). Every supported branch is classified by name in
-/// `ArrayRoutePlan::pinned`. The independent layout test requires a pin
-/// for each newly supported build.
+/// Combat rounds and life changes shift member handles at 13.10.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum NestedArrayLayout {
     /// 11.06-13.09 member layout, and the fallback for an unregistered branch.
@@ -154,27 +142,26 @@ impl NestedArrayLayout {
     }
 }
 
-/// A replay branch's admitted routes and nested-array layout, both resolved
-/// from the branch string once per pass. Looking up the branch per packet
-/// repeated this work 530,000 times on the reference replay.
+/// Route and layout decisions cached once per replay pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ArrayRoutePlan {
     routes: MeasuredArrayRoutes,
     layout: NestedArrayLayout,
+    pub(super) effects: Option<EffectLayout>,
 }
 
 impl ArrayRoutePlan {
-    /// An unknown branch admits no measured route and keeps the legacy layout.
+    pub(super) const NONE: Self = Self {
+        routes: MeasuredArrayRoutes::NONE,
+        layout: NestedArrayLayout::Legacy,
+        effects: None,
+    };
+
     pub(crate) fn for_branch(branch: &str) -> Self {
-        Self::pinned(branch).unwrap_or(Self {
-            routes: MeasuredArrayRoutes::NONE,
-            layout: NestedArrayLayout::Legacy,
-        })
+        Self::pinned(branch).unwrap_or(Self::NONE)
     }
 
-    /// Each supported branch selects both a wire layout and a positive list
-    /// of measured routes. The independent test tables pin all 18 decisions
-    /// per branch, including routes missing from a single-build fixture.
+    /// Unknown builds have no admitted routes.
     fn pinned(branch: &str) -> Option<Self> {
         use MeasuredArrayRoute::{
             AbilityEffectLocations, ActiveBlinds, ActorListActors,
@@ -199,6 +186,7 @@ impl ArrayRoutePlan {
         ]);
         const CHARACTERS: MeasuredArrayRoutes = COMMON.with(&[
             KillData,
+            ActiveBlinds,
             RequestedIgnoreActors,
             FocusProjectiles,
             ActorListActors,
@@ -213,10 +201,7 @@ impl ArrayRoutePlan {
         // The two OwnerExclusivePlayerInfo arrays use different handles before 12.04.
         const OWNER: MeasuredArrayRoutes =
             SELECTED.with(&[AllPlayersObfuscatedPlayerInformation, TrackedRewards]);
-        // Through 12.04 the SourceID and EffectID handles are swapped.
-        // Later 12.x builds have a hardcoded SourceID with a different width.
-        const BLINDS: MeasuredArrayRoutes = OWNER.with(&[ActiveBlinds]);
-        const FULL: MeasuredArrayRoutes = BLINDS.with(&[Path, Visible]);
+        const FULL: MeasuredArrayRoutes = OWNER.with(&[Path, Visible]);
 
         // Include Path and Visible only where the samples carried them.
         let (layout, routes) = match branch {
@@ -224,8 +209,8 @@ impl ArrayRoutePlan {
             "++Ares-Core+release-11.07" | "++Ares-Core+release-11.08" => {
                 (Legacy, CHARACTERS.with(&[Path, Visible]))
             }
-            "++Ares-Core+release-11.09" => (Legacy, SELECTED.with(&[Path])),
-            "++Ares-Core+release-11.10"
+            "++Ares-Core+release-11.09"
+            | "++Ares-Core+release-11.10"
             | "++Ares-Core+release-11.11"
             | "++Ares-Core+release-12.00"
             | "++Ares-Core+release-12.01"
@@ -233,10 +218,11 @@ impl ArrayRoutePlan {
             | "++Ares-Core+release-12.03" => (Legacy, SELECTED.with(&[Path, Visible])),
             "++Ares-Core+release-12.04"
             | "++Ares-Core+release-12.05"
-            | "++Ares-Core+release-12.08" => (Legacy, OWNER.with(&[Path, Visible])),
-            "++Ares-Core+release-12.06" => (Legacy, OWNER),
-            "++Ares-Core+release-12.07" => (Legacy, OWNER.with(&[Visible])),
-            "++Ares-Core+release-12.09" => (Legacy, OWNER.with(&[Path])),
+            | "++Ares-Core+release-12.08"
+            | "++Ares-Core+release-12.09" => (Legacy, FULL),
+            "++Ares-Core+release-12.06" | "++Ares-Core+release-12.07" => {
+                (Legacy, OWNER.with(&[Visible]))
+            }
             "++Ares-Core+release-12.10"
             | "++Ares-Core+release-12.11"
             | "++Ares-Core+release-13.00" => (Legacy, FIXTURES),
@@ -245,14 +231,18 @@ impl ArrayRoutePlan {
             | "++Ares-Core+release-13.04"
             | "++Ares-Core+release-13.05"
             | "++Ares-Core+release-13.06"
+            | "++Ares-Core+release-13.08"
             | "++Ares-Core+release-13.09" => (Legacy, FULL),
-            "++Ares-Core+release-13.08" => (Legacy, BLINDS.with(&[Visible])),
             "++Ares-Core+release-13.10"
             | "++Ares-Core+release-13.11"
             | "++Ares-Core+release-china-13.11" => (Release1310, FULL),
             _ => return None,
         };
-        Some(Self { layout, routes })
+        Some(Self {
+            layout,
+            routes,
+            effects: EffectLayout::for_branch(branch),
+        })
     }
 
     /// Only the newer connection parent is expanded into child rows.
@@ -379,6 +369,7 @@ mod tests {
         KillData,
         ServerActiveEffects,
         RequestedIgnoreActors,
+        ActiveBlinds,
         FocusProjectiles,
         ActorListActors,
         PlayspaceAuthPlayspaces,
@@ -388,6 +379,7 @@ mod tests {
         KillData,
         ServerActiveEffects,
         RequestedIgnoreActors,
+        ActiveBlinds,
         ProjectilePath,
         FocusProjectiles,
         ActorListActors,
@@ -399,19 +391,7 @@ mod tests {
         KillData,
         ServerActiveEffects,
         RequestedIgnoreActors,
-        ProjectilePath,
-        FocusProjectiles,
-        ActorListActors,
-        PlayspaceAuthPlayspaces,
-    ];
-    /// 12.04, 12.05, 12.08 and 12.09 admit every structured route except ActiveBlinds.
-    const B1204: &[Route] = &[
-        PlayerInfo,
-        TrackedRewards,
-        SelectedV2,
-        KillData,
-        ServerActiveEffects,
-        RequestedIgnoreActors,
+        ActiveBlinds,
         ProjectilePath,
         FocusProjectiles,
         ActorListActors,
@@ -425,6 +405,7 @@ mod tests {
         KillData,
         ServerActiveEffects,
         RequestedIgnoreActors,
+        ActiveBlinds,
         FocusProjectiles,
         ActorListActors,
         PlayspaceAuthPlayspaces,
@@ -437,68 +418,61 @@ mod tests {
         ServerActiveEffects,
         PlayspaceAuthPlayspaces,
     ];
-    /// 13.08: every structured route but the path, which its one sample never
-    /// declares.
-    const B1308: &[Route] = &[
-        PlayerInfo,
-        TrackedRewards,
-        SelectedV2,
-        KillData,
-        ServerActiveEffects,
-        RequestedIgnoreActors,
-        ActiveBlinds,
-        FocusProjectiles,
-        ActorListActors,
-        PlayspaceAuthPlayspaces,
+
+    type Pin = (&'static str, &'static [Route], [bool; 5], NestedArrayLayout);
+    const PROPERTIES: [bool; 5] = [true; 5];
+    const SPAWN_ONLY: [bool; 5] = [false, false, true, false, false];
+
+    // Expectations are independent of the production masks.
+    const PINNED: &[Pin] = &[
+        ("++Ares-Core+release-11.06", B1106, PROPERTIES, Legacy),
+        ("++Ares-Core+release-11.07", B1107, PROPERTIES, Legacy),
+        ("++Ares-Core+release-11.08", B1107, PROPERTIES, Legacy),
+        ("++Ares-Core+release-11.09", B1109, PROPERTIES, Legacy),
+        ("++Ares-Core+release-11.10", B1109, PROPERTIES, Legacy),
+        ("++Ares-Core+release-11.11", B1109, PROPERTIES, Legacy),
+        ("++Ares-Core+release-12.00", B1109, PROPERTIES, Legacy),
+        ("++Ares-Core+release-12.01", B1109, PROPERTIES, Legacy),
+        ("++Ares-Core+release-12.02", B1109, PROPERTIES, Legacy),
+        ("++Ares-Core+release-12.03", B1109, PROPERTIES, Legacy),
+        ("++Ares-Core+release-12.04", ALL, PROPERTIES, Legacy),
+        ("++Ares-Core+release-12.05", ALL, PROPERTIES, Legacy),
+        ("++Ares-Core+release-12.06", B1207, PROPERTIES, Legacy),
+        ("++Ares-Core+release-12.07", B1207, PROPERTIES, Legacy),
+        ("++Ares-Core+release-12.08", ALL, PROPERTIES, Legacy),
+        ("++Ares-Core+release-12.09", ALL, PROPERTIES, Legacy),
+        ("++Ares-Core+release-12.10", FIXTURE, SPAWN_ONLY, Legacy),
+        ("++Ares-Core+release-12.11", FIXTURE, SPAWN_ONLY, Legacy),
+        ("++Ares-Core+release-13.00", FIXTURE, SPAWN_ONLY, Legacy),
+        ("++Ares-Core+release-13.01", ALL, PROPERTIES, Legacy),
+        ("++Ares-Core+release-13.02", ALL, PROPERTIES, Legacy),
+        ("++Ares-Core+release-13.04", ALL, PROPERTIES, Legacy),
+        ("++Ares-Core+release-13.05", ALL, PROPERTIES, Legacy),
+        ("++Ares-Core+release-13.06", ALL, PROPERTIES, Legacy),
+        ("++Ares-Core+release-13.08", ALL, PROPERTIES, Legacy),
+        ("++Ares-Core+release-13.09", ALL, PROPERTIES, Legacy),
+        ("++Ares-Core+release-13.10", ALL, PROPERTIES, Release1310),
+        ("++Ares-Core+release-13.11", ALL, PROPERTIES, Release1310),
+        (
+            "++Ares-Core+release-china-13.11",
+            ALL,
+            PROPERTIES,
+            Release1310,
+        ),
     ];
 
-    /// Every supported branch and the routes it admits, in the order of
-    /// `vrf_transform::ALL_VERSIONS`. A change to the gate is a change to this
-    /// table, made together with the measurement that justifies it.
-    const PINNED: &[(&str, &[Route])] = &[
-        ("++Ares-Core+release-11.06", B1106),
-        ("++Ares-Core+release-11.07", B1107),
-        ("++Ares-Core+release-11.08", B1107),
-        ("++Ares-Core+release-11.09", B1109),
-        ("++Ares-Core+release-11.10", B1109),
-        ("++Ares-Core+release-11.11", B1109),
-        ("++Ares-Core+release-12.00", B1109),
-        ("++Ares-Core+release-12.01", B1109),
-        ("++Ares-Core+release-12.02", B1109),
-        ("++Ares-Core+release-12.03", B1109),
-        ("++Ares-Core+release-12.04", B1204),
-        ("++Ares-Core+release-12.05", B1204),
-        ("++Ares-Core+release-12.06", B1207),
-        ("++Ares-Core+release-12.07", B1207),
-        ("++Ares-Core+release-12.08", B1204),
-        ("++Ares-Core+release-12.09", B1204),
-        ("++Ares-Core+release-12.10", FIXTURE),
-        ("++Ares-Core+release-12.11", FIXTURE),
-        ("++Ares-Core+release-13.00", FIXTURE),
-        ("++Ares-Core+release-13.01", ALL),
-        ("++Ares-Core+release-13.02", ALL),
-        ("++Ares-Core+release-13.04", ALL),
-        ("++Ares-Core+release-13.05", ALL),
-        ("++Ares-Core+release-13.06", ALL),
-        ("++Ares-Core+release-13.08", B1308),
-        ("++Ares-Core+release-13.09", ALL),
-        ("++Ares-Core+release-13.10", ALL),
-        ("++Ares-Core+release-13.11", ALL),
-        ("++Ares-Core+release-china-13.11", ALL),
-    ];
+    fn pinned() -> &'static [Pin] {
+        let supported = vrf_transform::ALL_VERSIONS.iter().map(|v| v.branch());
+        assert_eq!(
+            PINNED.iter().map(|p| p.0).collect::<Vec<_>>(),
+            supported.collect::<Vec<_>>()
+        );
+        PINNED
+    }
 
     #[test]
     fn routes_are_pinned_for_every_supported_branch() {
-        // One row per supported branch: a newly supported build must be
-        // placed in the table deliberately, even if it admits nothing.
-        let supported: Vec<&str> = vrf_transform::ALL_VERSIONS
-            .iter()
-            .map(|version| version.branch())
-            .collect();
-        let pinned: Vec<&str> = PINNED.iter().map(|(branch, _)| *branch).collect();
-        assert_eq!(pinned, supported);
-
-        for (branch, routes) in PINNED {
+        for &(branch, routes, ..) in pinned() {
             let admitted = ArrayRoutePlan::for_branch(branch).routes();
             for route in Route::ALL {
                 if PROPERTY_ROUTES.contains(&route) || NESTED_ROUTES.contains(&route) {
@@ -528,8 +502,6 @@ mod tests {
         Route::AbilityEffectLocations,
     ];
 
-    /// Every build whose replays declared and parsed both nested routes clean;
-    /// 12.10, 12.11 and 13.00 never declared them.
     #[test]
     fn nested_routes_are_pinned_for_every_supported_branch() {
         let off = [
@@ -554,172 +526,41 @@ mod tests {
         assert!(on > 0);
     }
 
-    /// `(build, VisibleCharacterOverrides, AuthUsingCharacters, SpawnedAttributes,
-    /// AttachChildren, AttachmentDataAssets)` for every supported branch: each
-    /// `false` is a build whose replays never carried that array, so the route
-    /// stays off there.
-    const PROPERTY_PINNED: &[(&str, bool, bool, bool, bool, bool)] = &[
-        ("++Ares-Core+release-11.06", true, true, true, true, true),
-        ("++Ares-Core+release-11.07", true, true, true, true, true),
-        ("++Ares-Core+release-11.08", true, true, true, true, true),
-        ("++Ares-Core+release-11.09", false, true, true, true, true),
-        ("++Ares-Core+release-11.10", true, true, true, true, true),
-        ("++Ares-Core+release-11.11", true, true, true, true, true),
-        ("++Ares-Core+release-12.00", true, true, true, true, true),
-        ("++Ares-Core+release-12.01", true, true, true, true, true),
-        ("++Ares-Core+release-12.02", true, true, true, true, true),
-        ("++Ares-Core+release-12.03", true, true, true, true, true),
-        ("++Ares-Core+release-12.04", true, true, true, true, true),
-        ("++Ares-Core+release-12.05", true, true, true, true, true),
-        ("++Ares-Core+release-12.06", false, true, true, true, true),
-        ("++Ares-Core+release-12.07", true, true, true, true, true),
-        ("++Ares-Core+release-12.08", true, true, true, true, true),
-        ("++Ares-Core+release-12.09", false, true, true, true, true),
-        (
-            "++Ares-Core+release-12.10",
-            false,
-            false,
-            true,
-            false,
-            false,
-        ),
-        (
-            "++Ares-Core+release-12.11",
-            false,
-            false,
-            true,
-            false,
-            false,
-        ),
-        (
-            "++Ares-Core+release-13.00",
-            false,
-            false,
-            true,
-            false,
-            false,
-        ),
-        ("++Ares-Core+release-13.01", true, true, true, true, true),
-        ("++Ares-Core+release-13.02", true, true, true, true, true),
-        ("++Ares-Core+release-13.04", true, true, true, true, true),
-        ("++Ares-Core+release-13.05", true, true, true, true, true),
-        ("++Ares-Core+release-13.06", true, true, true, true, true),
-        ("++Ares-Core+release-13.08", true, true, true, true, true),
-        ("++Ares-Core+release-13.09", true, true, true, true, true),
-        ("++Ares-Core+release-13.10", true, true, true, true, true),
-        ("++Ares-Core+release-13.11", true, true, true, true, true),
-        (
-            "++Ares-Core+release-china-13.11",
-            true,
-            true,
-            true,
-            true,
-            true,
-        ),
-    ];
-
     #[test]
     fn property_routes_are_pinned_for_every_supported_branch() {
-        let supported: Vec<&str> = vrf_transform::ALL_VERSIONS
-            .iter()
-            .map(|version| version.branch())
-            .collect();
-        let pinned: Vec<&str> = PROPERTY_PINNED.iter().map(|row| row.0).collect();
-        assert_eq!(pinned, supported);
-        for &(branch, visible, auth, spawned, attach, assets) in PROPERTY_PINNED {
+        for &(branch, _, expected, _) in pinned() {
             let admitted = ArrayRoutePlan::for_branch(branch).routes();
-            assert_eq!(
-                admitted.admits(Route::VisibleCharacterOverrides),
-                visible,
-                "{branch}"
-            );
-            assert_eq!(
-                admitted.admits(Route::AuthUsingCharacters),
-                auth,
-                "{branch}"
-            );
-            assert_eq!(
-                admitted.admits(Route::SpawnedAttributes),
-                spawned,
-                "{branch}"
-            );
-            assert_eq!(admitted.admits(AttachChildren), attach, "{branch}");
-            assert_eq!(admitted.admits(AttachmentDataAssets), assets, "{branch}");
+            for (route, enabled) in PROPERTY_ROUTES.into_iter().zip(expected) {
+                assert_eq!(admitted.admits(route), enabled, "{branch} {route:?}");
+            }
         }
-        // Not vacuous: each route is on somewhere and off somewhere.
-        for column in [
-            |r: &(&str, bool, bool, bool, bool, bool)| r.1,
-            |r: &(&str, bool, bool, bool, bool, bool)| r.2,
-            |r: &(&str, bool, bool, bool, bool, bool)| r.4,
-            |r: &(&str, bool, bool, bool, bool, bool)| r.5,
-        ] {
-            assert!(PROPERTY_PINNED.iter().any(column));
-            assert!(!PROPERTY_PINNED.iter().all(column));
+        for (i, route) in PROPERTY_ROUTES.into_iter().enumerate() {
+            assert!(PINNED.iter().any(|p| p.2[i]));
+            assert_eq!(
+                PINNED.iter().all(|p| p.2[i]),
+                route == Route::SpawnedAttributes
+            );
         }
     }
 
-    /// Every supported branch and its nested-array layout family, in the order
-    /// of `vrf_transform::ALL_VERSIONS`. A new build is a new row here, with
-    /// the measurement that puts it in a family.
-    const LAYOUTS: &[(&str, NestedArrayLayout)] = &[
-        ("++Ares-Core+release-11.06", Legacy),
-        ("++Ares-Core+release-11.07", Legacy),
-        ("++Ares-Core+release-11.08", Legacy),
-        ("++Ares-Core+release-11.09", Legacy),
-        ("++Ares-Core+release-11.10", Legacy),
-        ("++Ares-Core+release-11.11", Legacy),
-        ("++Ares-Core+release-12.00", Legacy),
-        ("++Ares-Core+release-12.01", Legacy),
-        ("++Ares-Core+release-12.02", Legacy),
-        ("++Ares-Core+release-12.03", Legacy),
-        ("++Ares-Core+release-12.04", Legacy),
-        ("++Ares-Core+release-12.05", Legacy),
-        ("++Ares-Core+release-12.06", Legacy),
-        ("++Ares-Core+release-12.07", Legacy),
-        ("++Ares-Core+release-12.08", Legacy),
-        ("++Ares-Core+release-12.09", Legacy),
-        ("++Ares-Core+release-12.10", Legacy),
-        ("++Ares-Core+release-12.11", Legacy),
-        ("++Ares-Core+release-13.00", Legacy),
-        ("++Ares-Core+release-13.01", Legacy),
-        ("++Ares-Core+release-13.02", Legacy),
-        ("++Ares-Core+release-13.04", Legacy),
-        ("++Ares-Core+release-13.05", Legacy),
-        ("++Ares-Core+release-13.06", Legacy),
-        ("++Ares-Core+release-13.08", Legacy),
-        ("++Ares-Core+release-13.09", Legacy),
-        ("++Ares-Core+release-13.10", Release1310),
-        ("++Ares-Core+release-13.11", Release1310),
-        ("++Ares-Core+release-china-13.11", Release1310),
-    ];
-
     #[test]
     fn layouts_are_pinned_for_every_supported_branch() {
-        let supported: Vec<&str> = vrf_transform::ALL_VERSIONS
-            .iter()
-            .map(|version| version.branch())
-            .collect();
-        let pinned: Vec<&str> = LAYOUTS.iter().map(|(branch, _)| *branch).collect();
-        assert_eq!(
-            pinned, supported,
-            "classify every registered build's layout family"
-        );
-        for (branch, layout) in LAYOUTS {
+        for &(branch, _, _, layout) in pinned() {
             assert_eq!(
                 ArrayRoutePlan::pinned(branch).map(|p| p.layout()),
-                Some(*layout),
+                Some(layout),
                 "{branch}"
             );
             assert_eq!(
                 ArrayRoutePlan::for_branch(branch).layout(),
-                *layout,
+                layout,
                 "{branch}"
             );
-            assert_eq!(layout.is_release_1310(), *layout == Release1310, "{branch}");
+            assert_eq!(layout.is_release_1310(), layout == Release1310, "{branch}");
         }
-        // Not vacuous: both families are in use.
-        assert!(LAYOUTS.iter().any(|(_, layout)| *layout == Legacy));
-        assert!(LAYOUTS.iter().any(|(_, layout)| *layout == Release1310));
+        for layout in [Legacy, Release1310] {
+            assert!(PINNED.iter().any(|p| p.3 == layout));
+        }
     }
 
     #[test]

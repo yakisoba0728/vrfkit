@@ -1,14 +1,8 @@
 //! LSB-first bit reader for Unreal Engine replay streams.
 //!
-//! Unreal's `FBitWriter` packs bits least-significant-first within each byte
-//! and lets values straddle bytes, so a payload is one bit stream: bit `i` is
-//! `data[i >> 3] >> (i & 7) & 1`, and a multi-bit read shifts right and masks.
-//!
-//! [`BitReader::read_int_packed`], [`BitReader::read_serialized_int`],
-//! [`BitReader::read_quantized_vector`] and [`BitReader::validate_fstring`] consume
-//! a width that depends on the value, so a wrong count desynchronises the rest
-//! of the stream instead of failing; each is pinned by tests. Every read is
-//! bounds-checked: truncation is a [`BitError`], never a zero.
+//! Values can straddle bytes. Bit `i` is `data[i >> 3] >> (i & 7) & 1`.
+//! Packed integers, quantized vectors and strings have variable widths.
+//! Truncation anywhere inside a reader's window returns a [`BitError`].
 //!
 //! # Features
 //!
@@ -40,12 +34,11 @@ const LAST_INT_PACKED_SHIFT: u32 = 7 * (MAX_INT_PACKED_BYTES - 1);
 /// The final chunk's largest legal payload: at shift 28 a `u32` has 4 bits left.
 const LAST_INT_PACKED_MAX: u32 = u32::MAX >> LAST_INT_PACKED_SHIFT;
 
-/// Why a bit read failed: the stream is not what the caller assumed, never
-/// "the value was empty". Positions are bit offsets within the reader's window.
+/// Positions are bit offsets within the reader's window.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum BitError {
-    /// Fewer bits remain than the read requires; `length` is the window's.
+    /// Fewer bits remain than requested in this window.
     Eof {
         position: u64,
         length: u64,
@@ -81,6 +74,11 @@ pub enum BitError {
     InvalidVectorScale {
         /// The rejected scale.
         scale: u32,
+    },
+    /// A vector component would be non-finite in a checked f32 projection.
+    InvalidVectorComponent {
+        /// Where the vector header started.
+        position: u64,
     },
     /// A length prefix beyond the caller's cap or the remaining stream.
     InvalidLength {
@@ -131,6 +129,12 @@ impl fmt::Display for BitError {
             }
             Self::InvalidVectorScale { scale } => {
                 write!(f, "quantized vector scale must be positive, got {scale}")
+            }
+            Self::InvalidVectorComponent { position } => {
+                write!(
+                    f,
+                    "vector at position {position} has a non-finite f32 component"
+                )
             }
             Self::InvalidLength { position, length } => {
                 write!(f, "invalid length {length} at position {position}")
@@ -286,8 +290,7 @@ impl<'a> BitReader<'a> {
         Ok(())
     }
 
-    /// The 8 bytes at `byte`, zero-padded past the end (bits callers mask off):
-    /// one unaligned load, not a memcpy (docs/PERFORMANCE_NOTES.md#load_u64-avoiding-a-memcpy).
+    /// Callers mask off any padding in the last word.
     #[inline]
     fn load_u64(&self, byte: usize) -> u64 {
         match self.data.get(byte..).and_then(<[u8]>::first_chunk::<8>) {
@@ -301,8 +304,7 @@ impl<'a> BitReader<'a> {
     pub fn read_bit(&mut self) -> Result<bool> {
         self.need(1)?;
         let abs = self.cursor;
-        // In range (`need`, and the window lies inside `data`). `get` only
-        // spares the hottest function a panic path: `unwrap_or` is unreachable.
+        // The bounds check above makes this fallback unreachable.
         let byte = self.data.get((abs >> 3) as usize).copied().unwrap_or(0);
         let bit = (byte >> (abs & 7)) & 1;
         self.cursor += 1;
@@ -330,13 +332,21 @@ impl<'a> BitReader<'a> {
         Ok(value)
     }
 
+    /// Read and sign-extend a two's-complement integer of up to 64 bits.
+    /// A zero-bit value is zero and consumes no input.
+    #[inline]
+    pub fn read_signed_bits(&mut self, count: u32) -> Result<i64> {
+        let value = self.read_bits(count)?;
+        if count == 0 {
+            return Ok(0);
+        }
+        Ok(sign_extend(value, count))
+    }
+
     /// Read an already bounded window of 1 through 64 bits.
     #[inline]
     fn bits_at(&self, byte: usize, off: u32, count: u32) -> u64 {
-        // One load holds `64 - off` bits. A longer read is short by
-        // `count + off - 64 <= 7` bits, so one more byte completes it, not a
-        // second word; `got` is then 57..=63, so `high << got` is in range. That
-        // byte is in range, and read fallibly, as in `read_bit`.
+        // An unaligned read can need at most seven bits from a ninth byte.
         let low = self.load_u64(byte) >> off;
         let got = 64 - off;
         if count <= got {
@@ -502,9 +512,9 @@ impl<'a> BitReader<'a> {
         Ok((value >= 1 << (7 * (groups - 1))).then_some(value))
     }
 
-    /// Read Unreal's `FBitReader::SerializeInt`: `floor(log2(max))` bits, plus
-    /// one more only when the value can still reach `max`, so the width depends
-    /// on the value. Inlined so a constant `max` folds `ilog2` and the mask away.
+    /// Read Unreal's `FBitReader::SerializeInt` in `0..max`. After
+    /// `floor(log2(max))` low bits, read a high bit only if setting it
+    /// would leave the result strictly below `max`.
     #[inline]
     pub fn read_serialized_int(&mut self, max: u32) -> Result<u32> {
         if max == 0 {
@@ -517,8 +527,7 @@ impl<'a> BitReader<'a> {
             0
         };
         let bit_mask = 1u32 << value_bits;
-        // The top bit would overshoot `max`, so the encoder did not write it.
-        if value.saturating_add(bit_mask) >= max {
+        if value + bit_mask >= max {
             return Ok(value);
         }
         if self.read_bit()? {
@@ -527,33 +536,47 @@ impl<'a> BitReader<'a> {
         Ok(value)
     }
 
-    /// Read Unreal's `QuantizedVector`: a `SerializedInt(128)` header whose
-    /// bits 0-5 give a component width and bit 6 says "scaled". Width > 0:
-    /// three signed components, divided by `scale` when scaled (whole units
-    /// divide by 1.0, which is exact); width 0: 3 x f32 unscaled, else 3 x f64.
-    /// Movement matches an independent parser to 0.0005 through this
-    /// arithmetic: do not restyle it.
-    /// A zero `scale` returns [`BitError::InvalidVectorScale`] before reading
-    /// the header, even if that header would select an unscaled encoding.
-    /// Always inlined: out of line, the `Result` of three `f64`s came back
-    /// through memory (`validate` -1.3% with it inlined).
+    /// Read a quantized vector. The low six header bits give the width
+    /// of each signed component. Bit 6 selects division by `scale`. With
+    /// width zero it selects three doubles (set) or three floats (clear).
+    /// A zero `scale` returns [`BitError::InvalidVectorScale`] before reading.
     #[inline(always)]
     pub fn read_quantized_vector(&mut self, scale: u32) -> Result<[f64; 3]> {
+        self.quantized_vector::<false>(scale)
+    }
+
+    /// Like [`Self::read_quantized_vector`], retaining f64 precision but
+    /// requiring each component to remain finite when narrowed to f32.
+    /// A range error consumes the complete uncompressed vector.
+    #[inline(always)]
+    pub fn read_quantized_vector_for_f32(&mut self, scale: u32) -> Result<[f64; 3]> {
+        self.quantized_vector::<true>(scale)
+    }
+
+    #[inline(always)]
+    fn quantized_vector<const CHECK_F32: bool>(&mut self, scale: u32) -> Result<[f64; 3]> {
         if scale == 0 {
             return Err(BitError::InvalidVectorScale { scale });
         }
         let (components, scaled) = if let Some(vector) = self.try_small_vector() {
             vector
         } else {
+            let position = self.position();
             let info = self.read_serialized_int(128)?;
             let bits = info & 63;
             let scaled = info & 64 != 0;
             if bits == 0 {
-                if scaled {
-                    return Ok([self.read_f64()?, self.read_f64()?, self.read_f64()?]);
+                // Only the uncompressed fallback can exceed f32 range.
+                let vector = if scaled {
+                    [self.read_f64()?, self.read_f64()?, self.read_f64()?]
+                } else {
+                    let mut component = || self.read_f32().map(f64::from);
+                    [component()?, component()?, component()?]
+                };
+                if CHECK_F32 && vector.iter().any(|&v| !(v as f32).is_finite()) {
+                    return Err(BitError::InvalidVectorComponent { position });
                 }
-                let mut component = || self.read_f32().map(f64::from);
-                return Ok([component()?, component()?, component()?]);
+                return Ok(vector);
             }
             (self.read_quantized_components(bits)?, scaled)
         };
@@ -592,9 +615,8 @@ impl<'a> BitReader<'a> {
 
     #[inline]
     fn unpack_components(raw: u64, bits: u32) -> [i64; 3] {
-        let sign = 1u64 << (bits - 1);
         let mask = (1u64 << bits) - 1;
-        let component = |word: u64| ((word & mask) ^ sign).wrapping_sub(sign) as i64;
+        let component = |word: u64| sign_extend(word & mask, bits);
         [
             component(raw),
             component(raw >> bits),
@@ -602,10 +624,7 @@ impl<'a> BitReader<'a> {
         ]
     }
 
-    /// Three two's-complement components of `bits` bits each: one read when
-    /// all three fit in 64 bits, one read each otherwise. Panics outside
-    /// `1..=63`, the widths a header can declare: a real assert, since above
-    /// 64 the shift is out of range and release has no debug assertions.
+    /// Packed triples up to 63 bits fail atomically on truncation.
     #[inline]
     fn read_quantized_components(&mut self, bits: u32) -> Result<[i64; 3]> {
         assert!(
@@ -615,10 +634,11 @@ impl<'a> BitReader<'a> {
         if bits * 3 <= 64 {
             Ok(Self::unpack_components(self.read_bits(bits * 3)?, bits))
         } else {
-            let sign_bit = 1u64 << (bits - 1);
-            let sign_extend = |raw: u64| (raw ^ sign_bit).wrapping_sub(sign_bit) as i64;
-            let mut component = || self.read_bits(bits).map(sign_extend);
-            Ok([component()?, component()?, component()?])
+            Ok([
+                self.read_signed_bits(bits)?,
+                self.read_signed_bits(bits)?,
+                self.read_signed_bits(bits)?,
+            ])
         }
     }
 
@@ -768,10 +788,38 @@ impl<'a> BitReader<'a> {
         Ok(())
     }
 
-    /// Copy `count` bits into `dst`, LSB-first, and advance past them. The final
-    /// byte's padding is zero-filled: vrf-net reuses one buffer across blocks and
-    /// hands the final byte on whole. `#[inline]`: `validate` -1.2% with its
-    /// three callers inlined.
+    /// Compare the entire unread window with a packed copy without moving
+    /// the cursor. Require the exact bit count, byte count and zero padding.
+    #[inline]
+    #[must_use]
+    pub fn matches_remaining(&self, bytes: &[u8], bits: u64) -> bool {
+        if self.bits_remaining() != bits || bytes.len() as u64 != bits.div_ceil(8) {
+            return false;
+        }
+        let start = (self.cursor >> 3) as usize;
+        let offset = (self.cursor & 7) as u32;
+        if offset == 0 {
+            let source = &self.data[start..start + bytes.len()];
+            let full = (bits / 8) as usize;
+            return source[..full] == bytes[..full]
+                && (bits % 8 == 0 || source[full] & ((1 << (bits % 8)) - 1) == bytes[full]);
+        }
+        let (whole, tail) = bytes.split_at((bits / 64) as usize * 8);
+        let end = start + whole.len();
+        let mut mismatch = 0;
+        for (value, word) in
+            unaligned_words(&self.data[start..=end], offset).zip(whole.chunks_exact(8))
+        {
+            mismatch |= value ^ u64::from_le_bytes(word.try_into().expect("whole word"));
+        }
+        mismatch == 0
+            && (tail.is_empty()
+                || self.bits_at(end, offset, (bits % 64) as u32).to_le_bytes()[..tail.len()]
+                    == *tail)
+    }
+
+    /// Copy `count` bits into `dst`, LSB-first, and advance past them.
+    /// Zero-fill the last byte's padding and leave later bytes untouched.
     #[inline]
     pub fn copy_bits_to(&mut self, dst: &mut [u8], count: u64) -> Result<()> {
         if (dst.len() as u64) < count.div_ceil(8) {
@@ -800,21 +848,12 @@ impl<'a> BitReader<'a> {
             return Ok(());
         }
 
-        // Every unaligned full word spans nine bytes. Read eight from
-        // each end of that window. The middle seven bytes align at the
-        // same bit positions after shifting, so OR combines the fragments.
-        // Both slices stay in bounds even when there are no full words.
-        // count is positive and need() checked the whole source range.
         let (words, tail) = dst.split_at_mut((count / 64) as usize * 8);
         let end = byte + words.len();
-        let input = &self.data[byte..=end];
-        let low = input[..words.len()].chunks_exact(8);
-        let high = input[1..].chunks_exact(8);
-        let shift = 8 - off;
-        for (out, (lo, hi)) in words.chunks_exact_mut(8).zip(low.zip(high)) {
-            let lo = u64::from_le_bytes(lo.try_into().expect("whole word"));
-            let hi = u64::from_le_bytes(hi.try_into().expect("whole word"));
-            let value = (lo >> off) | (hi << shift);
+        for (out, value) in words
+            .chunks_exact_mut(8)
+            .zip(unaligned_words(&self.data[byte..=end], off))
+        {
             out.copy_from_slice(&value.to_le_bytes());
         }
         if !tail.is_empty() {
@@ -825,9 +864,7 @@ impl<'a> BitReader<'a> {
         Ok(())
     }
 
-    /// A view over the next `count` bits, sharing the buffer; advances past
-    /// them. `#[inline]` because out of line, callers built the child in
-    /// memory instead of in registers.
+    /// Borrow a window over the next `count` bits and advance past it.
     #[inline]
     pub fn sub_reader(&mut self, count: u64) -> Result<BitReader<'a>> {
         self.need(count)?;
@@ -856,14 +893,27 @@ impl<'a> BitReader<'a> {
     }
 }
 
-/// [`BitReader::load_u64`] with fewer than 8 bytes left. It takes the slice so the
-/// reader is never address-taken: docs/PERFORMANCE_NOTES.md#cold-path-builders-stay-free-functions.
-///
-/// Not `#[cold]`: a block's reads in its last word all come here, and the
-/// memcpy this replaced was ~5% of `validate`'s main-thread samples on the
-/// reference replay. The last eight bytes of `data` shifted down are the bytes
-/// from `byte` on with zeros above, one load and no copy; only a slice shorter
-/// than a word is assembled bytewise.
+// Each unaligned word spans nine bytes. The two loads overlap by
+// seven bytes whose bits coincide after shifting.
+#[inline]
+fn unaligned_words(input: &[u8], off: u32) -> impl Iterator<Item = u64> {
+    debug_assert!((1..8).contains(&off));
+    let high = input[1..].chunks_exact(8);
+    input.chunks_exact(8).zip(high).map(move |(lo, hi)| {
+        let lo = u64::from_le_bytes(lo.try_into().expect("whole word"));
+        let hi = u64::from_le_bytes(hi.try_into().expect("whole word"));
+        (lo >> off) | (hi << (8 - off))
+    })
+}
+
+#[inline]
+fn sign_extend(raw: u64, count: u32) -> i64 {
+    let sign = 1u64 << (count - 1);
+    (raw ^ sign).wrapping_sub(sign) as i64
+}
+
+/// Load the final full word and shift out bytes before the requested one.
+/// Keeping this out of line avoids taking the hot reader's address.
 #[inline(never)]
 fn load_u64_padded(data: &[u8], byte: usize) -> u64 {
     debug_assert!(byte + 8 > data.len(), "the caller found a whole word");
@@ -883,8 +933,7 @@ fn load_u64_padded(data: &[u8], byte: usize) -> u64 {
     u64::from_le_bytes(*last) >> shift
 }
 
-/// The low `count` bits set, `count` in `1..=64`: a right shift is defined at 64,
-/// where `(1 << count) - 1` overflows. Neither caller passes 0.
+/// The low `count` bits set, including the full-width case.
 #[inline]
 const fn mask_u64(count: u32) -> u64 {
     debug_assert!(count >= 1 && count <= 64, "mask width must be 1..=64");
@@ -895,21 +944,34 @@ const fn mask_u64(count: u32) -> u64 {
 mod tests {
     use super::*;
 
-    /// Pseudo-random bytes: constant ones hide shift and mask mistakes.
+    fn eof(position: u64, length: u64, requested: u64) -> BitError {
+        BitError::Eof {
+            position,
+            length,
+            requested,
+        }
+    }
+
+    #[track_caller]
+    fn positioned(mut reader: BitReader<'_>, start: u64) -> BitReader<'_> {
+        reader.skip_bits(start).unwrap();
+        assert_eq!(reader.position(), start);
+        assert_eq!(reader.bits_remaining(), reader.len_bits() - start);
+        reader
+    }
+
+    // Mixed bits expose shift and mask errors.
     fn pattern(len: u32) -> Vec<u8> {
         (0..len)
             .map(|i| (i.wrapping_mul(97) as u8) ^ 0x99)
             .collect()
     }
 
-    /// Bit `i` of `data`, by the module doc's definition.
     fn bit(data: &[u8], i: u64) -> u8 {
         (data[(i >> 3) as usize] >> (i & 7)) & 1
     }
 
-    /// One bit at a time: a reference with none of the fast reader's folding
-    /// (aligned or not, one word or two, padded tail), covering `(offset,
-    /// width)` pairs a replay corpus never hits.
+    // The reference reads one bit at a time, independent of word alignment.
     fn reference_bits(data: &[u8], start: u64, count: u32) -> u64 {
         let mut value = 0u64;
         for i in 0..count {
@@ -923,8 +985,7 @@ mod tests {
         let data = pattern(40);
         for off in 0..8u64 {
             for count in 0..=64u32 {
-                let mut r = BitReader::new(&data);
-                r.skip_bits(off).unwrap();
+                let mut r = positioned(BitReader::new(&data), off);
                 assert_eq!(
                     r.read_bits(count).unwrap(),
                     reference_bits(&data, off, count),
@@ -936,14 +997,39 @@ mod tests {
     }
 
     #[test]
+    fn signed_reads_match_arithmetic_shift_across_all_widths() {
+        for data in [pattern(10), vec![0xff; 10], vec![0; 10]] {
+            for offset in 0..8 {
+                for width in 0..=64 {
+                    let mut r = positioned(BitReader::new(&data), offset);
+                    let raw = reference_bits(&data, offset, width);
+                    let expected = if width == 0 {
+                        0
+                    } else {
+                        ((raw << (64 - width)) as i64) >> (64 - width)
+                    };
+                    assert_eq!(r.read_signed_bits(width), Ok(expected));
+                    assert_eq!(r.position(), offset + u64::from(width));
+                }
+            }
+        }
+        let mut r = BitReader::new(&[]);
+        assert_eq!(
+            r.read_signed_bits(65),
+            Err(BitError::InvalidReadWidth { count: 65 })
+        );
+        assert_eq!(r.read_signed_bits(1), Err(eof(0, 0, 1)));
+        assert_eq!(r.position(), 0);
+    }
+
+    #[test]
     fn read_bits_is_exact_where_the_buffer_runs_out() {
         // The padded `load_u64` path: its zeros must never reach the value.
         let data = pattern(40);
         let total = (data.len() as u64) * 8;
         for count in 1..=64u32 {
             let start = total - u64::from(count);
-            let mut r = BitReader::new(&data);
-            r.skip_bits(start).unwrap();
+            let mut r = positioned(BitReader::new(&data), start);
             assert_eq!(
                 r.read_bits(count).unwrap(),
                 reference_bits(&data, start, count),
@@ -960,14 +1046,14 @@ mod tests {
         for bit_len in 1..=24u64 {
             for off in 0..8u64.min(bit_len) {
                 let width = (bit_len - off) as u32;
-                let mut r = BitReader::with_bit_len(&data, bit_len).unwrap();
-                r.skip_bits(off).unwrap();
+                let mut r = positioned(BitReader::with_bit_len(&data, bit_len).unwrap(), off);
                 assert_eq!(
                     r.read_bits(width).unwrap(),
                     reference_bits(&data, off, width),
                     "bit_len={bit_len} off={off}"
                 );
-                assert!(r.read_bit().is_err());
+                assert_eq!(r.read_bit(), Err(eof(bit_len, bit_len, 1)));
+                assert_eq!(r.position(), bit_len);
             }
         }
     }
@@ -988,19 +1074,27 @@ mod tests {
                 let lengths =
                     (0..=available.min(512)).chain(available.saturating_sub(70)..=available);
                 for n in lengths {
-                    let mut outer = BitReader::new(data);
-                    outer.skip_bits(off).unwrap();
+                    let mut outer = positioned(BitReader::new(data), off);
                     let mut input = outer.sub_reader(n).unwrap();
                     let len = n.div_ceil(8) as usize;
                     let mut guarded = vec![0xa5; len + 4];
                     let dst = &mut guarded[1..];
-                    assert!(matches!(
-                        input.copy_bits_to(dst, n + 1),
-                        Err(BitError::Eof { .. })
-                    ));
+                    assert_eq!(input.copy_bits_to(dst, n + 1), Err(eof(0, n, n + 1)));
                     assert_eq!(input.position(), 0);
                     assert!(dst.iter().all(|&v| v == 0xa5));
+                    let window = input.clone();
                     input.copy_bits_to(dst, n).unwrap();
+                    assert!(window.matches_remaining(&dst[..len], n));
+                    assert_eq!(window.position(), 0);
+                    assert!(!window.matches_remaining(&dst[..len], n + 1));
+                    assert!(!window.matches_remaining(&dst[..len + 1], n));
+                    if len > 0 {
+                        assert!(!window.matches_remaining(&dst[..len - 1], n));
+                        // Flips a payload bit for whole bytes, a padding bit otherwise.
+                        dst[len - 1] ^= 0x80;
+                        assert!(!window.matches_remaining(&dst[..len], n));
+                        dst[len - 1] ^= 0x80;
+                    }
                     let full = (n / 8) as usize;
                     assert_eq!(&dst[..full], &reference[..full]);
                     if full != len {
@@ -1015,72 +1109,51 @@ mod tests {
         }
     }
 
+    #[track_caller]
+    fn check_copy(data: &[u8], start: u64, count: u64) {
+        let bytes = count.div_ceil(8) as usize;
+        let mut dst = vec![0xaa; bytes + 4];
+        let mut reader = positioned(BitReader::new(data), start);
+        reader.copy_bits_to(&mut dst, count).unwrap();
+        for i in 0..count {
+            assert_eq!(
+                bit(&dst, i),
+                bit(data, start + i),
+                "start={start} count={count} bit={i}"
+            );
+        }
+        if count % 8 != 0 {
+            assert_eq!(
+                dst[bytes - 1] >> (count % 8),
+                0,
+                "start={start} count={count}"
+            );
+        }
+        assert_eq!(&dst[bytes..], &[0xaa; 4]);
+        assert_eq!(reader.position(), start + count);
+    }
+
     #[test]
     fn copy_bits_to_matches_the_reference_and_stays_inside_byte_count() {
         let data = pattern(64);
-        for off in 0..8u64 {
-            // 0 is a production input (a zero-bit field payload), and the one
-            // count that must not touch `pos` or the window arithmetic.
-            for count in [0u64, 1, 7, 8, 9, 63, 64, 65, 71, 72, 127, 128, 200] {
-                let byte_count = count.div_ceil(8) as usize;
-                // Guard bytes past `byte_count` catch a loop that overruns.
-                let mut dst = vec![0xAAu8; byte_count + 4];
-                let mut r = BitReader::new(&data);
-                r.skip_bits(off).unwrap();
-                r.copy_bits_to(&mut dst, count).unwrap();
-
-                for i in 0..count {
-                    assert_eq!(
-                        bit(&dst, i),
-                        bit(&data, off + i),
-                        "off={off} count={count} bit={i}"
-                    );
-                }
-
-                // Padding above `count` must be zero; see `copy_bits_to`.
-                let pad = (byte_count as u64) * 8 - count;
-                if pad > 0 {
-                    assert_eq!(
-                        dst[byte_count - 1] >> (8 - pad),
-                        0,
-                        "off={off} count={count}"
-                    );
-                }
-                assert!(
-                    dst[byte_count..].iter().all(|&b| b == 0xAA),
-                    "off={off} count={count} wrote past byte_count"
-                );
-                assert_eq!(r.position(), off + count);
+        for off in 0..8 {
+            for count in [0, 1, 7, 8, 9, 63, 64, 65, 71, 72, 127, 128, 200] {
+                check_copy(&data, off, count);
             }
         }
     }
 
     #[test]
     fn copy_bits_to_is_exact_up_to_the_last_bit_of_the_buffer() {
-        // Ending flush with the buffer forces the padded load on the final word.
         let data = pattern(37);
-        let total = (data.len() as u64) * 8;
-        for count in [1u64, 8, 33, 64, 65, 128, 200] {
-            let start = total - count;
-            let byte_count = count.div_ceil(8) as usize;
-            let mut dst = vec![0xAAu8; byte_count + 4];
-            let mut r = BitReader::new(&data);
-            r.skip_bits(start).unwrap();
-            r.copy_bits_to(&mut dst, count).unwrap();
-            for i in 0..count {
-                assert_eq!(bit(&dst, i), bit(&data, start + i), "count={count} bit={i}");
-            }
-            assert!(
-                dst[byte_count..].iter().all(|&b| b == 0xAA),
-                "count={count}"
-            );
+        let total = data.len() as u64 * 8;
+        for count in [1, 8, 33, 64, 65, 128, 200] {
+            check_copy(&data, total - count, count);
         }
     }
 
     #[test]
     fn copy_bits_to_reports_a_small_destination_before_the_stream() {
-        // A wrongly sized `dst` is a call-site bug: it must be reported ahead
-        // of the recoverable Eof the short stream would also give.
         let data = [0xFFu8];
         let mut r = BitReader::new(&data);
         let mut dst = [0u8; 1];
@@ -1109,17 +1182,9 @@ mod tests {
     #[test]
     fn eof_is_reported_not_padded() {
         let data = [0xFFu8];
-        let mut r = BitReader::new(&data);
-        r.skip_bits(6).unwrap();
-        let err = r.read_bits(8).unwrap_err();
-        assert_eq!(
-            err,
-            BitError::Eof {
-                position: 6,
-                length: 8,
-                requested: 8
-            }
-        );
+        let mut r = positioned(BitReader::new(&data), 6);
+        assert_eq!(r.read_bits(8), Err(eof(6, 8, 8)));
+        assert_eq!(r.position(), 6);
     }
 
     #[test]
@@ -1131,8 +1196,7 @@ mod tests {
             (vec![(44u8 << 1) | 1, 2 << 1], 0, 300, 16),
             (vec![0x3F << 2, 0], 1, 0x3F, 9),
         ] {
-            let mut r = BitReader::new(&data);
-            r.skip_bits(skip).unwrap();
+            let mut r = positioned(BitReader::new(&data), skip);
             assert_eq!(r.read_int_packed().unwrap(), value, "{data:?}");
             assert_eq!(r.position(), end, "{data:?}");
         }
@@ -1147,12 +1211,12 @@ mod tests {
             r.read_int_packed().unwrap_err(),
             BitError::IntPackedOverflow { position: 0 }
         );
+        assert_eq!(r.position(), 40);
     }
 
     #[test]
     fn int_packed_runaway_outranks_overflow() {
-        // The fifth byte both continues and overflows; callers classify blocks
-        // by error shape, so the runaway must win.
+        // The fifth byte both continues and overflows.
         let data = [0xFFu8; 8];
         let mut r = BitReader::new(&data);
         assert_eq!(
@@ -1164,16 +1228,12 @@ mod tests {
 
     #[test]
     fn int_packed_accepts_the_largest_representable_fifth_chunk() {
-        // u32::MAX: four 0x7F chunks and a fifth of 15, the widest a real
-        // encoder emits.
         let data = [0xFFu8, 0xFF, 0xFF, 0xFF, 15 << 1];
         let mut r = BitReader::new(&data);
         assert_eq!(r.read_int_packed().unwrap(), u32::MAX);
         assert_eq!(r.position(), 40);
     }
 
-    /// The byte loop as it was before the register path, written out
-    /// independently of the production one.
     fn reference_int_packed(r: &mut BitReader<'_>) -> Result<u32> {
         let start = r.position();
         let mut value = 0u32;
@@ -1220,11 +1280,9 @@ mod tests {
         }
     }
 
-    /// Both readers must agree on result and final position.
     #[track_caller]
     fn assert_int_packed_matches(data: &[u8], skip: u64, bit_len: u64) {
-        let mut fast = BitReader::with_bit_len(data, bit_len).unwrap();
-        fast.skip_bits(skip).unwrap();
+        let mut fast = positioned(BitReader::with_bit_len(data, bit_len).unwrap(), skip);
         let mut slow = fast.clone();
         let mut strict = fast.clone();
         let got = fast.read_int_packed();
@@ -1286,8 +1344,7 @@ mod tests {
                         (&data[..end], offset),
                         (&prefixed[..8 + end], 64 + offset),
                     ] {
-                        let mut parent = BitReader::new(backing);
-                        parent.skip_bits(start).unwrap();
+                        let mut parent = positioned(BitReader::new(backing), start);
                         let mut fast = parent.sub_reader(bits).unwrap();
                         let mut slow = fast.clone();
                         assert_eq!(
@@ -1332,16 +1389,11 @@ mod tests {
             };
             assert_eq!(encoded.len(), expect_len, "{value}");
             for offset in 0..8u64 {
-                // Exercise both padded loads and a full backing word.
                 for tail in 0..=8usize {
                     let bits = encoded.len() * 8;
-                    let mut buf = vec![0u8; (offset as usize + bits).div_ceil(8) + tail];
-                    for (i, byte) in encoded.iter().enumerate() {
-                        put_bits(&mut buf, offset + 8 * i as u64, u64::from(*byte), 8);
-                    }
+                    let buf = shifted(&encoded, offset, tail);
                     let full = buf.len() as u64 * 8;
-                    let mut r = BitReader::new(&buf);
-                    r.skip_bits(offset).unwrap();
+                    let mut r = positioned(BitReader::new(&buf), offset);
                     assert_eq!(r.read_int_packed(), Ok(value), "{value} @{offset}");
                     assert_eq!(r.position(), offset + bits as u64, "{value} @{offset}");
                     assert_int_packed_matches(&buf, offset, full);
@@ -1357,55 +1409,37 @@ mod tests {
         for value in [5u32, 300, 70_000, 20_000_000, u32::MAX] {
             let encoded = encode_int_packed(value);
             for offset in 0..8u64 {
-                let mut buf = vec![0u8; (offset as usize + encoded.len() * 8).div_ceil(8) + 8];
-                for (i, byte) in encoded.iter().enumerate() {
-                    put_bits(&mut buf, offset + 8 * i as u64, u64::from(*byte), 8);
-                }
+                let buf = shifted(&encoded, offset, 8);
                 for bit_len in offset..=buf.len() as u64 * 8 {
                     assert_int_packed_matches(&buf, offset, bit_len);
                 }
             }
         }
         let mut r = BitReader::with_bit_len(&[0xFF; 8], 36).unwrap();
-        assert_eq!(
-            r.read_int_packed(),
-            Err(BitError::Eof {
-                position: 32,
-                length: 36,
-                requested: 8
-            })
-        );
+        assert_eq!(r.read_int_packed(), Err(eof(32, 36, 8)));
+        assert_eq!(r.position(), 32);
     }
 
     #[test]
     fn int_packed_register_path_keeps_malformed_and_overflow_errors() {
         for offset in 0..8u64 {
+            let malformed = || Some(BitError::MalformedIntPacked { position: offset });
             for (tail, want) in [
                 (
                     0x20u8,
                     Some(BitError::IntPackedOverflow { position: offset }),
                 ),
-                (
-                    0x21,
-                    Some(BitError::MalformedIntPacked { position: offset }),
-                ),
-                (
-                    0xFF,
-                    Some(BitError::MalformedIntPacked { position: offset }),
-                ),
-                (0x1E, None),
-                (
-                    0x1F,
-                    Some(BitError::MalformedIntPacked { position: offset }),
-                ),
+                (0x21, malformed()),
+                (0xff, malformed()),
+                (0x1e, None),
+                (0x1f, malformed()),
             ] {
                 let mut buf = vec![0u8; 8];
                 for i in 0..4u64 {
                     put_bits(&mut buf, offset + 8 * i, 0x01, 8);
                 }
                 put_bits(&mut buf, offset + 32, u64::from(tail), 8);
-                let mut r = BitReader::new(&buf);
-                r.skip_bits(offset).unwrap();
+                let mut r = positioned(BitReader::new(&buf), offset);
                 let got = r.read_int_packed();
                 match want {
                     Some(err) => assert_eq!(got, Err(err), "tail {tail:#x} @{offset}"),
@@ -1448,17 +1482,24 @@ mod tests {
 
     #[test]
     fn serialized_int_spends_log2_bits_then_maybe_one_more() {
-        // max 4: 2 bits, and every value + 4 >= 4, so no third bit.
-        let data = [0b11u8];
-        let mut r = BitReader::new(&data);
-        assert_eq!(r.read_serialized_int(4).unwrap(), 3);
-        assert_eq!(r.position(), 2);
+        for (data, max, value, consumed) in [([0b11], 4, 3, 2), ([0b100], 5, 4, 3)] {
+            let mut reader = BitReader::new(&data);
+            assert_eq!(reader.read_serialized_int(max), Ok(value));
+            assert_eq!(reader.position(), consumed);
+        }
+    }
 
-        // max 5: 2 bits read 0, and 0 + 4 < 5, so a third bit raises it to 4.
-        let data = [0b100u8];
-        let mut r = BitReader::new(&data);
-        assert_eq!(r.read_serialized_int(5).unwrap(), 4);
-        assert_eq!(r.position(), 3);
+    #[test]
+    fn serialized_int_maximum_excludes_only_the_all_ones_value() {
+        for (bytes, expected, bits) in [
+            ([0xff; 4], i32::MAX as u32, 31),
+            ((u32::MAX - 1).to_le_bytes(), u32::MAX - 1, 32),
+            ((1u32 << 31).to_le_bytes(), 1u32 << 31, 32),
+        ] {
+            let mut r = BitReader::new(&bytes);
+            assert_eq!(r.read_serialized_int(u32::MAX), Ok(expected));
+            assert_eq!(r.position(), bits);
+        }
     }
 
     #[test]
@@ -1513,10 +1554,19 @@ mod tests {
                 // Exercise both the full backing slice and a physical tail.
                 let end = (offset + size).div_ceil(8) as usize;
                 for bytes in [&data[..], &data[..end]] {
-                    let mut parent = BitReader::new(bytes);
-                    parent.skip_bits(offset).unwrap();
+                    let mut parent = positioned(BitReader::new(bytes), offset);
                     let mut r = parent.sub_reader(size).unwrap();
+                    let mut checked = r.clone();
                     let got = r.read_quantized_vector(100).unwrap();
+                    assert_eq!(
+                        checked.read_quantized_vector_for_f32(100),
+                        if expected.iter().all(|&v| (v as f32).is_finite()) {
+                            Ok(expected)
+                        } else {
+                            Err(BitError::InvalidVectorComponent { position: 0 })
+                        }
+                    );
+                    assert!(checked.at_end());
                     assert_eq!(got.map(f64::to_bits), expected.map(f64::to_bits));
                     assert_eq!(r.position(), size);
                 }
@@ -1527,8 +1577,7 @@ mod tests {
                 } else {
                     u64::from(width)
                 };
-                let mut parent = BitReader::new(&data);
-                parent.skip_bits(offset).unwrap();
+                let parent = positioned(BitReader::new(&data), offset);
                 for length in 0..size {
                     let mut r = parent.clone().sub_reader(length).unwrap();
                     let (position, requested) = if length < 7 {
@@ -1548,6 +1597,31 @@ mod tests {
                     assert_eq!(r.position(), position);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn checked_vector_reports_the_header_and_preserves_full_double_precision() {
+        for y in [f64::NAN, f64::NEG_INFINITY, f64::MAX, f64::from(f32::MAX)] {
+            let mut data = [0u8; 25];
+            data[0] = 64 << 1;
+            let expected = [1.0 + f64::EPSILON, y, -1.0];
+            for (chunk, value) in data[1..].chunks_exact_mut(8).zip(expected) {
+                chunk.copy_from_slice(&value.to_le_bytes());
+            }
+            let mut r = positioned(BitReader::new(&data), 1);
+            let raw = r.clone().read_quantized_vector(10).unwrap();
+            assert_eq!(raw.map(f64::to_bits), expected.map(f64::to_bits));
+            let checked = r.read_quantized_vector_for_f32(10);
+            if (y as f32).is_finite() {
+                assert_eq!(checked, Ok(expected));
+            } else {
+                assert_eq!(
+                    checked,
+                    Err(BitError::InvalidVectorComponent { position: 1 })
+                );
+            }
+            assert!(r.at_end());
         }
     }
 
@@ -1580,14 +1654,8 @@ mod tests {
         let mut data = [0u8; 14];
         data[0] = 0x3F;
         let mut r = BitReader::with_bit_len(&data, 107).unwrap();
-        assert_eq!(
-            r.read_quantized_vector(100).unwrap_err(),
-            BitError::Eof {
-                position: 70,
-                length: 107,
-                requested: 63
-            }
-        );
+        assert_eq!(r.read_quantized_vector(100).unwrap_err(), eof(70, 107, 63));
+        assert_eq!(r.position(), 70);
     }
 
     #[cfg(feature = "alloc")]
@@ -1612,15 +1680,17 @@ mod tests {
         assert_eq!(r.read_fstring(1024).unwrap(), "hi");
     }
 
+    fn shifted(bytes: &[u8], offset: u64, extra: usize) -> Vec<u8> {
+        let mut data = vec![0; bytes.len() + offset.div_ceil(8) as usize + extra];
+        for (index, &byte) in bytes.iter().enumerate() {
+            put_bits(&mut data, offset + index as u64 * 8, u64::from(byte), 8);
+        }
+        data
+    }
+
     #[cfg(feature = "alloc")]
     fn unaligned(bytes: &[u8], offset: u64) -> (Vec<u8>, u64) {
-        let width = bytes.len() as u64 * 8;
-        let mut data = vec![0; (offset + width).div_ceil(8) as usize];
-        for pos in 0..width {
-            let at = pos + offset;
-            data[(at >> 3) as usize] |= bit(bytes, pos) << (at & 7);
-        }
-        (data, offset + width)
+        (shifted(bytes, offset, 0), offset + bytes.len() as u64 * 8)
     }
 
     #[cfg(feature = "alloc")]
@@ -1650,8 +1720,8 @@ mod tests {
             bytes.extend(units.iter().flat_map(|u| u.to_le_bytes()));
             for offset in 0..8 {
                 let (data, bit_len) = unaligned(&bytes, offset);
-                let mut reader = BitReader::with_bit_len(&data, bit_len).unwrap();
-                reader.skip_bits(offset).unwrap();
+                let mut reader =
+                    positioned(BitReader::with_bit_len(&data, bit_len).unwrap(), offset);
                 let read = read_checked(&mut reader, 1024);
                 assert_eq!(
                     read,
@@ -1686,8 +1756,7 @@ mod tests {
                 let mut wire = (payload.len() as i32).to_le_bytes().to_vec();
                 wire.extend_from_slice(payload);
                 let (data, bit_len) = unaligned(&wire, offset);
-                let mut r = BitReader::with_bit_len(&data, bit_len).unwrap();
-                r.skip_bits(offset).unwrap();
+                let mut r = positioned(BitReader::with_bit_len(&data, bit_len).unwrap(), offset);
                 let read = read_checked(&mut r, payload.len() as i64);
                 assert_eq!(read, expected.map(String::from));
                 assert_eq!(r.position(), bit_len);
@@ -1698,8 +1767,7 @@ mod tests {
         wire.extend_from_slice(b"abc");
         for (cap, bits) in [(2, 59), (3, 58)] {
             let (data, _) = unaligned(&wire, 3);
-            let mut r = BitReader::with_bit_len(&data, bits).unwrap();
-            r.skip_bits(3).unwrap();
+            let mut r = positioned(BitReader::with_bit_len(&data, bits).unwrap(), 3);
             let read = read_checked(&mut r, cap);
             assert_eq!(
                 read.unwrap_err(),
@@ -1725,8 +1793,8 @@ mod tests {
                 wire.extend_from_slice(&payload);
                 for offset in 0..8 {
                     let (data, len) = unaligned(&wire, offset);
-                    let mut reader = BitReader::with_bit_len(&data, len).unwrap();
-                    reader.skip_bits(offset).unwrap();
+                    let mut reader =
+                        positioned(BitReader::with_bit_len(&data, len).unwrap(), offset);
                     assert_eq!(read_checked(&mut reader, cap).is_ok(), last == 0x83);
                 }
             }
@@ -1766,45 +1834,36 @@ mod tests {
     }
 
     #[cfg(feature = "alloc")]
+    #[track_caller]
+    fn invalid_length(length: i32, cap: i64) {
+        let data = length.to_le_bytes();
+        let mut reader = BitReader::new(&data);
+        assert_eq!(
+            reader.read_fstring(cap),
+            Err(BitError::InvalidLength {
+                position: 0,
+                length: i64::from(length)
+            })
+        );
+        assert_eq!(reader.position(), 32);
+    }
+
+    #[cfg(feature = "alloc")]
     #[test]
     fn fstring_rejects_oversized_length() {
-        let data = 1_000_000i32.to_le_bytes();
-        let mut r = BitReader::new(&data);
-        assert!(matches!(
-            r.read_fstring(64).unwrap_err(),
-            BitError::InvalidLength { .. }
-        ));
+        invalid_length(1_000_000, 64);
     }
 
     #[cfg(feature = "alloc")]
     #[test]
     fn fstring_rejects_declared_bytes_beyond_remaining_input_before_allocation() {
-        let data = 1_000_000i32.to_le_bytes();
-        let mut r = BitReader::new(&data);
-
-        assert_eq!(
-            r.read_fstring(1_000_000).unwrap_err(),
-            BitError::InvalidLength {
-                position: 0,
-                length: 1_000_000,
-            }
-        );
-        assert_eq!(r.position(), 32);
+        invalid_length(1_000_000, 1_000_000);
     }
 
     #[cfg(feature = "alloc")]
     #[test]
     fn fstring_rejects_negative_maximum_even_for_empty_string() {
-        let data = 0i32.to_le_bytes();
-        let mut r = BitReader::new(&data);
-
-        assert_eq!(
-            r.read_fstring(-1).unwrap_err(),
-            BitError::InvalidLength {
-                position: 0,
-                length: 0,
-            }
-        );
+        invalid_length(0, -1);
     }
 
     #[test]
@@ -1848,8 +1907,7 @@ mod tests {
             wire.push(0xab);
             for offset in 0..8 {
                 let (data, width) = unaligned(&wire, offset);
-                let mut reader = BitReader::with_bit_len(&data, width).unwrap();
-                reader.skip_bits(offset).unwrap();
+                let mut reader = positioned(BitReader::with_bit_len(&data, width).unwrap(), offset);
                 let mut check = reader.clone();
                 let value = reader.read_terminated_fstring(4);
                 assert_eq!(
@@ -1873,14 +1931,14 @@ mod tests {
         assert_eq!(child.read_bits(12).unwrap(), 0x0FF);
         assert!(child.at_end());
         // The child cannot see past its window even though the buffer continues.
-        assert!(child.read_bit().is_err());
+        assert_eq!(child.read_bit(), Err(eof(12, 12, 1)));
+        assert_eq!(child.position(), 12);
     }
 
     #[test]
     fn sub_reader_of_sub_reader_keeps_absolute_offset() {
         let data = [0x00u8, 0xFF, 0x00];
-        let mut parent = BitReader::new(&data);
-        parent.skip_bits(8).unwrap();
+        let mut parent = positioned(BitReader::new(&data), 8);
         let mut child = parent.sub_reader(8).unwrap();
         let mut grandchild = child.sub_reader(4).unwrap();
         assert_eq!(grandchild.read_bits(4).unwrap(), 0xF);

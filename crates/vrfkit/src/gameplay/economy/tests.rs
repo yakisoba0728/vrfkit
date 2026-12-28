@@ -1,12 +1,10 @@
 use super::*;
-use crate::gameplay::tests::{batch, declaration, group, subject};
+use crate::gameplay::tests::{batch, declaration, group, packet, refused, sample, subject};
 use crate::groups::{BOMB_PLAYER_STATE as PLAYER, OWNER_EXCLUSIVE_PLAYER_INFO as VIEW};
-use crate::{
-    ActorRecord, FieldRecord, FieldValue, NetGuidRecord, PacketSchema, ReplayReader, ReplayRecords,
-};
+use crate::{ActorRecord, FieldRecord, FieldValue, NetGuidRecord, PacketSchema};
 use vrf_container::parse_event_chunk;
 use vrf_schema::NetGuidCache;
-use vrf_testkit::{BitWrite, BitWriter, add_f32, add_fstring, add_u32, replay_preamble};
+use vrf_testkit::{BitWrite, BitWriter, add_f32, add_fstring, add_u32};
 
 const MONEY: &str = "/Script/ShooterGame.MoneyManagementComponent";
 const PURCHASE: &str = "/Script/ShooterGame.PurchasedItemComponent";
@@ -56,10 +54,7 @@ fn owner(actor: u32, controller: u32, time_ms: u32) -> FieldRecord {
 
 impl Fixture {
     fn new(version: &str, parent: u32) -> Self {
-        let mut replay = ReplayReader
-            .read(&replay_preamble(), |_| Ok::<_, ()>(()))
-            .unwrap();
-        replay.metadata.header.replay_version.branch = format!("++Ares-Core+release-{version}");
+        let replay = sample(version, &[]);
         let mut cache = NetGuidCache::new();
         group(&mut cache, 1, PLAYER, &[OWNER]);
         group(&mut cache, 2, EQUIPMENT, &[OWNER]);
@@ -211,12 +206,11 @@ impl Fixture {
         self.replay.field_rows = self.rows.len() as u64;
         self.replay.actor_rows = self.actors.len() as u64;
         b.observe(&ReplayEvent::Metadata(&self.replay.metadata))?;
-        b.observe(&ReplayEvent::Records(ReplayRecords {
-            schema: PacketSchema(&self.cache),
-            fields: &self.rows,
-            actors: &self.actors,
-            ..batch(&[], &[])
-        }))?;
+        b.observe(&ReplayEvent::Records(packet(
+            &self.cache,
+            &self.actors,
+            &self.rows,
+        )))?;
         for body in &self.events {
             b.observe(&ReplayEvent::ContainerEvent(
                 parse_event_chunk(body).unwrap(),
@@ -439,11 +433,12 @@ fn an_unknown_branch_or_mismatched_summary_cannot_publish_a_partial_history() {
     let f = Fixture::recent();
     let metadata = ReplayEvent::Metadata(&f.replay.metadata);
     let mut b = Builder::default();
-    assert_eq!(
-        b.observe(&ReplayEvent::Records(batch(&[], &[]))),
-        Err(Error::Incomplete)
+    refused(
+        |event| b.observe(event),
+        batch(&[], &[]),
+        &f.replay,
+        Error::Incomplete,
     );
-    assert_eq!(b.observe(&metadata), Err(Error::Incomplete));
     assert_eq!(b.finish(&f.replay), Err(Error::Incomplete));
     let mut b = Builder::default();
     b.observe(&metadata).unwrap();
@@ -562,4 +557,73 @@ fn invalid_unrelated_owner_is_deferred_and_the_first_purchase_owner_cannot_be_re
     assert_eq!(f.collect().unwrap().purchases().len(), 1);
     f.item(12, 4, 2);
     assert_eq!(f.collect(), Err(Error::Reference));
+}
+
+#[test]
+fn owner_controllers_cannot_be_static_or_certify_themselves() {
+    for (slot, actor) in [(2, 2), (3, 6)] {
+        for controller in [actor, 21] {
+            let mut f = Fixture::recent();
+            f.rows[slot] = owner(actor, controller, 1);
+            assert_eq!(f.collect(), Err(Error::Reference));
+        }
+        let mut f = Fixture::recent();
+        f.rows[slot] = owner(actor, 0, 1);
+        f.info(10, 0, &[(1, 1)]);
+        assert_eq!(
+            f.collect().unwrap().snapshots()[0].player_state_net_guid,
+            None
+        );
+    }
+}
+
+#[test]
+fn a_shared_controller_cannot_join_an_info_actor_to_itself() {
+    let mut f = Fixture::recent();
+    f.rows[3].actor_net_guid = 2;
+    f.info(10, 0, &[(1, 1)]);
+    for row in &mut f.rows[4..] {
+        row.actor_net_guid = 2;
+    }
+    let h = f.collect().unwrap();
+    assert_eq!(h.snapshots()[0].owner_info_net_guid, 2);
+    assert_eq!(h.snapshots()[0].player_state_net_guid, None);
+    assert_eq!(h.coverage.snapshots_without_player, 1);
+}
+
+#[test]
+fn a_purchase_cannot_select_one_of_two_definitions_for_the_same_guid() {
+    let mut f = Fixture::recent();
+    f.item(12, 2, 35);
+    f.replay
+        .net_guids
+        .extend(["A", "B"].map(|name| NetGuidRecord {
+            net_guid: 35,
+            path: name.into(),
+            outer_net_guid: None,
+        }));
+    assert_eq!(f.collect(), Err(Error::Reference));
+}
+
+#[test]
+fn purchase_references_are_distinct_from_both_source_ids() {
+    for id in [12, 30, 31] {
+        for handle in [2, 4, 11] {
+            let mut f = Fixture::recent();
+            if handle == 11 {
+                f.rows.push(owner(12, id, 1));
+                f.item(12, 4, 2);
+            } else {
+                f.item(12, handle, id);
+            }
+            if id == 31 && handle == 2 {
+                assert_eq!(
+                    f.collect().unwrap().purchases()[0].purchaseable_net_guid,
+                    Some(31)
+                );
+            } else {
+                assert_eq!(f.collect(), Err(Error::Reference));
+            }
+        }
+    }
 }

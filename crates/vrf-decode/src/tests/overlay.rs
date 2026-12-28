@@ -16,8 +16,6 @@ use crate::{OVERLAY_HANDLE_TABLE, OVERLAY_TABLE};
 use vrf_bitio::BitReader;
 use vrf_testkit::{BitWrite, BitWriter, unpack};
 
-/// The table production resolves through: every entry and the explicit-handle
-/// fallback. One static, so its hash index is built once for the suite.
 pub(super) static TABLE: OverlayTable =
     OverlayTable::with_handles(&OVERLAY_TABLE, &OVERLAY_HANDLE_TABLE);
 
@@ -81,24 +79,15 @@ fn borrowed_overlay_respects_field_boundaries_and_zero_bit_enums() {
     assert_in_place(&table, "Unknown", &raw, 8, len);
 }
 
-/// The table entry for `(group, field)`, reported at the caller's line.
-#[track_caller]
-fn assert_typed(group: &str, field: &str, want: Option<FieldType>) {
-    assert_eq!(TABLE.lookup(group, field), want, "{group} {field}");
-}
-
-/// The checksum table's answer for `checksum`, reported at the caller's line.
 #[track_caller]
 fn assert_checksum(checksum: u32, want: Option<FieldType>) {
     assert_eq!(lookup_checksum(checksum), want, "{checksum}");
 }
 
-/// What [`TABLE`] resolves `field` of `group` to, with no handle.
 pub(super) fn resolve(group: &str, field: &str, checksum: Option<u32>) -> Option<FieldType> {
     resolve_field_type_with_checksum(&TABLE, group, Some(field), None, checksum)
 }
 
-/// A `/test` entry, for the synthetic tables below.
 const fn entry(field_name: &'static str, field_type: FieldType) -> OverlayEntry {
     OverlayEntry {
         group_path: "/test",
@@ -107,7 +96,6 @@ const fn entry(field_name: &'static str, field_type: FieldType) -> OverlayEntry 
     }
 }
 
-/// A `/test` explicit-handle entry.
 const fn at(handle: u32, field_name: &'static str) -> OverlayHandleEntry {
     OverlayHandleEntry {
         group_path: "/test",
@@ -116,30 +104,59 @@ const fn at(handle: u32, field_name: &'static str) -> OverlayHandleEntry {
     }
 }
 
-/// One field through `table` as the export path applies it, into fresh stats.
-/// No `handle` means name-only: a handle no table declares and no checksum.
+#[track_caller]
 fn run(
     table: &OverlayTable,
     group: &str,
     name: Option<&str>,
-    handle: Option<u32>,
+    handle: u32,
     checksum: Option<u32>,
     raw: Option<&[u8]>,
     bits: u32,
 ) -> (Option<OverlayResult>, OverlayStats) {
     let mut stats = OverlayStats::default();
     let state = group_hash_state(group);
-    let resolution = match handle {
-        None => resolve_overlay(table, group, state, name, u32::MAX, None),
-        Some(handle) => resolve_overlay(table, group, state, name, handle, checksum),
-    };
+    let resolution = resolve_overlay(table, group, state, name, handle, checksum);
     let result = apply_overlay_resolved(resolution, group, name, raw, bits, &mut stats);
     assert_eq!(resolution.is_typed(), result.is_some(), "{group} {name:?}");
+    assert_eq!(stats.error_report.total_errors(), stats.decoded_err);
+    assert_eq!(
+        stats.decoded_ok
+            + stats.decoded_err
+            + stats.raw_or_skip
+            + stats.not_in_table
+            + stats.no_field_name,
+        1,
+        "{group} {name:?}"
+    );
+    if let Some(row) = &result {
+        let filled = [
+            row.value_i64.is_some(),
+            row.value_f64.is_some(),
+            row.value_bool.is_some(),
+            row.value_str.is_some(),
+        ];
+        assert_eq!(
+            filled.into_iter().filter(|v| *v).count() as u64,
+            stats.decoded_ok,
+            "{group} {name:?}"
+        );
+    }
     (result, stats)
 }
 
-/// One field through [`TABLE`] with every key the export path has, counted
-/// into `stats`. The overlay declining the field fails the test.
+#[track_caller]
+fn probe(
+    table: &OverlayTable,
+    name: Option<&str>,
+    handle: u32,
+    checksum: Option<u32>,
+    raw: &[u8],
+    bits: u32,
+) -> (Option<OverlayResult>, OverlayStats) {
+    run(table, "/test", name, handle, checksum, Some(raw), bits)
+}
+
 #[track_caller]
 pub(super) fn apply_scoped(
     stats: &mut OverlayStats,
@@ -154,14 +171,13 @@ pub(super) fn apply_scoped(
         &TABLE,
         group,
         Some(field),
-        Some(handle),
+        handle,
         Some(checksum),
         Some(raw),
         bits,
     );
     stats.merge_counts_from(&counts);
     let Some(applied) = applied else {
-        // In the body, not a closure, so #[track_caller] names the test's line.
         panic!("{group} {field}: the overlay declined it");
     };
     applied
@@ -211,14 +227,7 @@ fn scoped_bytes_decode_exactly_and_reject_a_wider_payload() {
     assert_eq!(stats.decoded_err, 1);
 }
 
-/// Every scoped identity resolves to its own type, and only at its exact
-/// identity. The table and its aliases resolve a name before `SCOPED_TYPES`, so
-/// an entry whose group has a same-name table entry is never read, silently;
-/// and without its checksum, with a neighbouring one, under another name or on
-/// a group nothing declares, an entry must add nothing an unrelated group would
-/// not get: a Blueprint renames, retypes or moves properties between builds.
-/// The lookup is a binary search on `(name, group, checksum)`, so the order is
-/// asserted too.
+// Aliases and direct entries precede scoped types. Check all three key parts.
 #[test]
 fn no_scoped_identity_is_shadowed_by_the_table() {
     for pair in SCOPED_TYPES.windows(2) {
@@ -250,9 +259,6 @@ fn no_scoped_identity_is_shadowed_by_the_table() {
     }
 }
 
-/// Payloads an independent parser's tests recorded from replay 42e03082 (not
-/// in the local corpus), decoded through the overlay: exact widths,
-/// exact values.
 #[test]
 fn recorded_raze_payloads_decode_through_the_overlay() {
     let mut stats = OverlayStats::default();
@@ -289,8 +295,6 @@ fn recorded_raze_payloads_decode_through_the_overlay() {
         rotation.value_str.as_deref(),
         Some("rot(90,284.03503,359.989)")
     );
-    // `ModuleType` resolves through its table entry (EnumByte); the recorded
-    // 3-bit payload must still read 2.
     let module_type = apply_scoped(
         &mut stats,
         FORCE_APPLY,
@@ -302,8 +306,7 @@ fn recorded_raze_payloads_decode_through_the_overlay() {
     );
     assert_eq!(module_type.value_i64, Some(2));
     assert_eq!(stats.decoded_ok, 4);
-    // The recorded truncation case: one byte cannot carry the rotator its
-    // presence bits announce. Rejected and counted, not truncated.
+    // The rotator's presence mask promises more than one byte.
     let truncated = apply_scoped(
         &mut stats,
         CLAY_SATCHEL,
@@ -317,12 +320,7 @@ fn recorded_raze_payloads_decode_through_the_overlay() {
     assert_eq!(stats.decoded_err, 1);
 }
 
-/// The player state's `D` word, one of four `uint32` FGuid members scoped per
-/// group and checksum, end to end (scoped lookup, the `UInt32` read,
-/// `value_i64`), with a high-bit word staying positive: `Int32` would read the
-/// real value 0xe28c69d7 as -494114345, a plausible wrong number a width check
-/// alone accepts. Any other width is a decode error, not a truncated or padded
-/// value.
+// The high bit distinguishes a UInt32 read from a plausible negative Int32.
 #[test]
 fn player_state_guid_parts_decode_unsigned_and_exactly() {
     let mut stats = OverlayStats::default();
@@ -344,9 +342,6 @@ fn player_state_guid_parts_decode_unsigned_and_exactly() {
     assert_eq!((stats.decoded_ok, stats.decoded_err), (2, 4));
 }
 
-/// Only the two Swiftplay siblings map to their Bomb twins; a Bomb class and
-/// the suffixed forms stay as they are (see `GROUP_ALIASES`). Pinned so a later
-/// "make it consistent" edit has to argue with a test.
 #[test]
 fn canonical_group_maps_only_the_swiftplay_siblings() {
     assert_eq!(canonical_group(SWIFT_GS), BOMB_GS);
@@ -360,42 +355,25 @@ fn canonical_group_maps_only_the_swiftplay_siblings() {
     }
 }
 
-/// The point of the alias: a Swiftplay field resolves to the type its Bomb
-/// twin has. `ChosenCeremonyForRound` is the live case -- it is in the table
-/// exactly once, under the Bomb game state.
 #[test]
 fn a_swiftplay_field_resolves_through_its_bomb_twin() {
     for field in ["ChosenCeremonyForRound", "RoundResults", "BombState"] {
-        let bomb = resolve_field_type_with_checksum(&TABLE, BOMB_GS, Some(field), None, None);
-        let swift = resolve_field_type_with_checksum(&TABLE, SWIFT_GS, Some(field), None, None);
+        let bomb = resolve(BOMB_GS, field, None);
+        let swift = resolve(SWIFT_GS, field, None);
         assert_eq!(swift, bomb, "{field} must resolve the same on both classes");
         assert!(bomb.is_some(), "{field} should be in the table at all");
     }
 }
 
-/// The alias must not invent types. A name in neither class stays unresolved.
 #[test]
 fn the_alias_does_not_invent_a_type() {
+    assert_eq!(resolve(SWIFT_GS, "NoSuchFieldAnywhere", None), None);
     assert_eq!(
-        resolve_field_type_with_checksum(&TABLE, SWIFT_GS, Some("NoSuchFieldAnywhere"), None, None),
-        None,
-    );
-    // and an unaliased group gains nothing
-    assert_eq!(
-        resolve_field_type_with_checksum(
-            &TABLE,
-            "/Game/Nope.Nope_C",
-            Some("ChosenCeremonyForRound"),
-            None,
-            None
-        ),
-        None,
+        resolve("/Game/Nope.Nope_C", "ChosenCeremonyForRound", None),
+        None
     );
 }
 
-/// Both tables' contract: strictly sorted by their key, which
-/// the reference binary searches need, and no key twice (a duplicate could
-/// resolve differently in the hash index and in the search).
 #[test]
 fn table_is_sorted() {
     let unsorted = OVERLAY_TABLE
@@ -436,12 +414,7 @@ fn weapon_scale_requires_the_measured_checksum() {
     }
 }
 
-/// Pins no other guard holds. The rows are what `apply_type_corrections.py
-/// --check` does not verify: descriptor-declared types, the bare `EffectID`
-/// donor (its EXPECTED substring also matches the RPC groups), and receivers
-/// typed only by checksum, where a same-name entry (`None` here) would shadow
-/// the checksum. The checksums include learned types outside CI's public
-/// fixtures and a disagreement that must stay dropped.
+// Pin donor disagreements and checksum-only receivers independently of the generator.
 #[test]
 fn pins_no_other_guard_holds() {
     use FieldType::{Bool, Double, EnumByte, FName, Int32, Int64, ObjectNetGuid, VectorDouble};
@@ -505,15 +478,13 @@ Ability_Gumshoe_E_TripWire.Ability_Gumshoe_E_TripWire_C";
         (FROM_CLIENT, "AllianceFilter", None),
         (FORCE_REMOVE, "ModuleType", None),
         (STOP_CONTINUOUS, "EffectID", None),
-        // The component's own property, which the RPC parameter's entry must
-        // not reach.
         (
             "/Script/ShooterGame.ForceModuleManagerComponent",
             "RespawnNumber",
             None,
         ),
     ] {
-        assert_typed(group, field, want);
+        assert_eq!(TABLE.lookup(group, field), want, "{group} {field}");
     }
     for (group, field, checksum, want) in [
         (FROM_CLIENT, "AllianceFilter", 2270825073, EnumByte),
@@ -565,10 +536,15 @@ fn overlay_uses_an_explicit_property_handle_when_the_wire_name_is_missing() {
     const HANDLES: &[OverlayHandleEntry] = &[at(9, "Health")];
     let table = OverlayTable::with_handles(ENTRIES, HANDLES);
     let data = 100i32.to_le_bytes();
-    let (result, stats) = run(&table, "/test", None, Some(9), None, Some(&data), 32);
+    let (result, stats) = probe(&table, None, 9, None, &data, 32);
     assert_eq!(result.and_then(|value| value.value_i64), Some(100));
-    let counts = (stats.decoded_ok, stats.no_field_name, stats.not_in_table);
-    assert_eq!(counts, (1, 0, 0));
+    assert_eq!(
+        stats,
+        OverlayStats {
+            decoded_ok: 1,
+            ..Default::default()
+        }
+    );
 }
 
 #[test]
@@ -579,46 +555,26 @@ fn overlay_keeps_direct_name_lookup_ahead_of_the_handle_fallback() {
     ];
     const HANDLES: &[OverlayHandleEntry] = &[at(9, "DeclaredName")];
     let table = OverlayTable::with_handles(ENTRIES, HANDLES);
-    let (result, stats) = run(
-        &table,
-        "/test",
-        Some("RuntimeName"),
-        Some(9),
-        None,
-        Some(&[1]),
-        1,
-    );
+    let (result, stats) = probe(&table, Some("RuntimeName"), 9, None, &[1], 1);
     assert_eq!(result.and_then(|value| value.value_bool), Some(true));
     assert_eq!(stats.decoded_ok, 1);
 }
 
-/// A REAL, different name declared at a handle is not typed through the
-/// descriptor's stale mapping: a patch moving `OldField: Int32` to `NewField`
-/// (a `Float`) would read `1.0f32` as 1065353216 with `Decode errors` at zero
-/// (docs/OVERLAY_RESOLUTION.md "Fail-closed on a handle conflict").
+// The stale Int32 would consume a float without a length error.
 #[test]
 fn a_conflicting_declared_name_refuses_the_stale_handle_mapping() {
     const ENTRIES: &[OverlayEntry] = &[entry("OldField", FieldType::Int32)];
     const HANDLES: &[OverlayHandleEntry] = &[at(7, "OldField")];
     let table = OverlayTable::with_handles(ENTRIES, HANDLES);
     let data = 1.0f32.to_le_bytes();
-    let (result, stats) = run(
-        &table,
-        "/test",
-        Some("NewField"),
-        Some(7),
-        None,
-        Some(&data),
-        32,
-    );
+    let (result, stats) = probe(&table, Some("NewField"), 7, None, &data, 32);
     assert!(result.is_none(), "must not type a conflicting declaration");
     assert_eq!(stats.decoded_ok, 0, "1065353216 must not be reported");
     assert_eq!(stats.handle_conflicts_refused, 1, "{stats:?}");
     assert_eq!(stats.not_in_table, 1, "the field is untyped, not failed");
 }
 
-/// An independently known property at the old handle can still be
-/// typed. Only a field left unresolved counts as a refused conflict.
+// Only unresolved conflicts count as refusals.
 #[test]
 fn independent_evidence_survives_a_conflicting_handle() {
     const ENTRIES: &[OverlayEntry] = &[entry("OldField", FieldType::Bool)];
@@ -633,25 +589,19 @@ fn independent_evidence_survives_a_conflicting_handle() {
         ),
         ("Owner", None, &[12], 6),
     ] {
-        let (result, stats) = run(
-            &table,
-            "/test",
-            Some(name),
-            Some(7),
-            crc,
-            Some(raw),
-            raw.len() as u32 * 8,
-        );
+        let (result, stats) = probe(&table, Some(name), 7, crc, raw, raw.len() as u32 * 8);
         assert_eq!(result.and_then(|v| v.value_i64), Some(expected));
-        assert_eq!(stats.handle_conflicts_refused, 0);
-        assert_eq!(stats.not_in_table, 0);
-        assert_eq!(stats.decoded_ok, 1);
+        assert_eq!(
+            stats,
+            OverlayStats {
+                decoded_ok: 1,
+                ..Default::default()
+            }
+        );
     }
 }
 
-/// The refusal must NOT fire on a bare decimal wire name: `"248"`, an
-/// unresolved hardcoded FName index, declares nothing, and the handle fallback
-/// is the only thing that can type such a field.
+// A decimal FName index carries no conflicting declaration.
 #[test]
 fn a_bare_fname_index_still_reaches_the_handle_fallback() {
     const ENTRIES: &[OverlayEntry] = &[entry("Health", FieldType::Int32)];
@@ -659,37 +609,41 @@ fn a_bare_fname_index_still_reaches_the_handle_fallback() {
     let table = OverlayTable::with_handles(ENTRIES, HANDLES);
     let data = 100i32.to_le_bytes();
     for wire_name in ["248", "0"] {
-        let (result, stats) = run(
-            &table,
-            "/test",
-            Some(wire_name),
-            Some(7),
-            None,
-            Some(&data),
-            32,
-        );
+        let (result, stats) = probe(&table, Some(wire_name), 7, None, &data, 32);
         let value = result.and_then(|v| v.value_i64);
         assert_eq!(value, Some(100), "wire name {wire_name}");
         assert_eq!(stats.handle_conflicts_refused, 0, "wire name {wire_name}");
     }
 }
 
-/// The `b`-prefix probe resolves before the handle fallback, so a `bFoo`/`Foo`
-/// spelling difference never reaches the refusal.
+#[test]
+fn only_bare_decimal_indices_share_the_handle_diagnostic_name() {
+    const ENTRIES: &[OverlayEntry] = &[entry("Health", FieldType::Int32)];
+    const HANDLES: &[OverlayHandleEntry] = &[at(7, "Health")];
+    let table = OverlayTable::with_handles(ENTRIES, HANDLES);
+    for name in [None, Some("0"), Some("248"), Some("Health")] {
+        let (row, stats) = probe(&table, name, 7, None, &[0], 8);
+        assert_eq!(row.unwrap().into_columns(), (None, None, None, None));
+        let error = stats.error_report.top_n(1).pop().unwrap();
+        assert_eq!(error.field_name, "Health");
+        assert_eq!(error.error_kind, crate::DecodeErrorKind::Eof);
+        assert_eq!(stats.handle_conflicts_refused, 0);
+    }
+    for name in ["", "-1", " 0", "0 ", "1a", "248_1", "\u{ff10}"] {
+        let (row, stats) = probe(&table, Some(name), 7, None, &[0], 8);
+        assert!(row.is_none(), "{name:?}");
+        assert_eq!(stats.not_in_table, 1);
+        assert_eq!(stats.handle_conflicts_refused, 1);
+        assert_eq!(stats.error_report.total_errors(), 0);
+    }
+}
+
 #[test]
 fn a_b_prefixed_spelling_difference_is_not_treated_as_a_conflict() {
     const ENTRIES: &[OverlayEntry] = &[entry("bIsQueued", FieldType::Bool)];
     const HANDLES: &[OverlayHandleEntry] = &[at(7, "bIsQueued")];
     let table = OverlayTable::with_handles(ENTRIES, HANDLES);
-    let (result, stats) = run(
-        &table,
-        "/test",
-        Some("IsQueued"),
-        Some(7),
-        None,
-        Some(&[1]),
-        1,
-    );
+    let (result, stats) = probe(&table, Some("IsQueued"), 7, None, &[1], 1);
     assert_eq!(result.and_then(|v| v.value_bool), Some(true));
     assert_eq!(stats.handle_conflicts_refused, 0, "{stats:?}");
 }
@@ -698,7 +652,7 @@ fn a_b_prefixed_spelling_difference_is_not_treated_as_a_conflict() {
 fn apply_overlay_returns_none_for_no_field_name() {
     const ENTRIES: &[OverlayEntry] = &[entry("Health", FieldType::Int32)];
     let table = OverlayTable::new(ENTRIES);
-    let (result, stats) = run(&table, "/test", None, None, None, Some(&[0; 4]), 32);
+    let (result, stats) = run(&table, "/test", None, u32::MAX, None, Some(&[0; 4]), 32);
     assert!(result.is_none());
     assert_eq!(stats.no_field_name, 1);
 }
@@ -707,7 +661,18 @@ fn apply_overlay_returns_none_for_no_field_name() {
 fn combat_report_damage_icons_decode_by_name_at_both_handles() {
     const GROUP: &str =
         "/Game/GameModes/Bomb/Bomb_CombatReportComponent.Bomb_CombatReportComponent_C";
-    // Hand-encoded IntPacked values: seven payload bits per byte, low bit continues.
+    let icon = |group: &str, handle, raw: &[u8]| {
+        let bits = raw.len() as u32 * 8;
+        run(
+            &TABLE,
+            group,
+            Some("DamageIcon"),
+            handle,
+            None,
+            Some(raw),
+            bits,
+        )
+    };
     for (handle, raw, expected) in [(36, [0xc7, 0x40], 4195), (72, [0x29, 0x48], 4628)] {
         let field_type =
             resolve_field_type_with_checksum(&TABLE, GROUP, Some("DamageIcon"), Some(handle), None);
@@ -719,48 +684,24 @@ fn combat_report_damage_icons_decode_by_name_at_both_handles() {
                 .0,
             Some(expected),
         );
-        let (result, stats) = run(
-            &TABLE,
-            GROUP,
-            Some("DamageIcon"),
-            Some(handle),
-            None,
-            Some(&raw),
-            16,
-        );
+        let (result, stats) = icon(GROUP, handle, &raw);
         assert_eq!(result.and_then(|v| v.value_i64), Some(expected));
         assert_eq!(stats.decoded_ok, 1);
         assert_eq!(stats.decoded_err, 0);
     }
-    let (result, stats) = run(
-        &TABLE,
-        "/Script/Other.CombatReport",
-        Some("DamageIcon"),
-        Some(36),
-        None,
-        Some(&[0xc7, 0x40]),
-        16,
-    );
+    let (result, stats) = icon("/Script/Other.CombatReport", 36, &[0xc7, 0x40]);
     assert!(result.is_none());
     assert_eq!(stats.not_in_table, 1);
-    let (result, stats) = run(
-        &TABLE,
-        GROUP,
-        Some("DamageIcon"),
-        Some(36),
-        None,
-        Some(&[0xc7]),
-        8,
+    let (result, stats) = icon(GROUP, 36, &[0xc7]);
+    assert_eq!(
+        stats.error_report.top_n(1)[0].error_kind,
+        crate::DecodeErrorKind::Eof
     );
     assert_eq!(result.and_then(|v| v.value_i64), None);
     assert_eq!(stats.decoded_ok, 0);
     assert_eq!(stats.decoded_err, 1);
 }
 
-/// A zero-bit payload is the value 0 for `EnumRemainingBits` (see
-/// `scalar::decode_enum_remaining_bits`) and a `ZeroBits` failure for every
-/// other type; a field with no payload takes the same arm, and is `ZeroBits`
-/// for every type once it claims a nonzero width.
 #[test]
 fn a_zero_bit_payload_is_zero_only_for_enum_remaining_bits() {
     const ENTRIES: &[OverlayEntry] = &[
@@ -781,7 +722,7 @@ fn a_zero_bit_payload_is_zero_only_for_enum_remaining_bits() {
             &table,
             "/test",
             Some(field),
-            None,
+            u32::MAX,
             None,
             raw_bits,
             bit_count,
@@ -804,17 +745,10 @@ fn a_zero_bit_payload_is_zero_only_for_enum_remaining_bits() {
     }
 }
 
-/// The error report's `kind` is the only column that says WHY a field failed,
-/// so each failure must print the label of its own cause, asserted on the
-/// printed label an operator reads. Every `DecodeError` variant the overlay can
-/// meet has a case, checked by the test itself: `decode_field` names the
-/// variant each fixture fails with, and the variants reached must equal the
-/// list the wildcard-free match below is generated from.
+// The exhaustive match below checks that every reachable error variant has a case.
 #[test]
 fn the_error_report_names_the_cause_of_each_failure() {
-    /// A field payload: its bytes and its bit count.
     type Payload = (Vec<u8>, u32);
-    // Generated from one list, so the list and the match cannot disagree.
     macro_rules! variants {
         ($($variant:ident),+ $(,)?) => {
             (
@@ -870,14 +804,12 @@ fn the_error_report_names_the_cause_of_each_failure() {
         ),
         entry("ZeroSerializedIntMax", FieldType::SerializedInt { max: 0 }),
     ];
-    // An inline FName (hardcoded bit clear), "Source", instance number -1.
     let fname = BitWriter::new()
         .bit(false)
         .fstring("Source")
         .i32(-1)
         .finish();
-    // A 7-bit SerializedInt(128) header of 0 -- no component bits, no extra
-    // info -- takes the raw-f32 fallback, and the first word is a NaN.
+    // A zero vector header selects raw f32 components.
     let nan_vector = BitWriter::new()
         .bits(0, 7)
         .u32(0x7fc0_0000)
@@ -887,103 +819,82 @@ fn the_error_report_names_the_cause_of_each_failure() {
     let bytes = |data: &[u8]| (data.to_vec(), data.len() as u32 * 8);
     // (field, payload, variant decode_field fails with, printed label)
     let cases: Vec<(&str, Payload, &str, &str)> = vec![
-        // The payload is shorter than the type: a real EOF.
         ("ShortInt", bytes(&[0x01, 0x00]), "BitIo", "EOF"),
-        // The type finished with bits to spare.
         (
             "LongInt",
             bytes(&[0x01, 0, 0, 0, 0]),
             "NotFullyConsumed",
             "Residual",
         ),
-        // Length 3, then three bytes that are not UTF-8: consumed exactly,
-        // nothing ran out.
         (
             "BadUtf8",
             bytes(&[0x03, 0, 0, 0, 0xff, 0xfe, 0x00]),
             "BitIo",
             "Malformed",
         ),
-        // A length prefix of 100 with one byte behind it.
         (
             "OverlongPrefix",
             bytes(&[0x64, 0, 0, 0, 0x41]),
             "BitIo",
             "Malformed",
         ),
-        // The same cause in a byte array: a count of 4, within the cap of 8,
-        // with one byte behind it.
         (
             "ByteArrayOverlongPrefix",
             bytes(&[0x08, 0xaa]),
             "BitIo",
             "Malformed",
         ),
-        // Three declared where the table allows one, and no byte behind
-        // them: the cap is checked first, so the table constant is what the
-        // report names.
+        // Check the byte cap before checking for missing payload.
         (
             "ByteArrayOverCap",
             bytes(&[0x06]),
             "ByteArrayLengthCapExceeded",
             "Rejected",
         ),
-        // Five IntPacked bytes that never clear the continuation bit.
         ("RunawayIntPacked", bytes(&[0xff; 5]), "BitIo", "Malformed"),
-        // The cap's boundary: two declared where the table allows one.
         (
             "ByteArrayOverCap",
             bytes(&[0x04, 0xaa, 0xbb]),
             "ByteArrayLengthCapExceeded",
             "Rejected",
         ),
-        // Reads fine; the value has no i64 spelling.
         (
             "U64PastI64",
             bytes(&[0, 0, 0, 0, 0, 0, 0, 0x80]),
             "UnsignedOverflow",
             "Rejected",
         ),
-        // A table parameter no value can be read against. No bit is wrong.
         ("ZeroSerializedIntMax", bytes(&[0x00]), "BitIo", "Rejected"),
-        // The same for a quantized vector's divisor.
         (
             "ZeroQuantizeScale",
             bytes(&[0x00]),
             "InvalidQuantizationScale",
             "Rejected",
         ),
-        // A physics flag is already outside the measured subset.
         (
             "StationaryWithPhysics",
             bytes(&[0x02]),
             "UnsupportedStationaryMovement",
             "Rejected",
         ),
-        // A valid empty tree: no string-table key to return.
         (
             "EmptyFText",
             bytes(&[0, 0, 0, 0, 0xff, 0, 0, 0, 0]),
             "UnsupportedTextHistory",
             "Rejected",
         ),
-        // The full-tree reader's own causes, sorted the same way: a history
-        // it has never seen laid out is refused ...
         (
             "UnseenTextHistory",
             bytes(&[0, 0, 0, 0, 5]),
             "FTextTree",
             "Rejected",
         ),
-        // ... and an archive bool that is neither 0 nor 1 breaks the framing.
         (
             "BadTextBool",
             bytes(&[1, 0, 0, 0, 4, 3, 0, 0, 0, 0, 0, 0, 0xf0, 0x3f, 2, 0, 0, 0]),
             "FTextTree",
             "Malformed",
         ),
-        // A string-table name of 1,000 bytes in a 201-bit window, as for
-        // `OverlongPrefix`.
         (
             "LongTextString",
             BitWriter::new()
@@ -996,9 +907,7 @@ fn the_error_report_names_the_cause_of_each_failure() {
             "FTextTree",
             "Malformed",
         ),
-        // Read in full; the value has no JSON spelling.
         ("NaNVector", nan_vector, "NonFiniteComponent", "Rejected"),
-        // Read in full; a negative instance number has no display spelling.
         (
             "NegativeFNameNumber",
             fname,
@@ -1007,8 +916,7 @@ fn the_error_report_names_the_cause_of_each_failure() {
         ),
     ];
     let table = OverlayTable::new(&ENTRIES);
-    let mut printed = Vec::new();
-    for (field, (data, bits), variant, _) in &cases {
+    for (field, (data, bits), variant, label) in &cases {
         let field_type = ENTRIES
             .iter()
             .find(|entry| entry.field_name == *field)
@@ -1019,7 +927,15 @@ fn the_error_report_names_the_cause_of_each_failure() {
         assert_eq!(variant_of(&err), *variant, "{field}: {err:?}");
 
         assert_in_place(&table, field, data, *bits, *bits);
-        let (result, stats) = run(&table, "/test", Some(field), None, None, Some(data), *bits);
+        let (result, stats) = run(
+            &table,
+            "/test",
+            Some(field),
+            u32::MAX,
+            None,
+            Some(data),
+            *bits,
+        );
         let columns = result.map(OverlayResult::into_columns);
         assert_eq!(
             columns,
@@ -1029,16 +945,15 @@ fn the_error_report_names_the_cause_of_each_failure() {
         assert_eq!(stats.decoded_err, 1, "{field}");
         let rows = stats.error_report.top_n(2);
         assert_eq!(rows.len(), 1, "{field}: one bucket");
-        printed.push((*field, rows[0].error_kind.to_string()));
+        let row = &rows[0];
+        assert_eq!(row.error_kind.to_string(), *label, "{field}");
+        assert_eq!(
+            (row.field_name.as_str(), row.bit_count, row.count),
+            (*field, *bits, 1)
+        );
     }
-    let wanted: Vec<(&str, String)> = cases
-        .iter()
-        .map(|(field, _, _, want)| (*field, (*want).to_owned()))
-        .collect();
-    assert_eq!(printed, wanted);
 
-    // `Raw` and `Skip` return before `decode_field` is reached, so its
-    // `RawOrSkip` arm cannot fire from the overlay and has no case.
+    // The overlay handles Raw and Skip before calling decode_field.
     let reached: BTreeSet<&str> = cases.iter().map(|(_, _, variant, _)| *variant).collect();
     let expected: BTreeSet<&str> = every_variant
         .into_iter()
@@ -1050,10 +965,6 @@ fn the_error_report_names_the_cause_of_each_failure() {
     );
 }
 
-/// The hash index must answer exactly what the binary search answered, on
-/// every key in the table and on keys that are not in it. A wrong
-/// overlay type moves NO counter, so only this equivalence would catch an
-/// index that quietly disagrees on a handful of entries.
 #[test]
 fn the_hash_index_answers_exactly_what_the_binary_search_answered() {
     for entry in &OVERLAY_TABLE {
@@ -1065,7 +976,6 @@ fn the_hash_index_answers_exactly_what_the_binary_search_answered() {
             entry.field_name,
         );
 
-        // The `b`-prefix fallback, asked the way the overlay asks it.
         for probe in [
             entry.field_name,
             entry
@@ -1082,8 +992,6 @@ fn the_hash_index_answers_exactly_what_the_binary_search_answered() {
             );
         }
 
-        // Keys that must miss: a real group with a name nothing declares,
-        // and a real name under a group that does not carry it.
         for (group, name) in [
             (entry.group_path, "NoSuchFieldNameAnywhere"),
             ("/Game/NoSuchGroupPathAnywhere", entry.field_name),
@@ -1103,8 +1011,6 @@ fn the_hash_index_answers_exactly_what_the_binary_search_answered() {
     }
 }
 
-/// Same equivalence for the handle fallback table, including handles that are
-/// not declared for a group that is.
 #[test]
 fn the_handle_index_answers_exactly_what_the_binary_search_answered() {
     for entry in &OVERLAY_HANDLE_TABLE {
@@ -1123,8 +1029,6 @@ fn the_handle_index_answers_exactly_what_the_binary_search_answered() {
     }
 }
 
-/// The four engine object references resolve by name once the table has
-/// missed on the group and its alias (see `ENGINE_OBJECT_REFS`).
 #[test]
 fn the_engine_fallback_covers_every_one_of_the_four_names() {
     const BOMB_EQUIPPABLE: &str = "/Game/Equippables/Bomb/BombEquippable.BombEquippable_C";
@@ -1136,7 +1040,7 @@ fn the_engine_fallback_covers_every_one_of_the_four_names() {
     for group in ["/Game/NeverSeen.NeverSeen_C", BOMB_EQUIPPABLE] {
         for name in ["Owner", "Instigator", "AttachParent", "Controller"] {
             assert_eq!(
-                resolve_field_type_with_checksum(&TABLE, group, Some(name), None, None),
+                resolve(group, name, None),
                 Some(FieldType::ObjectNetGuid),
                 "{name} should resolve by name on {group}",
             );
@@ -1144,30 +1048,18 @@ fn the_engine_fallback_covers_every_one_of_the_four_names() {
     }
 }
 
-/// The fallback is a fixed list, not "anything that looks like a reference".
 #[test]
 fn the_engine_fallback_does_not_invent_other_names() {
     for name in ["OwnerId", "Owner2", "MyOwner", "Parent", "Target"] {
         assert_eq!(
-            resolve_field_type_with_checksum(
-                &TABLE,
-                "/Game/NeverSeen.NeverSeen_C",
-                Some(name),
-                None,
-                None
-            ),
+            resolve("/Game/NeverSeen.NeverSeen_C", name, None),
             None,
-            "{name} must stay unresolved",
+            "{name}"
         );
     }
 }
 
-/// Checksum propagation: the undeclared `PlayerID` of
-/// `ReplayPlayerController:ClientReplayReceiveInputEventProcessingCapture`
-/// shares checksum 2396673102 with the declared Int32
-/// `BombPlayerState_C.PlayerId`, and read as Int32 its rows hold exactly the
-/// declared column's ten values. A Cypher trap wire under a path no build has
-/// shipped resolves `Deployed` the same way.
+// A shared checksum types PlayerID even with a different spelling on the donor.
 #[test]
 fn a_checksum_types_a_field_the_table_never_declared() {
     const UNDECLARED: &str =
@@ -1186,10 +1078,6 @@ GameObject_Gumshoe_C_TripWire.GameObject_Gumshoe_C_TripWire_C";
     );
 }
 
-/// A declared entry outranks the engine references and the checksum, which run
-/// only after the table misses, so a declared `Owner` or `PlayerID` keeps its
-/// type. Declared `Raw` or `Skip` is a decision not to decode, reported only by
-/// `raw_or_skip`, so that counter must move once per field.
 #[test]
 fn a_declared_entry_outranks_the_engine_and_checksum_fallbacks() {
     static RAW: [OverlayEntry; 2] = [
@@ -1212,17 +1100,23 @@ fn a_declared_entry_outranks_the_engine_and_checksum_fallbacks() {
             resolve_field_type_with_checksum(&table, "/test", Some("PlayerID"), None, donated),
             Some(field_type),
         );
-        let (result, stats) = run(&table, "/test", Some("Owner"), None, None, Some(&[1]), 1);
-        assert!(result.is_none(), "{field_type:?} must not be decoded");
-        let counts = (
-            stats.raw_or_skip,
-            stats.decoded_ok,
-            stats.decoded_err,
-            stats.not_in_table,
-            stats.no_field_name,
-            stats.handle_conflicts_refused,
+        let (result, stats) = run(
+            &table,
+            "/test",
+            Some("Owner"),
+            u32::MAX,
+            None,
+            Some(&[1]),
+            1,
         );
-        assert_eq!(counts, (1, 0, 0, 0, 0, 0), "{stats:?}");
+        assert!(result.is_none(), "{field_type:?} must not be decoded");
+        assert_eq!(
+            stats,
+            OverlayStats {
+                raw_or_skip: 1,
+                ..Default::default()
+            }
+        );
     }
 }
 
@@ -1352,11 +1246,7 @@ const REP_MOVEMENT_LOCATION_EVIDENCE: [(VectorQuantization, &[&str]); 2] = [
     ),
 ];
 
-/// Every `RepMovement` type the overlay can assign carries its measured level,
-/// and no unlisted group gets one: the level is not on the wire, so Unreal's
-/// default (`RoundWholeNumber`) is a prior, not a measurement. The table and the
-/// scoped types are held to the list by group, checksum propagation by admitting
-/// no `RepMovement`. The force proxy sends short components with whole units.
+// Movement quantization is absent from the wire. Only measured classes qualify.
 #[test]
 fn every_rep_movement_entry_carries_its_measured_location_level() {
     let table = OVERLAY_TABLE.iter().map(|e| (e.group_path, e.field_type));
@@ -1417,8 +1307,6 @@ fn every_rep_movement_entry_carries_its_measured_location_level() {
             "{group}: measured but no route assigns it a RepMovement type"
         );
     }
-    // The name rule the checksum map would apply is closed for this field
-    // (donors disagree), leaving only the two per-class routes above.
     assert!(
         CHECKSUM_TYPES.iter().all(|(_, t)| !matches!(
             t,
@@ -1480,8 +1368,7 @@ fn stationary_rep_movement_accepts_only_absent_rotation_on_the_three_scoped_grou
                 location: VectorQuantization::RoundWholeNumber
             })
         );
-        let apply =
-            |raw: &[u8], n| run(&TABLE, group, Some(name), Some(10), checksum, Some(raw), n);
+        let apply = |raw: &[u8], n| run(&TABLE, group, Some(name), 10, checksum, Some(raw), n);
         let (result, stats) = apply(&raw, n);
         assert_eq!((stats.decoded_ok, stats.decoded_err), (1, 0), "{group}");
         assert_eq!(result.unwrap().value_str.as_deref(), Some(expected));
@@ -1512,8 +1399,7 @@ fn stationary_rep_movement_accepts_only_absent_rotation_on_the_three_scoped_grou
     }
 }
 
-/// This pickup reference has no typed donor in the three public exports.
-/// Pin the fallback independently of the generator's overlap check.
+// The three public descriptor exports have no typed donor for this reference.
 #[test]
 fn pickup_equippable_reference_resolves_only_by_checksum() {
     let group =
@@ -1526,20 +1412,13 @@ fn pickup_equippable_reference_resolves_only_by_checksum() {
     );
 }
 
-/// The map is only useful if it holds something; a silently empty generated
-/// table would make every test above pass for the wrong reason.
 #[test]
 fn the_checksum_table_is_populated_and_sorted() {
     assert!(CHECKSUM_TYPES.len() > 300, "{}", CHECKSUM_TYPES.len());
     assert!(CHECKSUM_TYPES.windows(2).all(|w| w[0].0 < w[1].0));
 }
 
-/// The scoped heal and overheal-decay references decode through the ordinary
-/// packed-NetGUID reader, with the payload consumed exactly. The 24-bit window
-/// is the widest seen on these parameters (50,360 = 56 + 9*128 + 3*16384,
-/// low-bit continuation); the single zero byte is the null reference, which
-/// decodes to 0 -- Unreal's null NetGUID, as the damage-side references export
-/// it -- not to an actor.
+// The packed null reference must decode to zero.
 #[test]
 fn heal_and_decay_references_decode_packed_guids_exactly() {
     let mut stats = OverlayStats::default();
@@ -1557,7 +1436,6 @@ fn heal_and_decay_references_decode_packed_guids_exactly() {
     assert_eq!(pawn, Some(50_360));
     let null = apply(DECAY_PARAMS, "DecayCauser", 9, 3_648_603_088, &[0x00], 8);
     assert_eq!(null, Some(0));
-    // A byte the packed value never claims is a residual, not a value.
     let residual = apply(
         HEAL_PARAMS,
         "EventInstigator",
@@ -1570,10 +1448,6 @@ fn heal_and_decay_references_decode_packed_guids_exactly() {
     assert_eq!((stats.decoded_ok, stats.decoded_err), (2, 1));
 }
 
-/// The bomb-objective and ult-orb RPC parameters, each decoded from a payload
-/// cut from a 13.06 replay. The references are packed NetGUIDs consumed
-/// exactly; `PlantSite` is read at its 2-bit wire width, the width of every
-/// row that carries it (an absent row is the default site 0).
 #[test]
 fn bomb_objective_and_orb_rpc_parameters_decode_their_wire_payloads() {
     const PLANTED: &str =
@@ -1615,7 +1489,6 @@ fn bomb_objective_and_orb_rpc_parameters_decode_their_wire_payloads() {
         24,
     );
     assert_eq!(orb, Some(33_346));
-    // A byte the packed value never claims is a residual, not a value.
     let residual = apply(
         PLANTED,
         "BombPlanter",
@@ -1628,11 +1501,7 @@ fn bomb_objective_and_orb_rpc_parameters_decode_their_wire_payloads() {
     assert_eq!((stats.decoded_ok, stats.decoded_err), (6, 1));
 }
 
-/// `InteractableUserComponent`, one plant on a 13.06 replay: the start update,
-/// the completed clear 4 s later, and a cancelled clear. Every payload is cut
-/// from the replay with its handle and checksum. The clear carries the struct's
-/// sentinels -- -1.0, -FLT_MAX and RespawnNumber -1 -- which an unsigned or
-/// integer read of the same bits would turn into plausible numbers.
+// Signed clear sentinels are distinct from active use and cancelled use.
 #[test]
 fn interactable_user_fields_decode_their_wire_payloads() {
     const USER: &str = "/Script/ShooterGame.InteractableUserComponent";
@@ -1643,7 +1512,6 @@ fn interactable_user_fields_decode_their_wire_payloads() {
         assert_checksum(checksum, Some(declared));
         apply_scoped(&mut stats, USER, field, handle, checksum, raw, bits)
     };
-    // Start: a BombDestination's `Usable` component, used by the row's own pawn.
     let usable = apply("CurrentUsingComponent", 2, 2_976_205_367, &[0xc7, 0x24], 16);
     assert_eq!(usable.value_i64, Some(2403));
     let character = apply("Character", 6, 1_771_532_671, &[0x0d, 0x0e], 16);
@@ -1665,7 +1533,6 @@ fn interactable_user_fields_decode_their_wire_payloads() {
     assert_eq!(stamp.value_f64, Some(69.453_125));
     let life = apply("RespawnNumber", 8, 1_804_051_860, &[0, 0, 0, 0], 32);
     assert_eq!(life.value_i64, Some(0));
-    // Completed clear: null references and the sentinels.
     let finish = apply("UseFinishType", 3, 985_368_745, &[0x01], 2);
     assert_eq!(finish.value_i64, Some(1));
     let cleared = apply("CurrentUsingComponent", 2, 2_976_205_367, &[0x00], 8);
@@ -1688,14 +1555,11 @@ fn interactable_user_fields_decode_their_wire_payloads() {
     assert_eq!(unstamped.value_f64, Some(f64::from(f32::MIN)));
     let no_life = apply("RespawnNumber", 8, 1_804_051_860, &[0xff; 4], 32);
     assert_eq!(no_life.value_i64, Some(-1));
-    // Cancelled clear.
     let cancelled = apply("UseFinishType", 3, 985_368_745, &[0x02], 2);
     assert_eq!(cancelled.value_i64, Some(2));
     assert_eq!((stats.decoded_ok, stats.decoded_err), (12, 0));
 }
 
-/// The cached-hash entry point resolves exactly like the path-hashing one,
-/// for every table, alias, handle and checksum fallback.
 #[test]
 fn hashed_field_resolution_matches_the_path_entry_point() {
     let cases = [
@@ -1734,8 +1598,7 @@ fn validation_matches_decoding_for_variable_width_payloads() {
     ];
     let table = OverlayTable::new(&ENTRIES);
     let check = |field: &str, payload: &mut BitWriter| {
-        // Include a trailing bit and leave the rest of the backing buffer
-        // readable. No validator may consume data beyond its own window.
+        // Trailing data must stay outside the borrowed field.
         let (data, len) = payload.bit(true).finish();
         for bits in 0..=len {
             assert_in_place(&table, field, &data, bits, len);

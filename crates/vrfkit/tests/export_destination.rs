@@ -1,27 +1,15 @@
-//! `export --out` as an operator meets it: the real binary, its exit code,
-//! its stderr, and what is left on disk afterwards.
-//!
-//! `driver/publish.rs` tests the transaction on its own. These tie it to the
-//! command: the refusal happens before anything is written, and the names
-//! `export` creates are exactly the ones a later export to the same
-//! directory accepts back -- a table added to the driver but not to its
-//! output list makes the re-export below refuse the directory.
-//!
-//! The replay is an info section and a header and nothing else, which
-//! `export` parses, writes every table empty for, and publishes.
+//! Check directory ownership, replacement and recovery through the export CLI.
 
 #![forbid(unsafe_code)]
-// Without the `export` feature the binary has no `export` subcommand.
 #![cfg(feature = "export")]
 
 mod common;
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use common::*;
 
-/// What a plain export leaves in its directory, sorted.
 const MAIN_OUTPUTS: [&str; 7] = [
     "actors.parquet",
     "events.parquet",
@@ -32,7 +20,6 @@ const MAIN_OUTPUTS: [&str; 7] = [
     "partials.parquet",
 ];
 
-/// The tables only `--checkpoints` writes.
 const CHECKPOINT_TABLES: [&str; 7] = [
     "checkpoint_fields.parquet",
     "checkpoint_actors.parquet",
@@ -43,7 +30,13 @@ const CHECKPOINT_TABLES: [&str; 7] = [
     "checkpoint_export_fields.parquet",
 ];
 
-/// The names in `dir`, sorted.
+fn replay(name: &str) -> (TestDir, PathBuf) {
+    let dir = scratch("export_destination", name);
+    let path = dir.join("match.vrf");
+    fs::write(&path, replay_preamble()).unwrap();
+    (dir, path)
+}
+
 fn entries(dir: &Path) -> Vec<String> {
     let mut names: Vec<String> = fs::read_dir(dir)
         .expect("list the directory")
@@ -56,9 +49,6 @@ fn entries(dir: &Path) -> Vec<String> {
     names
 }
 
-/// `export dir/match.vrf --out dir` must exit 1 naming the replay, the user's
-/// other file and the subdirectory, and leave the directory -- and its parent
-/// -- exactly as they were, never publish over them.
 #[test]
 fn export_refuses_a_destination_holding_the_replay_and_other_files() {
     let dir = scratch("export_destination", "refused");
@@ -74,7 +64,7 @@ fn export_refuses_a_destination_holding_the_replay_and_other_files() {
         fs::write(path, bytes).expect("seed the destination");
     }
 
-    let run = vrfkit(&["export", path_arg(&replay_path), "--out", path_arg(&out)]);
+    let run = export(&replay_path, &out, &[]);
 
     for (path, bytes) in &files {
         assert!(
@@ -102,9 +92,7 @@ fn export_refuses_a_destination_holding_the_replay_and_other_files() {
 
 #[test]
 fn export_names_the_first_eight_foreign_entries_and_counts_the_rest() {
-    let dir = scratch("export_destination", "many");
-    let replay_path = dir.join("match.vrf");
-    fs::write(&replay_path, replay_preamble()).unwrap();
+    let (dir, replay_path) = replay("many");
     let out = dir.join("userdir");
     fs::create_dir(&out).unwrap();
     let names = ["j", "a", "e", "d", "f", "i", "b", "c", "h", "g"];
@@ -113,8 +101,7 @@ fn export_names_the_first_eight_foreign_entries_and_counts_the_rest() {
         fs::write(out.join(name), name).unwrap();
     }
 
-    let run = vrfkit(&["export", path_arg(&replay_path), "--out", path_arg(&out)]);
-    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    let run = export(&replay_path, &out, &[]).expect_code(1);
     assert!(
         run.stderr.contains(
             "holds 10 entries an export does not write (a, b, c, d, e, f, g, h, and 2 more)"
@@ -133,49 +120,31 @@ fn export_names_the_first_eight_foreign_entries_and_counts_the_rest() {
     assert_eq!(entries(&dir), ["match.vrf", "userdir"]);
 }
 
-/// A destination that does not exist yet, or exists and is empty, is
-/// published into.
 #[test]
 fn export_publishes_into_a_missing_or_an_empty_destination() {
-    let dir = scratch("export_destination", "fresh");
-    let replay_path = dir.join("match.vrf");
-    fs::write(&replay_path, replay_preamble()).expect("write the replay");
+    let (dir, replay_path) = replay("fresh");
     let empty = dir.join("empty");
     fs::create_dir(&empty).expect("create the empty destination");
 
     for out in [dir.join("missing"), empty] {
-        let run = vrfkit(&["export", path_arg(&replay_path), "--out", path_arg(&out)]);
-        assert_eq!(run.code, Some(0), "{}\n{}", run.stdout, run.stderr);
+        export(&replay_path, &out, &[]).expect_code(0);
         assert_eq!(entries(&out), MAIN_OUTPUTS);
     }
     assert_eq!(entries(&dir), ["empty", "match.vrf", "missing"]);
 }
 
-/// A `--checkpoints` export and then a plain one into the same directory:
-/// the second replaces the first -- so every name the first wrote is one a
-/// re-export accepts -- and its summary names each checkpoint table it drops.
 #[test]
 fn a_re_export_replaces_a_prior_export_and_names_the_tables_it_drops() {
-    let dir = scratch("export_destination", "reexport");
-    let replay_path = dir.join("match.vrf");
-    fs::write(&replay_path, replay_preamble()).expect("write the replay");
+    let (dir, replay_path) = replay("reexport");
     let out = dir.join("out");
 
-    let first = vrfkit(&[
-        "export",
-        path_arg(&replay_path),
-        "--out",
-        path_arg(&out),
-        "--checkpoints",
-    ]);
-    assert_eq!(first.code, Some(0), "{}\n{}", first.stdout, first.stderr);
-    assert_eq!(
-        entries(&out).len(),
-        MAIN_OUTPUTS.len() + CHECKPOINT_TABLES.len()
-    );
+    export(&replay_path, &out, &["--checkpoints"]).expect_code(0);
+    let mut all = Vec::from(MAIN_OUTPUTS);
+    all.extend(CHECKPOINT_TABLES);
+    all.sort_unstable();
+    assert_eq!(entries(&out), all);
 
-    let second = vrfkit(&["export", path_arg(&replay_path), "--out", path_arg(&out)]);
-    assert_eq!(second.code, Some(0), "{}\n{}", second.stdout, second.stderr);
+    let second = export(&replay_path, &out, &[]).expect_code(0);
     let dropped: Vec<&str> = second
         .stderr
         .lines()
@@ -197,62 +166,37 @@ fn a_re_export_replaces_a_prior_export_and_names_the_tables_it_drops() {
     );
 }
 
-/// Whether `path` is itself a symbolic link, not what it points at.
-#[cfg(unix)]
-fn is_link(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink())
-}
-
-/// A link to an empty directory is written through: it stays a link and its
-/// target, in another directory as on another disk, holds the export.
 #[cfg(unix)]
 #[test]
 fn export_through_a_link_keeps_the_link_and_fills_its_target() {
-    let dir = scratch("export_destination", "link_empty");
-    let replay_path = dir.join("match.vrf");
-    fs::write(&replay_path, replay_preamble()).unwrap();
+    let (dir, replay_path) = replay("link_empty");
     let target = dir.join("disk").join("target");
     fs::create_dir_all(&target).unwrap();
     let out = dir.join("out");
     std::os::unix::fs::symlink("disk/target", &out).unwrap();
 
-    let run = vrfkit(&["export", path_arg(&replay_path), "--out", path_arg(&out)]);
-
-    assert_eq!(run.code, Some(0), "{}\n{}", run.stdout, run.stderr);
-    assert!(is_link(&out), "the link was replaced\n{}", run.stderr);
+    let run = export(&replay_path, &out, &[]).expect_code(0);
+    assert!(out.is_symlink(), "the link was replaced\n{}", run.stderr);
     assert_eq!(fs::read_link(&out).unwrap(), Path::new("disk/target"));
     assert_eq!(entries(&target), MAIN_OUTPUTS, "{}", run.stderr);
     assert_eq!(entries(&dir.join("disk")), ["target"]);
     assert_eq!(entries(&dir), ["disk", "match.vrf", "out"]);
 }
 
-/// A link to a prior export replaces that export, and the summary names the
-/// directory it really wrote, whether the link is spelled with a slash or not.
 #[cfg(unix)]
 #[test]
 fn export_through_a_link_replaces_a_prior_export_and_names_the_target() {
-    let dir = scratch("export_destination", "link_prior");
-    let replay_path = dir.join("match.vrf");
-    fs::write(&replay_path, replay_preamble()).unwrap();
+    let (dir, replay_path) = replay("link_prior");
     let target = dir.join("disk").join("target");
     fs::create_dir_all(&target).unwrap();
-    let first = vrfkit(&[
-        "export",
-        path_arg(&replay_path),
-        "--out",
-        path_arg(&target),
-        "--checkpoints",
-    ]);
-    assert_eq!(first.code, Some(0), "{}", first.stderr);
+    export(&replay_path, &target, &["--checkpoints"]).expect_code(0);
     let out = dir.join("out");
     std::os::unix::fs::symlink(&target, &out).unwrap();
     let resolved = fs::canonicalize(&target).unwrap();
 
     let slashed = format!("{}/", out.display());
-    let run = vrfkit(&["export", path_arg(&replay_path), "--out", &slashed]);
-
-    assert_eq!(run.code, Some(0), "{}", run.stderr);
-    assert!(is_link(&out), "the link was replaced\n{}", run.stderr);
+    let run = vrfkit(&["export", path_arg(&replay_path), "--out", &slashed]).expect_code(0);
+    assert!(out.is_symlink(), "the link was replaced\n{}", run.stderr);
     assert_eq!(entries(&target), MAIN_OUTPUTS, "{}", run.stderr);
     assert_eq!(
         line_value(&run.stderr, "manifest.json:"),
@@ -276,26 +220,14 @@ fn export_through_a_link_replaces_a_prior_export_and_names_the_target() {
     assert_eq!(entries(&dir), ["disk", "match.vrf", "out"]);
 }
 
-/// A link to a directory that does not exist is refused before any frame is
-/// read, and nothing is created.
 #[cfg(unix)]
 #[test]
 fn export_refuses_a_dangling_link_before_decoding() {
-    let dir = scratch("export_destination", "dangling");
-    let replay_path = dir.join("match.vrf");
-    fs::write(&replay_path, replay_preamble()).unwrap();
+    let (dir, replay_path) = replay("dangling");
     let out = dir.join("out");
     std::os::unix::fs::symlink("nowhere", &out).unwrap();
 
-    let run = vrfkit(&[
-        "export",
-        path_arg(&replay_path),
-        "--out",
-        path_arg(&out),
-        "--progress",
-    ]);
-
-    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    let run = export(&replay_path, &out, &["--progress"]).expect_code(1);
     for expected in [
         out.display().to_string(),
         "is a symbolic link".to_owned(),
@@ -313,15 +245,13 @@ fn export_refuses_a_dangling_link_before_decoding() {
         "the replay was decoded first: {}",
         run.stderr
     );
-    assert!(is_link(&out));
+    assert!(out.is_symlink());
     assert_eq!(entries(&dir), ["match.vrf", "out"]);
 }
 
 #[test]
 fn export_refuses_other_tools_tables_without_a_vrfkit_manifest() {
-    let dir = scratch("export_destination", "foreign_manifest");
-    let replay = dir.join("match.vrf");
-    fs::write(&replay, replay_preamble()).unwrap();
+    let (dir, replay) = replay("foreign_manifest");
     let out = dir.join("existing");
     fs::create_dir(&out).unwrap();
     let manifest = out.join("manifest.json");
@@ -347,13 +277,7 @@ fn export_refuses_other_tools_tables_without_a_vrfkit_manifest() {
         if let Some(text) = document {
             fs::write(&manifest, text).unwrap();
         }
-        let run = vrfkit(&[
-            "export",
-            path_arg(&replay),
-            "--out",
-            path_arg(&out),
-            "--progress",
-        ]);
+        let run = export(&replay, &out, &["--progress"]);
         assert_eq!(run.code, Some(1), "{document:?} {}", run.stderr);
         assert!(
             run.stderr.contains("vrfkit manifest.json"),
@@ -371,9 +295,7 @@ fn export_refuses_other_tools_tables_without_a_vrfkit_manifest() {
 #[test]
 fn a_replacement_keeps_the_directory_mode_and_a_new_export_obeys_umask() {
     use std::os::unix::fs::PermissionsExt;
-    let dir = scratch("export_destination", "permissions");
-    let replay = dir.join("match.vrf");
-    fs::write(&replay, replay_preamble()).unwrap();
+    let (dir, replay) = replay("permissions");
     let out = dir.join("export");
     let reference = dir.join("reference");
     fs::create_dir(&reference).unwrap();
@@ -382,8 +304,7 @@ fn a_replacement_keeps_the_directory_mode_and_a_new_export_obeys_umask() {
         if let Some(bits) = requested {
             fs::set_permissions(&out, fs::Permissions::from_mode(bits)).unwrap();
         }
-        let run = vrfkit(&["export", path_arg(&replay), "--out", path_arg(&out)]);
-        assert_eq!(run.code, Some(0), "{}", run.stderr);
+        export(&replay, &out, &[]).expect_code(0);
         assert_eq!(mode(&out), requested.unwrap_or_else(|| mode(&reference)));
     }
 }

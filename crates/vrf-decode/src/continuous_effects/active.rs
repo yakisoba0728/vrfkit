@@ -69,26 +69,26 @@ impl ActiveEffect {
     }
 }
 
-fn member<'a>(r: &mut BitReader<'a>, slot: u32) -> Result<BitReader<'a>> {
+pub(super) fn member<'a>(r: &mut BitReader<'a>, slot: u32) -> Result<BitReader<'a>> {
     let bits = wire::field_width(r, slot, Error::Framing, |_| Error::Framing)?;
     Ok(r.sub_reader(bits.into())?)
 }
 
-fn guid(r: BitReader<'_>) -> Result<u32> {
+pub(super) fn guid(r: BitReader<'_>) -> Result<u32> {
     wire::exact_packed(r, Error::Framing)
 }
 
-fn float(mut r: BitReader<'_>) -> Result<f32> {
+pub(super) fn float(mut r: BitReader<'_>) -> Result<f32> {
     let x = r.read_f32()?;
     (r.at_end() && x.is_finite())
         .then_some(x)
         .ok_or(Error::Value)
 }
 
-fn vector(mut r: BitReader<'_>) -> Result<[f64; 3]> {
-    let xyz = [r.read_f64()?, r.read_f64()?, r.read_f64()?];
-    (r.at_end() && xyz.into_iter().all(f64::is_finite))
-        .then_some(xyz)
+pub(super) fn vector(mut r: BitReader<'_>) -> Result<[f64; 3]> {
+    let vector = crate::FVector::read_doubles(&mut r)?;
+    (r.at_end() && vector.is_finite())
+        .then_some(vector.to_array())
         .ok_or(Error::Value)
 }
 
@@ -114,7 +114,7 @@ fn socket(mut r: BitReader<'_>) -> Result<EffectSocket> {
     r.at_end().then_some(value).ok_or(Error::Framing)
 }
 
-fn pairs<T>(
+pub(super) fn pairs<T>(
     r: BitReader<'_>,
     (slot, max): (u32, u8),
     checkpoint: bool,

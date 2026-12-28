@@ -51,7 +51,7 @@ fn check_blob(
     out: Option<&mut String>,
 ) -> Result<()> {
     // No populated element means any pair decodes the blob identically.
-    let handles = scan_reader(reader.clone())?.unwrap_or(EffectHandles::from_base(0));
+    let handles = scan_reader::<false>(reader.clone())?.unwrap_or(EffectHandles::from_base(0));
     match kind {
         EffectArrayKind::Float => {
             // The export pins the f64 spelling of a widened f32.

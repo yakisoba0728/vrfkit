@@ -49,6 +49,16 @@ pub struct MovementWire {
 }
 
 impl MovementWire {
+    /// [`Self::rotation_input`] as the three unsigned words in stream order.
+    #[must_use]
+    pub const fn rotation_input_words(&self) -> [u16; 3] {
+        [
+            self.rotation_input as u16,
+            (self.rotation_input >> 16) as u16,
+            (self.rotation_input >> 32) as u16,
+        ]
+    }
+
     /// [`Self::rotation_input`] as its six wire bytes, in stream order.
     #[must_use]
     pub fn rotation_input_bytes(&self) -> [u8; 6] {
@@ -89,7 +99,7 @@ pub struct MovementContext {
 }
 
 /// Counts for one RPC, including its decoded prefix on [`crate::RpcDecodeReport`].
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RpcDecodeResult {
     /// Total moves decoded across all updates.
     pub total_moves: u32,
@@ -116,7 +126,8 @@ pub struct RpcDecodeResult {
     pub component_streams: u32,
     /// Components whose complete logical payload was parsed, including empty ones.
     pub component_complete: u32,
-    /// Component attempts that failed, also included in [`Self::error_count`].
+    /// Component failures, including position or velocity that becomes
+    /// non-finite in f32. Also included in [`Self::error_count`].
     /// A decoded move prefix remains emitted and the whole RPC must stay raw.
     pub component_errors: u32,
     /// Complete native envelopes with a zero byte count and zero unused bits.

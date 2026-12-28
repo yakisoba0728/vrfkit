@@ -66,7 +66,9 @@ impl Updates {
                 .get(&row.actor)
                 .filter(|&&controller| info.only(controller) == Some(row.actor))
                 .and_then(|&controller| players.only(controller))
-                .filter(|&actor| roster.state(actor).is_some_and(|p| p.subject.is_some()));
+                .filter(|&actor| {
+                    actor != row.actor && roster.state(actor).is_some_and(|p| p.subject.is_some())
+                });
             match snapshots.entry((row.actor, row.info.index)) {
                 Entry::Vacant(v) => {
                     v.insert(Snapshot::new(row, player));

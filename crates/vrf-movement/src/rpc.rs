@@ -68,7 +68,7 @@ pub fn decode_movement_rpc_raw(
 
 /// Counts and the first outer framing error for one movement RPC. Unlike
 /// a `Result`, this keeps prefix counts even if the last property is cut.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 #[must_use = "check whether the complete raw RPC must be retained"]
 pub struct RpcDecodeReport {

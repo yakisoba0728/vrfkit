@@ -7,8 +7,8 @@ pub use vrf_decode::structs::{AresRoundOutcome, AresTeamRole};
 
 use super::{MatchError, Spike, spike};
 use crate::gameplay::{
-    GameplayKind, PHASE_FIELD, PHASE_GROUP, PHASE_SWIFT_PLAY_GROUP, RecordProvenance, RoundPhase,
-    RoundResultEvent, TeamResult, identity::checked_guid, round_phase_event, round_result_events,
+    GameplayKind, PHASE_FIELD, PHASE_GROUP, PHASE_SWIFT_PLAY_GROUP, Projection, RecordProvenance,
+    RoundPhase, RoundResultEvent, TeamResult, identity::checked_guid, round_phase_event,
 };
 use crate::groups::BOMB_GAME_STATE;
 use crate::{ActorRecord, FieldRecord};
@@ -41,6 +41,26 @@ impl Team {
         }
     }
 
+    /// Resolve a dynamic component from an eliminated-team list or a legacy
+    /// TeamEconomy entry. Pass the game-state actor and its packet's registry.
+    #[must_use]
+    pub fn from_component(
+        schema: crate::PacketSchema<'_>,
+        game_state: u32,
+        component: u32,
+    ) -> Option<Self> {
+        let (name, outer) = schema.guid(component)?;
+        if game_state == 0
+            || component == 0
+            || component == game_state
+            || component & 1 != 0
+            || outer != Some(game_state)
+        {
+            return None;
+        }
+        Self::from_label(name.strip_suffix("Team")?)
+    }
+
     /// The exact TeamName / WinningTeam spelling.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
@@ -57,12 +77,18 @@ impl Team {
 #[non_exhaustive]
 pub struct RoundWin {
     pub round_number: u32,
+    /// The last corroborated update.
     pub source: RecordProvenance,
+    /// Earlier agreeing updates in physical order. Each win counts once.
+    pub previous_sources: Vec<RecordProvenance>,
     pub winning_team: Team,
     pub winning_role: AresTeamRole,
     pub result: AresRoundOutcome,
     pub winning_team_mode: Option<u8>,
     pub teams: Vec<TeamResult>,
+    /// Explicit component references in transmitted order. Requires the
+    /// RoundResults companion, selected by [`super::read_path`].
+    pub eliminated_teams: Option<Vec<crate::wire::EliminatedTeam>>,
 }
 
 impl RoundWin {
@@ -84,21 +110,56 @@ impl RoundWin {
         }
         let winning_team = Team::from_label(row.winning_team.as_deref()?)?;
         let winning_role = AresTeamRole::from_label(row.winning_team_role.as_deref()?)?;
+        let result = AresRoundOutcome::from_label(row.result.as_deref()?)?;
+        let winning_team_mode = row.winning_team_mode.map(u8::try_from).transpose().ok()?;
+        if !matches!(
+            winning_role,
+            AresTeamRole::Attacker | AresTeamRole::Defender
+        ) || !matches!(
+            result,
+            AresRoundOutcome::Elimination
+                | AresRoundOutcome::Defuse
+                | AresRoundOutcome::Detonate
+                | AresRoundOutcome::TimeExpired
+                | AresRoundOutcome::Surrendered
+        ) || winning_team_mode.is_some_and(|mode| mode != 1)
+        {
+            return None;
+        }
+        let (mut winner, mut opponent) = (false, false);
         for team in &row.teams {
-            if (team.team_name.as_deref()? == winning_team.as_str())
-                != (team.team_role.as_deref()? == winning_role.as_str())
+            let name = Team::from_label(team.team_name.as_deref()?)?;
+            let role = AresTeamRole::from_label(team.team_role.as_deref()?)?;
+            let won = name == winning_team;
+            let number = match name {
+                Team::Blue => 1,
+                Team::Red => 2,
+            };
+            let outcome = if won { 1 } else { 2 };
+            let seen = if won { &mut winner } else { &mut opponent };
+            if *seen
+                || team.team_number.is_some_and(|n| n != number)
+                || team.team_outcome.is_some_and(|n| n != outcome)
+                || !matches!(role, AresTeamRole::Attacker | AresTeamRole::Defender)
+                || won != (role == winning_role)
             {
                 return None;
             }
+            *seen = true;
+        }
+        if opponent && !winner {
+            return None;
         }
         Some(Self {
             round_number,
             source: row.source,
+            previous_sources: Vec::new(),
             winning_team,
             winning_role,
-            result: AresRoundOutcome::from_label(row.result.as_deref()?)?,
-            winning_team_mode: row.winning_team_mode.map(u8::try_from).transpose().ok()?,
+            result,
+            winning_team_mode,
             teams: row.teams,
+            eliminated_teams: row.eliminated_teams,
         })
     }
 }
@@ -135,7 +196,20 @@ impl PlayedRound {
         self.declaration.map(|declaration| declaration.round_number)
     }
 
-    fn phase(&mut self, phase: RoundPhase) -> &mut Option<u32> {
+    /// First transition into the specified phase in this round.
+    #[must_use]
+    pub fn phase_time(&self, phase: RoundPhase) -> Option<u32> {
+        match phase {
+            RoundPhase::Reset => self.reset_ms,
+            RoundPhase::RoundStart => self.start_ms,
+            RoundPhase::BuyPhaseEnd => self.buy_end_ms,
+            RoundPhase::UnnamedPostRound => self.post_round_ms,
+            RoundPhase::SideSwitch => self.side_switch_ms,
+            RoundPhase::Unknown(_) => None,
+        }
+    }
+
+    fn phase_mut(&mut self, phase: RoundPhase) -> &mut Option<u32> {
         match phase {
             RoundPhase::Reset => &mut self.reset_ms,
             RoundPhase::RoundStart => &mut self.start_ms,
@@ -165,12 +239,23 @@ pub struct RoundCounts {
     pub truncated_plant_calls: u64,
 }
 
+/// One observed phase field, including repeats and unknown codes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PhaseTransition {
+    pub field_row_ordinal: u64,
+    pub time_ms: u32,
+    pub phase: RoundPhase,
+}
+
 /// Phase intervals and native round declarations. The two streams have
 /// different clocks and are kept independently available for lookups.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 #[non_exhaustive]
 pub struct RoundTable {
     pub played: Vec<PlayedRound>,
+    /// Physical order, including a trailing reset with no played round.
+    pub transitions: Vec<PhaseTransition>,
     /// Unjoined surrendered results, sorted by round number.
     pub awarded: Vec<RoundWin>,
     /// All declarations in timestamp order with physical order breaking ties.
@@ -179,6 +264,68 @@ pub struct RoundTable {
 }
 
 impl RoundTable {
+    /// A unique played round joined to this server-declared number.
+    #[must_use]
+    pub fn by_number(&self, number: u32) -> Option<&PlayedRound> {
+        let mut candidates = self
+            .played
+            .iter()
+            .filter(|r| r.round_number() == Some(number));
+        let round = candidates.next()?;
+        candidates.next().is_none().then_some(round)
+    }
+
+    /// Latest phase through the entire millisecond. Physical order breaks ties.
+    #[must_use]
+    pub fn phase_at(&self, time_ms: u32) -> Option<PhaseTransition> {
+        self.transitions
+            .iter()
+            .filter(|p| p.time_ms <= time_ms)
+            .max_by_key(|p| (p.time_ms, p.field_row_ordinal))
+            .copied()
+    }
+
+    /// Last phase strictly before the supplied main-stream field ordinal.
+    #[must_use]
+    pub fn phase_before(&self, ordinal: u64) -> Option<PhaseTransition> {
+        let end = self
+            .transitions
+            .partition_point(|p| p.field_row_ordinal < ordinal);
+        self.transitions[..end].last().copied()
+    }
+
+    /// Joined non-surrender results in phase order. A final start can share
+    /// its index with the first surrender award.
+    pub fn completed(&self) -> impl Iterator<Item = &PlayedRound> {
+        self.played.iter().filter(|r| {
+            r.win
+                .as_ref()
+                .is_some_and(|w| w.result != AresRoundOutcome::Surrendered)
+        })
+    }
+
+    /// All wins in phase order followed by the unjoined awards.
+    pub fn results(&self) -> impl Iterator<Item = &RoundWin> {
+        self.played
+            .iter()
+            .filter_map(|r| r.win.as_ref())
+            .chain(&self.awarded)
+    }
+
+    /// All surrender awards, including the one joined to a final start.
+    pub fn surrender_awards(&self) -> impl Iterator<Item = &RoundWin> {
+        self.results()
+            .filter(|win| win.result == AresRoundOutcome::Surrendered)
+    }
+
+    /// Number of observed wins for a side, including surrender awards.
+    #[must_use]
+    pub fn wins(&self, team: Team) -> usize {
+        self.results()
+            .filter(|win| win.winning_team == team)
+            .count()
+    }
+
     /// Match a time in milliseconds against inclusive phase openings. A
     /// trailing unstarted reset ends the last interval even though it has no row.
     #[must_use]
@@ -210,6 +357,7 @@ pub(super) struct Builder {
     pub spike: spike::Builder,
     counts: RoundCounts,
     played: Vec<PlayedRound>,
+    transitions: Vec<PhaseTransition>,
     results: BTreeMap<u32, RoundWin>,
     game: Option<u32>,
     named: [Vec<u32>; NAMED.len()],
@@ -262,19 +410,34 @@ impl Builder {
         Ok(())
     }
 
-    pub fn results(&mut self, fields: &[FieldRecord]) -> Result<(), MatchError> {
-        let parent = fields.last().ok_or(MatchError::Result)?;
+    pub fn results(
+        &mut self,
+        parent: &FieldRecord,
+        updates: Projection<RoundResultEvent>,
+    ) -> Result<(), MatchError> {
         self.game_state(parent, false)?;
         if parent.compatible_checksum != Some(1_690_573_007) {
             return Err(MatchError::Result);
         }
-        let updates = round_result_events(fields);
-        if updates.refused != 0 || updates.parents_without_elements != 0 {
+        if updates.refused != 0 || updates.parents_without_elements != 0 || updates.items.is_empty()
+        {
             return Err(MatchError::Result);
         }
         for row in updates.items {
-            let win = RoundWin::project(row).ok_or(MatchError::Result)?;
-            // Each measured resend is complete, so the last update wins.
+            let mut win = RoundWin::project(row).ok_or(MatchError::Result)?;
+            if let Some(prior) = self.results.get_mut(&win.round_number) {
+                if prior.winning_team != win.winning_team
+                    || prior.winning_role != win.winning_role
+                    || prior.result != win.result
+                    || prior.winning_team_mode != win.winning_team_mode
+                    || prior.eliminated_teams != win.eliminated_teams
+                    || (win.winning_team_mode.is_some() && prior.teams != win.teams)
+                {
+                    return Err(MatchError::Result);
+                }
+                win.previous_sources = std::mem::take(&mut prior.previous_sources);
+                win.previous_sources.push(prior.source);
+            }
             self.results.insert(win.round_number, win);
         }
         Ok(())
@@ -285,12 +448,18 @@ impl Builder {
         field: &FieldRecord,
         name: &str,
         previous: Option<&FieldRecord>,
+        field_row_ordinal: u64,
     ) -> Result<(), MatchError> {
         let time = field.time_ms;
         if name == PHASE_FIELD {
             self.game_state(field, true)?;
             if let Some(event) = round_phase_event(field)? {
                 if let GameplayKind::RoundPhaseObserved(phase) = event.kind {
+                    self.transitions.push(PhaseTransition {
+                        field_row_ordinal,
+                        time_ms: time,
+                        phase,
+                    });
                     self.phase(phase, time);
                 }
             }
@@ -338,11 +507,12 @@ impl Builder {
             .played
             .last_mut()
             .expect("the phase opened an interval");
-        if round.phase(phase).is_some() {
+        let slot = round.phase_mut(phase);
+        if slot.is_some() {
             self.counts.repeated_phases += 1;
             return;
         }
-        *round.phase(phase) = Some(time);
+        *slot = Some(time);
         if round.reset_ms.is_none() {
             round.open_ms = round.open_ms.min(time);
         }
@@ -352,8 +522,8 @@ impl Builder {
         for ((phase, rpc, _), sent) in NAMED.iter().zip(&self.named) {
             if !self
                 .played
-                .iter_mut()
-                .filter_map(|round| *round.phase(*phase))
+                .iter()
+                .filter_map(|round| round.phase_time(*phase))
                 .eq(sent.iter().copied())
             {
                 return Err(MatchError::Phase(rpc));
@@ -464,6 +634,7 @@ impl Builder {
         self.spike.finish(&mut self.played, &mut self.counts)?;
         Ok(RoundTable {
             played: self.played,
+            transitions: self.transitions,
             awarded: self.results.into_values().collect(),
             starts: self.starts,
             counts: self.counts,

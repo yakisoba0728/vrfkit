@@ -5,7 +5,7 @@ use super::{
     AbilityTuning, AssetId, EffectError, EffectStop, Error, InputError, MeleeError, Route, Value,
 };
 use crate::FieldRecord;
-use crate::groups::ARES_INVENTORY;
+use crate::groups::{ARES_INVENTORY, declares};
 use vrf_bitio::BitReader;
 use vrf_decode::continuous_effects::{Layout as EffectLayout, SnapshotScope};
 use vrf_decode::input_event::Layout as InputLayout;
@@ -13,10 +13,19 @@ use vrf_decode::replicated::{self as decode, ModifierLayout};
 use vrf_schema::{NetFieldExportGroup, NetGuidCache};
 
 mod active;
+pub(super) mod armor;
 pub(super) mod gameplay;
 pub mod health;
+pub(super) mod hits;
+mod life;
+pub(super) mod location;
 pub(super) mod notifications;
-mod voice;
+mod recon;
+mod references;
+pub(super) mod rift;
+mod rounds;
+pub(super) mod spawns;
+pub(super) mod voice;
 mod zoom;
 
 pub(crate) const INPUT_RPC: &str = "ClientReplayReceiveInputEventProcessingCapture";
@@ -95,15 +104,24 @@ pub(super) const REWARDS: &[Signature] = &[
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Plan {
     modifiers: ModifierLayout,
+    selection: decode::SelectionLayout,
+    rounds: vrf_decode::structs::RoundResultLayout,
+    recon: Option<decode::RevealLayout>,
+    references: references::Layout,
+    pub(super) rift: bool,
     zoom: zoom::Layout,
     input: Option<InputLayout>,
     effects: EffectLayout,
     pub(super) gameplay: gameplay::Layout,
     pub(super) health: health::Layout,
+    pub(super) hits: hits::Layout,
+    life: life::Layout,
+    pub(super) spawns: spawns::Layout,
     empty_vectors_without_children: bool,
     rewards: u32,
     skin: u32,
     characters: bool,
+    controller: &'static str,
     tunings: bool,
     bomb_tick: bool,
     contents: bool,
@@ -119,20 +137,24 @@ impl Plan {
         let characters = !matches!(version, "12.10" | "12.11" | "13.00");
         Some(Self {
             modifiers,
+            selection: decode::SelectionLayout::for_branch(branch)?,
+            rounds: vrf_decode::structs::RoundResultLayout::for_branch(branch)?,
+            recon: decode::RevealLayout::for_branch(branch),
+            references: references::Layout::new(version),
+            rift: rift::measured(version),
             zoom: zoom::Layout::new(version),
             input: InputLayout::for_branch(branch),
             effects: EffectLayout::for_branch(branch)?,
             gameplay: gameplay::Layout::new(version, characters),
             health: health::Layout::new(branch, version),
+            hits: hits::Layout::new(version),
+            life: life::Layout::new(branch, version),
+            spawns: spawns::Layout::new(branch, version)?,
             empty_vectors_without_children: matches!(
                 version,
                 "13.01" | "13.02" | "13.04" | "13.05"
             ),
-            rewards: match version {
-                "11.06" | "11.07" | "11.08" | "11.09" | "11.10" | "11.11" | "12.00" | "12.01"
-                | "12.02" | "12.03" => 21,
-                _ => 18,
-            },
+            rewards: reward_slot(version),
             skin: match version {
                 "11.09" | "11.10" | "11.11" => 32,
                 "11.06" | "11.07" | "11.08" | "12.00" | "12.01" | "12.02" | "12.03" | "12.04"
@@ -140,6 +162,7 @@ impl Plan {
                 _ => 25,
             },
             characters,
+            controller: crate::groups::replay_controller(version),
             bomb_tick: version != "13.09",
             tunings: matches!(
                 version,
@@ -164,6 +187,14 @@ impl Plan {
     }
 }
 
+pub(super) fn reward_slot(version: &str) -> u32 {
+    match version {
+        "11.06" | "11.07" | "11.08" | "11.09" | "11.10" | "11.11" | "12.00" | "12.01" | "12.02"
+        | "12.03" => 21,
+        _ => 18,
+    }
+}
+
 pub(super) fn property(row: &FieldRecord) -> Option<Route> {
     match row.field_name.as_deref()? {
         "TransitionState" => Some(Route::ZoomTransition),
@@ -173,6 +204,17 @@ pub(super) fn property(row: &FieldRecord) -> Option<Route> {
         "TrackedRewards" => Some(Route::TrackedRewards),
         "ReplicatedAbilityTunings" => Some(Route::AbilityTunings),
         "ServerActiveEffects" => Some(Route::ActiveEffects),
+        "ActiveBlinds" => Some(Route::ActiveBlinds),
+        "SelectedV2" => Some(Route::SelectedV2),
+        "RoundResults" => Some(Route::RoundResults),
+        "Actors" if row.group_path.as_ref() == references::CONTEXT => Some(Route::ActorList),
+        "RequestedIgnoreActors" => Some(Route::RequestedIgnoreActors),
+        "DebuffRevealedCharacters" => Some(Route::DebuffRevealedCharacters),
+        "DebuffRevealedActors" => Some(Route::DebuffRevealedActors),
+        "LastRevealSource" => Some(Route::LastRevealSource),
+        "RiftReplenishTimesWithCD" => Some(Route::RiftReplenishTimes),
+        "EntranceResults" => Some(Route::EntranceResults),
+        "ExitResults" => Some(Route::ExitResults),
         "AttachmentDataAssetIds" => Some(Route::AttachmentDataAssetIds),
         "AuthActivePredictedForceModules" => Some(Route::PredictedForceModules),
         _ => None,
@@ -189,16 +231,8 @@ pub(super) fn parameter(row: &FieldRecord) -> Option<Route> {
         "TriggerVOLineToAll.AkSwitchArray" => Some(Route::AllSwitches),
         "TriggerVOLineToTeam.SpecificAllies" => Some(Route::SpecificAllies),
         "NetMulticastEnforceEndOfLifeCleanup.ModulesCleanedUpByServer" => Some(Route::ForceCleanup),
-        _ => None,
+        name => life::parameter(name),
     }
-}
-
-fn declares(group: &NetFieldExportGroup, start: u32, fields: &[Signature]) -> bool {
-    fields.iter().enumerate().all(|(i, &(name, crc))| {
-        group
-            .get_field(start + i as u32)
-            .is_some_and(|f| f.name == name && f.compatible_checksum == crc)
-    })
 }
 
 fn words(group: &NetFieldExportGroup, first: u32, checksums: &[u32; 4]) -> bool {
@@ -243,17 +277,36 @@ fn argument(
     same_source(first, row) && row.handle == handle && matches_parameter(row, function, signature)
 }
 
-// Compare without allocating another unaligned copy of a potentially
-// large array. The last byte of a retained child is always zero padded.
-pub(crate) fn matches_payload(mut body: BitReader<'_>, raw: &[u8], bits: u32) -> bool {
-    if body.bits_remaining() != u64::from(bits) || raw.len() != (bits as usize).div_ceil(8) {
+fn matches_call(payload: BitReader<'_>, rows: &[FieldRecord]) -> bool {
+    matches_from(payload, rows, 0)
+}
+
+// Some calls omit the leading default-valued arguments.
+fn matches_from(payload: BitReader<'_>, rows: &[FieldRecord], first: u32) -> bool {
+    matches_arguments(payload, (first..).zip(rows))
+}
+
+fn matches_arguments<'a>(
+    mut payload: BitReader<'_>,
+    args: impl IntoIterator<Item = (u32, &'a FieldRecord)>,
+) -> bool {
+    if payload.read_bit() != Ok(false) {
         return false;
     }
-    let mut buf = [0u8; 256];
-    raw.chunks(buf.len()).all(|part| {
-        let n = body.bits_remaining().min(part.len() as u64 * 8);
-        body.copy_bits_to(&mut buf, n).is_ok() && &buf[..part.len()] == part
-    })
+    for (h, row) in args {
+        let Some(raw) = row.raw_bits.as_deref() else {
+            return false;
+        };
+        if payload.read_minimal_int_packed() != Ok(Some(h + 1))
+            || payload.read_minimal_int_packed() != Ok(Some(row.bit_count))
+            || !payload
+                .sub_reader(row.bit_count.into())
+                .is_ok_and(|p| p.matches_remaining(raw, row.bit_count.into()))
+        {
+            return false;
+        }
+    }
+    payload.read_u8() == Ok(0) && payload.at_end()
 }
 
 fn matches_parameter(row: &FieldRecord, function: &str, (name, crc): Signature) -> bool {
@@ -268,7 +321,7 @@ fn payload(row: &FieldRecord) -> Result<(&[u8], u32), Error> {
 
 /// One fully occupied, zero-padded code of the declared width. A typed
 /// projection of this field, if present, must match the original value.
-fn code(row: &FieldRecord, width: u32) -> Result<u8, Error> {
+pub(super) fn code(row: &FieldRecord, width: u32) -> Result<u8, Error> {
     match row.raw_bits.as_deref() {
         Some([value])
             if row.bit_count == width
@@ -281,7 +334,7 @@ fn code(row: &FieldRecord, width: u32) -> Result<u8, Error> {
     }
 }
 
-fn gun(path: &str) -> bool {
+pub(super) fn gun(path: &str) -> bool {
     path.starts_with("/Game/Equippables/Guns/") && path.ends_with("_C") && !path.contains(':')
 }
 
@@ -304,6 +357,9 @@ impl Plan {
         };
         let (raw, bits) = payload(row)?;
         match route {
+            Route::EntranceResults | Route::ExitResults => {
+                self.hits.property(cache, group, row, route, scope, raw)
+            }
             Route::AbilityTunings if self.tunings => {
                 require(
                     row.actor_net_guid & 1 == 0
@@ -314,9 +370,35 @@ impl Plan {
                 )?;
                 tunings(cache, raw, bits)
             }
+            Route::ActorList | Route::RequestedIgnoreActors if self.characters => {
+                self.references.decode(cache, group, row, scope, raw)
+            }
+            Route::DebuffRevealedCharacters
+            | Route::DebuffRevealedActors
+            | Route::LastRevealSource => recon::decode(
+                self.recon.ok_or(Error::Unmeasured)?,
+                cache,
+                group,
+                row,
+                scope,
+                raw,
+            ),
+            Route::RiftReplenishTimes if self.rift => rift::property(cache, group, row, scope, raw),
             Route::ActiveEffects => {
                 require(check(2, ("ServerActiveEffects", 3_301_618_856)))?;
                 active::snapshot(self, scope, cache, group, row, raw)
+            }
+            Route::RoundResults => {
+                require(check(self.rounds.parent(), ("RoundResults", 1_690_573_007)))?;
+                rounds::decode(self.rounds, cache, group, row, raw)
+            }
+            Route::SelectedV2 => {
+                require(check(2, ("SelectedV2", 4_218_721_055)))?;
+                selection(self.selection, cache, group, row, raw)
+            }
+            Route::ActiveBlinds if self.characters => {
+                require(check(2, ("ActiveBlinds", 3_853_965_310)))?;
+                active::blinds(self, cache, group, row, raw)
             }
             Route::TrackedRewards => {
                 require(
@@ -421,8 +503,7 @@ impl Plan {
             (MELEE_RPC, 1_443_370_584),
             MELEE_PARAMS,
         )?;
-        let bits = payload.bits_remaining();
-        let impact = vrf_decode::melee::decode_rpc(payload)?;
+        let impact = vrf_decode::melee::decode_rpc(payload.clone())?;
         let first = rows.first().ok_or(MeleeError::Framing)?;
         let optional = impact.was_backstab.is_some();
         let members = &MELEE_FIELDS[..1 + usize::from(optional)];
@@ -441,27 +522,15 @@ impl Plan {
                     .zip(members)
                     .all(|(row, &sig)| argument(first, row, 1, MELEE_RPC, sig)),
         )?;
-        // Clear prefix, one-byte handle, two-byte width, optional bool
-        // header and payload, then a one-byte zero handle.
-        if bits != 33 + u64::from(first.bit_count) + 17 * u64::from(optional)
-            || !first.value.is_none()
-            || first.raw_bits.as_deref().map(<[u8]>::len)
-                != Some(first.bit_count.div_ceil(8) as usize)
-            || rows.get(1).is_some_and(|r| {
-                r.bit_count != 1
-                    || r.value_bool() != impact.was_backstab
-                    || r.raw_bits.as_deref() != Some(&[1][..])
-            })
+        if !first.value.is_none()
+            || rows
+                .get(1)
+                .is_some_and(|r| r.value_bool() != impact.was_backstab)
+            || !matches_call(payload, rows)
         {
             return Err(MeleeError::Framing.into());
         }
-        let hit = &impact.hit;
-        require(
-            physical_material(cache, hit.physical_material_net_guid)
-                && (hit.component_net_guid == 0
-                    || cache.get_outer_guid(hit.component_net_guid).map(|g| g.0)
-                        == Some(hit.actor_net_guid)),
-        )?;
+        require(hits::references(cache, &impact.hit))?;
         Ok(Value::MeleeImpact(Box::new(impact)))
     }
 
@@ -497,6 +566,9 @@ impl Plan {
         path: &str,
         h: u32,
     ) -> Result<Value, Error> {
+        if route.is_life_notification() {
+            return self.life.decode(cache, route, row, path, h);
+        }
         if route != Route::ForceCleanup {
             return self.voice(cache, route, row, path, h);
         }
@@ -610,6 +682,49 @@ fn tunings(cache: &NetGuidCache, raw: &[u8], bits: u32) -> Result<Value, Error> 
     Ok(Value::AbilityTunings(result))
 }
 
+fn selection(
+    layout: decode::SelectionLayout,
+    cache: &NetGuidCache,
+    group: &NetFieldExportGroup,
+    row: &FieldRecord,
+    raw: &[u8],
+) -> Result<Value, Error> {
+    const PATH: &str = "/Script/ShooterGame.PersonalizationComponent";
+    const MEMBERS: &[Signature] = &[
+        ("EquippableDataAsset", 1_793_937_854),
+        ("EquippableSkinDataAsset", 3_765_038_216),
+        ("EquippableSkinLevelDataAsset", 603_923_741),
+        ("EquippableSkinChromaDataAsset", 3_166_589_204),
+        ("EquippableCharmDataAsset", 3_345_806_642),
+        ("EquippableCharmLevelDataAsset", 1_087_985_310),
+        ("A", 3_055_317_389),
+        ("B", 3_032_643_242),
+        ("C", 3_044_510_647),
+        ("D", 2_977_855_716),
+    ];
+    const ATTACHED: &[Signature] = &[
+        ("EquippableAttachments", 3_137_596_882),
+        ("SocketAsset", 3_666_994_016),
+        ("AttachmentAsset", 856_446_005),
+    ];
+    require(
+        row.actor_net_guid & 1 == 0
+            && row.value.is_none()
+            && source_component(cache, row, PATH, |name| name == "PersonalizationComponent")
+            && declares(group, 3, MEMBERS)
+            && (layout != decode::SelectionLayout::WithMappings
+                || declares(group, 13, &[("DynamicMappings", 149_045_687)]))
+            && declares(group, u32::from(layout.attachments()), ATTACHED),
+    )?;
+    let items = layout.decode(raw, row.bit_count)?;
+    require(items.iter().flat_map(|item| item.references()).all(|id| {
+        cache
+            .get_path_by_guid(id)
+            .is_some_and(|name| !name.is_empty())
+    }))?;
+    Ok(Value::SelectedV2(items))
+}
+
 fn physical_material(cache: &NetGuidCache, guid: u32) -> bool {
     let Some(package) = cache.get_outer_path(guid) else {
         return false;
@@ -627,6 +742,12 @@ fn physical_material(cache: &NetGuidCache, guid: u32) -> bool {
             _ => false,
         }
 }
+
+const STOP_ID: Signature = ("EffectID", 2_340_855_891);
+const STOP_SOURCE: Signature = ("SourceID", 3_091_751_246);
+const STOP_LOCAL: Signature = ("bLocalEffect", 3_706_366_729);
+const STOP_TRANSIENT: Signature = ("bTransient", 2_114_604_817);
+const STOP_CLOCK: Signature = ("StopMovementTime", 244_888_268);
 
 fn check_stop_members(
     group: &NetFieldExportGroup,
@@ -646,17 +767,15 @@ fn check_stop_members(
         }
         Ok::<_, Error>(row)
     };
-    const ID: Signature = ("EffectID", 2_340_855_891);
-    const SOURCE: Signature = ("SourceID", 3_091_751_246);
     let width = stop.source_id.bit_count();
     let (id, source) = if source_first {
-        let source = member(0, SOURCE, width)?;
-        (member(1, ID, 64)?, source)
+        let source = member(0, STOP_SOURCE, width)?;
+        (member(1, STOP_ID, 64)?, source)
     } else {
-        (member(0, ID, 64)?, member(1, SOURCE, width)?)
+        (member(0, STOP_ID, 64)?, member(1, STOP_SOURCE, width)?)
     };
-    let local = member(2, ("bLocalEffect", 3_706_366_729), 1)?;
-    let transient = member(3, ("bTransient", 2_114_604_817), 1)?;
+    let local = member(2, STOP_LOCAL, 1)?;
+    let transient = member(3, STOP_TRANSIENT, 1)?;
     if id.value_i64() != Some(stop.effect_id)
         || source.value_str() != Some(stop.source_id.as_str())
         || local.value_bool() != Some(stop.local)
@@ -673,7 +792,7 @@ fn check_stop_members(
         }
     }
     if let Some(clock) = stop.stop_movement_time {
-        let row = member(6, ("StopMovementTime", 244_888_268), 32)?;
+        let row = member(6, STOP_CLOCK, 32)?;
         if row.value_f64().map(f64::to_bits) != Some(f64::from(clock).to_bits()) {
             return Err(EffectError::Value.into());
         }

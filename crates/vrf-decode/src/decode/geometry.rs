@@ -26,12 +26,25 @@ pub(super) fn read_float_vector(r: &mut BitReader<'_>) -> Result<FVector, BitErr
     })
 }
 
-pub(super) fn read_double_vector(r: &mut BitReader<'_>) -> Result<FVector, BitError> {
-    Ok(FVector {
-        x: r.read_f64()?,
-        y: r.read_f64()?,
-        z: r.read_f64()?,
-    })
+impl FVector {
+    pub(crate) fn read_doubles(r: &mut BitReader<'_>) -> Result<Self, BitError> {
+        Ok(Self {
+            x: r.read_f64()?,
+            y: r.read_f64()?,
+            z: r.read_f64()?,
+        })
+    }
+
+    /// Read exactly three finite little-endian doubles in X, Y, Z order.
+    /// The byte slice must contain only this 192-bit window.
+    #[must_use]
+    pub fn from_finite_doubles(raw: &[u8], bit_count: u32) -> Option<Self> {
+        if bit_count != 192 || raw.len() != 24 {
+            return None;
+        }
+        let vector = Self::read_doubles(&mut BitReader::new(raw)).ok()?;
+        vector.is_finite().then_some(vector)
+    }
 }
 
 /// [`BitReader::read_quantized_vector`]. Only its raw-float fallback can be
@@ -40,7 +53,7 @@ pub(super) fn read_double_vector(r: &mut BitReader<'_>) -> Result<FVector, BitEr
 fn read_quantized_vector(r: &mut BitReader<'_>, scale: u32) -> Result<FVector, DecodeError> {
     let [x, y, z] = r.read_quantized_vector(scale)?;
     let v = FVector { x, y, z };
-    if v.x.is_finite() && v.y.is_finite() && v.z.is_finite() {
+    if v.is_finite() {
         Ok(v)
     } else {
         Err(DecodeError::NonFiniteComponent {

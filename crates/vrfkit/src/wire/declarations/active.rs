@@ -115,3 +115,34 @@ pub(super) fn snapshot(
     }
     Ok(Value::ActiveEffects(items))
 }
+
+pub(super) fn blinds(
+    plan: Plan,
+    cache: &NetGuidCache,
+    group: &NetFieldExportGroup,
+    row: &FieldRecord,
+    raw: &[u8],
+) -> Result<Value, Error> {
+    const PATH: &str = "/Script/ShooterGame.BlindManagerComponent";
+    let members = crate::groups::blind_members(plan.effects.source_first());
+    require(
+        row.actor_net_guid & 1 == 0
+            && row.value.is_none()
+            && group.len() == 15
+            && [0, 1, 12, 14].iter().all(|&h| group.get_field(h).is_none())
+            && declares(group, 3, &members)
+            && declares(group, 13, &[("LongestActiveBlindDuration", 3_668_710_569)])
+            && source_component(cache, row, PATH, |name| name == "BlindManagerComponent"),
+    )?;
+    let update = plan.effects.decode_blinds(raw, row.bit_count)?;
+    for write in &update.writes {
+        if let Some(guid) = write.blind_config_net_guid {
+            require(
+                cache
+                    .get_path_by_guid(guid)
+                    .is_some_and(|name| !name.is_empty()),
+            )?;
+        }
+    }
+    Ok(Value::ActiveBlinds(update))
+}

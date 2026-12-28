@@ -130,10 +130,10 @@ impl<T> ResultBuilder<T> for Result<T, ErrorBuilder> {
     fn message<F: FnOnce(Option<&str>) -> String>(self, _msg: F) -> Self {
         match self {
             Ok(v) => Ok(v),
-            Err(e) => Err(ErrorBuilder {
+            Err(_error) => Err(ErrorBuilder {
                 #[cfg(feature = "verbose_errors")]
-                message: Some(_msg(e.message.as_deref())),
-                ..e
+                message: Some(_msg(_error.message.as_deref())),
+                .._error
             }),
         }
     }
@@ -191,7 +191,7 @@ impl<T, E: Error + 'static + Send + Sync, C: ErrorContext> WithContext<T, E, C> 
 }
 
 pub(crate) trait ErrorContext {
-    #[allow(dead_code)]
+    #[cfg(feature = "verbose_errors")]
     fn describe(&self) -> Option<String> {
         None
     }

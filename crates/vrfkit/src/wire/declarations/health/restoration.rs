@@ -5,10 +5,10 @@ use super::{
     Change, Cursor, Error, Heal, NetGuidCache, OverhealDecay, PlacedActor, Route,
     SectionLifeChange, Update, require,
 };
+use crate::groups::GRENADIER;
 use vrf_decode::life_changes;
 
 const PHOENIX: &str = "/Game/Characters/Phoenix/Phoenix_PC.Phoenix_PC_C";
-const GRENADIER: &str = "/Game/Characters/Grenadier/Grenadier_PC.Grenadier_PC_C";
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Layout {

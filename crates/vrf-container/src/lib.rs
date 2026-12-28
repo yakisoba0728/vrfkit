@@ -46,7 +46,7 @@ pub use chunk::{ChunkIterator, ChunkType, RawChunk, read_chunk_header};
 pub use error::{ContainerError, ContainerReadError};
 pub use header::{ReplayHeader, ReplayVersion};
 pub use info::ReplayInfo;
-pub use limits::MAX_ENCODED_CHUNK_SIZE;
+pub use limits::{FILE_MAGIC, MAX_ENCODED_CHUNK_SIZE};
 pub use oodle::{
     ReplayDataMeta, decompress_replay_data, decompress_replay_data_into,
     decompress_replay_data_with_trailing, parse_replay_data_meta, read_replay_data,

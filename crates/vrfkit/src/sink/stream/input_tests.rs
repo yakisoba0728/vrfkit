@@ -50,11 +50,7 @@ fn emit(sink: &mut ExportSink<'_>, bits: &BitWriter) {
     let (raw, width) = bits.finish();
     sink.set_current_group_path(CNC.into());
     sink.current_actor_guid = 22;
-    sink.on_rpc(
-        0,
-        width,
-        BitReader::with_bit_len(&raw, width.into()).unwrap(),
-    );
+    sink.test_rpc(0, &raw, width);
 }
 
 #[test]

@@ -1,26 +1,11 @@
-//! Same-volume staging and publication of one complete export directory.
+//! Stage beside the resolved destination so both renames stay on one volume.
+//! A prior export moves to a `previous` sibling until publication succeeds.
+//! On abort, Drop removes staging only if all entries are regular export files.
+//! Failed publication or process termination can leave either sibling behind.
+//! [`report_leftovers`] reports them without changing them.
 //!
-//! A run writes into `.{out}.vrfkit-staging-{pid}-{nonce}` beside the
-//! destination and publishes by renaming it over `--out`, moving any prior
-//! output aside to `.{out}.vrfkit-previous-{pid}-{nonce}` in between. When
-//! the component would be too long, `{out}` is the reserved name `.` and
-//! the decimal nonce begins with a destination tag. `Drop`
-//! removes incomplete output after a failed decode only if the directory
-//! contains regular export files alone. Publication checks the full set
-//! before moving any prior export and leaves staging on failure. A killed
-//! process (`Stop-Process -Force`, power loss, a console Ctrl+C: no handler is
-//! installed) runs no destructor and can leave incomplete tables. A kill
-//! between `publish`'s two renames strands the prior output, a
-//! complete export, in its `previous` sibling.
-//!
-//! A `--out` that is a symbolic link is resolved first and published at its
-//! target, so the link survives and both siblings sit on the target's volume.
-//!
-//! The next export to the same destination names each such sibling and
-//! deletes nothing ([`report_leftovers`]). `tools/export_scan.py` recognises
-//! the same names, and `tools/tests/test_export_scan.py` reads
-//! [`GENERATED_INFIX`], [`STAGING`], [`PREVIOUS`] and `generated_name`'s
-//! format string out of this file: keep them verbatim.
+//! `tools/tests/test_export_scan.py` checks [`GENERATED_INFIX`], [`STAGING`],
+//! [`PREVIOUS`] and the format string in [`generated_name`] verbatim.
 
 use std::ffi::{OsStr, OsString};
 use std::fmt;
@@ -36,20 +21,12 @@ use crate::terminal::safe;
 
 static NEXT_OUTPUT_PATH: AtomicU64 = AtomicU64::new(0);
 
-/// What sits between the destination name and the kind in every sibling this
-/// module names: `.{destination}.vrfkit-{kind}-{pid}-{nonce}`.
 const GENERATED_INFIX: &str = ".vrfkit-";
-/// The kind of the directory a run writes into before it publishes.
 const STAGING: &str = "staging";
-/// The kind of the prior destination, moved aside for one publication.
 const PREVIOUS: &str = "previous";
 
-/// The last component of a destination this run may replace: it names a
-/// directory, holds only export output and does not contain `input`. Creates
-/// nothing, so a refusal leaves the filesystem as it was.
+/// Validate the destination and protect the input before creating anything.
 fn replaceable_name<'a>(destination: &'a Path, input: &Path) -> io::Result<&'a OsStr> {
-    // Staging and the prior-output backup are siblings named after the last
-    // component, so `.`, `..` and a root (no such component) are refused.
     let file_name = destination.file_name().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -79,8 +56,7 @@ fn replaceable_name<'a>(destination: &'a Path, input: &Path) -> io::Result<&'a O
     Ok(file_name)
 }
 
-/// Refuse a destination holding unrelated entries before decoding or
-/// creating anything. A second check protects the backup at cleanup.
+/// Return whether an accepted destination already contains output.
 fn refuse_foreign_entries(destination: &Path) -> io::Result<bool> {
     let entries = directory_entries(destination).map_err(|error| {
         io::Error::new(
@@ -120,8 +96,7 @@ fn check_manifest(directory: &Path) -> io::Result<()> {
     })
 }
 
-/// A replay can have an export-owned filename, so the name allowlist alone
-/// cannot protect it. Resolves aliases on both sides.
+/// Resolve aliases on both sides because a replay can have a table's name.
 fn refuse_input_inside(destination: &Path, input: &Path) -> io::Result<()> {
     let directory = match fs::canonicalize(destination) {
         Ok(directory) => directory,
@@ -143,9 +118,7 @@ fn refuse_input_inside(destination: &Path, input: &Path) -> io::Result<()> {
     ))
 }
 
-/// Owns a unique sibling staging directory until it is published or
-/// abandoned. The destination is never opened for writing, so a failed run
-/// removes only staging; same-parent renames never cross volumes.
+/// Own the staging directory until publication or abort.
 pub(super) struct OutputTransaction {
     destination: PathBuf,
     /// `--out` was a link, so `destination` is what it resolved to.
@@ -155,24 +128,17 @@ pub(super) struct OutputTransaction {
 }
 
 impl OutputTransaction {
-    /// Create an empty, uniquely named staging directory beside `destination`,
-    /// after refusing a destination that holds anything an export does not
-    /// write ([`directory_entries`]), protecting `input` from replacement, and
-    /// naming what earlier exports left beside it ([`report_leftovers`]).
+    /// Check ownership and report older siblings before creating a new one.
     pub(super) fn begin(destination: &Path, input: &Path) -> io::Result<Self> {
         Self::begin_reporting_to(destination, input, &mut io::stderr())
     }
 
-    /// [`begin`](Self::begin), with the leftover warnings written to
-    /// `warnings`, so a test reads exactly the lines an operator would.
     fn begin_reporting_to(
         destination: &Path,
         input: &Path,
         warnings: &mut dyn Write,
     ) -> io::Result<Self> {
-        // `out/.` names `out`, but a rename to the literal spelling fails with
-        // the whole export already decoded: rebuild the path from its
-        // components, which drops every `.` and any trailing separator.
+        // Unix rename rejects the literal spelling `out/.`.
         let spelled = destination.components().collect::<PathBuf>();
         let resolved = resolve_link(&spelled)?;
         let destination = resolved.as_deref().unwrap_or(&spelled);
@@ -180,9 +146,7 @@ impl OutputTransaction {
 
         let parent = usable_parent(destination);
         fs::create_dir_all(parent).map_err(|error| io_at(parent, error))?;
-        // Before this run's staging exists, so a run never reports itself.
         report_leftovers(destination, parent, file_name, warnings);
-        // The failing path is a generated sibling; name what the user passed too.
         let staging =
             create_unique_directory(destination, file_name, STAGING).map_err(|error| {
                 io::Error::new(
@@ -201,8 +165,7 @@ impl OutputTransaction {
         })
     }
 
-    /// Where publication goes when `--out` was a link: its resolved target,
-    /// which is what an operator-facing path then has to name.
+    /// Resolved target for the export summary when `--out` was a link.
     pub(super) fn link_target(&self) -> Option<&Path> {
         self.through_link.then_some(&self.destination)
     }
@@ -212,13 +175,8 @@ impl OutputTransaction {
         &self.staging
     }
 
-    /// Publish the completed staging directory as one directory rename.
-    ///
-    /// A prior destination is first moved to a unique sibling; if the staging
-    /// rename then fails, it is moved straight back. Only once the new
-    /// directory is in place is the backup removed. Every error names the step,
-    /// its paths and what became of the run's output, and keeps the OS error's
-    /// kind.
+    /// Check the complete file set, move aside any prior export and publish.
+    /// If the second rename fails, attempt to restore the prior directory.
     pub(super) fn publish(self, checkpoints: bool) -> io::Result<()> {
         self.publish_with(checkpoints, &mut io::stderr(), rename, sync_directory)
     }
@@ -230,8 +188,7 @@ impl OutputTransaction {
         mut move_dir: impl FnMut(&Path, &Path) -> io::Result<()>,
         mut sync: impl FnMut(&Path) -> io::Result<()>,
     ) -> io::Result<()> {
-        // Writers have closed. Keep staging even on a changed directory,
-        // failed rename, sync failure or unsuccessful rollback.
+        // A completed export can still be recovered after a publication failure.
         self.discard_staging = false;
         directory_entries(&self.staging)
             .and_then(|entries| entries.check_staging(checkpoints))
@@ -251,8 +208,7 @@ impl OutputTransaction {
             })
     }
 
-    /// Before moving anything, inherit prior permissions and choose the
-    /// backup path. Recheck the destination after the potentially long run.
+    /// Recheck the destination after decoding and inherit its Unix permissions.
     fn prepare_prior(&self) -> io::Result<Option<PathBuf>> {
         let destination = &self.destination;
         match fs::symlink_metadata(destination) {
@@ -300,8 +256,7 @@ impl OutputTransaction {
             })?;
         }
 
-        // Check the directory actually moved aside. The old destination may
-        // have changed since begin. A failed check takes the rollback path.
+        // Validate the actual backup in case the manifest changed during decoding.
         let mut replace = || {
             if let Some(backup) = &prior {
                 sync(parent)?;
@@ -342,8 +297,7 @@ impl OutputTransaction {
         self.finish_publication(prior.as_deref(), warnings, sync)
     }
 
-    /// Keep the previous complete copy until the rename is durable. Only
-    /// cleanup failures after that point are non-fatal.
+    /// Only cleanup errors after a durable rename are warnings.
     fn finish_publication(
         &self,
         prior: Option<&Path>,
@@ -380,8 +334,7 @@ impl OutputTransaction {
     }
 }
 
-/// Directory handles are not portable. File syncs are required on every
-/// platform. Unix also orders the directory changes around publication.
+/// All platforms sync the files. Unix can also sync the containing directories.
 fn sync_directory(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     return fs::File::open(path)
@@ -424,11 +377,7 @@ fn retry_rename(
     attempt()
 }
 
-/// The directory a linked `destination` names, or `None` when it is not a
-/// link (or cannot be examined: the checks that follow report that). Renaming
-/// onto the link itself would replace it with a real directory and leave its
-/// target holding the previous export. A link to nothing is refused here,
-/// before anything is decoded.
+/// Publish through a destination link so the link itself survives a rename.
 fn resolve_link(destination: &Path) -> io::Result<Option<PathBuf>> {
     if !fs::symlink_metadata(destination).is_ok_and(|found| found.file_type().is_symlink()) {
         return Ok(None);
@@ -452,11 +401,7 @@ fn resolve_link(destination: &Path) -> io::Result<Option<PathBuf>> {
     })
 }
 
-/// Delete the prior output `publish` moved aside, or say why it was kept.
-///
-/// `begin` checked the destination, but the whole decode runs in between, so
-/// the backup is checked again as exactly what is about to be deleted: a
-/// foreign entry in it, or a listing that fails, keeps all of it.
+/// Recheck the backup immediately before deleting the prior export.
 fn discard_prior_output(backup: &Path) -> Option<String> {
     let entries = match directory_entries(backup) {
         Ok(entries) => entries,
@@ -520,20 +465,13 @@ impl OutputTransaction {
     }
 }
 
-/// Paths and I/O errors can contain terminal controls or line breaks.
-/// Failure to print a warning must not fail the export or panic in Drop.
+/// Escape terminal controls and ignore stderr failures, including during Drop.
 fn warning(out: &mut dyn Write, message: &str) {
     let _ = writeln!(out, "{}", safe(message));
 }
 
-/// Name, on `warnings`, every sibling an earlier export to `destination` left
-/// behind; delete and restore nothing. A staging sibling may belong to an
-/// export still running (in another process or another thread of this one,
-/// so not even this PID proves it dead), which deleting it would fail at its
-/// last rename. A `previous` sibling beside a missing destination may be the
-/// only copy, and restoring it could undo a deliberate removal or pick the
-/// wrong one of several. An unlistable parent is a warning, not an error: the
-/// check must neither fail the export nor pretend it ran.
+/// Report only. Staging may still be in use, even by this process, and a
+/// backup might be the only remaining copy of an export.
 fn report_leftovers(
     destination: &Path,
     parent: &Path,
@@ -572,7 +510,6 @@ fn report_leftovers(
         let Some(kind) = generated_kind(&entry.file_name(), destination_name) else {
             continue;
         };
-        // Only directories are ever generated; a file with the name is not ours.
         match entry.file_type() {
             Ok(file_type) if file_type.is_dir() => leftovers.push((entry.path(), kind)),
             Ok(_) => {}
@@ -598,8 +535,7 @@ fn report_leftovers(
     }
 }
 
-/// One line per leftover, shaped so
-/// no `check_export_baseline.py` counter pattern (`Label:  123`) can match it.
+/// Keep warnings on one line outside the baseline checker's counter format.
 fn leftover_warning(
     path: &Path,
     kind: &str,
@@ -631,8 +567,7 @@ fn leftover_warning(
             destination.display()
         )
     } else {
-        // A backup `discard_prior_output` kept can hold the user's files: name
-        // them, and do not advise deleting it like a backup of export output.
+        // Recovery advice depends on whether the backup contains user files.
         let (also, advice) = match directory_entries(path) {
             Ok(entries)
                 if entries.foreign == 0
@@ -667,7 +602,6 @@ fn leftover_warning(
     }
 }
 
-/// Every name an export writes into its directory.
 fn output_names(checkpoints: bool) -> impl Iterator<Item = &'static str> {
     MAIN_TABLES
         .into_iter()
@@ -685,8 +619,7 @@ struct DirectoryEntries {
 }
 
 impl DirectoryEntries {
-    /// The writer closed every required file. Verify the exact set again
-    /// before moving any previous output or changing staging permissions.
+    /// Require the exact file set before moving aside a prior export.
     fn check_staging(&self, checkpoints: bool) -> io::Result<()> {
         let reason = if self.foreign != 0 {
             format!("staging holds {self}")
@@ -749,13 +682,8 @@ impl fmt::Display for DirectoryEntries {
     }
 }
 
-/// Summarize files and directories outside the export set. A missing
-/// directory contributes no entries. The allowed files are [`MAIN_TABLES`],
-/// [`CHECKPOINT_TABLES`] or [`MANIFEST`], so anything else is foreign: other
-/// files, a subdirectory (its whole tree would go too), a directory or
-/// symlink bearing a table's name, and Explorer's `desktop.ini` and
-/// `Thumbs.db`. Names compare exactly, case included. The leftovers this
-/// module names are siblings of the destination, never entries of it.
+/// Only exact, case-sensitive matches on regular files count as export output.
+/// Reject symlinks and directories even when their names match a table.
 fn directory_entries(directory: &Path) -> io::Result<DirectoryEntries> {
     match fs::symlink_metadata(directory) {
         Ok(info) if info.is_dir() => {}
@@ -781,9 +709,8 @@ fn directory_entries(directory: &Path) -> io::Result<DirectoryEntries> {
 // "previous", two hyphens and the largest decimal u32 PID and u64 nonce.
 const MAX_STEM: usize = 206;
 
-/// Stable FNV-1a over the native name. Used only to identify potential
-/// leftovers in warnings. Creation still claims an unused PID/nonce path
-/// and publication never removes paths discovered by a scan.
+/// FNV-1a over the native name groups long-name warnings. Never use this tag
+/// as proof that a directory belongs to this export.
 fn destination_tag(name: &OsStr) -> String {
     let hash = name
         .as_encoded_bytes()
@@ -814,13 +741,7 @@ fn generated_name(destination_name: &OsStr, kind: &str, nonce: u64) -> OsString 
     name
 }
 
-/// The kind of sibling `name` is, when it is exactly what [`generated_name`]
-/// writes for `destination_name`: `.{destination_name}.vrfkit-{kind}-` and
-/// then `{pid}-{nonce}`, two runs of ASCII digits.
-///
-/// Compared as encoded bytes, so a non-Unicode destination name still
-/// matches, and case-sensitively: an export to `Out` does not see the
-/// leftovers of one to `out` (`tools/export_scan.py` skips both anyway).
+/// Match [`generated_name`] case-sensitively, including non-Unicode names.
 fn generated_kind(name: &OsStr, destination_name: &OsStr) -> Option<&'static str> {
     let body = name.as_encoded_bytes().strip_prefix(b".")?;
     // Some long names fit with small PIDs in older releases. Still report
@@ -859,7 +780,6 @@ fn suffix_kind(rest: &[u8], tag: &[u8]) -> Option<&'static str> {
         .find(|k| k.as_bytes() == kind)
 }
 
-/// The next nonce's path; each caller claims it its own way.
 fn next_candidate(parent: &Path, destination_name: &OsStr, kind: &str) -> PathBuf {
     let nonce = NEXT_OUTPUT_PATH.fetch_add(1, Ordering::Relaxed);
     parent.join(generated_name(destination_name, kind, nonce))
@@ -937,7 +857,6 @@ mod tests {
         fs::write(path.join(MANIFEST), manifest).unwrap();
     }
 
-    /// `root/{name}`, holding the manifest of a prior complete export.
     fn prior_output(root: &TestDir, name: &str) -> PathBuf {
         let destination = root.path().join(name);
         fs::create_dir(&destination).unwrap();
@@ -945,7 +864,6 @@ mod tests {
         destination
     }
 
-    /// `begin`, with the leftover warnings captured instead of printed.
     fn begin_capturing(destination: &Path) -> (OutputTransaction, String) {
         let mut warnings = Vec::new();
         let transaction = OutputTransaction::begin_reporting_to(
@@ -958,6 +876,71 @@ mod tests {
         (transaction, warnings)
     }
 
+    fn completed(destination: &Path) -> (OutputTransaction, PathBuf) {
+        let (transaction, warnings) = begin_capturing(destination);
+        assert!(warnings.is_empty(), "{warnings}");
+        let staging = transaction.path().to_owned();
+        stage(&staging, b"new complete");
+        (transaction, staging)
+    }
+
+    #[track_caller]
+    fn assert_manifest(path: &Path, expected: &[u8]) {
+        assert_eq!(
+            fs::read(path.join("manifest.json")).unwrap(),
+            expected,
+            "{}",
+            path.display()
+        );
+    }
+
+    #[track_caller]
+    fn assert_kept(error: &io::Error, destination: &Path, staging: &Path, reason: &str) {
+        let message = error.to_string();
+        for part in [
+            reason,
+            "completed export kept at",
+            &destination.display().to_string(),
+            &staging.display().to_string(),
+        ] {
+            assert!(message.contains(part), "missing {part:?}: {message}");
+        }
+        assert_manifest(staging, b"new complete");
+    }
+
+    #[track_caller]
+    fn assert_warning(warnings: &str, path: &Path, reason: &str) {
+        assert_eq!(warnings.lines().count(), 1, "{warnings}");
+        assert!(warnings.contains(&path.display().to_string()), "{warnings}");
+        assert!(warnings.contains(reason), "{warnings}");
+    }
+
+    #[track_caller]
+    fn abort_and_keep(mut transaction: OutputTransaction) {
+        let mut warnings = Vec::new();
+        transaction.discard(&mut warnings);
+        assert_warning(
+            &String::from_utf8(warnings).unwrap(),
+            transaction.path(),
+            "check the contents",
+        );
+    }
+
+    fn only_backup(root: &TestDir, destination: &Path) -> PathBuf {
+        let mut siblings = fs::read_dir(root)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path != destination);
+        let backup = siblings.next().expect("prior output");
+        assert!(siblings.next().is_none());
+        assert_eq!(
+            generated_kind(backup.file_name().unwrap(), OsStr::new("export")),
+            Some(PREVIOUS)
+        );
+        assert_manifest(&backup, PRIOR);
+        backup
+    }
+
     #[test]
     fn a_destination_spelled_with_a_trailing_dot_publishes_to_the_directory_it_names() {
         let root = TestDir::temp();
@@ -965,9 +948,7 @@ mod tests {
         assert!(spelled.as_os_str().to_string_lossy().ends_with('.'));
 
         let (transaction, _) = begin_capturing(&spelled);
-        // The rename target is what Unix rejects for `export/.`; Windows
-        // normalizes it away, so the stored spelling is asserted directly.
-        // `Path` equality ignores `.`, so compare the spelling itself.
+        // Path equality ignores trailing dots, but Unix rename rejects `export/.`.
         assert_eq!(
             transaction.destination.as_os_str(),
             root.path().join("export").as_os_str()
@@ -984,7 +965,6 @@ mod tests {
         assert!(staging_entries(root.path()).is_empty());
     }
 
-    /// Staging beside the link would cross volumes at the final rename.
     #[cfg(unix)]
     #[test]
     fn a_linked_destination_stages_and_publishes_beside_its_target() {
@@ -1002,7 +982,7 @@ mod tests {
         transaction.publish(false).unwrap();
 
         assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
-        assert_eq!(fs::read(target.join(MANIFEST)).unwrap(), b"new complete");
+        assert_manifest(&target, b"new complete");
         assert!(staging_entries(&disk).is_empty());
     }
 
@@ -1052,10 +1032,9 @@ mod tests {
             let transaction =
                 OutputTransaction::begin(&destination, &std::env::current_exe().unwrap()).unwrap();
             fs::write(transaction.path().join("manifest.json"), b"new partial").unwrap();
-            // Fault injection: returning before publication drops the guard.
         }
 
-        assert_eq!(fs::read(destination.join("manifest.json")).unwrap(), PRIOR);
+        assert_manifest(&destination, PRIOR);
         assert!(staging_entries(root.path()).is_empty());
     }
 
@@ -1063,42 +1042,28 @@ mod tests {
     fn an_aborted_export_leaves_unrelated_staging_entries_alone() {
         let root = TestDir::temp();
         let destination = prior_output(&root, "export");
-        let (mut transaction, _) = begin_capturing(&destination);
+        let (transaction, _) = begin_capturing(&destination);
         let staging = transaction.path().to_owned();
         let notes = staging.join(CHECKPOINT_TABLES[0]).join("notes.txt");
         fs::create_dir(notes.parent().unwrap()).unwrap();
         fs::write(&notes, b"keep me").unwrap();
         fs::write(staging.join(super::MAIN_TABLES[0]), b"partial").unwrap();
-        let mut warnings = Vec::new();
-        transaction.discard(&mut warnings);
-        assert!(
-            String::from_utf8(warnings)
-                .unwrap()
-                .contains("check the contents")
-        );
-        drop(transaction);
+        abort_and_keep(transaction);
         assert_eq!(fs::read(&notes).unwrap(), b"keep me");
         let (_, warnings) = begin_capturing(&destination);
         assert!(warnings.contains("check the contents"), "{warnings}");
         assert!(!warnings.contains("delete it once"), "{warnings}");
-        assert_eq!(fs::read(destination.join(MANIFEST)).unwrap(), PRIOR);
+        assert_manifest(&destination, PRIOR);
     }
 
     #[test]
     fn a_file_replacing_staging_survives_an_abort() {
         let root = TestDir::temp();
-        let (mut transaction, _) = begin_capturing(&root.path().join("export"));
+        let (transaction, _) = begin_capturing(&root.path().join("export"));
         let staging = transaction.path().to_owned();
         fs::remove_dir(&staging).unwrap();
         fs::write(&staging, b"keep me").unwrap();
-        let mut warnings = Vec::new();
-        transaction.discard(&mut warnings);
-        assert!(
-            String::from_utf8(warnings)
-                .unwrap()
-                .contains("check the contents")
-        );
-        drop(transaction);
+        abort_and_keep(transaction);
         assert_eq!(fs::read(staging).unwrap(), b"keep me");
     }
 
@@ -1115,7 +1080,7 @@ mod tests {
             }
             let error = transaction.publish(false).unwrap_err();
             assert!(error.to_string().contains(&staging.display().to_string()));
-            assert_eq!(fs::read(destination.join(MANIFEST)).unwrap(), PRIOR);
+            assert_manifest(&destination, PRIOR);
             assert!(staging.is_dir());
             if !missing {
                 assert_eq!(fs::read(staging.join("notes.txt")).unwrap(), b"keep me");
@@ -1135,7 +1100,7 @@ mod tests {
                 }
                 let error = transaction.publish(checkpoints).unwrap_err();
                 assert!(error.to_string().contains(missing), "{error}");
-                assert_eq!(fs::read(destination.join(MANIFEST)).unwrap(), PRIOR);
+                assert_manifest(&destination, PRIOR);
             }
         }
         let root = TestDir::temp();
@@ -1167,25 +1132,18 @@ mod tests {
         stage(&target, PRIOR);
         for abort in [true, false] {
             let destination = root.path().join("export");
-            let (mut transaction, _) = begin_capturing(&destination);
+            let (transaction, _) = begin_capturing(&destination);
             let staging = transaction.path().to_owned();
             fs::remove_dir(&staging).unwrap();
             std::os::unix::fs::symlink(&target, &staging).unwrap();
             if abort {
-                let mut warnings = Vec::new();
-                transaction.discard(&mut warnings);
-                assert!(
-                    String::from_utf8(warnings)
-                        .unwrap()
-                        .contains("check the contents")
-                );
-                drop(transaction);
+                abort_and_keep(transaction);
             } else {
                 assert!(transaction.publish(false).is_err());
             }
             assert!(staging.is_symlink());
             assert!(!destination.exists());
-            assert_eq!(fs::read(target.join(MANIFEST)).unwrap(), PRIOR);
+            assert_manifest(&target, PRIOR);
         }
     }
 
@@ -1194,9 +1152,7 @@ mod tests {
         for failure in [1, 2] {
             let root = TestDir::temp();
             let destination = prior_output(&root, "export");
-            let (transaction, _) = begin_capturing(&destination);
-            let staging = transaction.path().to_owned();
-            stage(&staging, b"new complete");
+            let (transaction, staging) = completed(&destination);
             let mut renames = 0;
             let error = transaction
                 .publish_with(
@@ -1214,25 +1170,15 @@ mod tests {
                 )
                 .unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
-            assert_eq!(fs::read(destination.join(MANIFEST)).unwrap(), PRIOR);
-            assert_eq!(fs::read(staging.join(MANIFEST)).unwrap(), b"new complete");
-            let message = error.to_string();
-            for expected in [
-                "completed export kept at".to_owned(),
-                staging.display().to_string(),
-                destination.display().to_string(),
-                if failure == 1 {
-                    "could not move the prior output"
-                } else {
-                    "the prior output was restored"
-                }
-                .to_owned(),
-            ] {
-                assert!(
-                    message.contains(&expected),
-                    "missing {expected:?}: {message}"
-                );
-            }
+            assert_manifest(&destination, PRIOR);
+            assert_eq!(renames, if failure == 1 { 1 } else { 3 });
+            let reason = if failure == 1 {
+                "could not move the prior output"
+            } else {
+                "the prior output was restored"
+            };
+            assert_kept(&error, &destination, &staging, reason);
+            assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
             let (_, warnings) = begin_capturing(&destination);
             assert!(warnings.contains("check it for recovery"), "{warnings}");
         }
@@ -1242,9 +1188,7 @@ mod tests {
     fn a_failed_publication_without_prior_output_still_names_the_completed_directory() {
         let root = TestDir::temp();
         let destination = root.path().join("export");
-        let (transaction, _) = begin_capturing(&destination);
-        let staging = transaction.path().to_owned();
-        stage(&staging, b"new complete");
+        let (transaction, staging) = completed(&destination);
         let error = transaction
             .publish_with(
                 false,
@@ -1253,30 +1197,22 @@ mod tests {
                 super::sync_directory,
             )
             .unwrap_err();
-        let message = error.to_string();
-        for expected in [
-            "could not move the staged export".to_owned(),
-            staging.display().to_string(),
-            destination.display().to_string(),
-            "completed export kept at".to_owned(),
-        ] {
-            assert!(
-                message.contains(&expected),
-                "missing {expected:?}: {message}"
-            );
-        }
+        assert_kept(
+            &error,
+            &destination,
+            &staging,
+            "could not move the staged export",
+        );
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
         assert!(!destination.exists());
-        assert_eq!(fs::read(staging.join(MANIFEST)).unwrap(), b"new complete");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
     }
 
     #[test]
     fn a_failed_rollback_names_both_recovery_paths() {
         let root = TestDir::temp();
         let destination = prior_output(&root, "export");
-        let (transaction, _) = begin_capturing(&destination);
-        let staging = transaction.path().to_owned();
-        stage(&staging, b"new complete");
+        let (transaction, staging) = completed(&destination);
         let mut backup = PathBuf::new();
         let error = transaction
             .publish_with(
@@ -1293,31 +1229,30 @@ mod tests {
                 super::sync_directory,
             )
             .unwrap_err();
-        for path in [&backup, &staging] {
-            assert!(
-                error.to_string().contains(&path.display().to_string()),
-                "{error}"
-            );
-        }
-        assert_eq!(fs::read(backup.join(MANIFEST)).unwrap(), PRIOR);
-        assert_eq!(fs::read(staging.join(MANIFEST)).unwrap(), b"new complete");
+        assert_kept(
+            &error,
+            &destination,
+            &staging,
+            "the prior output could not be moved back",
+        );
+        assert!(
+            error.to_string().contains(&backup.display().to_string()),
+            "{error}"
+        );
+        assert!(!destination.exists());
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+        assert_manifest(&backup, PRIOR);
     }
 
     #[test]
     fn a_manifest_changed_mid_run_is_restored_and_never_discarded() {
         let root = TestDir::temp();
         let destination = prior_output(&root, "export");
-        let (transaction, _) = begin_capturing(&destination);
-        let staging = transaction.path().to_owned();
-        stage(&staging, b"new complete");
+        let (transaction, staging) = completed(&destination);
         fs::write(destination.join(MANIFEST), b"unrelated").unwrap();
         let error = transaction.publish(false).unwrap_err();
-        assert!(
-            error.to_string().contains("vrfkit manifest.json"),
-            "{error}"
-        );
-        assert_eq!(fs::read(destination.join(MANIFEST)).unwrap(), b"unrelated");
-        assert_eq!(fs::read(staging.join(MANIFEST)).unwrap(), b"new complete");
+        assert_kept(&error, &destination, &staging, "vrfkit manifest.json");
+        assert_manifest(&destination, b"unrelated");
     }
 
     #[test]
@@ -1325,9 +1260,7 @@ mod tests {
         for fail_at in 1..=5 {
             let root = TestDir::temp();
             let destination = prior_output(&root, "export");
-            let (transaction, _) = begin_capturing(&destination);
-            let staging = transaction.path().to_owned();
-            stage(&staging, b"new complete");
+            let (transaction, staging) = completed(&destination);
             let mut calls = 0;
             let mut warnings = Vec::new();
             let result = transaction.publish_with(false, &mut warnings, super::rename, |path| {
@@ -1339,30 +1272,23 @@ mod tests {
                     Ok(())
                 }
             });
+            assert_eq!(calls, if fail_at == 3 { 4 } else { fail_at });
             if fail_at <= 3 {
+                let error = result.unwrap_err();
                 assert!(
-                    result
-                        .unwrap_err()
-                        .to_string()
-                        .contains("directory sync failed")
+                    error.to_string().contains("directory sync failed"),
+                    "{error}"
                 );
-                assert_eq!(fs::read(destination.join(MANIFEST)).unwrap(), PRIOR);
-                assert_eq!(fs::read(staging.join(MANIFEST)).unwrap(), b"new complete");
+                assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+                assert_manifest(&destination, PRIOR);
+                assert_manifest(&staging, b"new complete");
                 continue;
             }
-            assert_eq!(
-                fs::read(destination.join(MANIFEST)).unwrap(),
-                b"new complete"
-            );
+            assert_manifest(&destination, b"new complete");
             if fail_at == 4 {
-                let backup = fs::read_dir(root.path())
-                    .unwrap()
-                    .map(|p| p.unwrap().path())
-                    .find(|path| path != &destination)
-                    .unwrap();
+                let backup = only_backup(&root, &destination);
                 let message = result.unwrap_err().to_string();
                 assert!(message.contains(&backup.display().to_string()), "{message}");
-                assert_eq!(fs::read(backup.join(MANIFEST)).unwrap(), PRIOR);
             } else {
                 result.unwrap();
                 assert!(
@@ -1414,22 +1340,17 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
     }
 
-    /// The first rename fails with os error 32: another handle (a process
-    /// whose working directory it is) holds the destination without
-    /// `FILE_SHARE_DELETE`. Windows-only, like that refusal; every Rust CI job
-    /// runs on Windows.
+    /// A Windows directory handle without FILE_SHARE_DELETE blocks the first rename.
     #[cfg(windows)]
     #[test]
     fn a_destination_held_open_elsewhere_fails_naming_it_and_keeps_the_prior_output() {
         use std::os::windows::fs::OpenOptionsExt;
-        // winbase.h; required for CreateFileW to open a directory at all.
+        // Required to open a directory with CreateFileW.
         const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
 
         let root = TestDir::temp();
         let destination = prior_output(&root, "export");
-
-        let (transaction, _) = begin_capturing(&destination);
-        stage(transaction.path(), b"new complete");
+        let (transaction, staging) = completed(&destination);
         let holder = fs::OpenOptions::new()
             .read(true)
             .share_mode(0)
@@ -1441,22 +1362,14 @@ mod tests {
             .expect_err("a destination held without FILE_SHARE_DELETE cannot be moved aside");
         drop(holder);
 
-        let message = error.to_string();
-        for expected in [
-            "could not move the prior output".to_owned(),
-            destination.display().to_string(),
-            "completed export kept at".to_owned(),
-        ] {
-            assert!(
-                message.contains(&expected),
-                "missing {expected:?}: {message}"
-            );
-        }
-        assert_eq!(fs::read(destination.join("manifest.json")).unwrap(), PRIOR);
-        let kept = staging_entries(root.path());
-        assert_eq!(kept.len(), 1);
-        assert!(message.contains(&kept[0].display().to_string()));
-        assert_eq!(fs::read(kept[0].join(MANIFEST)).unwrap(), b"new complete");
+        assert_kept(
+            &error,
+            &destination,
+            &staging,
+            "could not move the prior output",
+        );
+        assert_manifest(&destination, PRIOR);
+        assert_eq!(staging_entries(root.path()), [staging]);
     }
 
     #[test]
@@ -1476,7 +1389,6 @@ mod tests {
         assert!(!message.contains('\x1b'), "{message:?}");
     }
 
-    /// A killed export's leftover: a footerless table and no manifest.
     #[test]
     fn a_staging_directory_left_by_a_killed_export_is_reported_and_kept() {
         let root = TestDir::temp();
@@ -1486,23 +1398,11 @@ mod tests {
         fs::write(leftover.join("fields.parquet"), b"PAR1 no footer").unwrap();
 
         let (transaction, warnings) = begin_capturing(&destination);
-        assert_eq!(
-            warnings.lines().count(),
-            1,
-            "one line per leftover: {warnings}"
-        );
-        assert!(
-            warnings.contains(&leftover.display().to_string()),
-            "the warning must name the leftover: {warnings}"
-        );
-        assert!(warnings.contains("not an export"), "{warnings}");
+        assert_warning(&warnings, &leftover, "not an export");
 
         stage(transaction.path(), b"new complete");
         transaction.publish(false).unwrap();
-        assert_eq!(
-            fs::read(destination.join("manifest.json")).unwrap(),
-            b"new complete"
-        );
+        assert_manifest(&destination, b"new complete");
         assert_eq!(
             fs::read(leftover.join("fields.parquet")).unwrap(),
             b"PAR1 no footer",
@@ -1514,33 +1414,17 @@ mod tests {
     fn a_prior_output_stranded_between_the_renames_is_reported_not_restored() {
         let root = TestDir::temp();
         let destination = root.path().join("export");
-        let stranded = root.path().join(".export.vrfkit-previous-4242-7");
-        fs::create_dir(&stranded).unwrap();
-        fs::write(stranded.join("manifest.json"), PRIOR).unwrap();
+        let stranded = prior_output(&root, ".export.vrfkit-previous-4242-7");
 
         let (transaction, warnings) = begin_capturing(&destination);
-        assert_eq!(
-            warnings.lines().count(),
-            1,
-            "one line per leftover: {warnings}"
-        );
-        assert!(
-            warnings.contains(&stranded.display().to_string()),
-            "the warning must name the leftover: {warnings}"
-        );
-        assert!(
-            warnings.contains("does not exist"),
-            "a missing destination must be called out: {warnings}"
-        );
+        assert_warning(&warnings, &stranded, "does not exist");
         assert!(!destination.exists(), "begin must not resurrect a backup");
 
         stage(transaction.path(), b"new complete");
         transaction.publish(false).unwrap();
-        assert_eq!(fs::read(stranded.join("manifest.json")).unwrap(), PRIOR);
+        assert_manifest(&stranded, PRIOR);
     }
 
-    /// Report-only keeps two exports to one destination safe: both publish,
-    /// and the last writer wins.
     #[test]
     fn a_concurrent_exports_staging_is_reported_and_left_to_publish() {
         let root = TestDir::temp();
@@ -1558,10 +1442,7 @@ mod tests {
         stage(second.path(), b"second");
         first.publish(false).unwrap();
         second.publish(false).unwrap();
-        assert_eq!(
-            fs::read(destination.join("manifest.json")).unwrap(),
-            b"second"
-        );
+        assert_manifest(&destination, b"second");
         assert!(staging_entries(root.path()).is_empty());
     }
 
@@ -1584,7 +1465,6 @@ mod tests {
         ] {
             fs::create_dir(root.path().join(near_miss)).unwrap();
         }
-        // The right name on a file: this module only ever makes directories.
         fs::write(root.path().join(".export.vrfkit-staging-2-0"), b"file").unwrap();
 
         let (_transaction, warnings) = begin_capturing(&destination);
@@ -1626,10 +1506,7 @@ mod tests {
         assert!(quiet.is_empty(), "{quiet}");
         stage(second.path(), b"replacement");
         second.publish(false).unwrap();
-        assert_eq!(
-            fs::read(destination.join(MANIFEST)).unwrap(),
-            b"replacement"
-        );
+        assert_manifest(&destination, b"replacement");
         assert!(first.path().exists());
     }
 
@@ -1644,8 +1521,6 @@ mod tests {
         }
     }
 
-    /// A prior export holding every output name; a table this run does not
-    /// rewrite is gone afterwards, not mixed into the new set.
     #[test]
     fn a_successful_publication_replaces_the_directory_as_one_complete_set() {
         let root = TestDir::temp();
@@ -1664,10 +1539,7 @@ mod tests {
             .publish_with(false, &mut warnings, super::rename, super::sync_directory)
             .unwrap();
 
-        assert_eq!(
-            fs::read(destination.join(MANIFEST)).unwrap(),
-            b"new complete"
-        );
+        assert_manifest(&destination, b"new complete");
         assert!(!destination.join(CHECKPOINT_TABLES[0]).exists());
         assert_eq!(
             fs::read_dir(root.path()).unwrap().count(),
@@ -1708,67 +1580,36 @@ mod tests {
             fs::read(impostor.join("part-0.parquet")).unwrap(),
             b"someone else's dataset"
         );
-        assert_eq!(fs::read(destination.join(MANIFEST)).unwrap(), PRIOR);
+        assert_manifest(&destination, PRIOR);
     }
 
     #[test]
     fn an_entry_that_appears_during_the_run_keeps_the_prior_output() {
         let root = TestDir::temp();
         let destination = prior_output(&root, "export");
-
-        let (transaction, _) = begin_capturing(&destination);
-        stage(transaction.path(), b"new complete");
+        let (transaction, _) = completed(&destination);
         fs::write(destination.join("notes.txt"), b"saved mid-run").unwrap();
         let mut warnings = Vec::new();
         transaction
             .publish_with(false, &mut warnings, super::rename, super::sync_directory)
             .unwrap();
 
-        assert_eq!(
-            fs::read(destination.join(MANIFEST)).unwrap(),
-            b"new complete"
+        assert_manifest(&destination, b"new complete");
+        let kept = only_backup(&root, &destination);
+        assert_eq!(fs::read(kept.join("notes.txt")).unwrap(), b"saved mid-run");
+        assert_warning(
+            &String::from_utf8(warnings).unwrap(),
+            &kept,
+            "1 entry an export does not write (notes.txt)",
         );
-        let kept: Vec<PathBuf> = fs::read_dir(root.path())
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .filter(|path| path != &destination)
-            .collect();
-        assert_eq!(kept.len(), 1, "the prior output must survive: {kept:?}");
-        assert_eq!(
-            generated_kind(kept[0].file_name().unwrap(), OsStr::new("export")),
-            Some(PREVIOUS)
-        );
-        assert_eq!(
-            fs::read(kept[0].join("notes.txt")).unwrap(),
-            b"saved mid-run"
-        );
-        let warnings = String::from_utf8(warnings).unwrap();
-        assert_eq!(warnings.lines().count(), 1, "{warnings}");
-        for expected in [
-            "1 entry an export does not write (notes.txt)".to_owned(),
-            kept[0].display().to_string(),
-        ] {
-            assert!(
-                warnings.contains(&expected),
-                "missing {expected:?}: {warnings}"
-            );
-        }
     }
 
-    /// A backup kept by the test above holds the user's files: named, and not
-    /// advised for deletion like one holding export output only.
     #[test]
     fn a_kept_prior_output_is_reported_with_what_it_holds_besides_export_output() {
         let root = TestDir::temp();
-        let destination = root.path().join("export");
-        fs::create_dir(&destination).unwrap();
-        fs::write(destination.join(MANIFEST), PRIOR).unwrap();
-        let kept = root.path().join(".export.vrfkit-previous-4242-7");
-        let plain = root.path().join(".export.vrfkit-previous-4242-8");
-        for backup in [&kept, &plain] {
-            fs::create_dir(backup).unwrap();
-            fs::write(backup.join(MANIFEST), PRIOR).unwrap();
-        }
+        let destination = prior_output(&root, "export");
+        let kept = prior_output(&root, ".export.vrfkit-previous-4242-7");
+        let plain = prior_output(&root, ".export.vrfkit-previous-4242-8");
         fs::write(kept.join("notes.txt"), b"saved mid-run").unwrap();
 
         let (_transaction, warnings) = begin_capturing(&destination);
@@ -1794,7 +1635,6 @@ mod tests {
         assert_eq!(fs::read(kept.join("notes.txt")).unwrap(), b"saved mid-run");
     }
 
-    /// The list stops after a few names; the count never does.
     #[test]
     fn a_long_list_of_foreign_entries_names_the_first_and_counts_the_rest() {
         let mut names = DirectoryEntries::default();

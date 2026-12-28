@@ -199,6 +199,8 @@ impl History {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub enum Error {
+    #[error("non-finite replay frame time")]
+    Clock,
     #[error(transparent)]
     Roster(#[from] RosterError),
     #[error(transparent)]
@@ -230,12 +232,7 @@ impl Builder {
     ///
     /// Returns the first evidence error, including on subsequent calls.
     pub fn observe(&mut self, event: &ReplayEvent<'_>) -> Result<(), Error> {
-        if let Some(error) = self.error {
-            return Err(error);
-        }
-        let result = self.source.observe(event);
-        self.error = result.err();
-        result
+        checked_observation!(self, self.source.observe(event))
     }
 
     /// Use the summary from the same successful read. Counts detect skipped
@@ -245,9 +242,7 @@ impl Builder {
     ///
     /// Returns the first evidence error or refuses incomplete input.
     pub fn finish(self, replay: &ReplaySummary) -> Result<History, Error> {
-        if let Some(error) = self.error {
-            return Err(error);
-        }
+        super::check_clock(self.error, replay.non_finite_frame_times, Error::Clock)?;
         self.source.finish(replay)
     }
 }

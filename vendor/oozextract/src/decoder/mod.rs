@@ -824,6 +824,7 @@ impl Core<'_> {
 }
 
 impl ErrorContext for Core<'_> {
+    #[cfg(feature = "verbose_errors")]
     fn describe(&self) -> Option<String> {
         Some(format!(
             "Source index: {}, destination index: {}",

@@ -275,6 +275,7 @@ impl Extractor {
 }
 
 impl ErrorContext for Extractor {
+    #[cfg(feature = "verbose_errors")]
     fn describe(&self) -> Option<String> {
         Some(format!(
             "block header: {:?}, input bytes read: {}",

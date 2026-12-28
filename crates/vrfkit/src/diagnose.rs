@@ -1,20 +1,10 @@
-//! `diag` subcommand -- a stats-only pass over the whole replay.
-//!
-//! `validate`'s failure diagnostics are capped twice (the 32-line
-//! `ChannelState::stream_failures` window and the capped `NetStats`
-//! diagnostics log): right for reading one replay, useless for counting a
-//! population. `validate` walking checkpoints would move every counter its
-//! pinned baselines hold, and an `export` without writes would still be the
-//! export path. So `diag` drives the same sink over ReplayData and every
-//! Checkpoint chunk, keeps the passes apart, writes no table, and emits one
-//! JSON document aggregating every stream failure ([`FailureAggregate`]) by
-//! kind, cause, group path, function count and handle. It prints no verdict
-//! and exits 0 for any readable replay: judging is `validate`'s job.
+//! `diag` counts stream failures separately for ReplayData and checkpoints.
+//! It writes an aggregate without tables or a validation verdict.
 
 use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
-use std::io::{ErrorKind, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 
 use vrf_frame::FrameSkips;
@@ -73,13 +63,7 @@ struct DiagRun {
 /// Run the diag pass over one replay, writing the aggregate JSON to
 /// `json_path` when given, to stdout otherwise.
 pub fn run(path: &str, json_path: Option<&str>, include_payloads: bool) -> Result<(), CliError> {
-    // Settled before anything is decoded.
-    let destination = json_path
-        .map(|output| {
-            reject_input_output_alias(path, output)?;
-            resolve_json_destination(Path::new(output))
-        })
-        .transpose()?;
+    let destination = json_path.map(|p| json_destination(path, p)).transpose()?;
     status!("reading {}...", safe(path));
     let (preamble, input) = FileInput::open(Path::new(path))?;
     let replay = Replay::new(&preamble);
@@ -254,54 +238,77 @@ fn print_receipt(run: &DiagRun) {
     );
 }
 
-/// Refuse an output path that resolves to the replay itself: the JSON is built
-/// in memory and written last, so a successful run could replace its source.
-fn reject_input_output_alias(input: &str, output: &str) -> Result<(), CliError> {
-    let input = fs::canonicalize(input).map_err(|error| io_at(Path::new(input), error))?;
-    let output = canonicalize_destination(output)?;
-    if input == output {
+/// Resolve a link to an existing report once. Check both names and the
+/// destination contents before decoding, then check again at publication.
+fn json_destination(input: &str, output: &str) -> Result<PathBuf, CliError> {
+    let input = fs::canonicalize(input).map_err(|e| io_at(Path::new(input), e))?;
+    let path = Path::new(output);
+    let destination = match fs::canonicalize(path) {
+        Ok(p) => p,
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            if fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink()) {
+                return Err(CliError::Usage(
+                    "--json points to a symbolic link to nothing".into(),
+                ));
+            }
+            let (parent, name) = json_parent_and_name(path)?;
+            fs::canonicalize(parent)
+                .map_err(|e| io_at(parent, e))?
+                .join(name)
+        }
+        Err(error) => return Err(io_at(path, error).into()),
+    };
+    if input == destination {
         return Err(CliError::Usage(
-            "--json output must differ from the input replay".to_string(),
+            "--json output must differ from the input replay".into(),
+        ));
+    }
+    check_json_name(path)
+        .and_then(|()| check_json_target(&destination))
+        .map_err(|e| io_at(path, e))?;
+    Ok(destination)
+}
+
+fn check_json_name(path: &Path) -> io::Result<()> {
+    let name = path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_ascii_lowercase();
+    let name = name.trim_end_matches([' ', '.']);
+    if name.ends_with(".vrf") || name.ends_with(".replay") {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "--json output must not be a replay path",
         ));
     }
     Ok(())
 }
 
-fn canonicalize_destination(path: &str) -> Result<PathBuf, CliError> {
-    match fs::canonicalize(path) {
-        Ok(path) => Ok(path),
-        Err(error) if error.kind() == ErrorKind::NotFound => {
-            let (parent, name) = json_parent_and_name(Path::new(path))?;
-            let parent = fs::canonicalize(parent).map_err(|error| io_at(parent, error))?;
-            Ok(parent.join(name))
+fn check_json_target(path: &Path) -> io::Result<()> {
+    check_json_name(path)?;
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "--json destination is not a regular file",
+        ));
+    }
+    if meta.len() >= 4 {
+        let mut prefix = [0; 4];
+        fs::File::open(path)?.read_exact(&mut prefix)?;
+        if u32::from_le_bytes(prefix) == vrf_container::FILE_MAGIC {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "--json destination contains a replay header",
+            ));
         }
-        Err(error) => Err(io_at(Path::new(path), error).into()),
     }
-}
-
-/// The path `--json` publishes to. Publishing renames over it, which would swap
-/// a symbolic link for a file (its target keeping the old JSON) and, for a
-/// privileged user, a device node for a regular file. So a link is resolved and
-/// written through; a link to nothing, and anything that exists but is not a
-/// regular file, is refused.
-fn resolve_json_destination(path: &Path) -> Result<PathBuf, CliError> {
-    let is_link = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata.is_symlink(),
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(path.to_path_buf()),
-        Err(error) => return Err(io_at(path, error).into()),
-    };
-    let refuse = |why| {
-        let message = format!("--json {}: {why}", safe(&path.to_string_lossy()));
-        Err(CliError::Usage(message))
-    };
-    // This follows a link, so it describes what the link points at.
-    match fs::metadata(path) {
-        Ok(metadata) if !metadata.is_file() => refuse("not a regular file"),
-        Ok(_) if is_link => Ok(fs::canonicalize(path).map_err(|error| io_at(path, error))?),
-        Ok(_) => Ok(path.to_path_buf()),
-        Err(error) if error.kind() == ErrorKind::NotFound => refuse("a symbolic link to nothing"),
-        Err(error) => Err(io_at(path, error).into()),
-    }
+    Ok(())
 }
 
 /// The directory `--json` goes in (`.` for a bare name) and its file name.
@@ -319,9 +326,7 @@ pub(crate) fn usable_parent(path: &Path) -> &Path {
         .unwrap_or_else(|| Path::new("."))
 }
 
-/// Publish JSON through a new sibling file rather than opening the destination
-/// for truncation, so a `--json` that is a hard link to the replay replaces the
-/// directory entry instead of writing through it.
+/// Stage beside the destination so existing reports are never opened for truncation.
 fn write_json_file(path: impl AsRef<Path>, json: &str) -> Result<(), CliError> {
     let path = path.as_ref();
     let (parent, name) = json_parent_and_name(path)?;
@@ -371,8 +376,7 @@ fn write_json_file(path: impl AsRef<Path>, json: &str) -> Result<(), CliError> {
 
 /// Keep the prior report intact if the staged file cannot be published.
 fn publish_json_file(staged: &Path, destination: &Path) -> std::io::Result<()> {
-    // rename replaces an existing file on Windows too. Removing it first
-    // would discard the prior complete report if the rename then failed.
+    check_json_target(destination)?;
     fs::rename(staged, destination)
 }
 
@@ -513,7 +517,7 @@ fn push_failure_aggregate(out: &mut String, agg: &FailureAggregate, net: &NetSta
                 sample.bit_count,
                 sample.abandoned_bits,
                 Optional(sample.record_offset),
-                Optional(sample.payload_hex.as_deref().map(ascii)),
+                ascii(&sample.payload_hex),
                 sample.payload_truncated,
             );
         }
@@ -525,7 +529,7 @@ fn push_failure_aggregate(out: &mut String, agg: &FailureAggregate, net: &NetSta
 #[cfg(test)]
 mod tests {
     use super::{
-        NetStats, Optional, build_label, net_members, publish_json_file, reject_input_output_alias,
+        NetStats, Optional, build_label, json_destination, net_members, publish_json_file,
         write_json_file,
     };
 
@@ -580,7 +584,7 @@ mod tests {
     fn json_output_cannot_alias_the_input() {
         let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/diagnose.rs");
         let source = source.to_str().unwrap();
-        let error = reject_input_output_alias(source, source).unwrap_err();
+        let error = json_destination(source, source).unwrap_err();
         assert!(error.to_string().contains("must differ"));
     }
 
@@ -642,12 +646,64 @@ mod tests {
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
     }
 
-    /// A replay with a preamble and no chunk: `run` reaches publication.
-    #[cfg(unix)]
     fn chunkless_replay(dir: &vrf_testkit::TestDir) -> std::path::PathBuf {
         let source = dir.join("source.vrf");
         std::fs::write(&source, vrf_testkit::replay_preamble()).unwrap();
         source
+    }
+
+    #[test]
+    fn a_second_replay_and_its_aliases_survive_diagnostics() {
+        use std::fs;
+        let dir = vrf_testkit::TestDir::temp();
+        let input = chunkless_replay(&dir);
+        let replay = vrf_testkit::replay_preamble();
+        let second = dir.join("other.VrF");
+        let hidden = dir.join("other.json");
+        let hard = dir.join("hard.json");
+        fs::write(&second, &replay).unwrap();
+        fs::write(&hidden, &replay).unwrap();
+        fs::hard_link(&second, &hard).unwrap();
+        let refuse = |target: &std::path::Path, reason: &str| {
+            let e = super::run(input.to_str().unwrap(), target.to_str(), false).unwrap_err();
+            assert!(e.to_string().contains(reason), "{e}");
+        };
+        refuse(&second, "replay path");
+        refuse(&hidden, "replay header");
+        refuse(&hard, "replay header");
+        for name in ["new.vrf", ".vrf", "new.Replay", "new.vrf. "] {
+            let target = dir.join(name);
+            refuse(&target, "replay path");
+            assert!(!target.exists());
+        }
+        #[cfg(unix)]
+        for (alias, target, why) in [
+            ("second.json", &second, "replay path"),
+            ("renamed.json", &hidden, "replay header"),
+            ("link.vrf", &hidden, "replay path"),
+        ] {
+            let link = dir.join(alias);
+            std::os::unix::fs::symlink(target, &link).unwrap();
+            refuse(&link, why);
+            assert_eq!(fs::read_link(link).unwrap(), *target);
+        }
+        for path in [input, second, hidden, hard] {
+            assert_eq!(fs::read(path).unwrap(), replay);
+        }
+    }
+
+    #[test]
+    fn replay_guard_rechecks_just_before_rename_and_cleans_the_stage() {
+        let dir = vrf_testkit::TestDir::temp();
+        let input = chunkless_replay(&dir);
+        let out = dir.join("result.json");
+        let dest = json_destination(input.to_str().unwrap(), out.to_str().unwrap()).unwrap();
+        let replay = vrf_testkit::replay_preamble();
+        std::fs::write(&out, &replay).unwrap();
+        let err = write_json_file(dest, "report").unwrap_err();
+        assert!(err.to_string().contains("replay header"));
+        assert_eq!(std::fs::read(&out).unwrap(), replay);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
     }
 
     #[cfg(unix)]

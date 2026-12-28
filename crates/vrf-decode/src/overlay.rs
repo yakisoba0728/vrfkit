@@ -1,8 +1,5 @@
-//! Overlay table: `(group_path, field_name)` -> [`FieldType`], plus decoding.
-//! The entries live in `table.rs` as a sorted slice (`table_is_sorted` keeps
-//! the reference binary search valid); this module adds the hash index
-//! ([`index`], for the ~2M probes a replay makes) and the resolution order
-//! ([`resolve_overlay`], applied by [`apply_overlay_resolved`]).
+//! Map replicated properties to field types with a lazy hash index.
+//! Use [`resolve_overlay`] once per declaration and [`apply_overlay_resolved`] per value.
 
 mod index;
 mod stats;
@@ -18,8 +15,7 @@ pub use stats::{
     DecodeErrorKind, MAX_OVERLAY_ERROR_BUCKETS, OverlayErrorReport, OverlayErrorRow, OverlayStats,
 };
 
-/// A single entry in the overlay table, which is sorted by
-/// `(group_path, field_name)`.
+/// An entry in the table sorted by `(group_path, field_name)`.
 #[derive(Debug, Clone, Copy)]
 pub struct OverlayEntry {
     pub group_path: &'static str,
@@ -27,9 +23,7 @@ pub struct OverlayEntry {
     pub field_type: FieldType,
 }
 
-/// Maps a descriptor's explicit property handle back to its field name.
-/// The type stays in [`OverlayEntry`], so type corrections apply to both
-/// lookups alike.
+/// An explicit property handle whose name indexes [`OverlayEntry`].
 #[derive(Debug, Clone, Copy)]
 pub struct OverlayHandleEntry {
     pub group_path: &'static str,
@@ -37,9 +31,7 @@ pub struct OverlayHandleEntry {
     pub field_name: &'static str,
 }
 
-/// The overlay table: a static slice of entries plus a hash index built on the
-/// first lookup, so construction stays a `const fn` usable in a `static` and
-/// an unqueried table costs nothing.
+/// Static overlay entries indexed on first lookup.
 #[derive(Debug, Clone)]
 pub struct OverlayTable {
     entries: &'static [OverlayEntry],
@@ -79,9 +71,7 @@ impl OverlayTable {
         self.lookup_hashed(name_hash(group_path, field_name), group_path, field_name)
     }
 
-    /// [`Self::lookup`] with the key hash already computed, which the
-    /// `b`-prefix probe reuses. The name is compared before the path: names
-    /// are short and almost always differ, paths share long prefixes.
+    /// Compare names before paths, which often have long common prefixes.
     #[inline]
     fn lookup_hashed(&self, hash: u64, group_path: &str, field_name: &str) -> Option<FieldType> {
         let e = self.entries;
@@ -90,9 +80,6 @@ impl OverlayTable {
         Some(e[i].field_type)
     }
 
-    /// Look up the `b`-prefixed spelling of `field_name` without building the
-    /// prefixed key (see the `index` docs). Test-only: the export path already
-    /// holds the hash.
     #[cfg(test)]
     pub(crate) fn lookup_b_prefixed(
         &self,
@@ -102,7 +89,6 @@ impl OverlayTable {
         self.lookup_b_prefixed_hashed(name_hash(group_path, field_name), group_path, field_name)
     }
 
-    /// The `b`-prefixed lookup under the hash of the UNprefixed key.
     #[inline]
     fn lookup_b_prefixed_hashed(
         &self,
@@ -124,8 +110,6 @@ impl OverlayTable {
         self.lookup_handle_hashed(handle_hash(group_path, handle), group_path, handle)
     }
 
-    /// [`Self::lookup_handle`] with the key hash already computed from the
-    /// group hash state the export path holds.
     #[inline]
     fn lookup_handle_hashed(
         &self,
@@ -151,8 +135,7 @@ impl OverlayTable {
         self.entries.is_empty()
     }
 
-    /// Binary search over the sorted slice: the reference the index's identity
-    /// tests compare against (`table_is_sorted` keeps it correct).
+    /// Reference lookup over strictly sorted entries.
     #[cfg(test)]
     pub(crate) fn lookup_by_binary_search(
         &self,
@@ -171,7 +154,6 @@ impl OverlayTable {
         Some(self.entries[idx].field_type)
     }
 
-    /// Handle-table counterpart of [`Self::lookup_by_binary_search`].
     #[cfg(test)]
     pub(crate) fn lookup_handle_by_binary_search(
         &self,
@@ -190,7 +172,6 @@ impl OverlayTable {
         Some(self.handle_entries[idx].field_name)
     }
 
-    /// The `b`-prefix fallback as a plain lookup of the concatenated key.
     #[cfg(test)]
     pub(crate) fn lookup_b_prefixed_by_binary_search(
         &self,
@@ -234,12 +215,8 @@ impl OverlayResult {
     }
 }
 
-/// The full resolution order a replicated field gets, for callers that hold a
-/// name and a handle but not a whole row -- published once so an array leaf is
-/// typed exactly as the same field outside an array.
-///
-/// The checksum is the last resort in the order, so passing it can only resolve
-/// fields that would otherwise have stayed raw.
+/// Resolve a property or array member with the same precedence as [`resolve_overlay`].
+/// A checksum can supply a type only after direct and aliased table lookups miss.
 #[must_use]
 pub fn resolve_field_type_with_checksum(
     table: &OverlayTable,
@@ -258,12 +235,8 @@ pub fn resolve_field_type_with_checksum(
     )
 }
 
-/// [`resolve_field_type_with_checksum`] with the group's cacheable hash state
-/// in hand. Pass the [`group_hash_state`] of this exact `group_path`.
-/// The path is not hashed again to check the supplied state.
-///
-/// A refused handle conflict is not tallied here; a caller that counts
-/// `handle_conflicts_refused` goes through [`resolve_overlay`].
+/// [`resolve_field_type_with_checksum`] with the [`group_hash_state`] of the exact path.
+/// The caller supplies this state unchecked. Use [`resolve_overlay`] to tally conflicts.
 #[must_use]
 pub fn resolve_field_type_with_checksum_hashed(
     table: &OverlayTable,
@@ -273,7 +246,6 @@ pub fn resolve_field_type_with_checksum_hashed(
     handle: Option<u32>,
     checksum: Option<u32>,
 ) -> Option<FieldType> {
-    // No stats here: the refusal still applies, it is just not tallied.
     let mut refused = false;
     resolve_entry(
         table,
@@ -287,14 +259,8 @@ pub fn resolve_field_type_with_checksum_hashed(
     .map(|(field_type, _)| field_type)
 }
 
-/// Game-mode sibling classes carrying the SAME property set under another class
-/// name (Swiftplay's `Swiftplay_EoRCredits_*_C` for `Bomb*_C`), mapped to the
-/// class the table is keyed on: an alias, not duplicated entries that would
-/// drift. Sound while same-name properties have equal widths on both classes,
-/// which `check_decode_errors_corpus.py` tests on the Swiftplay replays.
-/// `_ClassNetCache` and `<Class>:<Function>` forms are not aliased: of the
-/// table's Bomb entries for them only `SoundTheAlarm`'s carries a type, the
-/// rest say `Skip`.
+/// Swiftplay uses the corresponding Bomb class layout. ClassNetCache and RPC paths
+/// have separate declarations, so aliases match only these exact paths.
 const GROUP_ALIASES: &[(&str, &str)] = &[
     (
         "/Game/GameModes/_Development/Swiftplay_EndOfRoundCredits\
@@ -308,7 +274,6 @@ const GROUP_ALIASES: &[(&str, &str)] = &[
     ),
 ];
 
-/// The class whose table entries `group_path` should fall back to, if any.
 #[must_use]
 fn alias_group(group_path: &str) -> Option<&'static str> {
     GROUP_ALIASES
@@ -317,27 +282,17 @@ fn alias_group(group_path: &str) -> Option<&'static str> {
         .map(|(_, to)| *to)
 }
 
-/// `group_path` rewritten to the class the table and the struct-blob decoders
-/// are keyed on, or unchanged. Published so `vrfkit`'s struct-blob dispatch
-/// (which gates `RoundResults` and `TeamEconomy` on `BombGameState`) decides
-/// "is this a game state" from this one table, Swiftplay included.
+/// Return the class used for overlay and struct lookup, preserving unaliased paths.
 #[must_use]
 pub fn canonical_group(group_path: &str) -> &str {
     alias_group(group_path).unwrap_or(group_path)
 }
 
-/// `AActor` / `USceneComponent` object references Unreal replicates on every
-/// actor, always as a NetGUID; the descriptors declare them only for the
-/// classes they cover. The engine fixes the type, so this is a fallback by name,
-/// not table rows, and it runs late, so a declared type wins.
+/// Inherited NetGUID properties used only when class-specific lookups miss.
 const ENGINE_OBJECT_REFS: [&str; 4] = ["Owner", "Instigator", "AttachParent", "Controller"];
 
-/// The type a `compatible_checksum` was learned to carry, or `None`. Unreal
-/// hashes a property's type into its checksum with its name, so a checksum
-/// identifies a property better than a name: across the RPC groups exactly one
-/// pair of distinct names collides, while 38 of 211 parameter names carry more
-/// than one checksum. `CHECKSUM_TYPES` is learned from this table's declared
-/// fields and omits checksums whose donors disagreed.
+/// Type shared by every known donor of this compatible checksum.
+/// Unknown or conflicting checksums have no entry.
 #[must_use]
 pub fn lookup_checksum(checksum: u32) -> Option<FieldType> {
     let index = crate::checksum_table::CHECKSUM_TYPES
@@ -346,9 +301,7 @@ pub fn lookup_checksum(checksum: u32) -> Option<FieldType> {
     Some(crate::checksum_table::CHECKSUM_TYPES[index].1)
 }
 
-/// The group's order, then the same order against the aliased class (the
-/// WHOLE order, so an aliased field gets the same fallbacks), then scoped
-/// types, engine object references and the checksum.
+/// Probe the group, its alias, exact scoped types, engine references and checksum.
 fn resolve_entry(
     table: &OverlayTable,
     group_path: &str,
@@ -362,7 +315,6 @@ fn resolve_entry(
     {
         return Some(hit);
     }
-    // Not a `let` chain: those are stable only from 1.88 and the MSRV is 1.86.
     let aliased_hit = alias_group(group_path).and_then(|aliased| {
         resolve_in_group(
             table,
@@ -377,9 +329,7 @@ fn resolve_entry(
         return Some(hit);
     }
     let name = field_name?;
-    // Some groups flatten distinct properties to one name (the byte-shaped B
-    // entries vs the 32-bit B field), so scoped types key on the whole
-    // group/name/checksum tuple and are never donated or aliased.
+    // Same-name properties can have different widths. Scoped types never alias.
     if let Some(checksum) = checksum {
         let scoped = &crate::scoped_types::SCOPED_TYPES;
         if let Ok(index) = scoped.binary_search_by_key(&(name, group_path, checksum), |entry| {
@@ -391,14 +341,10 @@ fn resolve_entry(
     if ENGINE_OBJECT_REFS.contains(&name) {
         return Some((FieldType::ObjectNetGuid, DiagnosticName::Wire));
     }
-    // Last on purpose: a type stated for the same property on another class is
-    // weaker than anything declared for this one.
     lookup_checksum(checksum?).map(|field_type| (field_type, DiagnosticName::Wire))
 }
 
-/// Resolve which table entry a wire field belongs to within ONE group: name,
-/// then b-prefix, then handle -- see docs/OVERLAY_RESOLUTION.md "The
-/// b-prefix fallback" for why and the measured row counts.
+/// Probe direct and b-prefixed names before the explicit handle.
 fn resolve_in_group(
     table: &OverlayTable,
     group_path: &str,
@@ -408,7 +354,6 @@ fn resolve_in_group(
     refused: &mut bool,
 ) -> Option<(FieldType, DiagnosticName)> {
     if let Some(name) = field_name {
-        // One hash serves both probes; only the field name is folded here.
         let hash = name_hash_from_group(group_state, name);
         if let Some(field_type) = table
             .lookup_hashed(hash, group_path, name)
@@ -424,11 +369,8 @@ fn resolve_in_group(
         group_path,
         handle,
     )?;
-    // Fail closed when the wire names something ELSE at this handle: reading a
-    // new property with the old one's type is the silent shape of a patch (the
-    // width often fits, so no counter moves). A bare decimal (`"248"`, an
-    // unresolved FName index) declares nothing and stays exempt, as
-    // `a_bare_fname_index_still_reaches_the_handle_fallback` pins.
+    // A new property can fit a stale handle's width. Only an unresolved FName
+    // index may differ from the descriptor without contradicting it.
     if let Some(name) = field_name {
         if name != descriptor_name && !is_unresolved_fname_index(name) {
             *refused = true;
@@ -440,23 +382,17 @@ fn resolve_in_group(
         group_path,
         descriptor_name,
     )?;
-    // Report the DESCRIPTOR's name: the type came from it, and the only wire
-    // name left here is a bare index like `"248"`.
     Some((field_type, DiagnosticName::Descriptor(descriptor_name)))
 }
 
-/// The name an error row reports: the wire's, or the handle descriptor's the
-/// type came from.
+/// Choose the name that supplied the type for diagnostics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DiagnosticName {
     Wire,
     Descriptor(&'static str),
 }
 
-/// Everything the overlay decides about one field before reading its bits: a
-/// pure function of the table, the group path, the field name, the handle and
-/// the checksum, so a caller may keep it for those exact inputs and pass it to
-/// [`apply_overlay_resolved`] instead of resolving the same field again.
+/// A decision cached for the exact table, path, field name, handle and checksum.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OverlayResolution {
     entry: Option<(FieldType, DiagnosticName)>,
@@ -464,8 +400,7 @@ pub struct OverlayResolution {
 }
 
 impl OverlayResolution {
-    /// Whether applying this resolution will attempt a typed decode. An
-    /// untyped field (unmapped, Raw or Skip) cannot supply a value column.
+    /// Whether this field will attempt a typed decode. Raw and Skip return false.
     #[must_use]
     pub fn is_typed(self) -> bool {
         self.entry
@@ -473,14 +408,9 @@ impl OverlayResolution {
     }
 }
 
-/// Resolve one field to an [`OverlayResolution`]: direct name lookup,
-/// including the narrow Unreal `b`-prefix fallback, stays authoritative, and
-/// the explicit handle is consulted only when both miss.
-///
-/// `group_state` is the cacheable half of the key hash -- see
-/// [`group_hash_state`]. A caller probing many fields against the same group
-/// path computes it once and reuses it. Always supply the state of the
-/// exact path being probed, including when that path has a canonical alias.
+/// Resolve direct and b-prefixed names before the explicit handle. Repeat for the
+/// alias on a miss, then try scoped types, inherited references and the checksum.
+/// Use [`group_hash_state`] for the exact input path, even if it has an alias.
 #[must_use]
 pub fn resolve_overlay(
     table: &OverlayTable,
@@ -503,19 +433,14 @@ pub fn resolve_overlay(
     OverlayResolution { entry, refused }
 }
 
-/// Whether a declared field name is a bare decimal: an unresolved hardcoded
-/// FName rendered as its index (`"215"`, `"216"`, `"248"`, `"249"` in this
-/// corpus), which neither identifies a field nor contradicts a descriptor.
+/// A bare decimal FName index supplies no declaration.
 fn is_unresolved_fname_index(name: &str) -> bool {
     !name.is_empty() && name.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// Apply a resolution [`resolve_overlay`] made for this same group path and
-/// field name: record the tallies and error rows and decode the bits.
-///
-/// Returns `None` if the field has no type mapping or is Raw/Skip.
-/// Returns `Some(OverlayResult)` on success (values filled) or on decode
-/// failure (all None -- the raw_bits remain).
+/// Decode and record a [`resolve_overlay`] decision for the same path and field.
+/// An untyped, Raw or Skip field returns `None`. A failed attempt returns a row
+/// with all four columns null. A successful row contains one value.
 pub fn apply_overlay_resolved(
     resolution: OverlayResolution,
     group_path: &str,
@@ -583,8 +508,7 @@ fn apply_resolved<I, O: Default>(
             } else {
                 stats.not_in_table += 1;
             }
-            // Counted BESIDE the bucket above: the overlay had a candidate and
-            // declined it.
+            // A conflict is also an ordinary unresolved field.
             if refused {
                 stats.handle_conflicts_refused += 1;
             }

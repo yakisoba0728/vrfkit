@@ -1,5 +1,8 @@
 //! Library entry point over the CLI's shared main and checkpoint decode passes.
 
+mod schema;
+pub use schema::{FieldDeclaration, PacketSchema};
+
 use std::collections::BTreeMap;
 use std::io::{self, Read};
 use std::path::Path;
@@ -120,6 +123,14 @@ impl ReadOptions {
         self
     }
 
+    /// Add companion routes, for example to run two gameplay builders
+    /// that require different observations during the same read.
+    #[must_use]
+    pub const fn with_additional_wire_routes(mut self, routes: &[crate::wire::Route]) -> Self {
+        self.wire_routes = self.wire_routes.union(crate::wire::Routes::only(routes));
+        self
+    }
+
     fn movement_capture(self) -> MovementCapture {
         if self.movement_wire {
             MovementCapture::Wire
@@ -128,55 +139,6 @@ impl ReadOptions {
         } else {
             MovementCapture::Provenance
         }
-    }
-}
-
-/// Read-only view of this stream's schema at the end of a packet. A
-/// checkpoint starts with its own tables. Lookups do not include updates
-/// from later packets, and cannot distinguish updates within one packet.
-/// The final partial flush sees the state at the end of that stream.
-#[derive(Clone, Copy)]
-pub struct PacketSchema<'a>(pub(crate) &'a NetGuidCache);
-
-impl std::fmt::Debug for PacketSchema<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PacketSchema")
-            .field("groups", &self.0.group_count())
-            .finish_non_exhaustive()
-    }
-}
-
-impl<'a> PacketSchema<'a> {
-    /// Rendered field name and compatible checksum at a zero-based handle.
-    /// Requires the full case-sensitive group path. No leaf or alias fallback.
-    #[must_use]
-    pub fn field(self, path: &str, handle: u32) -> Option<(&'a str, u32)> {
-        let group = self.0.get_group_by_path(path)?;
-        let field = group.get_field(handle)?;
-        Some((&field.name, field.compatible_checksum))
-    }
-
-    /// Registered path and optional containing GUID. An unknown GUID has no
-    /// entry. A registered top-level path has an entry but no outer.
-    #[must_use]
-    pub fn guid(self, net_guid: u32) -> Option<(&'a str, Option<u32>)> {
-        Some((
-            self.0.get_path_by_guid(net_guid)?,
-            self.0.get_outer_guid(net_guid).map(|g| g.0),
-        ))
-    }
-
-    /// Gameplay tag name declared for this network index.
-    #[must_use]
-    pub fn gameplay_tag(self, index: u32) -> Option<&'a str> {
-        self.0.get_gameplay_tag_name(index)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn empty() -> PacketSchema<'static> {
-        static EMPTY: std::sync::LazyLock<NetGuidCache> =
-            std::sync::LazyLock::new(NetGuidCache::new);
-        PacketSchema(&EMPTY)
     }
 }
 
@@ -215,7 +177,51 @@ pub struct ReplayRecords<'a> {
     pub partials: &'a [PartialRecord],
 }
 
+/// Shared order and coverage checks for field and actor consumers.
+#[derive(Default)]
+pub(crate) struct RecordOrder {
+    pub fields: u64,
+    pub actors: u64,
+    packet: Option<u32>,
+}
+
+impl RecordOrder {
+    pub fn record(&mut self, records: ReplayRecords<'_>) -> Option<u64> {
+        if let Some(id) = records
+            .fields
+            .first()
+            .map(|f| f.packet_id)
+            .or_else(|| records.actors.first().map(|a| a.packet_id))
+        {
+            if self.packet.is_some_and(|p| p >= id)
+                || records.fields.iter().any(|f| f.packet_id != id)
+                || records.actors.iter().any(|a| a.packet_id != id)
+            {
+                return None;
+            }
+            self.packet = Some(id);
+        }
+        let start = self.fields;
+        self.fields = start.checked_add(records.fields.len() as u64)?;
+        self.actors = self.actors.checked_add(records.actors.len() as u64)?;
+        Some(start)
+    }
+
+    pub fn covers(&self, fields: u64, actors: u64, packets: u32) -> bool {
+        self.fields == fields && self.actors == actors && self.packet.is_none_or(|p| p < packets)
+    }
+}
+
 impl<'a> ReplayRecords<'a> {
+    /// Find the companion observation covering a packet-local field index,
+    /// including any refusal. A multi-field call owns its whole source range.
+    #[must_use]
+    pub fn wire_at(self, field_index: usize) -> Option<&'a crate::wire::Observation> {
+        let rows = self.wire_values?;
+        let i = rows.partition_point(|row| row.fields.end <= field_index);
+        rows.get(i).filter(|row| row.fields.contains(&field_index))
+    }
+
     fn from_buffers(buffers: &'a RecordBuffers, cache: &'a NetGuidCache) -> Self {
         Self {
             schema: PacketSchema(cache),
@@ -278,6 +284,8 @@ pub struct ReplaySummary {
     pub metadata: Preamble,
     pub packets: u32,
     pub frames: u32,
+    /// Bounds of all finite main-stream frame times, including packetless frames.
+    pub frame_times: Option<crate::FrameTimeRange>,
     pub replay_data_chunks: u64,
     /// Checkpoint chunks encountered while checkpoint callbacks were disabled.
     /// Zero alone does not imply snapshots were present or validated.
@@ -365,12 +373,10 @@ impl ReplayReader {
 
     /// Decode with explicit limits for this read's replay-wide schema cache.
     ///
-    /// The limits cover registered groups and declared field slots, including
-    /// empty slots. They do not bound total memory, input or decompressed
-    /// buffers, strings, GUID mappings or output retained by the consumer.
-    /// Zero is allowed: zero groups refuses every declaration; zero slots
-    /// allows only empty groups. Raising a limit increases the allocation an
-    /// input can request. Checkpoints are still skipped.
+    /// [`SchemaLimits`] covers registered groups, declared slots (including
+    /// holes), path replacements, live GUID mappings and retained schema
+    /// text bytes. Input buffers, decompression, consumer storage and total
+    /// memory are outside these limits. Checkpoints are skipped.
     ///
     /// A refused declaration returns [`ReadError::Replay`]. Its error source
     /// chain retains [`crate::SchemaError::ResourceLimit`] with the requested
@@ -416,7 +422,8 @@ impl ReplayReader {
     /// callbacks run until a nonempty read request returns `Ok(0)` (EOF) and
     /// the input fits within `max_input_bytes`. Short reads are accepted and
     /// [`io::ErrorKind::Interrupted`] is retried. Other I/O errors retain their
-    /// original value through [`ReadError::Replay`].
+    /// original value through [`ReadError::Replay`]. An impossible byte count
+    /// from a custom reader is an [`io::ErrorKind::InvalidData`] error.
     ///
     /// At the exact limit, a one-byte read distinguishes EOF from excess input.
     /// Excess input returns [`ReadError::InputLimit`] before any callback, after
@@ -451,7 +458,14 @@ impl ReplayReader {
             let request = remaining.min(buffer.len()).max(1);
             let count = match input.read(&mut buffer[..request]) {
                 Ok(0) => break,
-                Ok(count) => count,
+                Ok(count) if count <= request => count,
+                Ok(_) => {
+                    return Err(CliError::Io(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "input reported more bytes than requested",
+                    ))
+                    .into());
+                }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(error) => return Err(CliError::Io(error).into()),
             };
@@ -708,6 +722,7 @@ fn read_main_stream(
     let summary = ReplaySummary {
         packets: pass.packets,
         frames: pass.frames,
+        frame_times: pass.frame_times,
         replay_data_chunks,
         skipped_checkpoint_chunks,
         checkpoints,

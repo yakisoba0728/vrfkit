@@ -11,10 +11,17 @@ use vrfkit::{
     ReadError, ReplayError, ReplayEvent, ReplayReader, SchemaError, SchemaLimits, ValidationVerdict,
 };
 
-fn replay(frames: &[u8]) -> Vec<u8> {
-    let mut data = replay_preamble();
-    data.extend(chunk(1, &replay_data(frames, frames.len())));
-    data
+fn collect_partials(data: &[u8]) -> (Vec<vrfkit::PartialRecord>, vrfkit::ReplaySummary) {
+    let mut rows = Vec::new();
+    let summary = ReplayReader::new()
+        .read(data, |event| {
+            if let ReplayEvent::Records(batch) = event {
+                rows.extend_from_slice(batch.partials);
+            }
+            Ok::<(), Infallible>(())
+        })
+        .unwrap();
+    (rows, summary)
 }
 
 #[test]
@@ -25,7 +32,7 @@ fn schema_failures_keep_the_typed_cause_and_existing_display() {
     add_f32(&mut frames, 1.0);
     frames.extend([2, 14, 0]); // one export, path-name index 7, existing group
     let error = ReplayReader::new()
-        .read(&replay(&frames), |_| Ok::<(), Infallible>(()))
+        .read(&replay_frames(&frames), accept_event)
         .unwrap_err();
     assert_eq!(
         error.to_string(),
@@ -40,10 +47,9 @@ fn schema_failures_keep_the_typed_cause_and_existing_display() {
 #[test]
 fn records_and_native_events_preserve_raw_data_and_file_order() {
     let packet = unresolved_packet();
-    let mut data = replay(&frame(1.25, &[], 0, &[&packet]));
+    let mut data = replay_frames(&frame(1.25, &[], 0, &[&packet]));
     data.extend(unknown_event_chunk());
-    // This deliberately invalid snapshot must be reported as skipped, not
-    // silently counted as a successfully decoded checkpoint.
+    // A malformed snapshot still counts as skipped.
     data.extend(chunk(2, &[0xde, 0xad]));
     data.extend(chunk(99, &[0xbe, 0xef]));
     let mut order = Vec::new();
@@ -103,7 +109,7 @@ fn records_and_native_events_preserve_raw_data_and_file_order() {
 fn diagnostic_payload_samples_match_the_first_96_decoded_bytes() {
     for len in [96, 97] {
         let packet = unresolved_packet_with(2, &vec![false; len * 8]);
-        let data = replay(&frame(1.0, &[], 0, &[&packet]));
+        let data = replay_frames(&frame(1.0, &[], 0, &[&packet]));
         let mut raw = Vec::new();
         ReplayReader
             .read(&data, |event| {
@@ -137,16 +143,9 @@ fn rejected_partials_retain_the_wire_close_reason_and_unaligned_payload() {
             .serialized_int(13, 2 * 1024 * 8)
             .bits(0x15a6, 13)
             .bit(true);
-        let data = replay(&frame(1.0, &[], 0, &[&pack(&bits)]));
-        let mut partials = Vec::new();
-        ReplayReader
-            .read(&data, |event| {
-                if let ReplayEvent::Records(batch) = event {
-                    partials.extend_from_slice(batch.partials);
-                }
-                Ok::<(), Infallible>(())
-            })
-            .unwrap();
+        let data = replay_frames(&frame(1.0, &[], 0, &[&pack(&bits)]));
+        let (partials, summary) = collect_partials(&data);
+        assert_eq!(summary.partial_rows, 1);
         assert_eq!(partials.len(), 1);
         let row = &partials[0];
         assert_eq!(row.reason, "missing_initial");
@@ -161,16 +160,8 @@ fn rejected_partials_retain_the_wire_close_reason_and_unaligned_payload() {
 #[test]
 fn end_of_stream_partials_are_delivered_once_with_original_identity() {
     let packet = unfinished_partial_packet();
-    let data = replay(&frame(1.0, &[], 0, &[&packet]));
-    let mut partials = Vec::new();
-    let summary = ReplayReader::new()
-        .read(&data, |event| {
-            if let ReplayEvent::Records(batch) = event {
-                partials.extend_from_slice(batch.partials);
-            }
-            Ok::<(), Infallible>(())
-        })
-        .unwrap();
+    let data = replay_frames(&frame(1.0, &[], 0, &[&packet]));
+    let (partials, summary) = collect_partials(&data);
     assert_eq!(partials.len(), 1);
     assert_eq!(partials[0].source, "main");
     assert_eq!(partials[0].source_packet_id, 0);
@@ -187,7 +178,7 @@ fn consumer_error_is_preserved_even_when_later_frame_data_is_malformed() {
     let packet = unresolved_packet();
     let mut frames = frame(1.0, &[], 0, &[&packet]);
     frames.push(0xff); // a later frame cannot read its header
-    let mut data = replay(&frames);
+    let mut data = replay_frames(&frames);
     data.extend(unknown_event_chunk());
     let marker = Box::new(17);
     let marker_ptr = &*marker as *const i32;
@@ -211,7 +202,7 @@ fn consumer_error_is_preserved_even_when_later_frame_data_is_malformed() {
 #[test]
 fn a_later_container_failure_does_not_return_a_success_summary() {
     let packet = unresolved_packet();
-    let mut data = replay(&frame(1.0, &[], 0, &[&packet]));
+    let mut data = replay_frames(&frame(1.0, &[], 0, &[&packet]));
     data.extend([1, 0, 0]); // truncated chunk header
     let mut rows = 0;
     let result = ReplayReader::new().read(&data, |event| {
@@ -220,7 +211,16 @@ fn a_later_container_failure_does_not_return_a_success_summary() {
         }
         Ok::<(), Infallible>(())
     });
-    assert!(matches!(result, Err(ReadError::Replay(_))));
+    assert!(matches!(
+        result,
+        Err(ReadError::Replay(ReplayError::Container(
+            vrf_container::ContainerError::Truncated {
+                context: "chunk header",
+                needed: 8,
+                available: 3
+            }
+        )))
+    ));
     assert_eq!(rows, 1, "the earlier provisional row was already delivered");
 }
 
@@ -259,15 +259,13 @@ fn metadata_can_describe_an_unsupported_branch_but_full_reads_refuse_it() {
 #[test]
 fn repeated_file_and_memory_reads_start_with_independent_state() {
     let packet = unresolved_packet();
-    let data = replay(&frame(2.0, &[(13, 2)], 3, &[&packet]));
+    let data = replay_frames(&frame(2.0, &[(13, 2)], 3, &[&packet]));
     let scratch = scratch("reader-api", "repeat");
     let input = scratch.join("synthetic.vrf");
     std::fs::write(&input, &data).unwrap();
     let reader = ReplayReader::new();
-    let first = reader
-        .read_path(&input, |_| Ok::<(), Infallible>(()))
-        .unwrap();
-    let second = reader.read(&data, |_| Ok::<(), Infallible>(())).unwrap();
+    let first = reader.read_path(&input, accept_event).unwrap();
+    let second = reader.read(&data, accept_event).unwrap();
     assert_eq!(first.field_rows, 1);
     assert_eq!(first.field_rows, second.field_rows);
     assert_eq!(first.network.counters(), second.network.counters());
@@ -284,7 +282,7 @@ fn repeated_file_and_memory_reads_start_with_independent_state() {
 #[test]
 fn metadata_callback_can_stop_without_delivering_records() {
     let packet = unresolved_packet();
-    let data = replay(&frame(1.0, &[], 0, &[&packet]));
+    let data = replay_frames(&frame(1.0, &[], 0, &[&packet]));
     let mut callbacks = 0;
     let result = ReplayReader::new().read(&data, |_| {
         callbacks += 1;
@@ -306,16 +304,14 @@ fn declared_frame(index: u32, path: &str, slots: u32, packets: &[&[u8]]) -> Vec<
 
 #[test]
 fn group_limits_accumulate_across_chunks_and_reset_for_each_read() {
-    let first = replay(&declared_frame(1, "First", 4, &[]));
+    let first = replay_frames(&declared_frame(1, "First", 4, &[]));
     let mut both = first.clone();
     both.extend(unknown_event_chunk());
     let second = declared_frame(2, "Second", 4, &[]);
     both.extend(chunk(1, &replay_data(&second, second.len())));
     both.extend(unknown_event_chunk());
-    let limits = SchemaLimits::default()
-        .with_max_groups(1)
-        .with_max_field_slots(8);
-    let reader = ReplayReader; // existing unit-struct construction stays valid
+    let limits = schema_limits(1, 8);
+    let reader = ReplayReader;
     let mut order = Vec::new();
     let error = reader
         .read_with_schema_limits(&both, limits, |event| {
@@ -328,27 +324,19 @@ fn group_limits_accumulate_across_chunks_and_reset_for_each_read() {
         })
         .unwrap_err();
     assert_eq!(order, ["metadata", "event"]);
-    assert_eq!(
-        schema_cause(&error),
-        Some(&SchemaError::ResourceLimit {
-            resource: "export groups",
-            requested: 2,
-            limit: 1,
-        })
-    );
+    assert_limit(&error, "export groups", 2, 1);
 
-    let accept = |_: ReplayEvent<'_>| Ok::<(), Infallible>(());
-    assert_eq!(reader.read(&both, accept).unwrap().frames, 2);
+    assert_eq!(reader.read(&both, accept_event).unwrap().frames, 2);
     assert_eq!(
         reader
-            .read_with_schema_limits(&first, limits, accept)
+            .read_with_schema_limits(&first, limits, accept_event)
             .unwrap()
             .frames,
         1
     );
     assert_eq!(
         reader
-            .read_with_schema_limits(&both, limits.with_max_groups(2), accept)
+            .read_with_schema_limits(&both, limits.with_max_groups(2), accept_event)
             .unwrap()
             .frames,
         2
@@ -357,32 +345,17 @@ fn group_limits_accumulate_across_chunks_and_reset_for_each_read() {
 
 #[test]
 fn slot_limits_refuse_a_declaration_before_its_truncated_field_flag() {
-    let data = replay(&truncated_group_frame());
+    let data = replay_frames(&truncated_group_frame());
     let mut callbacks = 0;
     let error = ReplayReader::new()
-        .read_with_schema_limits(
-            &data,
-            SchemaLimits::default()
-                .with_max_groups(1)
-                .with_max_field_slots(7),
-            |_| {
-                callbacks += 1;
-                Ok::<(), Infallible>(())
-            },
-        )
+        .read_with_schema_limits(&data, schema_limits(1, 7), |_| {
+            callbacks += 1;
+            Ok::<(), Infallible>(())
+        })
         .unwrap_err();
     assert_eq!(callbacks, 1, "metadata precedes the refused declaration");
-    assert_eq!(
-        schema_cause(&error),
-        Some(&SchemaError::ResourceLimit {
-            resource: "field slots",
-            requested: 8,
-            limit: 7,
-        })
-    );
-    let default_error = ReplayReader::new()
-        .read(&data, |_| Ok::<(), Infallible>(()))
-        .unwrap_err();
+    assert_limit(&error, "field slots", 8, 7);
+    let default_error = ReplayReader::new().read(&data, accept_event).unwrap_err();
     assert!(matches!(
         schema_cause(&default_error),
         Some(SchemaError::Bitio(_))
@@ -392,79 +365,65 @@ fn slot_limits_refuse_a_declaration_before_its_truncated_field_flag() {
 #[test]
 fn zero_group_limit_allows_no_declarations_even_when_the_group_is_empty() {
     let reader = ReplayReader::new();
-    let limits = SchemaLimits::default()
-        .with_max_groups(0)
-        .with_max_field_slots(0);
-    let accept = |_: ReplayEvent<'_>| Ok::<(), Infallible>(());
+    let limits = schema_limits(0, 0);
     assert_eq!(
         reader
-            .read_with_schema_limits(&replay(&frame(1.0, &[], 0, &[])), limits, accept)
+            .read_with_schema_limits(
+                &replay_frames(&frame(1.0, &[], 0, &[])),
+                limits,
+                accept_event
+            )
             .unwrap()
             .frames,
         1
     );
     let error = reader
-        .read_with_schema_limits(&replay(&declared_frame(1, "Empty", 0, &[])), limits, accept)
+        .read_with_schema_limits(
+            &replay_frames(&declared_frame(1, "Empty", 0, &[])),
+            limits,
+            accept_event,
+        )
         .unwrap_err();
-    assert_eq!(
-        schema_cause(&error),
-        Some(&SchemaError::ResourceLimit {
-            resource: "export groups",
-            requested: 1,
-            limit: 0,
-        })
-    );
+    assert_limit(&error, "export groups", 1, 0);
 }
 
 #[test]
 fn zero_slot_limit_permits_empty_groups_but_refuses_their_growth() {
     let reader = ReplayReader::new();
-    let limits = SchemaLimits::default()
-        .with_max_groups(1)
-        .with_max_field_slots(0);
+    let limits = schema_limits(1, 0);
     let mut frames = declared_frame(1, "Empty", 0, &[]);
-    let accept = |_: ReplayEvent<'_>| Ok::<(), Infallible>(());
     assert_eq!(
         reader
-            .read_with_schema_limits(&replay(&frames), limits, accept)
+            .read_with_schema_limits(&replay_frames(&frames), limits, accept_event)
             .unwrap()
             .frames,
         1
     );
     frames.extend(declared_frame(1, "Empty", 1, &[]));
     let error = reader
-        .read_with_schema_limits(&replay(&frames), limits, accept)
+        .read_with_schema_limits(&replay_frames(&frames), limits, accept_event)
         .unwrap_err();
-    assert_eq!(
-        schema_cause(&error),
-        Some(&SchemaError::ResourceLimit {
-            resource: "field slots",
-            requested: 1,
-            limit: 0,
-        })
-    );
+    assert_limit(&error, "field slots", 1, 0);
 }
 
 #[test]
 fn explicit_default_limits_keep_records_native_events_and_counters() {
     let packet = unresolved_packet();
-    let mut data = replay(&declared_frame(1, "Unused", 4, &[&packet]));
+    let mut data = replay_frames(&declared_frame(1, "Unused", 4, &[&packet]));
     data.extend(unknown_event_chunk());
     data.extend(chunk(2, &[0xde, 0xad])); // both routes still count skipped snapshots
     let reader = ReplayReader::new();
     let mut default_events = Vec::new();
     let first = reader
-        .read(&data, |event| {
-            default_events.push(format!("{event:?}"));
-            Ok::<(), Infallible>(())
-        })
+        .read(&data, record_events(&mut default_events))
         .unwrap();
     let mut explicit_events = Vec::new();
     let second = reader
-        .read_with_schema_limits(&data, SchemaLimits::default(), |event| {
-            explicit_events.push(format!("{event:?}"));
-            Ok::<(), Infallible>(())
-        })
+        .read_with_schema_limits(
+            &data,
+            SchemaLimits::default(),
+            record_events(&mut explicit_events),
+        )
         .unwrap();
     assert_eq!(default_events, explicit_events);
     assert_eq!(first.field_rows, 1);
@@ -475,36 +434,26 @@ fn explicit_default_limits_keep_records_native_events_and_counters() {
 #[test]
 fn custom_file_limits_match_memory_reads_and_leave_the_input_unchanged() {
     let packet = unresolved_packet();
-    let data = replay(&declared_frame(1, "Unused", 4, &[&packet]));
+    let data = replay_frames(&declared_frame(1, "Unused", 4, &[&packet]));
     let dir = scratch("reader-api", "limits");
     let path = dir.join("synthetic.vrf");
     std::fs::write(&path, &data).unwrap();
     let reader = ReplayReader::new();
-    let limits = SchemaLimits::default()
-        .with_max_groups(1)
-        .with_max_field_slots(3);
-    let accept = |_: ReplayEvent<'_>| Ok::<(), Infallible>(());
+    let limits = schema_limits(1, 3);
     let file_error = reader
-        .read_path_with_schema_limits(&path, limits, accept)
+        .read_path_with_schema_limits(&path, limits, accept_event)
         .unwrap_err();
     let memory_error = reader
-        .read_with_schema_limits(&data, limits, accept)
+        .read_with_schema_limits(&data, limits, accept_event)
         .unwrap_err();
     assert_eq!(schema_cause(&file_error), schema_cause(&memory_error));
-    assert_eq!(
-        schema_cause(&file_error),
-        Some(&SchemaError::ResourceLimit {
-            resource: "field slots",
-            requested: 4,
-            limit: 3,
-        })
-    );
+    assert_limit(&file_error, "field slots", 4, 3);
     let exact = limits.with_max_field_slots(4);
     let file = reader
-        .read_path_with_schema_limits(&path, exact, accept)
+        .read_path_with_schema_limits(&path, exact, accept_event)
         .unwrap();
     let memory = reader
-        .read_with_schema_limits(&data, exact, accept)
+        .read_with_schema_limits(&data, exact, accept_event)
         .unwrap();
     assert_eq!(file.field_rows, 1);
     assert_eq!(format!("{file:?}"), format!("{memory:?}"));
@@ -516,25 +465,19 @@ fn consumer_error_outranks_a_later_schema_refusal_under_custom_limits() {
     let packet = unresolved_packet();
     let mut frames = declared_frame(1, "First", 4, &[&packet]);
     frames.extend(declared_frame(2, "Second", 4, &[]));
-    let data = replay(&frames);
+    let data = replay_frames(&frames);
     let marker = Box::new(17);
     let marker_ptr = &*marker as *const i32;
     let mut marker = Some(marker);
     let mut calls = 0;
-    let result = ReplayReader::new().read_with_schema_limits(
-        &data,
-        SchemaLimits::default()
-            .with_max_groups(1)
-            .with_max_field_slots(8),
-        |event| {
-            calls += 1;
-            if matches!(event, ReplayEvent::Records(_)) {
-                Err(marker.take().unwrap())
-            } else {
-                Ok(())
-            }
-        },
-    );
+    let result = ReplayReader::new().read_with_schema_limits(&data, schema_limits(1, 8), |event| {
+        calls += 1;
+        if matches!(event, ReplayEvent::Records(_)) {
+            Err(marker.take().unwrap())
+        } else {
+            Ok(())
+        }
+    });
     match result {
         Err(ReadError::Consumer(error)) => assert_eq!(&*error as *const i32, marker_ptr),
         other => panic!("original callback error was not preserved: {other:?}"),
@@ -561,7 +504,7 @@ fn packet_schema_is_borrowed_before_later_declarations_even_if_time_moves_backwa
     }
     let mut seen = Vec::new();
     ReplayReader
-        .read(&replay(&frames), |event| {
+        .read(&replay_frames(&frames), |event| {
             if let ReplayEvent::Records(batch) = event {
                 let field = batch.schema.field(TAGS, 3);
                 assert_eq!(batch.schema.gameplay_tag(3), field.map(|(name, _)| name));

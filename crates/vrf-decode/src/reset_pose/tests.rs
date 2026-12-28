@@ -105,7 +105,11 @@ fn decodes_every_measured_build_and_preserves_fields() {
     ];
     assert_eq!(builds.len(), 29);
     let w = valid();
-    for build in builds {
+    for (i, build) in builds.into_iter().enumerate() {
+        assert_eq!(
+            Layout::for_branch(build).unwrap().function_handle(),
+            if i < 4 { 31 } else { 33 }
+        );
         let pose = run(build, &w).unwrap();
         assert_eq!(pose.character_net_guid, 300);
         assert_eq!(pose.rotation_xyz, [0.0, 0.0, -0.5]);

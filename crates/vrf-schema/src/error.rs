@@ -58,8 +58,7 @@ pub enum SchemaError {
     #[error("net GUID object recursion depth exceeded {limit}")]
     RecursionLimitExceeded { limit: u32 },
 
-    /// Only 0 and 1 occur across 17,186,645 corpus entries: a third value is a
-    /// misaligned cursor.
+    /// Path kinds are 0 (index) and 1 (literal).
     #[error("checkpoint guid entry {entry}: path discriminator is {byte}, expected 0 or 1")]
     CheckpointBadPathKind { entry: u32, byte: u8 },
 
@@ -72,8 +71,7 @@ pub enum SchemaError {
         literals: u32,
     },
 
-    /// `handle == slot` holds for all 11,529,869 exported corpus slots; a
-    /// mismatch would attach real names to the wrong handles.
+    /// A mismatched slot would attach the field name to the wrong handle.
     #[error("checkpoint group '{group}' slot {slot}: declared handle {handle}")]
     CheckpointHandleNotSlot {
         group: String,
@@ -81,13 +79,11 @@ pub enum SchemaError {
         handle: u32,
     },
 
-    /// `map_end == prologue offset + 8` holds for all 4,024 corpus checkpoints:
-    /// the only end-to-end check on both table parses.
+    /// Both tables must end exactly eight bytes beyond the prologue's offset.
     #[error("checkpoint tables ended at {map_end}, prologue implies {expected}")]
     CheckpointFrameOffsetMismatch { map_end: usize, expected: usize },
 
-    /// A reserved prologue word (bytes 4, 8, 12; zero in all 4,024 corpus
-    /// checkpoints) is an unknown field, and every later offset is suspect.
+    /// The reserved prologue words at byte offsets 4, 8 and 12 must be zero.
     #[error("checkpoint prologue word at byte {offset} is {value}, expected 0")]
     CheckpointReservedWordSet { offset: usize, value: u32 },
 

@@ -37,10 +37,18 @@ pub struct FramingResiduals {
 
 impl FramingResiduals {
     fn absorb(&mut self, other: Self) {
-        self.malformed_packet_bits += other.malformed_packet_bits;
-        self.rep_layout_export_bits += other.rep_layout_export_bits;
-        self.package_map_tails += other.package_map_tails;
-        self.package_map_tail_bits += other.package_map_tail_bits;
+        self.malformed_packet_bits = self
+            .malformed_packet_bits
+            .saturating_add(other.malformed_packet_bits);
+        self.rep_layout_export_bits = self
+            .rep_layout_export_bits
+            .saturating_add(other.rep_layout_export_bits);
+        self.package_map_tails = self
+            .package_map_tails
+            .saturating_add(other.package_map_tails);
+        self.package_map_tail_bits = self
+            .package_map_tail_bits
+            .saturating_add(other.package_map_tail_bits);
     }
 }
 
@@ -91,10 +99,10 @@ macro_rules! net_stats {
             }
 
             /// Add every counter and drain the completed pass's events into
-            /// this log, subject to both caps. Packet and bunch numbers
-            /// remain local to their original pass.
+            /// this log, subject to both caps. Sums saturate at `u64::MAX`.
+            /// Packet and bunch numbers remain local to their original pass.
             pub fn absorb(&mut self, other: &mut Self) {
-                $(self.$name += other.$name;)*
+                $(self.$name = self.$name.saturating_add(other.$name);)*
                 self.framing_residuals.absorb(other.framing_residuals);
                 for event in other.diagnostics.drain(..) {
                     self.record_diagnostic(|| event);
@@ -238,46 +246,58 @@ net_stats! {
 }
 
 impl NetStats {
-    /// Partial errors the exclusive cause counters do not explain: a residual,
-    /// so a new error path shows instead of being filed under a known cause.
+    /// RepLayout and ClassNetCache blocks scored, saturated at `u64::MAX`.
+    #[must_use]
+    pub fn classified_content_blocks(&self) -> u64 {
+        self.rep_layout_blocks
+            .saturating_add(self.class_net_cache_blocks)
+    }
+
+    /// Partial errors the exclusive cause counters do not explain.
     #[must_use]
     pub fn partial_unclassified_errors(&self) -> u64 {
-        self.partial_errors
-            .saturating_sub(self.classified_partial_errors())
+        u128::from(self.partial_errors).saturating_sub(self.classified_partial_errors()) as u64
     }
 
-    /// Cause counts in excess of `partial_errors`, if attribution double-counted.
+    /// Cause counts in excess of `partial_errors`, saturated at `u64::MAX`.
     #[must_use]
     pub fn partial_overclassified_errors(&self) -> u64 {
-        self.classified_partial_errors()
-            .saturating_sub(self.partial_errors)
+        let excess = self
+            .classified_partial_errors()
+            .saturating_sub(u128::from(self.partial_errors));
+        u64::try_from(excess).unwrap_or(u64::MAX)
     }
 
-    fn classified_partial_errors(&self) -> u64 {
-        self.partial_missing_initial
-            + self.partial_overlapping_initial
-            + self.partial_mismatched_continuation
-            + self.partial_non_byte_aligned
-            + self.partial_payload_overrun
-            + self.partial_channel_close
-            + self.partial_resource_limit_failures
+    fn classified_partial_errors(&self) -> u128 {
+        [
+            self.partial_missing_initial,
+            self.partial_overlapping_initial,
+            self.partial_mismatched_continuation,
+            self.partial_non_byte_aligned,
+            self.partial_payload_overrun,
+            self.partial_channel_close,
+            self.partial_resource_limit_failures,
+        ]
+        .into_iter()
+        .map(u128::from)
+        .sum()
     }
 
-    /// Content blocks whose payload never reached the exported tables: one
-    /// term per failure depth, because framing can look fine while the payload
-    /// is unreadable. Published as manifest `quality.content_blocks_lost`.
-    /// RPC failures enter netted ([`Self::rpc_payloads_lost`]): an unresolved
-    /// ClassNetCache block is exported whole as one reserved row, so it is no
-    /// loss. Preserved payloads in
-    /// excess of RPC failures are broken bookkeeping, added as loss, never netted to 0.
+    /// Manifest `quality.content_blocks_lost`, saturated at `u64::MAX`.
+    /// Whole preserved RPCs offset RPC failures. An excess of preserved
+    /// payloads signals inconsistent bookkeeping and counts as loss.
+    #[must_use]
     pub fn lost_content_blocks(&self) -> u64 {
-        self.content_block_framing_failures
-            + self.malformed_content_blocks
-            + self.transform_failures
-            + self.field_stream_failures
-            + self
-                .rpc_stream_failures
-                .abs_diff(self.unresolved_rpc_payloads_preserved)
+        [
+            self.content_block_framing_failures,
+            self.malformed_content_blocks,
+            self.transform_failures,
+            self.field_stream_failures,
+            self.rpc_stream_failures
+                .abs_diff(self.unresolved_rpc_payloads_preserved),
+        ]
+        .into_iter()
+        .fold(0, u64::saturating_add)
     }
 
     /// RPC stream failures whose payload was not preserved; `None` when more
@@ -305,7 +325,7 @@ impl NetStats {
                 return;
             }
         }
-        self.diagnostics_dropped += 1;
+        self.diagnostics_dropped = self.diagnostics_dropped.saturating_add(1);
     }
 }
 
@@ -644,6 +664,31 @@ mod tests {
             1
         );
         assert_eq!(full.diagnostics_dropped, pass.diagnostics_dropped + 1);
+    }
+
+    #[test]
+    fn merging_full_counters_and_computing_residuals_saturates() {
+        let mut total = NetStats::default();
+        for (_, counter) in total.counters_mut() {
+            *counter = u64::MAX;
+        }
+        total.framing_residuals.package_map_tails = u64::MAX;
+        let mut next = total.clone();
+        total.absorb(&mut next);
+        assert_eq!(total.counters(), next.counters());
+        assert_eq!(total.framing_residuals.package_map_tails, u64::MAX);
+        assert_eq!(total.lost_content_blocks(), u64::MAX);
+        assert_eq!(total.classified_content_blocks(), u64::MAX);
+        assert_eq!(total.partial_unclassified_errors(), 0);
+        assert_eq!(total.partial_overclassified_errors(), u64::MAX);
+
+        let stats = NetStats {
+            partial_errors: u64::MAX,
+            partial_missing_initial: u64::MAX,
+            partial_overlapping_initial: 1,
+            ..Default::default()
+        };
+        assert_eq!(stats.partial_overclassified_errors(), 1);
     }
 
     #[test]

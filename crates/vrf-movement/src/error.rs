@@ -2,7 +2,7 @@ use vrf_bitio::BitError;
 
 /// A movement RPC decode failure. Exhaustive on purpose: adding
 /// `#[non_exhaustive]` or removing a variant would break downstream matches.
-#[derive(Debug, Clone, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum MovementError {
     #[error("bit read error: {0}")]
     Bit(#[from] BitError),

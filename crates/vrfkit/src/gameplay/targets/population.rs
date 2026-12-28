@@ -135,6 +135,9 @@ impl Population {
     /// Check the final registry too, including target components with
     /// no candidate fields. Never use it to fill missing packet evidence.
     pub(super) fn registry(&self, entries: &[NetGuidRecord]) -> Result<(), Error> {
+        if !crate::gameplay::ordered_registry(entries) {
+            return Err(Error::Component);
+        }
         let mut registered = 0;
         for entry in entries
             .iter()

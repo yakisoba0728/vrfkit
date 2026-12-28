@@ -13,16 +13,10 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use common::*;
-use vrfkit::{
-    CheckpointEvent, ReadError, ReadOptions, ReplayError, ReplayEvent, ReplayReader, SchemaError,
-    SchemaLimits,
-};
+use vrfkit::{CheckpointEvent, ReadError, ReadOptions, ReplayError, ReplayEvent, ReplayReader};
 
 fn main_input() -> Vec<u8> {
-    let mut data = replay_preamble();
-    let frames = frame(9.0, &[], 0, &[&unresolved_packet()]);
-    data.extend(chunk(1, &replay_data(&frames, frames.len())));
-    data
+    replay_frames(&frame(9.0, &[], 0, &[&unresolved_packet()]))
 }
 
 fn checkpoint_input() -> Vec<u8> {
@@ -96,10 +90,7 @@ fn exact_limit_requires_eof_before_callbacks_and_matches_slice() {
         }
         let mut expected = Vec::new();
         let slice = ReplayReader
-            .read(&data, |event| {
-                expected.push(format!("{event:?}"));
-                Ok::<(), Infallible>(())
-            })
+            .read(&data, record_events(&mut expected))
             .unwrap();
         let mut source = ObservedRead::new(&data);
         let eof = Rc::clone(&source.eof);
@@ -146,6 +137,37 @@ fn short_reads_and_interruptions_do_not_lose_bytes() {
     }
 }
 
+#[track_caller]
+fn before_callbacks(input: &mut impl Read, limit: usize) -> ReadError<Infallible> {
+    let mut calls = 0;
+    let failure = ReplayReader
+        .read_bounded(input, limit, ReadOptions::default(), |_| {
+            calls += 1;
+            Ok::<_, Infallible>(())
+        })
+        .unwrap_err();
+    assert_eq!(calls, 0, "even metadata waits for the input check");
+    failure
+}
+
+#[test]
+fn an_impossible_read_count_is_an_io_error_before_callbacks() {
+    struct Overreported;
+    impl Read for Overreported {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            Ok(buffer.len() + 1)
+        }
+    }
+
+    for limit in [usize::MAX, 8192, 1, 0] {
+        let error = before_callbacks(&mut Overreported, limit);
+        assert!(matches!(
+            error,
+            ReadError::Replay(ReplayError::Io(e)) if e.kind() == io::ErrorKind::InvalidData
+        ));
+    }
+}
+
 #[test]
 fn an_excess_byte_refuses_input_before_callbacks_and_stops_reading() {
     let mut data = main_input();
@@ -153,35 +175,20 @@ fn an_excess_byte_refuses_input_before_callbacks_and_stops_reading() {
     data.extend([0xff; 32768]);
     for limit in [0, 1, small_limit, 8192, 16384] {
         let mut source = ObservedRead::new(&data);
-        let mut callbacks = 0;
-        let error = ReplayReader
-            .read_bounded(&mut source, limit, ReadOptions::default(), |_| {
-                callbacks += 1;
-                Ok::<(), Infallible>(())
-            })
-            .unwrap_err();
+        let error = before_callbacks(&mut source, limit);
         assert!(matches!(error, ReadError::InputLimit { limit: actual } if actual == limit));
         assert_eq!(source.bytes_read, limit + 1);
         assert_eq!(source.last_request, 1);
         assert!(!source.eof.get());
-        assert_eq!(callbacks, 0, "even metadata waits for the input check");
     }
 }
 
 #[test]
 fn empty_reads_terminate_and_zero_limit_does_not_mean_unlimited() {
-    let expected = ReplayReader
-        .read(&[], |_| Ok::<(), Infallible>(()))
-        .unwrap_err();
+    let expected = ReplayReader.read(&[], accept_event).unwrap_err();
     for limit in [0, 1, usize::MAX] {
         let mut source = ObservedRead::new(&[]);
-        let mut callbacks = 0;
-        let error = ReplayReader
-            .read_bounded(&mut source, limit, ReadOptions::default(), |_| {
-                callbacks += 1;
-                Ok::<(), Infallible>(())
-            })
-            .unwrap_err();
+        let error = before_callbacks(&mut source, limit);
         assert!(matches!(
             error,
             ReadError::Replay(ReplayError::Container(_))
@@ -189,7 +196,6 @@ fn empty_reads_terminate_and_zero_limit_does_not_mean_unlimited() {
         assert_eq!(error.to_string(), expected.to_string());
         assert_eq!(source.calls, 1);
         assert!(source.eof.get());
-        assert_eq!(callbacks, 0);
     }
 }
 
@@ -199,9 +205,7 @@ fn largest_limit_does_not_overflow_or_reserve_up_front_and_accepts_dyn_read() {
     let mut source = ObservedRead::new(&data);
     let input: &mut dyn Read = &mut source;
     let summary = ReplayReader
-        .read_bounded(input, usize::MAX, ReadOptions::default(), |_| {
-            Ok::<(), Infallible>(())
-        })
+        .read_bounded(input, usize::MAX, ReadOptions::default(), accept_event)
         .unwrap();
     assert_eq!(summary.field_rows, 1);
     assert!(source.eof.get());
@@ -226,13 +230,7 @@ fn io_failure_keeps_original_payload_even_on_the_exact_limit_probe() {
             let token = Arc::new(());
             let mut source = ObservedRead::new(&data);
             source.failure = Some(io::Error::new(kind, IoMarker(Arc::clone(&token))));
-            let mut callbacks = 0;
-            let error = ReplayReader
-                .read_bounded(&mut source, limit, ReadOptions::default(), |_| {
-                    callbacks += 1;
-                    Ok::<(), Infallible>(())
-                })
-                .unwrap_err();
+            let error = before_callbacks(&mut source, limit);
             let ReadError::Replay(ReplayError::Io(error)) = error else {
                 panic!("original I/O error was replaced: {error:?}");
             };
@@ -241,20 +239,16 @@ fn io_failure_keeps_original_payload_even_on_the_exact_limit_probe() {
             assert!(Arc::ptr_eq(&marker.0, &token));
             assert!(!source.eof.get(), "WouldBlock must not be retried as EOF");
             assert_eq!(source.bytes_read, data.len());
-            assert_eq!(callbacks, 0);
         }
     }
 }
 
 #[test]
 fn callback_error_keeps_value_and_outranks_later_parse_failure() {
-    // The bad byte sits in the same ReplayData chunk, after the packet whose
-    // records the callback refuses: the walk parks that error and still
-    // reaches the frame failure, which must not replace it.
-    let mut data = replay_preamble();
+    // The same chunk fails after the callback refuses its first packet.
     let mut frames = frame(9.0, &[], 0, &[&unresolved_packet()]);
     frames.push(0xff);
-    data.extend(chunk(1, &replay_data(&frames, frames.len())));
+    let data = replay_frames(&frames);
     let mut accepted = 0;
     let failure = ReplayReader
         .read_bounded(&mut &data[..], data.len(), ReadOptions::default(), |_| {
@@ -300,10 +294,7 @@ fn later_structural_failure_leaves_only_provisional_callbacks() {
     data.extend([1, 0, 0]);
     let mut expected = Vec::new();
     let slice = ReplayReader
-        .read(&data, |event| {
-            expected.push(format!("{event:?}"));
-            Ok::<(), Infallible>(())
-        })
+        .read(&data, record_events(&mut expected))
         .unwrap_err();
     let mut actual = Vec::new();
     let error = ReplayReader
@@ -311,10 +302,7 @@ fn later_structural_failure_leaves_only_provisional_callbacks() {
             &mut &data[..],
             data.len(),
             ReadOptions::default(),
-            |event| {
-                actual.push(format!("{event:?}"));
-                Ok::<(), Infallible>(())
-            },
+            record_events(&mut actual),
         )
         .unwrap_err();
     assert!(matches!(error, ReadError::Replay(_)));
@@ -330,10 +318,7 @@ fn checkpoint_callbacks_and_summaries_match_slice_order_for_both_options() {
         let options = ReadOptions::default().with_checkpoints(checkpoints);
         let mut expected = Vec::new();
         let slice = ReplayReader
-            .read_with_options(&data, options, |event| {
-                expected.push(format!("{event:?}"));
-                Ok::<(), Infallible>(())
-            })
+            .read_with_options(&data, options, record_events(&mut expected))
             .unwrap();
         let mut source = ObservedRead::new(&data);
         source.short_read = 7;
@@ -391,31 +376,18 @@ fn checkpoint_callbacks_and_summaries_match_slice_order_for_both_options() {
 
 #[test]
 fn main_schema_limit_keeps_typed_cause() {
-    let frames = truncated_group_frame();
-    let mut data = replay_preamble();
-    data.extend(chunk(1, &replay_data(&frames, frames.len())));
+    let data = replay_frames(&truncated_group_frame());
     let error = ReplayReader
         .read_bounded(
             &mut &data[..],
             data.len(),
             ReadOptions::default()
-                .with_schema_limits(
-                    SchemaLimits::default()
-                        .with_max_groups(1)
-                        .with_max_field_slots(7),
-                )
+                .with_schema_limits(schema_limits(1, 7))
                 .with_checkpoints(false),
-            |_| Ok::<(), Infallible>(()),
+            accept_event,
         )
         .unwrap_err();
-    assert_eq!(
-        schema_cause(&error),
-        Some(&SchemaError::ResourceLimit {
-            resource: "field slots",
-            requested: 8,
-            limit: 7,
-        })
-    );
+    assert_limit(&error, "field slots", 8, 7);
 }
 
 #[test]
@@ -436,25 +408,14 @@ fn checkpoint_schema_limit_keeps_typed_cause() {
             &mut &data[..],
             data.len(),
             ReadOptions::default()
-                .with_schema_limits(
-                    SchemaLimits::default()
-                        .with_max_groups(0)
-                        .with_max_field_slots(0),
-                )
+                .with_schema_limits(schema_limits(0, 0))
                 .with_checkpoints(true),
-            |_| Ok::<(), Infallible>(()),
+            accept_event,
         )
         .unwrap_err();
     assert!(matches!(
         error,
         ReadError::Replay(ReplayError::CheckpointSchema { .. })
     ));
-    assert_eq!(
-        schema_cause(&error),
-        Some(&SchemaError::ResourceLimit {
-            resource: "export groups",
-            requested: 1,
-            limit: 0,
-        })
-    );
+    assert_limit(&error, "export groups", 1, 0);
 }

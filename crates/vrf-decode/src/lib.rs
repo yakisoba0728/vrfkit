@@ -1,48 +1,14 @@
-//! Type-aware field decoders for Unreal Engine replay primitives: every field
-//! update arrives as raw bits, and this crate turns them into typed values.
+//! Type-aware readers for Unreal Engine replay fields.
 //!
-//! # Design: additive overlay
+//! [`decode_field`] reads a window of one declared [`FieldType`]. With the
+//! `overlay` feature, `resolve_overlay` selects a reader from the live
+//! declaration. Missing names, unknown mappings and explicit raw or skip
+//! entries have separate counters. Only a failed typed decode increments
+//! `decoded_err`. The caller keeps the original window in either case.
 //!
-//! Raw bits are always preserved. A successful decode fills one `value_*`
-//! slot; a failure leaves them all `None` and increments an error counter, so
-//! an unknown field or a layout change loses nothing, it only lacks a typed
-//! value. Nothing here ever substitutes a plausible value for one it could not
-//! read.
-//!
-//! [`decode_field`] reads one declared [`FieldType`]. The type and its reader
-//! describe how many bits it consumes. Three optional decoders use the
-//! field's name or array shape. They handle RepLayout arrays, named struct
-//! blobs and `EffectContainer` arrays. The last of these produces a JSON
-//! array in `value_str`.
-//!
-//! # Module map
-//!
-//! | Module | What it owns |
-//! |--------|--------------|
-//! | `types` | The model structs and their `Display` forms |
-//! | `decode` | `FieldType`, `DecodedValue` and the dispatch; `scalar` and `geometry` hold the readers |
-//! | `ftext` | The strict `FText` history-tree reader |
-//! | `overlay` | The `(group_path, field_name)` table, its hash index and the resolution order |
-//! | `table` | The overlay table, maintained here; `tools/apply_type_corrections.py` rewrites its counts |
-//! | `checksum_table`, `scoped_types` | GENERATED -- never hand-edited |
-//! | `array` | The RepLayout dynamic-array walker and the nesting schema |
-//! | `structs` | The three named struct blobs, one module each |
-//! | `effect` | The `EffectContainer` arrays: framing, elements, JSON |
-//! | `wire` | Exact zero padding and minimal packed integers for strict routes |
-//! | `connection_status` | Opt-in reader for player connection status arrays |
-//! | `cnc` | ClassNetCache RPC framing for groups the replay never declared |
-//! | `fastarray` | FastArray custom-delta framing |
-//! | `cellular_patch` | Opt-in cellular patch grid RPC decoder |
-//! | `continuous_effects` | Opt-in continuous-effect stop decoder |
-//! | `damage_assists` | Opt-in AssistsList decoder for damage notifications |
-//! | `gameplay_effects` | Opt-in ActiveGameplayEffects item decoder |
-//! | `input_event` | Opt-in input capture variant decoder |
-//! | `melee` | Complete melee impact calls and individual HitResult windows |
-//! | `notifications` | Complete halo and timed-bomb notification calls |
-//! | `reset_pose` | Opt-in reader for character reset transforms |
-//! | `replicated` | Inventory, reward, asset, voice, ability tuning and force-module arrays |
-//! | `temporary_death` | Opt-in reader for temporary-death section changes |
-//! | `unique_net_id` | Opt-in reader for the observed Riot PlayerState UniqueId |
+//! The [module index](#modules) lists the specialized readers, including
+//! [`life_changes`] for complete section arrays. The checksum and scoped
+//! lookup tables are generated. Update the source evidence to change them.
 //!
 //! # Feature flags
 //!
@@ -83,6 +49,7 @@ pub mod fastarray;
 
 pub mod gameplay_effects;
 
+pub mod hit_result;
 pub mod input_event;
 pub mod life_changes;
 pub mod melee;
@@ -99,9 +66,6 @@ pub mod unique_net_id;
 mod array;
 #[cfg(feature = "overlay")]
 mod checksum_table;
-/// Decoder for the `EffectContainer` arrays RPCs carry as `FloatValues` /
-/// `ObjectValues` / `VectorValues`, wired into the export through
-/// [`effect::decode_effect_blob_json`]. See the module docs.
 #[cfg(feature = "effect")]
 pub mod effect;
 #[cfg(any(feature = "effect", feature = "structs"))]
@@ -153,10 +117,35 @@ pub use overlay::{
 #[cfg(feature = "overlay")]
 pub use table::{OVERLAY_HANDLE_TABLE, OVERLAY_TABLE};
 
-/// Hex fixtures for array, effect and struct-blob tests.
-#[cfg(all(test, any(feature = "array", feature = "effect", feature = "structs")))]
+#[cfg(test)]
 pub(crate) mod test_bits {
-    /// Bytes from hex digits; whitespace between them is ignored.
+    use vrf_testkit::{BitWrite, BitWriter};
+
+    pub(crate) fn array(count: u32, rows: impl IntoIterator<Item = (u32, BitWriter)>) -> BitWriter {
+        let mut w = BitWriter::new();
+        w.int_packed(count);
+        for (index, fields) in rows {
+            w.int_packed(index + 1).extend_bits(&fields).int_packed(0);
+        }
+        w.int_packed(0);
+        w
+    }
+
+    pub(crate) fn overlong(bits: &[bool], start: usize) -> BitWriter {
+        assert!(!bits[start]);
+        let mut bad = bits.to_vec();
+        bad[start] = true;
+        bad.splice(start + 8..start + 8, [false; 8]);
+        bad
+    }
+
+    pub(crate) fn field(w: &mut BitWriter, handle: u32, bits: &[bool]) {
+        w.int_packed(handle + 1)
+            .int_packed(bits.len() as u32)
+            .extend_bits(bits);
+    }
+
+    #[cfg(any(feature = "array", feature = "effect", feature = "structs"))]
     pub(crate) fn hex(digits: &str) -> Vec<u8> {
         let clean: Vec<u8> = digits
             .bytes()

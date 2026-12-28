@@ -1,21 +1,6 @@
 use super::*;
+use crate::test_bits::{array, field};
 use vrf_testkit::{BitWrite, BitWriter};
-
-fn array(count: u32, rows: impl IntoIterator<Item = (u32, BitWriter)>) -> BitWriter {
-    let mut w = BitWriter::new();
-    w.int_packed(count);
-    for (index, fields) in rows {
-        w.int_packed(index + 1).extend_bits(&fields).int_packed(0);
-    }
-    w.int_packed(0);
-    w
-}
-
-fn field(w: &mut BitWriter, handle: u32, bits: &BitWriter) {
-    w.int_packed(handle + 1)
-        .int_packed(bits.bit_len())
-        .extend_bits(bits);
-}
 
 fn refs(h: u32, cap: u32, rows: &[(u32, u32)]) -> BitWriter {
     array(
@@ -357,6 +342,7 @@ fn reward_updates_preserve_each_word_and_all_declared_members() {
         let update = &decoded.writes[0];
         assert_eq!(update.index, 6);
         assert_eq!(update.words, words.map(|word| Some(word.to_le_bytes())));
+        assert!(update.word_writes().eq(words.into_iter().enumerate()));
         assert_eq!(update.name.as_deref(), Some("Example"));
         assert_eq!(
             update.localized_name,
@@ -417,6 +403,8 @@ fn sparse_rewards_distinguish_zero_absence_truncation_and_no_writes() {
     };
     b.words[4] = Some([0; 4]);
     assert_eq!(delta.writes, [a, b]);
+    assert!(delta.writes[0].word_writes().eq([(1, 0)]));
+    assert!(delta.writes[1].word_writes().eq([(4, 0)]));
     assert_eq!(
         delta
             .writes
@@ -503,54 +491,51 @@ fn tuning(v: AbilityTuningValues) -> BitWriter {
     row
 }
 
-const CLASS: AbilityTuningValues = AbilityTuningValues {
-    tag_index: 130,
-    type_code: 3,
-    bool_value: true,
-    int_value: 0,
-    float_value: 0.,
-    class_net_guid: 129,
-};
+const fn values(
+    tag_index: u32,
+    type_code: u8,
+    bool_value: bool,
+    int_value: i32,
+    float_value: f32,
+    class_net_guid: u32,
+) -> AbilityTuningValues {
+    AbilityTuningValues {
+        tag_index,
+        type_code,
+        bool_value,
+        int_value,
+        float_value,
+        class_net_guid,
+    }
+}
+
+const CLASS: AbilityTuningValues = values(130, 3, true, 0, 0., 129);
+
+fn tuning_rows(items: &[AbilityTuningValues]) -> BitWriter {
+    array(
+        items.len() as u32,
+        (0..).zip(items.iter().copied().map(tuning)),
+    )
+}
+
+fn read_tunings(bits: BitWriter) -> Result<Vec<AbilityTuningValues>> {
+    let (raw, n) = bits.finish();
+    ability_tunings(&raw, n)
+}
 
 #[test]
 fn ability_tunings_preserve_all_six_members_including_explicit_zeroes() {
     let items = [
         CLASS,
-        AbilityTuningValues {
-            tag_index: 3,
-            type_code: 2,
-            bool_value: false,
-            float_value: 1.5,
-            class_net_guid: 0,
-            ..CLASS
-        },
-        AbilityTuningValues {
-            tag_index: 127,
-            type_code: 1,
-            bool_value: false,
-            int_value: 7,
-            class_net_guid: 0,
-            ..CLASS
-        },
-        AbilityTuningValues {
-            tag_index: 128,
-            type_code: 0,
-            bool_value: false,
-            class_net_guid: 0,
-            ..CLASS
-        },
+        values(3, 2, false, 0, 1.5, 0),
+        values(127, 1, false, 7, 0., 0),
+        values(128, 0, false, 0, 0., 0),
     ];
-    let w = array(
-        4,
-        items
-            .iter()
-            .enumerate()
-            .map(|(i, v)| (i as u32, tuning(*v))),
-    );
+    let w = tuning_rows(&items);
     assert_eq!(exact(&w, ability_tunings), items);
     let one = array(1, [(0, tuning(CLASS))]);
     assert_eq!(one.len(), 228);
-    exact(&one, ability_tunings);
+    assert_eq!(exact(&one, ability_tunings), [CLASS]);
     // Every member handle and width, then both terminators.
     for pos in [16, 48, 67, 84, 132, 180, 212, 220] {
         let mut corrupt = one.clone();
@@ -571,147 +556,261 @@ fn ability_tunings_preserve_all_six_members_including_explicit_zeroes() {
 
 #[test]
 fn ability_tunings_refuse_ambiguous_tags_and_noncanonical_windows() {
-    let read = |w: BitWriter| {
-        let (raw, n) = w.finish();
-        ability_tunings(&raw, n)
-    };
-    let pair = |v| read(array(2, [(0, tuning(CLASS)), (1, tuning(v))]));
-    assert!(pair(CLASS).is_err());
+    let pair = |v| read_tunings(tuning_rows(&[CLASS, v]));
     let second = AbilityTuningValues {
         tag_index: 5,
         ..CLASS
     };
+    assert_eq!(pair(CLASS), Err(Error::Value));
     assert_eq!(pair(second).unwrap(), [CLASS, second]);
+    let reject = |v| assert_eq!(pair(v), Err(Error::Value), "{v:?}");
     for tag_index in [0, 16384, u32::MAX] {
-        assert!(
-            pair(AbilityTuningValues {
-                tag_index,
-                ..second
-            })
-            .is_err()
-        );
+        reject(AbilityTuningValues {
+            tag_index,
+            ..second
+        });
     }
     for class_net_guid in [1, 127, 128, 16385, u32::MAX] {
-        assert!(
-            pair(AbilityTuningValues {
-                class_net_guid,
-                ..second
-            })
-            .is_err()
-        );
+        reject(AbilityTuningValues {
+            class_net_guid,
+            ..second
+        });
     }
     for float_value in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
-        assert!(
-            pair(AbilityTuningValues {
-                float_value,
-                ..second
-            })
-            .is_err()
-        );
+        reject(AbilityTuningValues {
+            float_value,
+            ..second
+        });
     }
     for type_code in 4..8 {
-        assert!(
-            pair(AbilityTuningValues {
-                type_code,
-                ..second
-            })
-            .is_err()
-        );
+        reject(AbilityTuningValues {
+            type_code,
+            ..second
+        });
     }
-    assert!(read(array(0, [])).is_err());
-    assert!(read(array(1, [(1, tuning(CLASS))])).is_err());
-    assert!(read(array(2, [(0, tuning(CLASS))])).is_err());
+    for w in [
+        array(0, []),
+        array(1, [(1, tuning(CLASS))]),
+        array(2, [(0, tuning(CLASS))]),
+    ] {
+        assert_eq!(read_tunings(w), Err(Error::Layout));
+    }
     for count in [19, 20] {
-        let w = array(
-            count,
-            (0..count).map(|i| {
-                (
-                    i,
-                    tuning(AbilityTuningValues {
-                        tag_index: 1 + i,
-                        ..CLASS
-                    }),
-                )
-            }),
+        let items: Vec<_> = (1..=count)
+            .map(|tag_index| AbilityTuningValues { tag_index, ..CLASS })
+            .collect();
+        assert_eq!(
+            read_tunings(tuning_rows(&items)),
+            if count == 19 {
+                Ok(items)
+            } else {
+                Err(Error::Layout)
+            }
         );
-        assert_eq!(read(w).is_ok(), count == 19);
     }
     for offset in [32, 196] {
         let mut w = array(1, [(0, tuning(CLASS))]);
         w[offset + 8..offset + 16].fill(false);
-        assert!(read(w).is_err());
+        assert!(read_tunings(w).is_err());
     }
 }
 
 #[test]
 fn tuning_layout_refuses_unmeasured_counts_and_contradictory_members() {
-    let base = AbilityTuningValues {
-        type_code: 0,
-        bool_value: false,
-        class_net_guid: 0,
-        ..CLASS
-    };
     for v in [
-        AbilityTuningValues {
-            int_value: 1,
-            ..base
-        },
-        AbilityTuningValues {
-            float_value: 0.5,
-            ..base
-        },
-        AbilityTuningValues {
-            class_net_guid: 129,
-            ..base
-        },
-        AbilityTuningValues {
-            type_code: 1,
-            ..base
-        },
-        AbilityTuningValues {
-            type_code: 1,
-            int_value: -1,
-            ..base
-        },
-        AbilityTuningValues {
-            type_code: 2,
-            bool_value: true,
-            ..base
-        },
-        AbilityTuningValues {
-            type_code: 2,
-            float_value: -0.,
-            ..base
-        },
-        AbilityTuningValues {
-            int_value: 1,
-            ..CLASS
-        },
-        AbilityTuningValues {
-            class_net_guid: 0,
-            ..CLASS
-        },
+        values(130, 0, false, 1, 0., 0),
+        values(130, 0, false, 0, 0.5, 0),
+        values(130, 0, false, 0, 0., 129),
+        values(130, 1, false, 0, 0., 0),
+        values(130, 1, false, -1, 0., 0),
+        values(130, 2, true, 0, 0., 0),
+        values(130, 2, false, 0, -0., 0),
+        values(130, 3, true, 1, 0., 129),
+        values(130, 3, true, 0, 0., 0),
     ] {
-        let (raw, bits) = array(1, [(0, tuning(v))]).finish();
-        assert!(ability_tunings(&raw, bits).is_err(), "{v:?}");
+        assert_eq!(read_tunings(tuning_rows(&[v])), Err(Error::Value), "{v:?}");
     }
     for count in 1..=19 {
-        let (raw, bits) = array(
-            count,
-            (0..count).map(|i| {
-                (
-                    i,
-                    tuning(AbilityTuningValues {
-                        tag_index: 5 + i,
-                        ..base
-                    }),
-                )
-            }),
-        )
-        .finish();
+        let items: Vec<_> = (5..5 + count)
+            .map(|tag| values(tag, 0, false, 0, 0., 0))
+            .collect();
+        let result = read_tunings(tuning_rows(&items));
         assert_eq!(
-            ability_tunings(&raw, bits).is_ok(),
-            matches!(count, 1..=7 | 9 | 10 | 14 | 19)
+            result,
+            match count {
+                1..=7 | 9 | 10 | 14 | 19 => Ok(items),
+                _ => Err(Error::Layout),
+            }
         );
+    }
+}
+
+fn selection(legacy: bool, charm: u32, maps: Option<u32>, nested: &[(u32, u32)]) -> BitWriter {
+    let mut row = BitWriter::new();
+    for (i, value) in [3, 129, 131, 133, charm, 0].into_iter().enumerate() {
+        field(&mut row, 3 + i as u32, BitWriter::new().int_packed(value));
+    }
+    for (i, word) in [i32::MIN, 1, -1, 0].into_iter().enumerate() {
+        field(&mut row, 9 + i as u32, BitWriter::new().i32(word));
+    }
+    if let Some(width) = maps {
+        field(&mut row, 13, BitWriter::new().bits(0, width));
+    }
+    if !nested.is_empty() {
+        let h = if legacy { 14 } else { 13 };
+        let attached = array(
+            nested.len() as u32,
+            nested.iter().enumerate().map(|(i, &(socket, item))| {
+                let mut pair = BitWriter::new();
+                field(&mut pair, h + 1, BitWriter::new().int_packed(socket));
+                field(&mut pair, h + 2, BitWriter::new().int_packed(item));
+                (i as u32, pair)
+            }),
+        );
+        field(&mut row, h, &attached);
+    }
+    row
+}
+
+#[test]
+fn selection_layout_preserves_zero_width_presence_and_dense_attachment_pairs() {
+    assert!(SelectionLayout::for_branch("11.06").is_none());
+    for (version, legacy) in [
+        ("11.06", true),
+        ("11.08", true),
+        ("11.09", false),
+        ("china-13.11", false),
+    ] {
+        let layout =
+            SelectionLayout::for_branch(&format!("++Ares-Core+release-{version}")).unwrap();
+        let maps = legacy.then_some(0);
+        let present = selection(legacy, 0, maps, &[(135, 137), (139, 141)]);
+        let absent = selection(legacy, 0, maps, &[]);
+        let w = array(2, [(0, present), (1, absent)]);
+        let results = exact(&w, |raw, bits| layout.decode(raw, bits));
+        let item = &results[0];
+        assert_eq!(item.guid, AssetId([i32::MIN, 1, -1, 0]));
+        assert_eq!(item.dynamic_mappings_present, legacy);
+        assert_eq!(item.leaf_count(), 14 + usize::from(legacy));
+        assert!(item.references().eq([3, 129, 131, 133, 135, 137, 139, 141]));
+        assert_eq!(
+            item.attachments[1],
+            SelectionAttachment {
+                socket: 139,
+                attachment: 141
+            }
+        );
+        assert!(results[1].attachments.is_empty());
+        assert_eq!(results[1].charm_level, 0);
+    }
+}
+
+#[test]
+fn selection_layout_rejects_shifted_missing_and_nonempty_mappings() {
+    for legacy in [false, true] {
+        let layout = if legacy {
+            SelectionLayout::WithMappings
+        } else {
+            SelectionLayout::Standard
+        };
+        let maps = legacy.then_some(0);
+        for bad in [
+            selection(legacy, 0, Some(1), &[]),
+            selection(legacy, 0, (!legacy).then_some(0), &[]),
+            selection(legacy, 135, maps, &[]),
+            selection(legacy, 0, maps, &[(135, 0)]),
+            selection(legacy, 0, maps, &[(135, 138)]),
+            selection(!legacy, 0, maps, &[(135, 137)]),
+            selection(legacy, 0, maps, &[(135, 137); 3]),
+        ] {
+            let (raw, bits) = array(1, [(0, bad)]).finish();
+            assert!(layout.decode(&raw, bits).is_err());
+        }
+        let (raw, bits) = array(2, [(1, selection(legacy, 0, maps, &[]))]).finish();
+        assert!(layout.decode(&raw, bits).is_err());
+    }
+}
+
+#[test]
+fn actor_lists_preserve_holes_nulls_static_references_and_clears() {
+    for parent in [0, 1] {
+        let read = |raw: &[u8], bits| ReferenceList::actors(raw, bits, parent);
+        let updates = [
+            refs(parent + 1, 3, &[(1, 0), (2, 16385)]),
+            refs(parent + 1, 3, &[(0, 220), (2, 220)]),
+            refs(parent + 1, 2, &[]).int_packed(0).clone(),
+            refs(parent + 1, 0, &[]),
+        ];
+        let mut slots = Vec::new();
+        for (i, w) in updates.iter().enumerate() {
+            let list = exact(w, read);
+            assert_eq!(list.extra_zero(), i == 2);
+            assert_eq!(list.is_complete(), i == 3);
+            list.apply(&mut slots);
+            assert_eq!(slots.len(), list.capacity() as usize);
+            assert_eq!(
+                slots,
+                match i {
+                    0 => vec![None, Some(0), Some(16385)],
+                    1 => vec![Some(220), Some(0), Some(220)],
+                    2 => vec![Some(220), Some(0)],
+                    _ => vec![],
+                }
+            );
+        }
+    }
+}
+
+#[test]
+fn projectile_lists_preserve_repeated_positions_and_sparse_appends() {
+    let read = ReferenceList::requested_ignore_actors;
+    let mut slots = Vec::new();
+    let initial = [220, 222, 0, 224, 222, 0, 224];
+    let rows: Vec<_> = (0..).zip(initial).collect();
+    let first = exact(&refs(5, 7, &rows), read);
+    assert!(first.is_complete());
+    first.apply(&mut slots);
+    assert!(slots.iter().copied().eq(initial.map(Some)));
+    let append = exact(&refs(5, 9, &[(7, 224), (8, 16384)]), read);
+    assert_eq!(append.writes(), [(7, 224), (8, 16384)]);
+    append.apply(&mut slots);
+    assert_eq!(slots[7..], [Some(224), Some(16384)]);
+    assert!(slots[..7].iter().copied().eq(initial.map(Some)));
+    let end = exact(&refs(5, 87, &[(86, 256)]), read);
+    end.apply(&mut slots);
+    assert!(slots[9..86].iter().all(Option::is_none));
+    assert_eq!(slots[86], Some(256));
+}
+
+#[test]
+fn references_refuse_out_of_order_slots_inexact_windows_and_unmeasured_shapes() {
+    for w in [
+        refs(1, 15, &[(0, 220)]),
+        refs(1, 2, &[(0, 220), (0, 222)]),
+        refs(1, 2, &[(1, 220), (0, 222)]),
+        refs(1, 1, &[(1, 220)]),
+        refs(2, 1, &[(0, 220)]),
+        refs(1, 1, &[(0, 2)]),
+        refs(1, 1, &[(0, 1 << 21)]),
+        refs(1, 1, &[(0, 220)]).int_packed(0).clone(),
+        refs(1, 2, &[]),
+        refs(1, 2, &[]).int_packed(1).clone(),
+        refs(1, 0, &[]).int_packed(0).clone(),
+    ] {
+        let (raw, bits) = w.finish();
+        assert!(ReferenceList::actors(&raw, bits, 0).is_err());
+    }
+    assert_eq!(ReferenceList::actors(&[], 0, u32::MAX), Err(Error::Scope));
+    for w in [
+        refs(5, 0, &[]),
+        refs(5, 2, &[]),
+        refs(5, 88, &[(87, 222)]),
+        refs(5, 2, &[(0, 220)]),
+        refs(5, 4, &[(1, 220), (3, 222)]),
+        refs(5, 4, &[(1, 220), (2, 221), (3, 222)]),
+        refs(5, 1, &[(0, 221)]),
+    ] {
+        let (raw, bits) = w.finish();
+        assert!(ReferenceList::requested_ignore_actors(&raw, bits).is_err());
     }
 }

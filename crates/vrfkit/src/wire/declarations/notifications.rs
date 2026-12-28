@@ -37,22 +37,20 @@ pub(crate) const BEEP: Spec = Spec {
     decoder: Notification::MulticastBeep,
 };
 
-fn character(path: &str) -> bool {
-    let Some((name, class)) = path.rsplit('/').next().and_then(|p| p.split_once('.')) else {
-        return false;
-    };
-    path.starts_with("/Game/Characters/")
+pub(in crate::wire) fn character_slot(path: &str) -> Option<u32> {
+    let (name, class) = path.rsplit('/').next()?.split_once('.')?;
+    (path.starts_with("/Game/Characters/")
         && !path.contains(':')
         && name.ends_with("_PC")
-        && class.strip_suffix("_C_ClassNetCache") == Some(name)
+        && class.strip_suffix("_C_ClassNetCache") == Some(name))
+    .then_some(u32::from(path == MAGE))
 }
 
 impl Spec {
     fn check_origin(&self, cache: &NetGuidCache, row: &FieldRecord) -> Result<(), Error> {
         let path = row.group_path.as_ref();
         let slot = if self.route == Route::HaloAction {
-            require(character(path))?;
-            u32::from(path == MAGE)
+            character_slot(path).ok_or(Error::Declaration)?
         } else {
             require(path == BOMB)?;
             1

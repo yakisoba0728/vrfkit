@@ -22,6 +22,12 @@ impl Fixture {
         f
     }
 
+    pub(super) fn equipped() -> Self {
+        let mut f = Self::bound();
+        f.single(ITEM);
+        f
+    }
+
     pub(super) fn single(&mut self, item: u32) {
         self.fields.push(FieldRecord {
             object_net_guid: Some(18),
@@ -106,7 +112,7 @@ fn match_only_consecutive_prior_calls_keep_future_controls_and_sparse_item_evide
     let latest = f.multi(2, &[(0, 204)]);
     f.heal(900, 1.);
     f.heal(980, 2.);
-    f.add(array(1, [(0, cast(1.))]));
+    f.add(first_slot(cast(1.)));
     f.add(target(3.));
     f.multi(2, &[(0, 204), (1, 206)]);
     f.heal(1040, 7.);
@@ -168,10 +174,9 @@ fn match_only_consecutive_prior_calls_keep_future_controls_and_sparse_item_evide
 
 #[test]
 fn later_calls_are_controls_only_even_in_the_same_packet() {
-    let mut f = Fixture::bound();
-    f.single(ITEM);
+    let mut f = Fixture::equipped();
     f.heal(901, 1.);
-    f.add(array(1, [(0, cast(3.))]));
+    f.add(first_slot(cast(3.)));
     f.heal(1000, 2.);
     f.add(one(13, one(17, amount(1.))));
     f.add(target(6.));
@@ -199,11 +204,10 @@ fn later_calls_are_controls_only_even_in_the_same_packet() {
 
 #[test]
 fn float32_ties_do_not_consume_either_candidate() {
-    let mut f = Fixture::bound();
-    f.single(ITEM);
+    let mut f = Fixture::equipped();
     f.heal(920, 16777216.);
     f.heal(940, 1.);
-    f.add(array(1, [(0, cast(16777216.))]));
+    f.add(first_slot(cast(16777216.)));
     let h = f.collect().unwrap();
     let Prefix::Unresolved(Reason::AmbiguousSum, Some(a)) = result(&h, 0) else {
         panic!()
@@ -215,8 +219,7 @@ fn float32_ties_do_not_consume_either_candidate() {
 #[test]
 fn the_latest_binding_must_be_unique_earlier_and_owned_by_this_character() {
     for variant in 0..7 {
-        let mut f = Fixture::bound();
-        f.single(ITEM);
+        let mut f = Fixture::equipped();
         let expected = match variant {
             0 => {
                 f.single(202);
@@ -267,21 +270,19 @@ fn invalid_contributions_or_out_of_order_writes_invalidate_the_comparison() {
         (1., -1., 930),
         (f32::MAX, f32::MAX, 930),
     ] {
-        let mut f = Fixture::bound();
-        f.single(ITEM);
+        let mut f = Fixture::equipped();
         f.heal(900, first);
         f.heal(time, second);
-        f.add(array(1, [(0, cast(1.))]));
+        f.add(first_slot(cast(1.)));
         assert_eq!(f.collect(), Err(Error::Counter));
     }
 }
 
 #[test]
 fn inherited_targets_and_unmeasured_labels_cannot_take_calls() {
-    let mut f = Fixture::bound();
-    f.single(ITEM);
+    let mut f = Fixture::equipped();
     f.heal(1000, 2.);
-    f.add(array(1, [(0, cast(2.))]));
+    f.add(first_slot(cast(2.)));
     f.add(one(13, one(18, one(19, guid(18)))));
     f.add(one(13, one(15, text(window::REPORT, "Other"))));
     let h = f.collect().unwrap();
@@ -303,5 +304,5 @@ fn multi_item_payload_and_annotation_must_agree() {
     };
     delta.writes[1].1 = 204;
     f.heal(960, 1.);
-    assert!(matches!(f.collect(), Err(Error::Inventory)));
+    assert_eq!(f.collect(), Err(Error::Inventory));
 }

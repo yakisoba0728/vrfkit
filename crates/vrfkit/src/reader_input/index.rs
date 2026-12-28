@@ -129,10 +129,27 @@ impl CheckpointReader {
     /// favor of the later file ordinal. Returns `None` before the first time.
     #[must_use]
     pub fn at_or_before(&self, time_ms: u32) -> Option<CheckpointLocation> {
+        self.in_window(..=time_ms)
+            .max_by_key(|c| (c.time1, c.checkpoint_index))
+    }
+
+    /// Smallest header `time1` at or after `time_ms`, breaking ties by
+    /// earliest file ordinal. Actual frame times require [`Self::read`].
+    #[must_use]
+    pub fn at_or_after(&self, time_ms: u32) -> Option<CheckpointLocation> {
+        self.in_window(time_ms..)
+            .min_by_key(|c| (c.time1, c.checkpoint_index))
+    }
+
+    /// Select by header `time1` in milliseconds. Preserve file order and ties.
+    /// The index can be queried without decoding any snapshot.
+    pub fn in_window(
+        &self,
+        times: impl std::ops::RangeBounds<u32>,
+    ) -> impl DoubleEndedIterator<Item = CheckpointLocation> {
         self.locations
             .iter()
-            .filter(|c| c.time1 <= time_ms)
-            .max_by_key(|c| (c.time1, c.checkpoint_index))
+            .filter(move |c| times.contains(&c.time1))
             .copied()
     }
 
