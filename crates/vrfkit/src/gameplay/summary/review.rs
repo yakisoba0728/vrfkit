@@ -8,7 +8,9 @@ pub(in crate::gameplay) mod rpc;
 pub(in crate::gameplay) use context::{Context, Cursor};
 
 use super::{MatchBuilder, MatchError, MatchSummary, RosterBuilder, combat};
-use crate::gameplay::{abilities, counters::Origin, economy, lives, scores, spike, ultimates};
+use crate::gameplay::{
+    InputTimeline, abilities, counters::Origin, economy, items, lives, scores, spike, ultimates,
+};
 use crate::{ReadError, ReadOptions, ReplayEvent, ReplayReader, ReplaySummary, wire::Route};
 use thiserror::Error;
 
@@ -23,6 +25,10 @@ pub struct Selection {
     pub orbs: bool,
     pub rewards: bool,
     pub streaks: bool,
+    /// Primary and sidearm custody. Add combat for fatal release links.
+    pub items: bool,
+    /// Includes items and the independent input timeline.
+    pub item_inputs: bool,
 }
 
 impl Selection {
@@ -36,6 +42,8 @@ impl Selection {
             orbs: true,
             rewards: true,
             streaks: true,
+            items: true,
+            item_inputs: true,
         }
     }
 
@@ -43,9 +51,12 @@ impl Selection {
     #[must_use]
     pub fn wire_routes(self) -> Vec<Route> {
         let mut routes = Vec::new();
-        if self.combat || self.ultimates {
+        if self.combat || self.ultimates || self.items || self.item_inputs {
             routes.extend_from_slice(MatchBuilder::WIRE_ROUTES);
             routes.extend_from_slice(lives::Builder::WIRE_ROUTES);
+        }
+        if self.item_inputs {
+            routes.extend_from_slice(InputTimeline::WIRE_ROUTES);
         }
         if self.combat {
             routes.extend_from_slice(scores::Builder::WIRE_ROUTES);
@@ -93,6 +104,7 @@ pub struct History {
     pub orbs: Option<ultimates::orbs::History>,
     pub rewards: Option<ultimates::rewards::History>,
     pub streaks: Option<economy::streaks::History>,
+    pub items: Option<items::History>,
 }
 
 /// One physical record scan shared by the selected projections.
@@ -108,6 +120,7 @@ pub struct Builder {
     orbs: Option<ultimates::orbs::Builder>,
     rewards: Option<ultimates::rewards::Builder>,
     streaks: Option<economy::streaks::Builder>,
+    items: Option<items::Builder>,
 }
 
 impl Default for Builder {
@@ -123,7 +136,10 @@ impl Builder {
             context: Context::default(),
             error: None,
             roster: RosterBuilder::default(),
-            game: (selection.combat || selection.ultimates)
+            game: (selection.combat
+                || selection.ultimates
+                || selection.items
+                || selection.item_inputs)
                 .then(|| Ok(MatchBuilder::without_roster())),
             economy: selection
                 .economy
@@ -137,6 +153,8 @@ impl Builder {
             rewards: (selection.rewards || selection.ultimates)
                 .then(ultimates::rewards::Builder::default),
             streaks: selection.streaks.then(economy::streaks::Builder::default),
+            items: (selection.items || selection.item_inputs)
+                .then(|| items::Builder::new(selection.item_inputs)),
         }
     }
 
@@ -202,6 +220,9 @@ impl Builder {
                 b.observe(self.context.actors(), *batch, row, version);
             }
         }
+        if let Some(b) = &mut self.items {
+            b.observe(event, first, &self.context);
+        }
         if let Some(b) = &mut self.ultimates {
             b.observe(event, first, &self.context);
         }
@@ -253,7 +274,16 @@ impl Builder {
                 ))
             })
             .transpose()?;
+        let items = self.items.map(|b| {
+            b.finish(
+                replay,
+                &self.context,
+                game.as_ref().and_then(|g| g.as_ref().ok()),
+                combat.as_ref().and_then(|c| c.as_ref().ok()),
+            )
+        });
         Ok(History {
+            items,
             game,
             economy,
             combat,

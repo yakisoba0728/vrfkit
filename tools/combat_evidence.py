@@ -103,6 +103,7 @@ class Fatal:
     victim_controller: int | None
     dealer_controller: int | None
     kill_ms: int | None = None
+    fatal_health: bool = False
 
     @property
     def opposed_credit(self):
@@ -537,6 +538,10 @@ class _Claims:
                 dead = bool(earlier is not None and not any(
                     earlier < j < i and who == dealer for j, who in reader.revives))
             prior[victim, number] = i
+            health = [s for s in p.get("LifeChangeEvents", ()) if
+                      reader.roster.registry.get(s["ChangedComponent"]) == ("HealthDamageSection", pawn)]
+            fatal_health = (len(health) == 1 and health[0]["LifeResult"] == 0
+                            and health[0]["bAliveAfterChange"] is False)
             yield Fatal(
                 i, hit["time_ms"], event and event["event_row_ordinal"], event and event["time1"],
                 number, victim, pawn, origin, state, source, dealer, p.get("KillCreditPlayerState"),
@@ -545,7 +550,8 @@ class _Claims:
                 kill and kill["physical_parent_row_ordinal"], kill and kill["element_index"],
                 kill and kill["actor_net_guid"], tuple(checks), paired, verified, cause != "blast",
                 tuple(self.assistant(hit, link, number, a, verified) for a in link["assists"]),
-                reader.notification(hit, dealer), dead, victim_owner, dealer_owner, kill and kill["time_ms"])
+                reader.notification(hit, dealer), dead, victim_owner, dealer_owner, kill and kill["time_ms"],
+                fatal_health)
 
 
 def build(directory: Path | str) -> Evidence:

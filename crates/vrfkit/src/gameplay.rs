@@ -83,6 +83,7 @@ pub mod firing;
 pub mod health;
 mod identity;
 mod inputs;
+pub mod items;
 pub mod lives;
 mod records;
 mod roster;
