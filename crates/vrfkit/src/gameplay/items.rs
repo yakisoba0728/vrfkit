@@ -9,6 +9,7 @@
 mod capture;
 mod index;
 mod ledger;
+mod lifts;
 mod requests;
 #[cfg(test)]
 mod tests;
@@ -204,6 +205,39 @@ pub struct Proxy {
 pub struct Origin {
     pub position: Position,
     pub location: [f64; 3],
+}
+
+/// Class of the live target of a checked telekinesis reference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum LiftKind {
+    Gun,
+    Spike,
+}
+
+/// An ability's positive target write plus prior source and target evidence.
+/// A pickup call at clear is a separate witness. Only a validated gun and
+/// recipient slot can yield a [`Receipt`] via [`History::receipt_for_lift`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct Lift {
+    pub ability: Generation,
+    pub item: Generation,
+    pub kind: LiftKind,
+    pub body: u32,
+    pub player: u32,
+    pub owner: Write,
+    pub instigator: Write,
+    pub creator: Write,
+    pub start: Write,
+    /// Earlier, unique start vector in this exact packet. Never carried over.
+    pub origin: Option<Origin>,
+    pub target: Option<Write>,
+    pub clear: Option<Write>,
+    pub pickup: Option<Pickup>,
+    /// Item lifetime end, separate from the passive's later clear.
+    pub closed_ms: Option<u32>,
+    pub close_row: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -421,6 +455,9 @@ pub struct History {
     pub releases: Vec<Release>,
     pub receipts: Vec<Receipt>,
     pub storage: Vec<Storage>,
+    /// Live gun and Spike targets in physical order.
+    pub lifts: Vec<Lift>,
+    /// Gun lifts with independent ground and attachment evidence.
     pub pulls: Vec<Pull>,
     pub inputs: Vec<Input>,
     /// Includes independently targeted map objects, with no receipt implied.
@@ -490,6 +527,25 @@ impl History {
                 .and_then(|w| w.value)
                 == Some(item.generation.guid)
         })
+    }
+
+    /// Each positive reference with a verified prior reciprocal caster.
+    pub fn lifts_by(&self, player: u32) -> impl Iterator<Item = &Lift> {
+        self.lifts.iter().filter(move |p| p.player == player)
+    }
+
+    /// A matching pickup call alone is insufficient for gun custody.
+    #[must_use]
+    pub fn receipt_for_lift(&self, lift: &Lift) -> Option<&Receipt> {
+        if lift.kind != LiftKind::Gun {
+            return None;
+        }
+        index::one(self.for_item(lift.item).filter(|r| {
+            r.pull
+                .is_some_and(|p| p.start == lift.start && p.ability == lift.ability)
+                && r.holder.player == lift.player
+                && r.holder.body == lift.body
+        }))
     }
 
     pub fn complete_storage(&self) -> impl Iterator<Item = &Storage> {

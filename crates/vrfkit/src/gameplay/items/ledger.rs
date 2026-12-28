@@ -1,7 +1,7 @@
 //! Project each ordered Owner history. Retain all original edges, including
 //! rejected proofs. Other independent evidence cannot fill a missing link.
 use super::{
-    index::{View, at, one, prior, value},
+    index::{View, at, one, value},
     *,
 };
 use crate::gameplay::{MatchSummary, combat, summary::association::associate};
@@ -50,60 +50,51 @@ impl View<'_> {
         ground: Proxy,
         end: Option<u32>,
         relaunch: Option<Proxy>,
+        terminal: bool,
     ) -> Option<Pull> {
         let b = self.book;
         let t = ground.closed_ms?;
-        if end.is_some_and(|e| e <= t) || !self.live(item.guid, t) {
-            return None;
-        }
-        let start = one(b.pulling.get(&(item.guid, t))?.iter().copied())?;
-        if value(b.single(item.guid, Member::Attachment, t)) != Some(0) {
-            return None;
-        }
-        let passive = start.actor();
-        let body = value(prior(b.seq(passive, Member::Owner), start.row()))?;
-        if !self.live(passive, t)
-            || body == 0
-            || [Member::Instigator, Member::Creator]
-                .into_iter()
-                .any(|k| value(prior(b.seq(passive, k), start.row())) != Some(body))
+        if end.is_some_and(|e| e <= t)
+            || value(b.single(item.guid, Member::Attachment, t)) != Some(0)
         {
             return None;
         }
-        let player = self.body_before(body, start.position)?;
-        let seq = b.seq(passive, Member::Pulled);
-        let pos = seq.partition_point(|w| w.row() < start.row());
-        if pos != 0 && seq[pos - 1].value != Some(0) {
+        let start = one(b.pulling.get(&(item.guid, t))?.iter().copied())?;
+        let lift = self.lift(start)?;
+        if lift.kind != LiftKind::Gun || lift.item != item || self.next_pulled(start) != lift.clear
+        {
             return None;
         }
-        let clear = seq.get(pos + 1).copied();
+        let clear = lift.clear;
         if let Some(flight) = relaunch {
             let c = clear?;
             let t = end?;
-            if c.value != Some(0)
-                || c.time_ms() < t
+            if c.time_ms() < t
                 || flight.closed_ms.is_some_and(|v| c.time_ms() >= v)
                 || value(at(b.seq(item.guid, Member::Attachment), t.checked_sub(1)?)) != Some(0)
             {
                 return None;
             }
-        } else if clear.is_some_and(|c| c.value != Some(0) || Some(c.time_ms()) != end) {
-            return None;
+        } else if let Some(c) = clear {
+            // A gun can close during the lift. A later passive clear cannot
+            // prolong its lifetime or supply a pickup at the clear clock.
+            let t = end?;
+            if c.time_ms() != t && !(terminal && lift.closed_ms == Some(t) && c.time_ms() > t) {
+                return None;
+            }
         }
-        let ended_ms =
-            end.filter(|&ms| clear.is_some() || self.close(passive).is_some_and(|c| c.time == ms));
+        let ended_ms = end.filter(|&ms| {
+            clear.is_some() || self.close(start.actor()).is_some_and(|c| c.time == ms)
+        });
         Some(Pull {
             item,
-            ability: self.generation(passive)?,
+            ability: lift.ability,
             ground: ground.actor,
-            body,
-            player,
+            body: lift.body,
+            player: lift.player,
             start,
-            origin: b
-                .origins
-                .get(&(passive, t))
-                .and_then(|v| one(v.iter().copied())),
-            target: b.single(passive, Member::UsableTarget, t),
+            origin: lift.origin,
+            target: lift.target,
             clear,
             receipt_row: None,
             ended_ms,
@@ -541,7 +532,7 @@ impl<'v, 'a> Track<'v, 'a> {
         };
         if let Some(prior) = self.proxy.filter(|p| p.closed_ms != Some(t)) {
             if before == Ground && (after == Body || proxy.is_some() && failures.is_empty()) {
-                pull = self.view.pull(self.item, prior, Some(t), proxy);
+                pull = self.view.pull(self.item, prior, Some(t), proxy, false);
             }
             if let Some(p) = pull {
                 self.out.pulls.push(p);
@@ -632,7 +623,10 @@ impl<'v, 'a> Track<'v, 'a> {
         let pull = self
             .proxy
             .filter(|_| self.kind == Kind::Ground)
-            .and_then(|proxy| self.view.pull(self.item, proxy, terminal.time_ms, None));
+            .and_then(|proxy| {
+                self.view
+                    .pull(self.item, proxy, terminal.time_ms, None, true)
+            });
         if let Some(p) = pull {
             self.out.pulls.push(p);
         }

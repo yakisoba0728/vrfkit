@@ -20,7 +20,7 @@ pub(super) const GROUND: &str =
     "/Game/Weapons/WeaponPickups/EquippableGroundPickup.EquippableGroundPickup_C";
 pub(super) const DECOY: &str =
     "/Game/Characters/Stealth/S0/Ability_4/Pawn_Stealth_4_Decoy_V2.Pawn_Stealth_4_Decoy_V2_C";
-const PASSIVE: &str = "/Game/Characters/Paprika/S0/Passive/Ability_Paprika_Passive_Telekinesis.Ability_Paprika_Passive_Telekinesis_C";
+pub(super) const PASSIVE: &str = "/Game/Characters/Paprika/S0/Passive/Ability_Paprika_Passive_Telekinesis.Ability_Paprika_Passive_Telekinesis_C";
 const INVENTORY: &str = "/Script/ShooterGame.AresInventory";
 const SINGLE: &str = "/Script/ShooterGame.ItemSlot";
 const PURCHASE: &str = "/Script/ShooterGame.PurchasedItemComponent";
@@ -481,6 +481,7 @@ impl Book {
                             location: point.to_array(),
                         });
                 } else {
+                    self.invalid_origins.insert((id, f.time_ms));
                     self.output.refused.push(at.field_row_ordinal);
                 }
                 return;

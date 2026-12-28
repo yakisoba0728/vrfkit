@@ -327,3 +327,78 @@ class Custody(unittest.TestCase):
         self.assertEqual(p.proxies[2].relaunch_call.first.row, 40)
         self.assertEqual([u.first.row for u in h.unconfirmed()], [40])
         self.assertFalse(list(h.held_at(14, 4)))
+
+    def test_lift_call_requires_a_reciprocal_slot_before_receipt(self):
+        for valid in (True, False):
+            b = setup("pull")
+            if not valid:
+                b.contents.pop((4, 104))
+            h = finish(b)
+            lift, = h.lifts_by(14)
+            self.assertEqual((lift.kind, lift.body, lift.pickup.first.row), ("gun", 4, 60))
+            self.assertEqual(h.receipt_for_lift(lift) is not None, valid)
+
+    def test_lift_closes_at_item_destruction_before_the_passive_clear(self):
+        b = setup("pull")
+        b.writes[20, q.OWNER].pop()
+        b.writes[20, q.SOURCE].pop()
+        b.writes[20, q.ATTACH].pop()
+        b.contents.pop((4, 104))
+        b.pickups.clear()
+        b.picked.clear()
+        b.actors.add(40, dict(actor_net_guid=20, event="close", time_ms=5,
+                              packet_id=5, channel_index=20, class_path=GUN))
+        h = finish(b)
+        p, = h.pulls
+        self.assertEqual((p.ended_ms, p.clear.time_ms, h.lifts[0].closed_ms), (5, 6, 5))
+        self.assertEqual(h.items[0].at(4).kind, "pull")
+        self.assertIsNone(h.items[0].at(5))
+        self.assertFalse(h.receipts)
+
+    def test_a_spike_and_a_matching_call_are_not_a_gun_receipt(self):
+        b = setup("pull")
+        b.paths[20] = q.SPIKE
+        del b.guns[20]
+        b.writes[26, q.START].clear()
+        h = finish(b)
+        lift, = h.lifts
+        self.assertEqual((lift.kind, lift.pickup.player), ("spike", 14))
+        self.assertIsNone(lift.origin)
+        self.assertIsNone(h.receipt_for_lift(lift))
+        self.assertFalse(h.pulls)
+
+    def test_lift_origin_only_joins_an_earlier_unique_write_in_the_exact_packet(self):
+        for changes in (dict(row=43), dict(packet_id=3), dict(component=96), dict(value=None), None):
+            b = setup("pull")
+            seq = b.writes[26, q.START]
+            if changes:
+                seq[0] = seq[0]._replace(**changes)
+            else:
+                seq.append(seq[0])
+            h = finish(b)
+            self.assertIsNone(h.lifts[0].origin)
+            self.assertIsNone(h.pulls[0].origin)
+            self.assertEqual(len(h.receipts), 1)
+
+    def test_future_ownership_or_nonunique_lift_refuses_the_join(self):
+        for case in ("actor", "creator", "rival"):
+            b = setup("pull")
+            if case == "rival":
+                put(b, 43, 28, q.PULLED, 20)
+            elif case == "creator":
+                seq = b.writes[26, q.CREATOR]
+                seq[0] = seq[0]._replace(packet_id=5)
+            else:
+                b.actors.opens[20]["packet_id"] = 5
+            h = finish(b)
+            self.assertFalse(h.lifts)
+            self.assertFalse(h.pulls)
+            self.assertFalse(h.receipts)
+
+    def test_misnamed_passive_handle_invalidates_its_previous_binding(self):
+        b = setup("pull")
+        bad = dict(actor_net_guid=26, object_net_guid=None, group_path=q.PASSIVE, handle=58,
+                   field_name=None, time_ms=3, packet_id=3, channel_index=26)
+        b.observe(None, 35, bad)
+        self.assertIsNone(b.writes[26, q.CREATOR][-1].value)
+        self.assertFalse(finish(b).lifts)

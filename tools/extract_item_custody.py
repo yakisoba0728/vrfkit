@@ -49,6 +49,8 @@ START, USABLE = "LevitateTargetStart Location", "UsableTarget"
 BUYER, ASSET = "PurchasingPlayerState", "Purchaseable"
 PURCHASE_SOURCE, SESSION = "PurchasableTransactionSource", "bIsCurrentSessionPurchase"
 PROXY = {FLIGHT: "flight", GROUND: "ground"}
+SPIKE = "/Game/Equippables/Bomb/BombEquippable.BombEquippable_C"
+PASSIVE_FIELDS = {11: OWNER, 13: SOURCE, 58: CREATOR, 59: USABLE, 60: START, 61: PULLED}
 
 
 class Generation(NamedTuple):
@@ -155,6 +157,26 @@ class Proxy(NamedTuple):
     close_row: int | None
     # Same-ms pickup call and restriction without reciprocal body custody.
     relaunch_call: Pickup | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class Lift:
+    """A live gun or Spike target. A pickup call does not prove custody."""
+    ability: Generation
+    item: Generation
+    kind: str
+    body: int
+    player: int
+    owner: Write
+    instigator: Write
+    creator: Write
+    start: Write
+    origin: Write | None
+    target: Write | None
+    clear: Write | None
+    pickup: Pickup | None
+    closed_ms: int | None
+    close_row: int | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -305,6 +327,7 @@ class History:
     hand_writes: tuple[Write, ...] = ()
     pulled_writes: tuple[Write, ...] = ()
     origins: tuple[Write, ...] = ()
+    lifts: tuple[Lift, ...] = ()
 
     def item(self, generation):
         return next((item for item in self.items if item.generation == generation), None)
@@ -338,6 +361,17 @@ class History:
             body = item.at(time_ms).holder.body
             if _value(self.hand_evidence(body, time_ms)) == item.generation.guid:
                 yield item
+
+    def lifts_by(self, player):
+        return (lift for lift in self.lifts if lift.player == player)
+
+    def receipt_for_lift(self, lift):
+        """Only a verified recipient slot on this gun can supply a receipt."""
+        if lift.kind == "gun":
+            return _one(r for r in self.for_item(lift.item)
+                        if r.pull and r.pull.start == lift.start and r.pull.ability == lift.ability
+                        and r.holder.player == lift.player and r.holder.body == lift.body)
+        return None
 
     def complete_storage(self):
         return (s for s in self.storage if s.complete)
@@ -514,7 +548,7 @@ PURCHASE_FIELDS = {SESSION, PURCHASE_SOURCE, BUYER, ASSET}
 def _mask(lives):
     from wire_bits import group_slots
     calls = group_slots(life_stream.CACHES, lives.handles)
-    groups = pa.array([TEAM, requests.CACHE])
+    groups = pa.array([TEAM, requests.CACHE, PASSIVE])
     members = pa.array(sorted(set.union(GUN_FIELDS, INVENTORY_FIELDS, PURCHASE_FIELDS,
                                         *ROLES.values(), {"Money", "Contents", STORE})))
     series = "^(" + "|".join((*life_stream.ROUTES, PICKUP)) + ")"
@@ -630,7 +664,9 @@ class _Book:
         for i, row in inventory.dict_rows(directory / "fields.parquet"):
             key, group, h = row["field_name"] or "", row["group_path"], row["handle"]
             require_field_clock(i, row)
-            if key.startswith(PICKUP):
+            if group == PASSIVE:
+                self.observe(ledger, i, row)
+            elif key.startswith(PICKUP):
                 pickup_rows.append((i, row))
             elif key.startswith(life_stream.ROUTES) or group in life_stream.CACHES and h in lives.handles:
                 lives.rows.append((i, row))
@@ -666,6 +702,8 @@ class _Book:
     def observe(self, ledger, i, row):
         actor, obj, group = row["actor_net_guid"], row["object_net_guid"], row["group_path"]
         path, key, h = self.paths.get(actor), row["field_name"], row["handle"]
+        if group == path == PASSIVE:
+            key = PASSIVE_FIELDS.get(h, key)
         if key == OWNER and group in (*life_stream.PLAYER_STATE_GROUPS, life_stream.OWNER):
             self.roster.observe(i, row)
             return
@@ -690,6 +728,8 @@ class _Book:
         try:
             if not self.actors.on_channel(row):
                 raise WireError("item_channel")
+            if group == path == PASSIVE and key != row["field_name"]:
+                raise WireError("passive_field")
             value = read(*args)
         except WireError:
             self.refused.append(i)
@@ -874,38 +914,83 @@ class _Book:
                      self.single(actor, SILENT, t), end and end["time_ms"],
                      end and end["physical_row_ordinal"])
 
-    def pull(self, item, ground, end, relaunch=None):
-        t = ground.closed_ms
-        if t is None or t >= end or not self.live(item.guid, t):
+    def next_pulled(self, start):
+        seq = self.seq(start.actor, PULLED)
+        pos = bisect_right(seq, start.row, key=lambda w: w.row)
+        return seq[pos] if pos < len(seq) else None
+
+    def lift(self, start):
+        item, actor, t = start.value, start.actor, start.time_ms
+        if (not item or self.paths.get(actor) != PASSIVE or not self.live(actor, t)
+                or not self.live(item, t) or not self.actors.at(item, start.clock())
+                or not self.actors.at(actor, start.clock())
+                or _one(self.pulling.get((item, t), ())) != start
+                or self.single(actor, PULLED, t) != start):
             return None
-        start = _one(self.pulling.get((item.guid, t), ()))
-        if not start or _value(self.single(item.guid, ATTACH, t)) != 0:
+        if item in self.guns:
+            kind = "gun"
+        elif self.paths.get(item) == SPIKE:
+            kind = "spike"
+        else:
             return None
-        passive = start.actor
-        prior = [_value(_prior(self.seq(passive, key), start.row)) for key in (OWNER, SOURCE, CREATOR)]
-        if not prior[0] or prior.count(prior[0]) != 3 or not self.live(passive, t):
+        prev = _prior(self.seq(actor, PULLED), start.row)
+        if prev and prev.value != 0:
             return None
-        body = prior[0]
+        roles = [_prior(self.seq(actor, key), start.row) for key in (OWNER, SOURCE, CREATOR)]
+        body = _value(roles[0])
+        if not body or any(not w or w.value != body or w.packet_id > start.packet_id or w.time_ms > t
+                           for w in roles):
+            return None
         link = self.roster.body(body, start.clock(), start.row)
         if not link:
             return None
-        seq = self.seq(passive, PULLED)
-        pos = bisect_left(seq, start.row, key=lambda w: w.row)
-        if pos and seq[pos - 1].value != 0:
+        player = link["player_state_net_guid"]
+
+        def earlier(key):
+            w = self.single(actor, key, t)
+            if (w and w.packet_id == start.packet_id and w.row < start.row
+                    and w.component == start.component and (key != START or w.value is not None)):
+                return w
             return None
-        clear = seq[pos + 1] if pos + 1 < len(seq) else None
+
+        clear = self.next_pulled(start)
+        if (clear and (clear.value != 0 or clear.time_ms < t or clear.packet_id < start.packet_id
+                       or not self.actors.at(actor, clear.clock()))):
+            clear = None
+        pickup = None
+        if clear:
+            call = _one(self.picked.get((item, clear.time_ms), ()))
+            if (call and call.first.actor == body and call.player == player and call.first.row > start.row
+                    and call.first.packet_id >= start.packet_id and self.actors.at(item, call.first.clock())):
+                pickup = call
+        end = self.close(item)
+        return Lift(self.generation(actor), self.generation(item), kind, body, player,
+                    *roles, start, earlier(START), earlier(USABLE), clear, pickup,
+                    end and end["time_ms"], end and end["physical_row_ordinal"])
+
+    def pull(self, item, ground, end, relaunch=None, *, terminal=False):
+        t = ground.closed_ms
+        if t is None or t >= end or _value(self.single(item.guid, ATTACH, t)) != 0:
+            return None
+        start = _one(self.pulling.get((item.guid, t), ()))
+        lift = start and self.lift(start)
+        if (not lift or lift.kind != "gun" or lift.item != item
+                or self.next_pulled(start) != lift.clear):
+            return None
+        clear = lift.clear
         if relaunch:
-            if (not clear or clear.value != 0 or clear.time_ms < end
+            if (not clear or clear.time_ms < end
                     or relaunch.closed_ms is not None and clear.time_ms >= relaunch.closed_ms
                     or _value(_at(self.seq(item.guid, ATTACH), end, before=True)) != 0):
                 return None
-        elif clear and (clear.value != 0 or clear.time_ms != end):
-            return None
-        closed = self.close(passive)
+        elif clear and clear.time_ms != end:
+            # A terminal item can close before the passive clears its pointer.
+            if not terminal or lift.closed_ms != end or clear.time_ms < end:
+                return None
+        closed = self.close(start.actor)
         ended = end if clear or closed and closed["time_ms"] == end else None
-        return Pull(item, self.generation(passive), ground.actor, body, link["player_state_net_guid"],
-                    start, self.single(passive, START, t), self.single(passive, USABLE, t),
-                    clear, None, ended, relaunch and relaunch.actor)
+        return Pull(item, lift.ability, ground.actor, lift.body, lift.player,
+                    start, lift.origin, lift.target, clear, None, ended, relaunch and relaunch.actor)
 
     def relation(self, prior, holder, at):
         if prior == holder:
@@ -1170,7 +1255,7 @@ class _Track:
         pull = None
         if self.kind == "ground":
             end = terminal.time_ms if terminal.time_ms is not None else 1 << 32
-            pull = b.pull(self.item, self.proxy, end)
+            pull = b.pull(self.item, self.proxy, end, terminal=True)
             if pull:
                 self.pulls.append(pull)
         self.interval(terminal.time_ms, terminal.close_row, pull)
@@ -1237,13 +1322,15 @@ def _assemble(book, deaths):
         return tuple(sorted((w for (_, key), seq in book.writes.items() if key in keys
                              for w in seq), key=lambda w: w.row))
 
+    pulled = fields({PULLED})
+    lifts = tuple(lift for w in pulled if (lift := book.lift(w)) is not None)
     return History(tuple(items), tuple(book.pickups), releases, tuple(receipts), tuple(storage),
                    tuple(pulls), book.inputs, tuple(sorted(book.refused)), tuple(decoys),
                    sum(p.first.value in book.guns for p in book.pickups),
                    sum(map(len, book.positive.values())), sum(map(len, book.departures.values())),
                    book.input_calls, book.input_calls is not None, deaths is not None,
-                   fields({USABLE}), fields({EQUIP, LEGACY_EQUIP}), fields({PULLED}),
-                   tuple(w for w in fields({START}) if w.value is not None))
+                   fields({USABLE}), fields({EQUIP, LEGACY_EQUIP}), pulled,
+                   tuple(w for w in fields({START}) if w.value is not None), lifts)
 
 
 def build(directory: Path | str, *, with_inputs=True, with_combat=True) -> History:

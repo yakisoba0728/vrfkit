@@ -127,7 +127,7 @@ fn transfer(route: Route, collect: bool) -> (Context, Book) {
         roles(&mut b, 52, 30);
     }
     if route == Route::Pull {
-        actor(&mut c, 26, "Passive", "open", 1);
+        actor(&mut c, 26, capture::PASSIVE, "open", 1);
         b.push(write(16, 26, Member::Owner, 4));
         b.push(write(17, 26, Member::Instigator, 4));
         b.push(write(18, 26, Member::Creator, 4));
@@ -143,7 +143,7 @@ fn transfer(route: Route, collect: bool) -> (Context, Book) {
         if collect {
             b.push(write(68, 26, Member::Pulled, 0));
         } else {
-            actor(&mut c, 26, "Passive", "close", 6);
+            actor(&mut c, 26, capture::PASSIVE, "close", 6);
             actor(&mut c, 20, GUN, "close", 6);
         }
     }
@@ -442,7 +442,7 @@ fn a_return_can_be_verified_without_claiming_a_complete_storage_cycle() {
 fn interrupted_pull_does_not_inherit_a_subsequent_receipt() {
     for clear in [Some(78), None, Some(58), Some(98)] {
         let (mut c, mut b) = transfer(Route::Ground, false);
-        actor(&mut c, 26, "Passive", "open", 1);
+        actor(&mut c, 26, capture::PASSIVE, "open", 1);
         b.push(write(16, 26, Member::Owner, 4));
         b.push(write(17, 26, Member::Instigator, 4));
         b.push(write(18, 26, Member::Creator, 4));
@@ -482,5 +482,117 @@ fn interrupted_pull_does_not_inherit_a_subsequent_receipt() {
             [Kind::Pull, Kind::Flight, Kind::Ground, Kind::Body]
         );
         assert_eq!(h.pulled_writes.len(), 2);
+    }
+}
+
+#[test]
+fn a_lift_alone_never_proves_a_gun_receipt() {
+    for valid in [false, true] {
+        let (c, mut b) = transfer(Route::Pull, true);
+        if !valid {
+            b.fields.remove(&(4, Member::ItemSlot(0)));
+        }
+        let h = b.finish(&c, None, None);
+        let lift = h.lifts_by(14).next().unwrap();
+        assert_eq!(lift.kind, LiftKind::Gun);
+        assert_eq!(lift.body, 4);
+        assert_eq!(lift.pickup.unwrap().first.row(), 60);
+        assert_eq!(h.receipt_for_lift(lift).is_some(), valid);
+        let mut different = *lift;
+        different.item.opening += 1;
+        assert!(h.receipt_for_lift(&different).is_none());
+    }
+}
+
+#[test]
+fn item_close_bounds_a_lift_before_the_later_passive_clear() {
+    let (mut c, mut b) = transfer(Route::Ground, false);
+    actor(&mut c, 26, capture::PASSIVE, "open", 1);
+    b.push(write(16, 26, Member::Owner, 4));
+    b.push(write(17, 26, Member::Instigator, 4));
+    b.push(write(18, 26, Member::Creator, 4));
+    b.push(write(40, 20, Member::Attachment, 0));
+    b.push(write(42, 26, Member::Pulled, 20));
+    actor(&mut c, 20, GUN, "close", 5);
+    b.push(write(78, 26, Member::Pulled, 0));
+    let h = b.finish(&c, None, None);
+    let p = h.pulls[0];
+    assert_eq!((p.ended_ms, p.clear.unwrap().time_ms()), (Some(5), 7));
+    assert_eq!(h.lifts[0].closed_ms, Some(5));
+    assert!(h.receipts.is_empty());
+    assert_eq!(h.items[0].at(4).unwrap().kind, Kind::Pull);
+    assert!(h.items[0].at(5).is_none());
+}
+
+#[test]
+fn a_spike_lift_is_not_a_gun_even_with_a_matching_call() {
+    let (mut c, mut b) = initial();
+    actor(
+        &mut c,
+        24,
+        "/Game/Equippables/Bomb/BombEquippable.BombEquippable_C",
+        "open",
+        1,
+    );
+    actor(&mut c, 26, capture::PASSIVE, "open", 1);
+    b.push(write(16, 26, Member::Owner, 4));
+    b.push(write(17, 26, Member::Instigator, 4));
+    b.push(write(18, 26, Member::Creator, 4));
+    b.push(write(42, 26, Member::Pulled, 24));
+    b.push(write(68, 26, Member::Pulled, 0));
+    b.output.pickups.push(Pickup {
+        first: write(60, 4, Member::Pickup, 24),
+        last_row: 60,
+        dropped: None,
+        player: None,
+    });
+    let h = b.finish(&c, None, None);
+    let lift = h.lifts[0];
+    assert_eq!(lift.kind, LiftKind::Spike);
+    assert!(lift.origin.is_none());
+    assert_eq!(lift.pickup.unwrap().player, Some(14));
+    assert!(h.receipt_for_lift(&lift).is_none());
+    assert!(h.pulls.is_empty());
+}
+
+#[test]
+fn only_a_unique_prior_origin_from_the_exact_same_packet_can_join() {
+    for case in 0..5 {
+        let (c, mut b) = transfer(Route::Pull, true);
+        let entries = b.origins.get_mut(&(26, 4)).unwrap();
+        match case {
+            0 => entries[0].position.source.packet_id -= 1,
+            1 => entries[0].position.field_row_ordinal += 2,
+            2 => entries[0].position.source.channel_index += 1,
+            3 => entries.push(entries[0]),
+            _ => {
+                b.invalid_origins.insert((26, 4));
+            }
+        }
+        let h = b.finish(&c, None, None);
+        assert!(h.lifts[0].origin.is_none());
+        assert!(h.pulls[0].origin.is_none());
+        assert_eq!(h.receipts.len(), 1);
+    }
+}
+
+#[test]
+fn a_future_source_or_competing_positive_write_cannot_establish_a_lift() {
+    for case in 0..3 {
+        let (mut c, mut b) = transfer(Route::Pull, true);
+        match case {
+            0 => {
+                b.fields.get_mut(&(26, Member::Creator)).unwrap()[0]
+                    .position
+                    .source
+                    .packet_id = 9
+            }
+            1 => b.push(write(43, 28, Member::Pulled, 20)),
+            _ => actor(&mut c, 20, GUN, "open", 8),
+        }
+        let h = b.finish(&c, None, None);
+        assert!(h.lifts.is_empty());
+        assert!(h.pulls.is_empty());
+        assert!(h.receipts.is_empty());
     }
 }

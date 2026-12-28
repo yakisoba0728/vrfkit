@@ -43,6 +43,7 @@ pub(super) struct Book {
     pub fields: BTreeMap<(u32, Member), Vec<Write>>,
     contents: BTreeMap<Key, Vec<Write>>,
     pub origins: BTreeMap<Key, Vec<Origin>>,
+    pub invalid_origins: BTreeSet<Key>,
     pub raised: BTreeMap<u32, Vec<u64>>,
     pub requests: Vec<requests::Request>,
     pub fulfills: BTreeMap<u32, (u32, Position)>,
@@ -262,6 +263,12 @@ impl Book {
             rounds: game.map(|g| &g.rounds),
         };
         let mut out = ledger::assemble(&view, game, combat);
+        out.lifts = self
+            .output
+            .pulled_writes
+            .iter()
+            .filter_map(|&w| view.lift(w))
+            .collect();
         out.pickups = self.output.pickups;
         out.inputs = self.output.inputs;
         out.usable_targets = self.output.usable_targets;
