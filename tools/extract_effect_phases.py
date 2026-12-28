@@ -16,7 +16,7 @@ from typing import NamedTuple
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from ability_classes import CHARACTER_CLASSES
+from ability_classes import ABILITY_CLASSES, CHARACTER_CLASSES
 from ability_lineage import Lifetime, Position
 import ability_resources as resources
 from atomic_io import load_manifest
@@ -32,11 +32,13 @@ from export_scan import character_asset
 from inventory_slots import BUILDS, row_reference
 import levitation
 from reload_evidence import MACHINE, STATE_MACHINE
+import recovered_rpcs
 from replication_schema import Declarations
+import rpc_signatures as sig
 import smoke_fields
 from team_state import GAME
 from wire_bits import (FIELDS, InputError, WireError, array_window, check_typed_column, exact_ref,
-                       field_scope, iter_selected, require_field_keys, same_coordinates, text_mask)
+                       field_scope, iter_selected, read_parquet, require_field_keys, same_coordinates, text_mask)
 
 
 @dataclass(frozen=True, slots=True)
@@ -293,6 +295,154 @@ class Span:
         return None if self.end is None else self.end.at.time_ms - self.first.at.time_ms
 
 
+class Trap(NamedTuple):
+    """A state write or a transition request. Codes are receiver specific."""
+    at: Position
+    component: str
+    code: int
+    transition: bool
+    alias: bool
+    counterpart: Position | None = None
+
+
+class Programs(NamedTuple):
+    timers: tuple[smoke_fields.Timer, ...]
+    settings: tuple[smoke_fields.Setting, ...]
+    smokes: tuple[smoke_fields.SmokeProgram, ...]
+    traps: tuple[Trap, ...]
+    refused: tuple[Refusal, ...]
+
+    def timers_for(self, actor):
+        return (v for v in self.timers if v.at.actor == actor)
+
+    def smoke(self, actor):
+        return next((v for v in self.smokes if v.lifetime.actor == actor), None)
+
+    def confirmed_traps(self):
+        return (v for v in self.traps if v.transition and v.counterpart is not None)
+
+
+_TIMER_ALIASES = frozenset(name for names in smoke_fields.TIMER_RECEIVERS.values()
+                           for name in names if name in sig.TIMERS)
+_TIMER_GROUPS = _TIMER_ALIASES | {sig.TIMER + sig.CNC}
+_TRAP_GROUPS = sig.TRAPS.keys() | {sig.TRAP, sig.TRAP + sig.CNC}
+_PROGRAM_GROUPS = _TIMER_GROUPS | _TRAP_GROUPS
+_PROGRAM_MASK = pa.array(sorted(_PROGRAM_GROUPS))
+_BARBED = "GameObject_Nox_BarbedWire_C"
+
+
+def _trap(row, at, path, component, schema):
+    cls = path.rsplit(".", 1)[-1]
+    group, name, checksum = row["group_path"], row["field_name"], row["compatible_checksum"]
+    alias = group in sig.TRAPS
+    if path not in ABILITY_CLASSES:
+        raise WireError("trap_class")
+    if alias:
+        codes = sig.TRAP_CODES[group].get(cls)
+        if (not codes or component != group or schema.build.removeprefix(sig.PREFIX) not in sig.TRAPS[group]):
+            raise WireError("trap_class")
+    else:
+        if cls != _BARBED or component != "Trap":
+            raise WireError("trap_class")
+        codes = {2, 4, 5, 6}
+    if any(schema.checkpoint_slots.get(g, {size}) != {size} for g, size in sig.TRAP_SLOTS.items()):
+        raise WireError("trap_slots")
+    schema.require(sig.TRAP, 2, "AuthCurrentState", 419838340)
+    h = row["handle"]
+    transition = group == sig.TRAP + sig.CNC or alias and name == sig.UNRESOLVED
+    if transition and alias:
+        _, code = smoke_fields.envelope(row, component, schema)
+        if row["bit_count"] != 37:
+            raise WireError("trap_width")
+    else:
+        if transition:
+            schema.require(group, 0, "MulticastTransitionToState", 1108685700)
+            schema.require(sig.TRANSITION.path, 0, "NewState", 1194457553)
+            expected = (0, "MulticastTransitionToState.NewState", 1194457553)
+        else:
+            expected = (2, None, None) if alias else (2, "AuthCurrentState", 419838340)
+        if (h, name, checksum) != expected:
+            raise WireError("trap_field")
+        recovered_rpcs.check_field(row, None if alias else "value_i64", "trap_projection")
+        code = small(row, 3, "value_i64")
+    if code not in (codes if transition else range(1, 6)):
+        raise WireError("trap_code")
+    return Trap(at, component, code, transition, alias)
+
+
+def _trap_links(traps, refused):
+    def key(at):
+        return at.actor, at.component, at.time_ms
+
+    blocked = {key(v.first) for v in refused if v.role == "trap"}
+    groups = defaultdict(lambda: ([], []))
+    for i, event in enumerate(traps):
+        groups[key(event.at), event.code][int(event.transition)].append(i)
+    output = list(traps)
+    for (identity, _), (states, commands) in groups.items():
+        if identity in blocked or len(states) != 1 or len(commands) != 1:
+            continue
+        s, c = states[0], commands[0]
+        if _before(traps[c].at, traps[s].at):
+            output[c] = traps[c]._replace(counterpart=traps[s].at)
+            output[s] = traps[s]._replace(counterpart=traps[c].at)
+    return tuple(output)
+
+
+def _program_schema(export, roster):
+    path = export / "checkpoint_export_groups.parquet"
+    slots = defaultdict(set)
+    if path.is_file():
+        groups = read_parquet(path, columns=["group_path", "declared_slots"])
+        include = pc.is_in(groups["group_path"], pa.array([*sig.TRAP_SLOTS, sig.TIMER + sig.CNC]))
+        for v in groups.filter(include).to_pylist():
+            slots[v["group_path"]].add(v["declared_slots"])
+    return recovered_rpcs.Schema(roster.build, roster.declared, slots)
+
+
+class _Programs:
+    def __init__(self, schema):
+        self.schema = schema
+        self.timers, self.traps, self.refused = [], [], []
+        self.clocks = {}
+
+    def observe(self, roster, at, row):
+        group = row["group_path"]
+        trap = group in _TRAP_GROUPS
+        if group in sig.TRAPS and row["field_name"] != sig.UNRESOLVED and row["handle"] != 2:
+            return
+        if group == sig.TRAP and row["handle"] != 2:
+            return
+        # A bare component can also carry ordinary property updates.
+        if group in _TIMER_ALIASES and row["field_name"] != sig.UNRESOLVED and row["handle"] != 0xFFFFFFFF:
+            return
+        try:
+            opened = roster.actors.on_channel(row)
+            obj = at.component
+            name, outer = roster.registry.get(obj, (None, None))
+            if (not opened or not at.actor or at.actor & 1 or not obj or obj & 1 or obj == at.actor
+                    or outer != at.actor):
+                raise WireError("program_owner")
+            key = at.actor, obj
+            last = self.clocks.get(key)
+            if last and not _before(last, at):
+                raise WireError("program_order")
+            self.clocks[key] = at
+            if trap:
+                self.traps.append(_trap(row, at, opened["class_path"], name, self.schema))
+            else:
+                self.timers.append(smoke_fields.timer(row, at, opened["class_path"], name, self.schema))
+        except InputError as e:
+            self.refused.append(Refusal(at, "trap" if trap else "timer", str(e)))
+
+    def finish(self, actors):
+        invalid = tuple(e.first for e in self.refused if e.role == "timer")
+        settings = smoke_fields.settings(self.timers, invalid)
+        smokes = tuple(smoke_fields.smoke_programs(actors, settings, invalid))
+        return Programs(tuple(self.timers), settings, smokes, _trap_links(self.traps, self.refused),
+                        tuple(self.refused))
+
+
 @dataclass(frozen=True, slots=True)
 class History:
     readings: tuple[Reading, ...]
@@ -305,6 +455,7 @@ class History:
     refused: tuple[Refusal, ...]
     blinds: blind_manager.Evidence | None
     effects: Effects | None
+    programs: Programs | None = None
 
     def for_actor(self, actor: int):
         return (r for r in self.readings if r.at.actor == actor)
@@ -354,12 +505,14 @@ _BOT_SLOT = {
 }
 
 
-def _selector(roster):
+def _selector(roster, with_programs=False):
     viper = pa.array([i for i, a in roster.actors.opens.items() if a["class_path"] in (SCREEN_ITEM, CLOUD_ITEM)],
                      type=pa.uint32())
 
     def mask(b):
         direct = text_mask(b, "field_name", pc.is_in, _NAMES)
+        if with_programs:
+            direct = pc.or_kleene(direct, text_mask(b, "group_path", pc.is_in, _PROGRAM_MASK))
         owners = pc.and_kleene(text_mask(b, "field_name", pc.equal, "Owner"),
                                text_mask(b, "group_path", pc.is_in, _OWNERS))
         if len(viper):
@@ -801,16 +954,21 @@ def _spans(transitions, refused, actors):
     return tuple(sorted(result, key=lambda s: s.first.at.row))
 
 
-def build(export: Path | str, *, with_blinds=True, with_effects=True) -> History:
+def build(export: Path | str, *, with_blinds=True, with_effects=True, with_programs=True) -> History:
     """Read main evidence in order. Recipient folds can be selected independently."""
     export = Path(export)
     roster = combat_stream.roster(export)
     if roster.build not in BUILDS:
         raise WireError("phase_build")
     reader = _Reader(roster)
-    with closing(iter_selected(export / "fields.parquet", FIELDS, _selector(roster))) as source:
+    programs = _Programs(_program_schema(export, roster)) if with_programs else None
+    with closing(iter_selected(export / "fields.parquet", FIELDS, _selector(roster, with_programs))) as source:
         for i, row in source:
-            reader.observe(i, row)
+            if programs and row["group_path"] in _PROGRAM_GROUPS:
+                require_field_keys(i, row)
+                programs.observe(roster, Position.read(i, row), row)
+            else:
+                reader.observe(i, row)
     refs = tuple(_bind_trails(v, reader.trails, roster.actors) for v in reader.references)
     loops = _loops(export, roster)
     transitions = _transitions(reader, loops)
@@ -819,4 +977,5 @@ def build(export: Path | str, *, with_blinds=True, with_effects=True) -> History
                    tuple(transitions), spans,
                    loops, tuple(sorted(reader.refused, key=lambda r: r.first.row)),
                    blind_manager.evidence(export, roster=roster) if with_blinds else None,
-                   effect_changes(export, roster=roster) if with_effects else None)
+                   effect_changes(export, roster=roster) if with_effects else None,
+                   programs.finish(roster.actors) if programs else None)

@@ -6,6 +6,11 @@ its own actor or component before it can participate in a comparison.
 """
 from __future__ import annotations
 
+from collections import defaultdict
+from typing import NamedTuple
+
+from ability_classes import ABILITY_CLASSES
+from ability_lineage import Lifetime, Position
 from ability_resources import MAGE, WRAITH
 from atomic_io import strict_json_loads
 from combat_reports import _typed
@@ -14,6 +19,8 @@ from effect_links import REFERENCES, actor_ref, witness
 from export_scan import character_asset, release_builds
 from inventory_slots import row_reference
 from reload_evidence import CURRENT, MACHINE, STATE_MACHINE
+import recovered_rpcs
+import rpc_signatures as sig
 from wire_bits import ExactBits, WireError, check_typed_column, empty_payload, field_scope, same_coordinates
 
 PREFIX = "++Ares-Core+release-"
@@ -213,3 +220,189 @@ def opening_state(row, roster) -> int:
     if value != 1:
         raise WireError("smoke_state_code")
     return value
+
+
+# The order in this tuple is the public program order. The commands retain
+# their own physical order, including a stop or a later reprogramming.
+SMOKE_TIMERS = ("ExpandTimer", "ActiveTimer", "EndTelegraph", "ContractTimer", "DestroyTimer")
+# The class catalogue is checked before its exact leaf can match.
+TIMER_RECEIVERS = {
+    "GameObject_Iris_E_Smoke_C": SMOKE_TIMERS,
+    "GameObject_Mage_E_WorldSmoke_C": SMOKE_TIMERS,
+    "GameObject_Rift_E_SmokeZone_C": SMOKE_TIMERS,
+    "GameObject_Rift_E_SmokeZone_Fake_C": ("ExpandTimer", "ActiveTimer", "ContractTimer", "DestroyTimer"),
+    "GameObject_Sarge_4_Smoke_ProductionNEW_C": SMOKE_TIMERS,
+    "GameObject_Smonk_NewSmoke_C": SMOKE_TIMERS,
+    "GameObject_Smonk_NewSmoke_PDS_C": SMOKE_TIMERS,
+    "GameObject_Wushu_4_SmokeZone_C": SMOKE_TIMERS,
+    "Zone_Wraith_4_Smoke_C": SMOKE_TIMERS,
+    "GameObject_Nox_StealthingTrap_Flash_2_C": ("BlindWindup", "RestealthTimer"),
+    "Projectile_C_Grenadier_Flash_C": ("BounceExplosionTimer", "Explosion Timer", "Telegraph Timer"),
+    "Projectile_C_Grenadier_Flash_Underhand_C": ("BounceExplosionTimer", "Explosion Timer", "Telegraph Timer"),
+    "Projectile_E_Aggrobot_DiscTurret_PowerWave_C": ("Bubble Timer", "Self Destruct Timer"),
+    "Patch_Aggrobot_C_ExplodeyPatch_C": ("BubbleTimer", "SyncedTimer"),
+    "Pawn_Aggrobot_SeekerNade_C": ("ChaseSelfDestructTimer", "SeekExplosionWindupTimer", "SeekSelfDestructTimer"),
+    "Gameobject_Grenadier_E_SuppressionPulse_C": ("Dagger Explosion Timer",),
+    "Projectile_Cashew_Q_ShellShockGrenade_Bounce_C": ("DestroyTimer", "Explosion Windup", "SyncedTimer"),
+    "Projectile_Cashew_Q_ShellShockGrenade_C": ("DestroyTimer", "Explosion Windup", "SyncedTimer"),
+    "Projectile_Phoenix_E_FlareCurve_Synced_C": ("DetonationSyncedTimer", "PreExplosionSyncedTimer"),
+    "Projectile_Phoenix_E_FlareCurve_Synced_Right_C": ("DetonationSyncedTimer", "PreExplosionSyncedTimer"),
+    "GameObject_Paprika_X_LevitateZone_C": ("DropGunsTimer",),
+    "Gameobject_Nox_DisarmPulse_C": ("EndJamTimer", "StartDelay"),
+    "Pawn_Stealth_4_Decoy_V2_C": ("Explosion Windup Timer",),
+    "GameObject_Cashew_Q_ShellShockGrenade_C": ("ExplosionDelayTimer", "WindupDelayTimer"),
+    "GameObject_Guide_E_HawkFlash_FlashSource_C": ("FirstFlashTimer",),
+    "Projectile_Guide_E_HawkFlash_C": ("Flash Duration Increase Timer",),
+    "Projectile_Paprika_Q_RedirectFlash_C": ("FlashWindup", "InitialFuseTimer", "RedirectFuseTimer"),
+    "Projectile_Paprika_Q_RedirectFlash_Underhand_C": ("FlashWindup", "InitialFuseTimer", "RedirectFuseTimer"),
+    "Projectile_Smonk_DecayNade_C": ("FuseTimer",),
+    "GameObject_Gumshoe_X_InterrogateHat_C": ("HatTravelDelay",),
+    "Projectile_Paprika_E_RedirectPull_C": ("InitialFuseTimer", "RedirectFuseTimer"),
+    "Projectile_Paprika_E_RedirectPull_Underhand_C": ("InitialFuseTimer", "RedirectFuseTimer"),
+    "Pawn_Clay_E_Boomba_C": ("PostSeekSelfDestructTimer",),
+    "GameObject_Mage_X_TidalWave_C": ("ReactivationTimer",),
+    "GameObject_Sprinter_Q_ElectricSphere_C": ("SyncedTimer",),
+    "Projectile_Breach_Q_ThroughWalls_Flash_C": ("SyncedTimer",),
+    "Projectile_Stealth_Q_BounceFlash_C": ("SyncedTimer",),
+    "GameObject_Paprika_4_PullBlast_C": ("SyncedTimerInitial",),
+    "GameObject_CableJamRoot_C": ("SyncedTimer_ActivateWalls",),
+    "Patch_Pandemic_X_Circular_C": ("SyncedTimer_Contract", "SyncedTimer_Expand"),
+    "Patch_Cable_4_NetToss_C": ("SyncedTimer_ExpireCanCatch", "SyncedTimer_WaitTimeBeforeCatch"),
+    "Patch_NetToss_C": ("SyncedTimer_ExpireCanCatch", "SyncedTimer_WaitTimeBeforeCatch"),
+    "GameObject_FishingHook_CageSphere_C": ("SyncedTimer_FullTimerForSpline",),
+    "Actor_FishingHook_C": ("SyncedTimer_LollipopHookTime", "SyncedTimer_StartHook"),
+    "GameObject_Sprinter_4_Tunnel_C": ("SyncedTimer_WallActivate",),
+    "GameObject_Nox_Wall_C": ("WallSpawnSyncedTimerComp",),
+    "GameObject_Smonk_Q_DecayExplosion_C": ("WindupTimer",),
+    "Pawn_Cashew_4_Spider_LockOn_C": ("WindupTimer",),
+}
+
+
+class Timer(NamedTuple):
+    """One component command. Expiry uses the movement clock, duration is a length."""
+    at: Position
+    component: str
+    kind: str
+    seconds: float | None
+    alias: bool
+
+
+class Setting(NamedTuple):
+    expiry: Timer
+    duration: Timer | None
+    # A stop and a new expiry are distinct later commands. An actor close
+    # without either supplies no inferred timer endpoint.
+    next_command: Timer | None
+
+
+class SmokeProgram(NamedTuple):
+    """Explicit opening settings. Only the Rift decoy omits the telegraph."""
+    lifetime: Lifetime
+    expand: Setting
+    active: Setting
+    telegraph: Setting | None
+    contract: Setting
+    destroy: Setting
+
+
+def _named_timer(row, component, schema):
+    path = sig.TIMER + sig.CNC
+    if schema.checkpoint_slots.get(path, {3}) != {3}:
+        raise WireError("timer_slots")
+    h = row["handle"]
+    if not (h == 0 or h == 1 and component in ("SyncedTimer_Expand", "SyncedTimer_Contract")):
+        raise WireError("timer_receiver")
+    f = (sig.EXPIRE, sig.DURATION)[h]
+    _, name, crc = f.fields[0]
+    schema.require(path, h, f.name, f.checksum)
+    schema.require(f.path, 0, name, crc)
+    if (row["field_name"] != f.name + "." + name or row["compatible_checksum"] != crc):
+        raise WireError("timer_parameter")
+    recovered_rpcs.check_field(row, "value_f64", "timer_projection")
+    value = scalar(row, "<f", "value_f64")
+    if value <= 0:
+        raise WireError("timer_seconds")
+    return h, value
+
+
+def envelope(row, component, schema):
+    """Require a complete ClassNetCache alias and exact declared arguments."""
+    if (row["field_name"] != sig.UNRESOLVED or row["handle"] != 0xFFFFFFFF
+            or row["group_path"] != component or row["compatible_checksum"] is not None):
+        raise WireError("phase_envelope")
+    recovered_rpcs.check_field(row, None, "phase_alias_projection")
+    decoded = recovered_rpcs.decode(component, row["raw_bits"], row["bit_count"], schema, {})
+    parameters = decoded["parameters"]
+    return decoded["function_handle"], parameters[0]["value"] if parameters else None
+
+
+def timer(row, at, path, component, schema):
+    """Use only after validating the live subobject and its actor outer."""
+    cls = path.rsplit(".", 1)[-1]
+    if path not in ABILITY_CLASSES or component not in TIMER_RECEIVERS.get(cls, ()):
+        raise WireError("timer_receiver")
+    alias = row["group_path"] != sig.TIMER + sig.CNC
+    if alias:
+        if component not in sig.TIMERS:
+            raise WireError("timer_alias")
+        slot, value = envelope(row, component, schema)
+        width = (67, 66 if value is not None else 18, 10)[slot]
+        if row["bit_count"] != width:
+            raise WireError("timer_width")
+        if slot == 1 and value is None and cls not in (
+                "GameObject_Wushu_4_SmokeZone_C", "GameObject_Rift_E_SmokeZone_C", "GameObject_Rift_E_SmokeZone_Fake_C"):
+            raise WireError("missing_duration")
+    else:
+        if component in sig.TIMERS:
+            raise WireError("named_timer")
+        slot, value = _named_timer(row, component, schema)
+    kind = ("expiry", "duration" if value is not None else "omitted_duration", "stop")[slot]
+    return Timer(at, component, kind, value, alias)
+
+
+def settings(commands, refused):
+    """Pair a duration once. Any rejected command breaks continuity."""
+    pending, active, result = {}, {}, []
+    for at, command in sorted([(t.at, t) for t in commands] + [(p, None) for p in refused],
+                              key=lambda item: item[0].row):
+        key = at.actor, at.component
+        if command is None:
+            active.pop(key, None)
+            pending.pop(key, None)
+        elif command.kind in ("duration", "omitted_duration"):
+            pending[key] = command
+        else:
+            if key in active:
+                i = active.pop(key)
+                result[i] = result[i]._replace(next_command=command)
+            duration = pending.pop(key, None)
+            if command.kind == "expiry":
+                active[key] = len(result)
+                result.append(Setting(command, duration, None))
+    return tuple(result)
+
+
+def smoke_programs(actors, settings, refused):
+    """Initial schedule only. Additional commands stay in the independent setting history."""
+    groups = defaultdict(lambda: defaultdict(list))
+    for item in settings:
+        at = item.expiry.at
+        opened = actors.opens[at.actor]
+        if at.time_ms == opened["time_ms"] and item.expiry.component in SMOKE_TIMERS:
+            groups[at.actor][item.expiry.component].append(item)
+    for pos in refused:
+        if pos.actor in groups and pos.time_ms == actors.opens[pos.actor]["time_ms"]:
+            del groups[pos.actor]
+    for actor, by_role in groups.items():
+        lifetime = Lifetime.read(actors, actor)
+        roles = TIMER_RECEIVERS[lifetime.path.rsplit(".", 1)[-1]]
+        if any(len(by_role[role]) != 1 for role in roles):
+            continue
+        ordered = [by_role[role][0] for role in roles]
+        if len({v.expiry.at.component for v in ordered}) != len(ordered):
+            continue
+        if any(not v.duration or v.duration.at.time_ms != v.expiry.at.time_ms for v in ordered):
+            continue
+        if "EndTelegraph" not in roles:
+            ordered.insert(2, None)
+        yield SmokeProgram(lifetime, *ordered)

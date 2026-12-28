@@ -196,8 +196,8 @@ impl Collector {
                         if actors.class_at(f).is_none() {
                             continue;
                         }
-                        let Some(cue) =
-                            rpc::asset(batch.schema, item.effect_type_net_guid).and_then(Cue::named)
+                        let Some(cue) = rpc::asset(batch.schema, item.effect_type_net_guid)
+                            .and_then(Cue::named)
                         else {
                             continue;
                         };

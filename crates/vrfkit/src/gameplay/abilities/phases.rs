@@ -8,6 +8,7 @@ mod capture;
 mod commands;
 mod intervals;
 mod loops;
+pub mod programs;
 mod recipients;
 mod targets;
 #[cfg(test)]
@@ -101,6 +102,8 @@ pub struct Fuel {
 #[derive(Debug, PartialEq)]
 #[non_exhaustive]
 pub struct History {
+    /// Synchronized timer settings and numeric trap transitions.
+    pub programs: programs::History,
     pub readings: Vec<Reading>,
     pub references: Vec<Reference>,
     /// Sparse manager writes, including positive no-edits and clears.
@@ -215,6 +218,7 @@ impl Builder {
             blind_links,
             loops,
             effects: self.effects.finish(replay),
+            programs: programs::History::default(),
             readings: Vec::new(),
             references: Vec::new(),
             trail_windows: Vec::new(),

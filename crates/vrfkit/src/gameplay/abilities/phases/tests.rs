@@ -1,3 +1,5 @@
+mod schedules;
+
 use super::*;
 use crate::{
     ActorRecord, FieldRecord, FieldValue,
@@ -21,6 +23,7 @@ fn empty() -> History {
         blinds: Ok(blinds::History::default()),
         effects: Ok(effects::History::default()),
         loops: vec![],
+        programs: programs::History::default(),
         readings: vec![],
         blind_links: vec![],
         references: vec![],

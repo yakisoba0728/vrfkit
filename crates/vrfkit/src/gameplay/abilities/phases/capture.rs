@@ -102,6 +102,7 @@ fn state(s: PacketSchema<'_>, f: &FieldRecord) -> Result<Option<Value>, Issue> {
 
 #[derive(Default)]
 pub(super) struct Collector {
+    programs: super::programs::Collector,
     arrays: StructArrayDecoder,
     channels: BTreeMap<u32, u32>,
     clocks: BTreeMap<(u32, Option<u32>), Position>,
@@ -129,6 +130,8 @@ impl Collector {
         }
         for (i, f) in batch.fields.iter().enumerate() {
             let Some(field) = Field::candidate(actors, batch.schema, f) else {
+                self.programs
+                    .observe(actors, batch.schema, f, first + i as u64, version);
                 continue;
             };
             let at = Position::new(f, first + i as u64);
@@ -246,6 +249,7 @@ impl Collector {
                 });
             true
         });
+        history.programs = self.programs.finish(actors, &self.channels);
         history.readings = self.readings;
         history.references = self.refs;
         history.levitations = self.heights;
