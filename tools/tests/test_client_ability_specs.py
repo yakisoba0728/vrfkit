@@ -126,3 +126,38 @@ class ClientAbilities(unittest.TestCase):
             decl = declarations(p, 17)
             decl.members[p][3] = value
             self.assertIsNone(client.registered(p, branch, decl))
+
+    def test_pairing_requires_a_unique_open_and_preserves_numeric_slot(self):
+        from wire_fixtures import actor_row, field_row
+        build = RELEASE_PREFIX + "13.11"
+        smoke = next(s.path for s in client.specs() if s.path.endswith(".GameObject_Iris_E_Smoke_C"))
+        resource = "/Script/ShooterGame.ExternalResourceComponent"
+        for path, group, crc, h, name, obj, raw, width, label in [
+            (smoke, smoke, 2250887200, 15, "200", None, b"\x01", 3, "State"),
+            (client._ESCAPE, resource, 4096927958, 3, "ExternalSlot", 8, b"\x04", 8, "ExternalSlot"),
+        ]:
+            decl = declarations(path, 17 if path == smoke else 64)
+            decl.members.setdefault(group, {})[h] = name, crc
+            decl.slots.setdefault(group, 5)
+            actor = actor_row(6, path, 7)
+            row = field_row(actor_net_guid=6, object_net_guid=obj, channel_index=7, packet_id=1,
+                            group_path=group, field_name=name, handle=h, compatible_checksum=crc,
+                            raw_bits=raw, bit_count=width)
+            pair, = client.opening_codes([row], [actor], build, decl)
+            self.assertEqual((pair.row_index, pair.actor, pair.spec.path), (0, actor, path))
+            self.assertEqual((pair.property, pair.value), (label, raw[0]))
+            self.assertEqual(len(list(client.opening_codes([row], [actor], build, decl, saved=True))),
+                             int(obj is not None))
+            for index in (2, True, None):
+                mismatched = dict(actor, checkpoint_index=index)
+                self.assertEqual(list(client.opening_codes([dict(row, checkpoint_index=1)], [mismatched],
+                                                           build, decl, saved=True)), [])
+            for changes in [dict(channel_index=8), dict(packet_id=2), dict(actor_net_guid=8),
+                            dict(packet_id=True), dict(event="close"),
+                            dict(class_path=client._ESCAPE if path == smoke else smoke)]:
+                self.assertEqual(list(client.opening_codes([row], [dict(actor, **changes)], build, decl)), [])
+            self.assertEqual(list(client.opening_codes([row], [actor, actor], build, decl)), [])
+            for bad in [dict(row, value_i64=9), dict(row, packet_id=True), dict(row, actor_net_guid=0)]:
+                self.assertEqual(list(client.opening_codes([bad], [actor], build, decl)), [])
+            decl.members[path][3] = "216", 1234
+            self.assertEqual(list(client.opening_codes([row], [actor], build, decl)), [])

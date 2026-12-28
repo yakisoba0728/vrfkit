@@ -9,7 +9,8 @@
 //! an actual class group in this packet and `opens` for actor evidence.
 
 use super::{Agent, Class, Slot};
-use crate::wire::reflection::{Coverage, Decoder, Scope};
+use crate::wire::enums::{Code, signature};
+use crate::wire::reflection::{Coverage, Decoder, Scope, Value};
 use crate::{ActorRecord, PacketSchema, ReplayRecords};
 
 mod data;
@@ -225,4 +226,68 @@ pub fn opens(
         (actor.actor_net_guid != 0 && spec.groups.opens.contains(decoder, scope))
             .then_some((actor, spec))
     })
+}
+
+/// A smoke state or external resource slot on the same packet, channel and
+/// actor as a single measured open. This establishes neither a cast nor a
+/// lifetime. An external slot does not identify a UI hotkey.
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub struct OpeningCode<'a> {
+    /// Ordinal in `ReplayRecords.fields`.
+    pub row_index: usize,
+    pub actor: &'a ActorRecord,
+    pub spec: &'static Spec,
+    pub code: Code,
+}
+
+const ESCAPE: &str =
+    "/Game/Characters/Vampire/S0/Ability_E/Ability_Vampire_E_Escape.Ability_Vampire_E_Escape_C";
+
+/// Verified actor and code pairs in field order. Conflicting or missing
+/// evidence yields no pair. Use [`Decoder::scalar`] to inspect a field
+/// independently, including any declaration or payload refusal.
+pub fn opening_codes(
+    packet: ReplayRecords<'_>,
+    decoder: Decoder,
+    scope: Scope,
+) -> impl Iterator<Item = OpeningCode<'_>> {
+    packet
+        .fields
+        .iter()
+        .enumerate()
+        .filter_map(move |(row_index, row)| {
+            let crc = row.compatible_checksum?;
+            let path = match crc {
+                2_250_887_200 => row.group_path.as_ref(),
+                4_096_927_958 => ESCAPE,
+                _ => return None,
+            };
+            let mut matches = packet.actors.iter().filter(|a| {
+                a.event == "open"
+                    && a.packet_id == row.packet_id
+                    && a.channel_index == row.channel_index
+                    && a.actor_net_guid == row.actor_net_guid
+            });
+            let actor = matches.next()?;
+            if matches.next().is_some() || actor.class_path.as_deref() != Some(path) {
+                return None;
+            }
+            let spec = registered(path, packet.schema, decoder, scope)?;
+            if !spec.groups.opens.contains(decoder, scope) {
+                return None;
+            }
+            let Value::Code(value) = decoder.scalar(packet.schema, row, scope)?.ok()?.value else {
+                return None;
+            };
+            Some(OpeningCode {
+                row_index,
+                actor,
+                spec,
+                code: Code {
+                    signature: signature(crc)?,
+                    value,
+                },
+            })
+        })
 }

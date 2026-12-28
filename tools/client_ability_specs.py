@@ -16,7 +16,9 @@ from typing import NamedTuple
 
 from ability_classes import ABILITY_CLASSES, CHARACTER_CLASSES, AbilityClass
 from export_scan import is_u32
+import reflection_enums as enums
 import reflection_schema as schema
+from wire_bits import WireError
 
 CLIENT_BUILD = None
 _DIR = Path(__file__).resolve().parents[1] / "crates" / "vrfkit" / "src" / "gameplay" / "classes" / "client"
@@ -224,3 +226,53 @@ def opens(actors, build, declarations, *, saved=False):
             spec = registered(actor["class_path"], build, declarations, saved=saved)
             if spec and schema.measured(spec._groups.opens, build, saved):
                 yield actor, spec
+
+
+class OpeningCode(NamedTuple):
+    """Physical row ordinal and numeric observation on a registered opening actor."""
+    row_index: int
+    actor: dict
+    spec: Spec
+    property: str
+    value: int
+
+
+_ESCAPE = "/Game/Characters/Vampire/S0/Ability_E/Ability_Vampire_E_Escape.Ability_Vampire_E_Escape_C"
+
+
+def opening_codes(records, actors, build, declarations, *, saved=False):
+    """Join verified smoke and resource codes to unique opens in one packet.
+
+    Return only matches. For independent field errors use reflection_enums.direct.
+    Neither a cast nor a UI hotkey follows from this association.
+    """
+    def key(row):
+        idx = row.get("checkpoint_index")
+        coords = row["packet_id"], row["channel_index"], row["actor_net_guid"]
+        if idx is not None and (not saved or not is_u32(idx)):
+            return None
+        if all(map(is_u32, coords)):
+            return idx, *coords
+        return None
+
+    opened = {}
+    for actor in actors:
+        if actor["event"] == "open" and (k := key(actor)) is not None:
+            opened[k] = None if k in opened else actor
+    for ordinal, row in enumerate(records):
+        crc = row["compatible_checksum"]
+        if crc not in (enums.STATE.checksum, enums.EXTERNAL.checksum):
+            continue
+        actor = opened.get(key(row))
+        path = row["group_path"] if crc == enums.STATE.checksum else _ESCAPE
+        if actor is None or actor["class_path"] != path:
+            continue
+        spec = registered(path, build, declarations, saved=saved)
+        if spec is None or not schema.measured(spec._groups.opens, build, saved):
+            continue
+        try:
+            result = enums.direct(row, build, declarations, saved=saved)
+        except WireError:
+            continue
+        if result is not None:
+            yield OpeningCode(ordinal, actor, spec, *result)

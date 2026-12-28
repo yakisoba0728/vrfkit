@@ -199,3 +199,113 @@ fn opens_require_live_roles_exact_slot_count_and_independent_stream_evidence() {
     }
     assert!(registered(s.path, PacketSchema::empty(), d, Scope::Main).is_none());
 }
+
+#[test]
+fn opening_codes_need_one_matching_open_and_the_live_component_or_smoke_class() {
+    use crate::gameplay::tests::{open, packet};
+    use crate::{FieldRecord, FieldValue};
+    let d = decoder("13.11");
+    let smoke = specs()
+        .iter()
+        .find(|s| s.path.ends_with(".GameObject_Iris_E_Smoke_C"))
+        .unwrap()
+        .path;
+    for (path, group_name, crc, h, name, obj, value, width, expected) in [
+        (smoke, smoke, 2250887200, 15, "200", None, 1, 3, "State"),
+        (
+            ESCAPE,
+            "/Script/ShooterGame.ExternalResourceComponent",
+            4096927958,
+            3,
+            "ExternalSlot",
+            Some(8),
+            4,
+            8,
+            "ExternalSlot",
+        ),
+    ] {
+        let actor = open(6, path);
+        let mut cache = if path == group_name {
+            group(path, 17, &[ROLES[0], ROLES[1], (h, name, crc)])
+        } else {
+            let mut cache = group(path, 64, &ROLES);
+            group_sized(&mut cache, 2, group_name, 5, [(h, name, crc)]);
+            cache
+        };
+        let row = FieldRecord {
+            time_ms: 0,
+            packet_id: 0,
+            channel_index: 6,
+            actor_net_guid: 6,
+            object_net_guid: obj,
+            group_path: group_name.into(),
+            handle: h,
+            field_name: Some(name.into()),
+            compatible_checksum: Some(crc),
+            bit_count: width,
+            raw_bits: Some(vec![value].into()),
+            value: FieldValue::None,
+        };
+        let actors = std::slice::from_ref(&actor);
+        let rows = std::slice::from_ref(&row);
+        let hit = opening_codes(packet(&cache, actors, rows), d, Scope::Main)
+            .next()
+            .unwrap();
+        assert_eq!((hit.row_index, hit.spec.path), (0, path));
+        assert!(std::ptr::eq(hit.actor, &actor));
+        assert_eq!(
+            (hit.code.signature.property, hit.code.value),
+            (expected, value)
+        );
+        assert_eq!(
+            opening_codes(packet(&cache, actors, rows), d, Scope::Checkpoint).count(),
+            usize::from(obj.is_some())
+        );
+        for bad in [
+            ActorRecord {
+                event: "close",
+                ..actor.clone()
+            },
+            ActorRecord {
+                channel_index: 7,
+                ..actor.clone()
+            },
+            ActorRecord {
+                actor_net_guid: 8,
+                ..actor.clone()
+            },
+            ActorRecord {
+                packet_id: 1,
+                ..actor.clone()
+            },
+            open(6, if obj.is_none() { ESCAPE } else { smoke }),
+        ] {
+            assert_eq!(
+                opening_codes(packet(&cache, &[bad], rows), d, Scope::Main).count(),
+                0
+            );
+        }
+        assert_eq!(
+            opening_codes(
+                packet(&cache, &[actor.clone(), actor.clone()], rows),
+                d,
+                Scope::Main
+            )
+            .count(),
+            0
+        );
+        let wrong = FieldRecord {
+            value: FieldValue::I64(9),
+            ..row.clone()
+        };
+        assert_eq!(
+            opening_codes(packet(&cache, actors, &[wrong]), d, Scope::Main).count(),
+            0
+        );
+        crate::gameplay::tests::set_field(&mut cache, 1, 3, "216", 1234);
+        assert_eq!(
+            opening_codes(packet(&cache, actors, rows), d, Scope::Main).count(),
+            0
+        );
+    }
+}
