@@ -1,8 +1,7 @@
 //! Preserve the four independent array windows of AbilityCastsThisRound.
 //! A statistic key only describes a code supplied in the same effect edit.
 
-use super::{ArrayUpdate, Edit, MemberValue, Point, Value, scalar};
-use crate::wire::reflection::Delta;
+use super::{ArrayUpdate, Delta, Point, Value, nested, scalar};
 use vrf_decode::{FTextTree, FVector};
 
 /// One written cast slot. The subject is validated and discarded. Separate
@@ -39,13 +38,6 @@ pub struct AffectedTarget {
     pub index: u32,
     pub player: Option<u32>,
     pub value: Option<f32>,
-}
-
-fn nested(edit: &Edit, crc: u32) -> Option<&Delta> {
-    edit.members.iter().find_map(|m| match &m.value {
-        MemberValue::Array(d) if m.field.compatible_checksum == crc => Some(d),
-        _ => None,
-    })
 }
 
 impl ArrayUpdate {

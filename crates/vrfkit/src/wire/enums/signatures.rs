@@ -188,11 +188,13 @@ signatures! {
     (2267879547, "RoundPhase_25", "EAresGamePhase", 580831892, 8, true, 2..=5),
     (4140995033, "AllianceFilter", "TEnumAsByte<EAresAlliance>", 965586717, 3, true, 0 | 3),
     (933158172, "RoundResult", "EAresRoundOutcome", 2344899009, 4, true, 0..=3 | 5),
+    (3386225255, "WinningTeamMode", "EAresRoundWinningTeamMode", 2344899009, 3, true, 1),
     (1956960439, "WinningTeamRole", "EAresTeamRole", 2344899009, 3, true, 1..=2),
     (2922277532, "Status", "ENodeStatus", 2244131408, 3, true, 0 | 2..=4),
     (2697682273, "ModuleType", "EForceModuleType", 114903008, 3, true, 0..=3),
     (3629164937, "AssistType", "EAresAssistType", 2328598778, 5, true, 1..=15),
     (2303278884, "TeamRole", "EAresTeamRole", 317912611, 3, true, 1..=2),
+    (188413519, "TeamOutcome", "EAresRoundTeamOutcome", 317912611, 3, true, 1..=2),
     (1663795092, "TeamRole", "EAresTeamRole", 699197927, 3, true, 1..=2),
     (3499119048, "InitialRole", "EAresTeamRole", 699197927, 3, true, 1..=2),
 }

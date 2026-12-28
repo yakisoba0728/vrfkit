@@ -67,6 +67,9 @@ impl Decoder<'_> {
                         scope,
                     )
             }
+            1690573007 => {
+                super::super::reflection::array_context(self.version, schema, row, field, scope)
+            }
             crc if super::particle_time_dilation(crc).is_some() => {
                 super::super::reflection::array_context(self.version, schema, row, field, scope)
             }
@@ -156,7 +159,6 @@ impl Decoder<'_> {
             (976048801, OWNER_EXCLUSIVE_PLAYER_INFO) => {
                 h == declarations::reward_slot(self.version)
             }
-            (1690573007, BOMB_GAME_STATE) => h == self.rounds.parent(),
             (3860219720, BOMB_GAME_STATE) => match self.rounds.parent() {
                 88 | 89 => h == 57,
                 92 | 95 => h == 60,

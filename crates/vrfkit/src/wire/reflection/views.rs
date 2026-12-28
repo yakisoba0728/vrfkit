@@ -1,7 +1,7 @@
 //! Typed views of explicit writes. None means a missing member in this
 //! edit. A transmitted zero, including a null reference, remains present.
 
-use super::{ArrayUpdate, Edit, Field, MemberValue, Name, Value};
+use super::{ArrayUpdate, Delta, Edit, Field, MemberValue, Name, Value};
 use vrf_decode::FVector;
 
 /// Measured arrays with one 3D point per written element.
@@ -117,6 +117,13 @@ fn scalar(edit: &Edit, crc: u32) -> Option<&Value> {
     })
 }
 
+fn nested(edit: &Edit, crc: u32) -> Option<&Delta> {
+    edit.members.iter().find_map(|m| match &m.value {
+        MemberValue::Array(d) if m.field.compatible_checksum == crc => Some(d),
+        _ => None,
+    })
+}
+
 macro_rules! member {
     ($edit:expr, $crc:literal, $variant:ident) => {
         match scalar($edit, $crc) {
@@ -128,6 +135,8 @@ macro_rules! member {
 
 mod casts;
 pub use casts::{AffectedTarget, CastEffect, CastWrite};
+mod rounds;
+pub use rounds::{RoundWrite, TeamWrite};
 
 impl ArrayUpdate {
     pub fn effect_floats(&self) -> Option<impl ExactSizeIterator<Item = EffectWrite<f32>> + '_> {

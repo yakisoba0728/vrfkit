@@ -13,7 +13,9 @@ from typing import NamedTuple
 from checksum_model import compatible_checksum, repeated_array_element
 from continuous_values import check_values
 from export_scan import is_u32
-from reflection_enums import INLINE_COMPATIBILITY, INLINE_SLOT, particle_time_dilation
+from reflection_enums import (
+    INLINE_COMPATIBILITY, INLINE_SLOT, TEAM_OUTCOME, WINNING_TEAM_MODE, particle_time_dilation,
+)
 from reflection_schema import Binding, bindings, measured, resolve, rows, spelling as _spelling
 from reflection_values import Delta, Field, Name, delta
 from wire_bits import WireError
@@ -120,6 +122,35 @@ class SlowTime(NamedTuple):
     remaining: float | None
     speed: float | None
     requestor: int | None
+
+
+class TeamWrite(NamedTuple):
+    index: int
+    name: Name | None
+    number: int | None
+    role: int | None
+    outcome: int | None
+
+
+class RoundWrite(NamedTuple):
+    index: int
+    winning_team: Name | None
+    winning_team_role: int | None
+    winning_team_mode: int | None
+    round_result: int | None
+    team_changes: Delta | None
+    eliminated_changes: Delta | None
+
+    def teams(self):
+        """The element index and TeamNumber are independent."""
+        return _project(self.team_changes, TeamWrite, (1611505282, 2649477442, 2303278884, 188413519))
+
+    def eliminated_teams(self):
+        """Supplied (index, component) pairs. The list has no winner semantics."""
+        if self.eliminated_changes is None:
+            return None
+        return tuple((e.index, m.value) for e in self.eliminated_changes.edits
+                     for m in e.members if m.field.checksum == 2200299280 and m.kind == "ref")
 
 
 class RoundBalance(NamedTuple):
@@ -292,6 +323,11 @@ class ArrayUpdate(NamedTuple):
         return self._project(3290863829, LevelStatus,
                              (2765405952, 1275334329, 1191662026, 1083477668, 2750693661, 611696420))
 
+    def round_results(self):
+        """Sparse round writes. Omitted team edits remain distinct from an empty list."""
+        return self._project(1690573007, RoundWrite,
+                             (1483079871, 1956960439, 3386225255, 933158172, 2407415955, 2026293610))
+
     def projectile_path(self):
         return self._project(2930105559, ProjectilePoint, (428236735, 3297288707, 3164680651))
 
@@ -341,6 +377,10 @@ def _member(fields, root, build, saved, parent, handle):
             return None
         if parent.checksum == 94312920 and crc != 92768346:
             sig = INLINE_SLOT if handle == parent.handle + 1 else INLINE_COMPATIBILITY
+            if sig.classify(label, crc) != "accepted":
+                return None
+        if crc in (WINNING_TEAM_MODE.checksum, TEAM_OUTCOME.checksum):
+            sig = WINNING_TEAM_MODE if crc == WINNING_TEAM_MODE.checksum else TEAM_OUTCOME
             if sig.classify(label, crc) != "accepted":
                 return None
         if kind == "array" and _resize(crc, build, saved):

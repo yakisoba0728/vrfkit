@@ -2,6 +2,8 @@
 mod cast_tests;
 #[path = "tests/properties.rs"]
 mod properties_tests;
+#[path = "tests/rounds.rs"]
+mod round_tests;
 pub(super) use properties_tests::payload;
 
 use super::*;

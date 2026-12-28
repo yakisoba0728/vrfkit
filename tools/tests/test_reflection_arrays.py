@@ -41,6 +41,52 @@ def fixture(spec, value=(b"\0\0", 16), children=()):
 
 
 class ArrayDeclarations(unittest.TestCase):
+    def test_round_members_continue_distinct_struct_seeds_and_keep_sparse_indices(self):
+        root = compatible_checksum("RoundResults", "TArray")
+        first = compatible_checksum("RoundResults", "FAresRoundResult", parent=root)
+        team = compatible_checksum("TeamResults", "TArray", parent=first)
+        second = compatible_checksum("TeamResults", "FAresRoundTeamResult", parent=team)
+        self.assertEqual((root, team), (1690573007, 2407415955))
+        for seed, sig in [(first, arrays.WINNING_TEAM_MODE), (second, arrays.TEAM_OUTCOME)]:
+            self.assertEqual(sig.parent, seed)
+            self.assertEqual(compatible_enum_checksum(sig.name, sig.cpp_type, 3, seed), sig.checksum)
+            self.assertNotEqual(compatible_enum_checksum(sig.name, sig.cpp_type, 4, seed), sig.checksum)
+        children = [(1, "WinningTeamMode", 3386225255), (4, "TeamResults", team),
+                    (6, "TeamNumber", 2649477442), (8, "TeamOutcome", 188413519),
+                    (11, "EliminatedTeams", 2026293610), (12, "EliminatedTeams", 2200299280)]
+        teams, nt = array([(0, [(87, 32, struct.pack("<i", 9))]), (3, [(89, 3, b"\2")])])
+        gone, ng = array([(1, [(93, 8, b"\0")])])
+        payload = array([(5, [(82, 3, b"\7"), (85, nt, teams), (92, ng, gone)])])
+        for version in ("13.09", "13.10", "13.11", "china-13.11"):
+            build = schema.RELEASE_PREFIX + version
+            for saved in (False, True):
+                b = binding(root, build, saved)
+                row, decl = fixture(b, payload, children)
+                r, = arrays.array(row, build, decl, saved=saved).round_results()
+                self.assertEqual((r.index, r.winning_team_mode, r.winning_team, r.round_result),
+                                 (5, 7, None, None))
+                self.assertEqual(r.eliminated_teams(), ((1, 0),))
+                a, z = r.teams()
+                self.assertEqual((a.index, a.number, a.outcome), (0, 9, None))
+                self.assertEqual((z.index, z.number, z.outcome), (3, None, 2))
+                for h, label, crc in [(82, "WinningTeamMode", 188413519), (85, "TeamResults", team + 1),
+                                      (89, "WinningTeamMode", 3386225255)]:
+                    _, bad = fixture(b, payload, children)
+                    bad.members[b.receiver][h] = label, crc
+                    with self.assertRaises(WireError):
+                        arrays.array(row, build, bad, saved=saved)
+        older = schema.RELEASE_PREFIX + "13.08"
+        old = binding(root, older)
+        self.assertEqual(old.handle, 81)
+        row, decl = fixture(old, payload, children)
+        with self.assertRaises(WireError):
+            arrays.array(row, older, decl, saved=False)
+        legacy = array([(0, [(84, 4, b"\0")])])
+        row, decl = fixture(old, legacy, [(3, "RoundResult", 933158172)])
+        result, = arrays.array(row, older, decl, saved=False).round_results()
+        self.assertEqual((result.round_result, result.winning_team_mode, result.teams(), result.eliminated_teams()),
+                         (0, None, None, None))
+
     def test_cast_effects_pair_each_key_with_its_own_statistic_and_target(self):
         from ability_updates import DECLARED
 
