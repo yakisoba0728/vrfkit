@@ -2,7 +2,7 @@
 import json
 from unittest import mock
 
-from support import TempDirTestCase, read_parquet, run_cli
+from support import TempDirTestCase, declaration_groups, read_parquet, run_cli, write_manifest
 from test_check_connection_status import write_table
 from test_connection_events import event
 from test_continuous_effects import fname
@@ -208,10 +208,9 @@ class ResultTests(TempDirTestCase):
             results.ledger(decoder(registry={302: ("BlueTeam", 120)}), enumerate(end(1)))
 
     def fixture(self, root):
-        members = [dict(handle=h, name=n, compatible_checksum=c) for h, (n, c) in declarations(NEW).items()]
-        groups = [{"path": team.BOMB, "fields": members}]
-        (root / "manifest.json").write_text(json.dumps({"replay_build": NEW, "net_field_export_groups": groups}),
-                                            encoding="utf-8")
+        groups = declaration_groups({team.BOMB: declarations(NEW)})
+        members = groups[0]["fields"]
+        write_manifest(root, {"replay_build": NEW, "net_field_export_groups": groups})
         history = batch(eliminated=(300,))
         write_table(root, "fields", history + end(1, points=1), FIELD_SCHEMA)
         write_table(root, "events", [event(time=20)])

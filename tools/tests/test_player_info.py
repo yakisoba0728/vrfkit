@@ -7,7 +7,7 @@ import unittest
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import read_parquet
+from support import read_parquet, write_manifest, write_rows
 import extract_economy as economy
 import extract_match_observations as observations
 from export_scan import release_builds
@@ -83,13 +83,12 @@ class BalanceTests(EconomyFixture):
         writes = [dict(r, channel_index=INFO // 2) for r in
                   info_rows(target, 1900, 10, 0, RoundNumber=0, StartOfRoundMoney=0, EndOfRoundMoney=800)]
         self.write([*fields, *writes])
-        pq.write_table(pa.Table.from_pylist(actors()), self.export / "actors.parquet")
-        path = self.export / "manifest.json"
-        manifest = json.loads(path.read_bytes())
+        write_rows(self.export / "actors.parquet", actors())
+        manifest = json.loads((self.export / "manifest.json").read_bytes())
         manifest["replay_build"], = release_builds(build)
         manifest["net_field_export_groups"].append({"path": PS_GROUP, "fields": [
             dict(handle=handle, name="PlayerInfo", compatible_checksum=2773443645)]})
-        path.write_text(json.dumps(manifest), encoding="utf-8")
+        write_manifest(self.export, manifest)
         net = self.export / "net_guids.parquet"
         table = read_parquet(net)
         pq.write_table(table.append_column("outer_net_guid", pa.nulls(table.num_rows, pa.uint32())), net)

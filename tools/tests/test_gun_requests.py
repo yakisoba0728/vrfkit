@@ -2,14 +2,10 @@
 from __future__ import annotations
 
 from copy import deepcopy
-import json
 import struct
 import unittest
 
-import pyarrow as pa
-import pyarrow.parquet as pq
-
-from support import TempDirTestCase
+from support import TempDirTestCase, declaration_groups, write_manifest, write_rows
 from combat_actors import Roster
 import extract_match_observations as observations
 import gun_requests as gun
@@ -311,24 +307,21 @@ class RequestExportTests(TempDirTestCase):
         root = self.tmp()
         write_export(root)
         roster = fixture()
-        pq.write_table(pa.Table.from_pylist(f.ACTORS), root / "actors.parquet")
-        pq.write_table(pa.Table.from_pylist([
+        write_rows(root / "actors.parquet", f.ACTORS)
+        write_rows(root / "net_guids.parquet", [
             {"net_guid": guid, "path": name, "outer_net_guid": outer}
-            for guid, (name, outer) in roster.registry.items()]), root / "net_guids.parquet")
-        decl = [{"path": path, "fields": [
-            {"handle": h, "name": name, "compatible_checksum": crc} for h, (name, crc) in headers.items()]}
-                for path, headers in roster.declared.items()]
+            for guid, (name, outer) in roster.registry.items()])
+        decl = declaration_groups(roster.declared)
         first, second = (r for _, r in request(MAKE, 1))
         gap = field_row(field_name="Unrelated", group_path="Other")
         path = root / "fields.parquet"
-        pq.write_table(pa.Table.from_pylist([gap, first, second], schema=FIELD_SCHEMA), path)
+        write_rows(path, [gap, first, second], FIELD_SCHEMA)
         self.assertIsNone(observations.build(root)["gun_requests"])
-        (root / "manifest.json").write_text(json.dumps({
-            "replay_build": f.BUILD, "net_field_export_groups": decl}), encoding="utf8")
+        write_manifest(root, {"replay_build": f.BUILD, "net_field_export_groups": decl})
         doc = observations.extract(root)
         self.assertIn("manifest.json", doc["provenance"]["input_sha256"])
         self.assertEqual(doc["gun_requests"]["calls"][0]["first_row_ordinal"], 1)
         self.assertEqual(doc["gun_requests"]["counts"]["make"], 1)
-        pq.write_table(pa.Table.from_pylist([first, gap, second], schema=FIELD_SCHEMA), path)
+        write_rows(path, [first, gap, second], FIELD_SCHEMA)
         counts = observations.build(root)["gun_requests"]["counts"]
         self.assertEqual((counts["make"], counts["rejected_calls"]), (0, 2))
