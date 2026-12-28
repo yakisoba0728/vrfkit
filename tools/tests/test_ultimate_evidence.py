@@ -74,6 +74,41 @@ class Arithmetic(unittest.TestCase):
 
 
 class Rewards(unittest.TestCase):
+    @staticmethod
+    def _payload():
+        return {**dict.fromkeys(range(1, 10), 0), 6: 1, 10: "Kill", 12: 1, 13: 0, 14: 1}
+
+    @staticmethod
+    def _slots(before, after, size, player=6):
+        fold = Fold()
+        fold.apply(Position(1, 200, 10, 4), Binding(6, 0, 6), 3, before)
+        fold.apply(Position(2, 200, 10, 4), Binding(player, 0, player), size, after)
+        return rewards.History(tuple(fold.edits), tuple(fold.retirements), (), 2, 0, 0, ())
+
+    def test_slot_repeat_preserves_both_pulses_and_checks_later_edits(self):
+        value = self._payload()
+        h = self._slots({2: value}, {0: value, 2: {10: "Death", 14: 2}}, 3)
+        (edit, prior), = h.slot_repeats()
+        self.assertEqual((edit.slot, prior.slot, prior.first_row), (0, 2, 1))
+        self.assertEqual(prior.at, h.edits[0].at)
+        self.assertEqual(len(list(h.pulses())), 2)
+        self.assertEqual(len(list(h.life(4, 2, 1))), 1)
+        self.assertEqual(len(list(self._slots({2: value}, {1: value}, 2).slot_repeats())), 1)
+
+    def test_slot_repeat_requires_unique_payload_before_and_after(self):
+        value = self._payload()
+        for h in (self._slots({2: value}, {0: value}, 3),
+                  self._slots({1: value, 2: value}, {0: value}, 1),
+                  self._slots({2: value}, {0: value, 1: value}, 2),
+                  self._slots({2: value}, {0: value}, 1, 10)):
+            self.assertFalse(list(h.slot_repeats()))
+
+    def test_slot_repeat_requires_all_words_and_metadata(self):
+        value = self._payload()
+        for current in ({k: v for k, v in value.items() if k != 2}, value | {9: 4},
+                        value | {12: 2}, value | {13: 1}):
+            self.assertFalse(list(self._slots({2: value}, {0: current}, 1).slot_repeats()))
+
     def test_sparse_presence_rename_and_shrink(self):
         fold = Fold()
         first = reward(fold, 20, {1: 0, 6: 4, 10: "Kill", 12: 0, 13: 0, 14: 1})

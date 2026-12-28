@@ -1225,6 +1225,7 @@ mod tests {
                 ..Default::default()
             },
             previous_r5: None,
+            prior_slot: None,
         };
         let test = |ms| {
             boundary(

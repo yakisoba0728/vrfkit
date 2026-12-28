@@ -62,6 +62,16 @@ impl Binding {
     }
 }
 
+/// The last edit of a different slot containing the same reward data before
+/// this parent. The repeat is evidence about array layout, never a deduction
+/// from a pulse or proof of a second award.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SlotWitness {
+    pub slot: u8,
+    pub position: Position,
+    pub first_row: u64,
+}
+
 /// A single touched slot after sparse application. A rename starts a new life
 /// but an absent field still inherits its prior wire value.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,9 +85,48 @@ pub struct Edit {
     pub presence: u16,
     pub value: RewardWrite,
     pub previous_r5: Option<u32>,
+    /// A unique earlier copy displaced in this exact update. Comparison uses
+    /// all nine words, the label, instances, strategy and source.
+    pub prior_slot: Option<SlotWitness>,
 }
 
 impl Edit {
+    fn displaced(&self, before: &[usize], after: &Slots, edits: &[Edit]) -> Option<SlotWitness> {
+        self.amount()?;
+        self.role()?;
+        let player = self.binding.player()?;
+        let v = &self.value;
+        if v.instances.is_none() || v.words.iter().any(Option::is_none) {
+            return None;
+        }
+        let same = |i: &usize| {
+            let a = &edits[*i].value;
+            a.words == v.words
+                && a.name == v.name
+                && a.instances == v.instances
+                && a.grant_strategy == v.grant_strategy
+                && a.source == v.source
+        };
+        let mut candidates = before.iter().copied().filter(same);
+        let old = &edits[candidates.next()?];
+        if candidates.next().is_some()
+            || after.values().copied().filter(same).count() != 1
+            || old.value.index == v.index
+            || old.binding.player() != Some(player)
+            || old.position.source.actor_net_guid != self.position.source.actor_net_guid
+            || old.position.field_row_ordinal >= self.position.field_row_ordinal
+            || old.position.source.time_ms > self.position.source.time_ms
+            || old.position.source.packet_id > self.position.source.packet_id
+        {
+            return None;
+        }
+        Some(SlotWitness {
+            slot: old.value.index,
+            position: old.position,
+            first_row: old.first_row,
+        })
+    }
+
     #[must_use]
     pub fn transmitted(&self, word: usize) -> bool {
         word < 9 && (self.presence & (1 << word)) != 0
@@ -168,6 +217,11 @@ impl History {
         self.edits.iter().filter_map(|e| Some((e, e.amount()?)))
     }
 
+    /// Positive writes with a unique equal reward displaced from another slot.
+    pub fn slot_repeats(&self) -> impl Iterator<Item = (&Edit, SlotWitness)> {
+        self.edits.iter().filter_map(|e| Some((e, e.prior_slot?)))
+    }
+
     pub fn life(&self, info: u32, slot: u8, first_row: u64) -> impl Iterator<Item = &Edit> {
         self.edits.iter().filter(move |e| {
             e.position.source.actor_net_guid == info
@@ -182,6 +236,16 @@ type Slots = BTreeMap<u8, usize>;
 impl History {
     fn apply(&mut self, slots: &mut Slots, at: Position, binding: Binding, delta: TrackedRewards) {
         self.windows += 1;
+        let start = self.edits.len();
+        let before = if delta
+            .writes
+            .iter()
+            .any(|v| r5(v).is_some_and(|word| word > 0))
+        {
+            slots.values().copied().collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         for (slot, index) in slots.split_off(&delta.capacity) {
             self.retirements.push(Retirement {
                 at,
@@ -224,7 +288,15 @@ impl History {
                 presence,
                 value,
                 previous_r5,
+                prior_slot: None,
             });
+        }
+        // Compare only complete snapshots, including simultaneous rewrites
+        // of later slots. Visit both sides so duplicates cannot masquerade as moves.
+        if !before.is_empty() {
+            for i in start..self.edits.len() {
+                self.edits[i].prior_slot = self.edits[i].displaced(&before, slots, &self.edits);
+            }
         }
     }
 }
@@ -407,6 +479,92 @@ mod tests {
                 trailing_zero: false,
             },
         )
+    }
+
+    fn payload(index: u8) -> RewardWrite {
+        let mut value = RewardWrite {
+            index,
+            name: Some("Kill".to_owned()),
+            source: Some(1),
+            grant_strategy: Some(0),
+            instances: Some(1),
+            words: [Some([0; 4]); 9],
+            ..Default::default()
+        };
+        value.words[5] = Some(1_u32.to_le_bytes());
+        value
+    }
+
+    fn changed_slots(
+        initial: Vec<RewardWrite>,
+        current: Vec<RewardWrite>,
+        capacity: u8,
+        player: u32,
+    ) -> History {
+        let mut h = History::default();
+        let mut slots = Slots::new();
+        for (row, p, capacity, writes) in [(1, 6, 3, initial), (2, player, capacity, current)] {
+            h.apply(
+                &mut slots,
+                Position::new(&declaration(1, 8, 4), row),
+                Binding {
+                    direct: Some(Position::new(&declaration(1, p, 8), 0)),
+                    shared_owner_state: Some(p),
+                },
+                TrackedRewards {
+                    capacity,
+                    writes,
+                    trailing_zero: false,
+                },
+            );
+        }
+        h
+    }
+
+    #[test]
+    fn displaced_slot_retains_both_pulses_and_checks_later_edits() {
+        let clear = RewardWrite {
+            index: 2,
+            name: Some("Death".to_owned()),
+            source: Some(2),
+            ..Default::default()
+        };
+        let h = changed_slots(vec![payload(2)], vec![payload(0), clear], 3, 6);
+        let (e, prior) = h.slot_repeats().next().unwrap();
+        assert_eq!((e.value.index, prior.slot, prior.first_row), (0, 2, 1));
+        assert_eq!(prior.position, h.edits[0].position);
+        assert_eq!(h.pulses().count(), 2);
+        assert_eq!(h.life(8, 2, 1).count(), 1);
+        let shortened = changed_slots(vec![payload(2)], vec![payload(1)], 2, 6);
+        assert_eq!(shortened.slot_repeats().count(), 1);
+    }
+
+    #[test]
+    fn repeated_payload_must_be_unique_on_both_sides_and_change_slots() {
+        for h in [
+            changed_slots(vec![payload(2)], vec![payload(0)], 3, 6),
+            changed_slots(vec![payload(1), payload(2)], vec![payload(0)], 1, 6),
+            changed_slots(vec![payload(2)], vec![payload(0), payload(1)], 2, 6),
+            changed_slots(vec![payload(2)], vec![payload(0)], 1, 10),
+        ] {
+            assert_eq!(h.slot_repeats().count(), 0);
+        }
+    }
+
+    #[test]
+    fn slot_repeat_requires_all_words_and_metadata() {
+        let mut missing = payload(1);
+        missing.words[0] = None;
+        let mut different = payload(0);
+        different.words[8] = Some(4_u32.to_le_bytes());
+        let mut count = payload(0);
+        count.instances = Some(2);
+        let mut strategy = payload(0);
+        strategy.grant_strategy = Some(1);
+        for delta in [missing, different, count, strategy] {
+            let h = changed_slots(vec![payload(2)], vec![delta], 2, 6);
+            assert_eq!(h.slot_repeats().count(), 0);
+        }
     }
 
     #[test]

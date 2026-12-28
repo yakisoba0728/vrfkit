@@ -7,7 +7,7 @@ currency enum is invented from a label.
 from __future__ import annotations
 
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 import json
 from pathlib import Path
@@ -68,6 +68,13 @@ class Position(NamedTuple):
         return self.row < other.row and self.time_ms <= other.time_ms and self.packet_id <= other.packet_id
 
 
+class SlotWitness(NamedTuple):
+    """One earlier slot carrying the identical reward data before this update."""
+    slot: int
+    at: Position
+    first_row: int
+
+
 @dataclass(frozen=True, slots=True)
 class Edit:
     at: Position
@@ -81,6 +88,25 @@ class Edit:
     strategy: int | None
     source: int | None
     previous_r5: int | None
+    prior_slot: SlotWitness | None = None
+
+    def _displaced(self, before, after):
+        if (not self.amount or not self.role or self.binding.player is None
+                or self.instances is None or None in self.words):
+            return None
+
+        def same(old):
+            return (old.words == self.words and old.label == self.label and old.instances == self.instances
+                    and old.strategy == self.strategy and old.source == self.source)
+
+        candidates = [old for old in before if same(old)]
+        if len(candidates) != 1 or sum(map(same, after)) != 1:
+            return None
+        old, = candidates
+        if (old.slot == self.slot or old.binding.player != self.binding.player
+                or old.at.actor != self.at.actor or not old.at.before(self.at)):
+            return None
+        return SlotWitness(old.slot, old.at, old.first_row)
 
     def transmitted(self, i: int) -> bool:
         """Zero-based word index. Bits 9-13 describe label, text, count, strategy and source."""
@@ -208,6 +234,8 @@ class Fold:
 
     def apply(self, at, binding, size, edits):
         slots = self.slots[at.actor]
+        start = len(self.edits)
+        before = tuple(slots.values()) if any(patch.get(6) for patch in edits.values()) else ()
         for slot in list(slots):
             if slot >= size:
                 old = slots.pop(slot)
@@ -227,6 +255,12 @@ class Fold:
                            patch.get(14, prior and prior.source), prior and prior.words[5])
             slots[slot] = current
             self.edits.append(current)
+        # Later slots in the same update can remove or duplicate a value.
+        if before:
+            for i in range(start, len(self.edits)):
+                edit = self.edits[i]
+                if old := edit._displaced(before, slots.values()):
+                    slots[edit.slot] = self.edits[i] = replace(edit, prior_slot=old)
 
 
 def _streak_handle(build):
@@ -265,6 +299,10 @@ class History(NamedTuple):
     def pulses(self):
         """Return each positive transmitted R5 change with its edit."""
         return ((e, v) for e in self.edits if (v := e.amount) is not None)
+
+    def slot_repeats(self):
+        """A repeated value leaves the original pulse and both slot lives intact."""
+        return ((e, e.prior_slot) for e in self.edits if e.prior_slot is not None)
 
     def life(self, info, slot, first_row):
         return (e for e in self.edits if (e.at.actor, e.slot, e.first_row) == (info, slot, first_row))
