@@ -465,6 +465,17 @@ jobs:
               $gameplay.coverage.block_verdict -cne 'passed') { throw 'Invalid gameplay report' }
           python -W error tools/verify_build_corpus.py --exe $exe --corpus $corpus --work-dir (Join-Path $env:RUNNER_TEMP 'release-audit') --output (Join-Path $env:RUNNER_TEMP 'release-report.json') --jobs 1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: verify six commands, redaction, viewer rates and single-member gzip
+        shell: pwsh
+        env:
+          PACKAGE_TAG: ${{ needs.windows-package.outputs.package_tag }}
+          EXPECTED_SHA256: ${{ needs.windows-package.outputs.zip_sha256 }}
+        run: |
+          $dist = Join-Path $env:RUNNER_TEMP 'release-dist'
+          $replay = Join-Path $env:RUNNER_TEMP 'release-corpus/public-12.10.vrf'
+          if ((Get-FileHash -Algorithm SHA256 $replay).Hash.ToLowerInvariant() -ne $env:FIXTURE_1210_SHA256) { throw 'Public replay checksum mismatch' }
+          python -W error tools/package_release.py verify --directory $dist --tag $env:PACKAGE_TAG --commit $env:GITHUB_SHA --expected-sha256 "$env:EXPECTED_SHA256" --smoke --replay $replay
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: retain packaged-binary verification evidence
         if: ${{ always() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

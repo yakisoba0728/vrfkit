@@ -1747,7 +1747,7 @@ counters match ([resource comparisons](RESOURCE_BENCHMARKS.md)).
 See [CONTRIBUTING.md](../CONTRIBUTING.md#before-you-open-a-pr) for local
 and CI checks. On 64-bit targets the default workspace suite includes
 1956 Rust tests (Linux), 1936 Rust tests (Windows) or 1950 Rust tests (other Unix).
-The tools suite has 5467 Python tests. Run the example tests separately with
+The tools suite has 5478 Python tests. Run the example tests separately with
 `cargo +1.86.0 test -p vrfkit --examples --locked`.
 
 Keep Rust source and comments ASCII for compatibility with Windows
@@ -1952,9 +1952,13 @@ five-case integer-reader check and the upstream capture are distinguished in the
 
 `package_release.py` creates and verifies the versioned Windows x64 ZIP used by
 CI and tagged releases, rejecting invalid tags, wrong executable formats,
-changed checksums, unexpected ZIP entries and mismatched provenance. Creation
-also runs the extracted binary with `--help` (`--smoke` repeats that when
-verifying on Windows; verification without it is portable). The tag must name
+changed checksums, unexpected entries and mismatched provenance. Creation
+checks the extracted version, help and dispatch for all six commands,
+redacted failures and rejection of 1001 Hz. `verify --smoke` repeats these
+checks on the native OS. `verify --replay` also runs redacted inspection,
+viewer conversion at 0, 4, 12 and 1000 Hz, default-rate parity with 12 Hz,
+movement samples and single-member gzip parity at 4 Hz. Use a checksum-verified public input with roster and movement.
+Verification without either option is portable. The tag must name
 the `[workspace.package] version` in `Cargo.toml` (after dropping the leading
 `v` and any `+build` metadata; a prerelease suffix is part of the version, so
 `v0.6.0-rc.1` needs workspace version `0.6.0-rc.1`), and both `create` and
@@ -1969,13 +1973,43 @@ $version = python tools/package_release.py version
 $commit = git rev-parse HEAD
 $dist = "out/package-$commit"
 python tools/package_release.py create --exe target/x86_64-pc-windows-msvc/release/vrfkit.exe --directory $dist --tag "v$version" --commit $commit
-python tools/package_release.py verify --directory $dist --tag "v$version" --commit $commit --smoke
+if ($LASTEXITCODE -ne 0) { throw "Package creation failed" }
+$digest = (Get-FileHash "$dist/vrfkit-v$version-windows-x64.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
+python tools/package_release.py verify --directory $dist --tag "v$version" --commit $commit --expected-sha256 $digest --smoke
 ```
 
 The ZIP holds the executable, license, third-party notice and `build-info.json`,
 beside a `.zip.sha256`. Only tag pushes publish a GitHub Release, after the
 complete CI run and a packaged-binary replay audit ([release
 maintenance](../CONTRIBUTING.md#tagged-windows-releases)).
+
+The sidecar is the lowercase SHA-256, two spaces, archive basename and LF.
+Obtain the expected digest independently on the consumer runner. Verification
+compares `LICENSE` and `NOTICE.md` with LF-normalized source texts and
+checks tag, commit, target and executable hash in `build-info.json`.
+
+### Optional Linux packaging
+
+On x86-64 GNU/Linux the helper defaults to a reproducible `.tar.gz` when
+the Linux target is explicit. Use `--format zip` on both commands for ZIP.
+This is a local packaging path. GitHub Releases publish Windows x64 only.
+The ELF check requires the x86-64 GNU interpreter and the archive preserves
+mode 0755. Check libc compatibility on each intended deployment host.
+
+```bash
+set -eu
+target=x86_64-unknown-linux-gnu
+commit=$(git rev-parse HEAD)
+tag=v$(python tools/package_release.py version)
+dist=$(mktemp -d)/package
+cargo +1.86.0 build -p vrfkit --release --locked --target "$target"
+python tools/package_release.py create --target "$target" --directory "$dist" \
+  --tag "$tag" --commit "$commit" --exe "${CARGO_TARGET_DIR:-target}/$target/release/vrfkit"
+archive="$dist/vrfkit-$tag-linux-x64.tar.gz"
+digest=$(sha256sum "$archive" | cut -d ' ' -f 1)
+python tools/package_release.py verify --target "$target" --directory "$dist" \
+  --tag "$tag" --commit "$commit" --expected-sha256 "$digest" --smoke
+```
 
 ### Uniform build verification
 
