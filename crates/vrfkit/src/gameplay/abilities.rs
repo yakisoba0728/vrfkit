@@ -23,6 +23,7 @@
 mod casts;
 pub mod contexts;
 mod healing;
+pub mod lineage;
 mod loadout;
 mod matching;
 mod snapshot;

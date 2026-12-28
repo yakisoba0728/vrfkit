@@ -40,10 +40,10 @@ def _apply(earlier, array):
     changes = {}
     for index, patch in array.items.items():
         old = saved.get(index, {})
-        # Participant, damage type and region identify the corresponding
+        # Round, participant, damage type and region identify the corresponding
         # items. A previously missing identity cannot prove continuity.
         if old and any(h in patch and (patch[h].value is None or _identity(old, h) != _identity(patch, h))
-                       for h in (11, 35, 70, 45, 80)):
+                       for h in (3, 5, 11, 35, 70, 45, 80)):
             old = {}
         current, children = old.copy(), {}
         for h, entry in patch.items():

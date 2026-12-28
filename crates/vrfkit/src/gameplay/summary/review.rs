@@ -1,0 +1,265 @@
+//! Opt-in evidence from one replay. Failures within a selected family are
+//! returned alongside other families. No builder attaches to the reader by
+//! default. Checkpoint data never enters main-stream joins.
+
+pub(in crate::gameplay) mod array;
+mod context;
+pub(in crate::gameplay) mod rpc;
+pub(in crate::gameplay) use context::{Context, Cursor};
+
+use super::{MatchBuilder, MatchError, MatchSummary, RosterBuilder, combat};
+use crate::gameplay::{counters::Origin, economy, lives, scores, spike};
+use crate::{ReadError, ReadOptions, ReplayEvent, ReplayReader, ReplaySummary, wire::Route};
+use thiserror::Error;
+
+/// An omitted family has no allocated collector and no required routes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Selection {
+    pub combat: bool,
+    pub spike: bool,
+    pub economy: bool,
+}
+
+impl Selection {
+    #[must_use]
+    pub const fn all() -> Self {
+        Self {
+            combat: true,
+            spike: true,
+            economy: true,
+        }
+    }
+
+    /// Existing route ordinals only. Callers may supply additional routes.
+    #[must_use]
+    pub fn wire_routes(self) -> Vec<Route> {
+        let mut routes = Vec::new();
+        if self.combat {
+            routes.extend_from_slice(MatchBuilder::WIRE_ROUTES);
+            routes.extend_from_slice(scores::Builder::WIRE_ROUTES);
+            routes.extend_from_slice(lives::Builder::WIRE_ROUTES);
+        }
+        routes
+    }
+
+    #[must_use]
+    pub fn options(self) -> ReadOptions {
+        ReadOptions::default()
+            .with_movement_rows(false)
+            .with_wire_routes(&self.wire_routes())
+    }
+}
+
+/// Shared clock or physical stream failures invalidate all source coordinates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[non_exhaustive]
+pub enum Error {
+    #[error("unsupported replay build")]
+    Unsupported,
+    #[error("non-finite replay time")]
+    Clock,
+    #[error("incomplete gameplay evidence stream")]
+    Incomplete,
+}
+
+/// A selected family retains its error instead of suppressing another family.
+/// An unselected family is absent.
+#[derive(Debug, PartialEq)]
+#[non_exhaustive]
+pub struct History {
+    pub game: Option<Result<MatchSummary, MatchError>>,
+    pub economy: Option<Result<economy::History, economy::Error>>,
+    pub combat: Option<Result<combat::History, combat::Error>>,
+    pub spike: Option<spike::History>,
+}
+
+/// One physical record scan shared by the selected projections.
+pub struct Builder {
+    context: Context,
+    error: Option<Error>,
+    roster: RosterBuilder,
+    game: Option<Result<MatchBuilder, MatchError>>,
+    economy: Option<Result<economy::Builder, economy::Error>>,
+    combat: Option<combat::Builder>,
+    spike: Option<spike::Builder>,
+}
+
+impl Default for Builder {
+    fn default() -> Self {
+        Self::new(Selection::all())
+    }
+}
+
+impl Builder {
+    #[must_use]
+    pub fn new(selection: Selection) -> Self {
+        Self {
+            context: Context::default(),
+            error: None,
+            roster: RosterBuilder::default(),
+            game: selection.combat.then(|| Ok(MatchBuilder::without_roster())),
+            economy: selection
+                .economy
+                .then(|| Ok(economy::Builder::without_roster())),
+            combat: selection.combat.then(combat::Builder::default),
+            spike: selection.spike.then(spike::Builder::default),
+        }
+    }
+
+    /// Observe every callback of one read, beginning with metadata.
+    ///
+    /// # Errors
+    /// Fails on a shared stream error. Family errors are retained for finish.
+    pub fn observe(&mut self, event: &ReplayEvent<'_>) -> Result<(), Error> {
+        checked_observation!(self, self.capture(event))
+    }
+
+    fn capture(&mut self, event: &ReplayEvent<'_>) -> Result<(), Error> {
+        let first = match (&self.context.stream.branch, event) {
+            (None, ReplayEvent::Metadata(md)) => {
+                self.context
+                    .start(&md.header.replay_version.branch)
+                    .ok_or(Error::Unsupported)?;
+                None
+            }
+            (Some(_), ReplayEvent::Records(batch)) => {
+                Some(self.context.record(*batch).ok_or(Error::Incomplete)?)
+            }
+            (Some(_), ReplayEvent::ContainerEvent(_) | ReplayEvent::Checkpoint(_)) => None,
+            _ => return Err(Error::Incomplete),
+        };
+        if self.game.is_some() || self.economy.is_some() {
+            let roster = self.roster.observe(event);
+            if let Some(Ok(b)) = &mut self.game {
+                if let Err(e) = roster
+                    .map_err(MatchError::from)
+                    .and_then(|()| b.observe(event))
+                {
+                    self.game = Some(Err(e));
+                }
+            }
+            if let Some(Ok(b)) = &mut self.economy {
+                if let Err(e) = roster
+                    .map_err(economy::Error::from)
+                    .and_then(|()| b.observe(event))
+                {
+                    self.economy = Some(Err(e));
+                }
+            }
+        }
+        if let (Some(b), ReplayEvent::Records(batch), Some(row)) = (&mut self.spike, event, first) {
+            b.observe(self.context.actors(), *batch, row);
+        }
+        if let Some(b) = &mut self.combat {
+            b.observe(event, first, &self.context);
+        }
+        Ok(())
+    }
+
+    /// Finish against the same read. The default baseline is first observed write.
+    ///
+    /// # Errors
+    /// Returns any earlier shared error, clock failure or incomplete coverage.
+    pub fn finish(self, replay: &ReplaySummary) -> Result<History, Error> {
+        crate::gameplay::check_clock(self.error, replay.non_finite_frame_times, Error::Clock)?;
+        if !self.context.stream.complete(replay, Origin::FirstWrite) {
+            return Err(Error::Incomplete);
+        }
+        let roster = self.roster.finish();
+        let game = self.game.map(|b| {
+            b.and_then(|builder| {
+                builder.finish_with_roster(replay, roster.as_ref().map_err(|e| *e)?)
+            })
+        });
+        let economy = self.economy.map(|b| {
+            b.and_then(|builder| {
+                builder.finish_with_roster(replay, roster.as_ref().map_err(|e| *e)?)
+            })
+        });
+        let combat = self.combat.map(|b| {
+            b.finish(
+                replay,
+                &self.context,
+                game.as_ref().and_then(|g| g.as_ref().ok()),
+            )
+        });
+        Ok(History {
+            game,
+            economy,
+            combat,
+            spike: self.spike.map(spike::Builder::finish),
+        })
+    }
+}
+
+/// Read the selected projections in a single main-stream pass.
+///
+/// # Errors
+/// Returns file, reader or shared callback errors. Inspect each requested
+/// family for its own result, including unsupported evidence.
+pub fn read_path(
+    path: impl AsRef<std::path::Path>,
+    selection: Selection,
+) -> Result<(History, ReplaySummary), ReadError<Error>> {
+    let mut builder = Builder::new(selection);
+    let replay =
+        ReplayReader.read_path_with_options(path, selection.options(), |e| builder.observe(&e))?;
+    let history = builder.finish(&replay).map_err(ReadError::Consumer)?;
+    Ok((history, replay))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gameplay::tests::{batch, sample, subject};
+
+    #[test]
+    fn an_unselected_family_cannot_require_its_routes() {
+        let selection = Selection {
+            spike: true,
+            ..Selection::default()
+        };
+        assert!(selection.wire_routes().is_empty());
+        let r = sample("11.06", &[]);
+        let mut b = Builder::new(selection);
+        b.observe(&ReplayEvent::Metadata(&r.metadata)).unwrap();
+        let output = b.finish(&r).unwrap();
+        assert!(output.game.is_none() && output.economy.is_none() && output.combat.is_none());
+        assert!(output.spike.unwrap().windows.is_empty());
+    }
+
+    #[test]
+    fn malformed_roster_does_not_remove_an_independent_family() {
+        let mut replay = sample("13.11", &[]);
+        let rows = [subject(2, "a"), subject(2, "b")];
+        replay.field_rows = rows.len() as u64;
+        replay.packets = 2;
+        let mut b = Builder::default();
+        b.observe(&ReplayEvent::Metadata(&replay.metadata)).unwrap();
+        b.observe(&ReplayEvent::Records(crate::ReplayRecords {
+            fields: &rows,
+            ..batch(&[], &[])
+        }))
+        .unwrap();
+        let review = b.finish(&replay).unwrap();
+        assert!(matches!(review.game, Some(Err(MatchError::Roster(_)))));
+        assert!(matches!(
+            review.economy,
+            Some(Err(economy::Error::Roster(_)))
+        ));
+        assert_eq!(review.combat, Some(Err(combat::Error::Match)));
+        assert!(review.spike.is_some());
+    }
+
+    #[test]
+    fn callback_failure_remains_first_at_completion() {
+        let mut b = Builder::default();
+        let mut replay = sample("13.11", &[]);
+        assert_eq!(
+            b.observe(&ReplayEvent::Records(batch(&[], &[]))),
+            Err(Error::Incomplete)
+        );
+        replay.non_finite_frame_times = 1;
+        assert_eq!(b.finish(&replay), Err(Error::Incomplete));
+    }
+}

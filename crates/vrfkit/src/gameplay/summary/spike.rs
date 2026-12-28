@@ -1,5 +1,7 @@
 //! Spike fields and native declarations retain their separate sources.
 
+pub mod evidence;
+
 use std::collections::BTreeMap;
 
 use super::rounds::{PlayedRound, RoundCounts, locate};

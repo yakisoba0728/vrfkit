@@ -1,0 +1,570 @@
+"""Independent, opt-in combat associations for one export.
+
+Use build(directory) to obtain typed records indexed by native death or hit.
+No row in this view modifies the strict ledger, counter history or v1 report.
+All references and ordinals are local to one main stream. Saved observations
+cannot establish a main-stream identity or add a second credit.
+"""
+from __future__ import annotations
+
+from bisect import bisect_left, bisect_right
+from collections import Counter, defaultdict
+from dataclasses import dataclass
+from pathlib import Path
+
+import pyarrow.compute as pc
+
+import combat_stream
+from combat_scores import _bomb
+import controlled_pawns
+from extract_combat import Combat
+import extract_kill_ledger as ledger
+from effect_links import actor_ref
+import life_stream
+import tactical_signals as signals
+from wire_bits import (FIELDS, PendingTuples, WireError, column_records, event_rows,
+                       group_slots, read_parquet, text_mask)
+
+
+@dataclass(frozen=True)
+class Assist:
+    player: int
+    rpc_type: int
+    rpc_tag: str | None
+    opposed_credit: bool | None
+    report_status: str
+    report_type: int | None = None
+    report_row: int | None = None
+    delayed_ms: int | None = None
+    delayed_row: int | None = None
+    delayed_type: int | None = None
+
+    @property
+    def consensus_type(self):
+        """Only a timely agreement. A later report remains a separate witness."""
+        return self.rpc_type if self.report_type == self.rpc_type else None
+
+
+@dataclass(frozen=True)
+class Spotting:
+    first_row: int
+    last_row: int
+    time_ms: int
+    packet_id: int
+    caller: int
+    # None means the optional array was not transmitted.
+    sightings: tuple[tuple[int, tuple[float, ...]], ...] | None
+
+
+@dataclass(frozen=True)
+class Interaction:
+    parent_row: int
+    time_ms: int
+    packet_id: int
+    reporter: int
+    participant: int
+    round_number: int
+    # Actor, component, round, report, interaction and binding row.
+    slot: tuple[int, int, int, int, int, int]
+    dealt: dict | None
+    received: dict | None
+    assist: dict | None
+    regions: tuple[dict, ...]
+
+
+@dataclass(frozen=True)
+class Fatal:
+    hit_row: int
+    time_ms: int
+    event_row: int | None
+    event_ms: int | None
+    round_number: int | None
+    victim: int
+    pawn: int
+    instigator_pawn: int
+    instigator_state: int | None
+    source: str
+    dealer: int
+    explicit_credit: int | None
+    side: str
+    cause: str
+    strict: str
+    victim_join: str
+    kill_parent: int | None
+    kill_element: int | None
+    owner: int | None
+    checks: tuple[str, ...]
+    pair_flags: bool
+    verified_owner: int | None
+    death_credit: bool
+    assists: tuple[Assist, ...]
+    notification_source: str | None
+    dealer_died_earlier: bool | None
+    victim_controller: int | None
+    dealer_controller: int | None
+
+    @property
+    def opposed_credit(self):
+        """Independent team rule. A missing owner stays missing."""
+        return None if self.side == "unknown" else self.side == "opposed"
+
+
+@dataclass(frozen=True)
+class Evidence:
+    coverage: str
+    deaths: tuple[Fatal, ...]
+    sightings: tuple[Spotting, ...]
+    counts: dict[str, int]
+    interactions: tuple[Interaction, ...] = ()
+
+    def for_player(self, state: int):
+        """Return each fatal involving the player once, without requiring a kill."""
+        return (x for x in self.deaths if state and (
+            state in (x.victim, x.dealer) or any(a.player == state for a in x.assists)))
+
+    def for_round(self, number: int):
+        return (x for x in self.deaths if x.round_number == number)
+
+    def credited_to(self, state: int):
+        return (x for x in self.deaths if x.verified_owner == state and state)
+
+    def interactions_for(self, reporter: int, participant: int):
+        return (x for x in self.interactions if x.reporter == reporter and x.participant == participant)
+
+    def conflicts(self):
+        return (x for x in self.deaths if x.checks or any(
+            a.report_status in ("conflict", "ambiguous") for a in x.assists))
+
+
+def _state(row):
+    return row and row["player_state_net_guid"]
+
+
+def _side(link, victim):
+    dealer = link["damager_player_state_net_guid"]
+    if not dealer:
+        return "null"
+    opposed = link["damager_opposes_victim"]
+    if opposed is None or opposed and dealer == victim:
+        return "unknown"
+    return "opposed" if opposed else "self" if dealer == victim else "friendly"
+
+
+def _cause(registry, params):
+    kind = params["DamageType"]
+    if _bomb(registry, kind):
+        return "blast"
+    cls, outer = registry.get(kind, (None, None))
+    if not (kind & 1 and outer and outer & 1 and cls == "DmgType_FallDamage_C"
+            and registry.get(outer) == ("/Game/DamageTypesShared/DmgType_FallDamage", None)):
+        return "other"
+    causer = params["DamageCauser"]
+    if causer == 0:
+        return "fall_null"
+    path, level = registry.get(causer, ("", None))
+    name, world = registry.get(level, (None, None))
+    world_name, package = registry.get(world, (None, None))
+    root_name, outer = registry.get(package, ("", None))
+    if (path.startswith("BP_PlayerKillVolume_InfinityFallDamage") and name == "PersistentLevel"
+            and world_name and root_name.startswith("/Game/") and outer is None
+            and all(g and g & 1 for g in (causer, level, world, package))):
+        return "fall_volume"
+    return "fall_other"
+
+
+def _number(starts, ms):
+    n = bisect_right(starts, ms, key=lambda x: x[0])
+    if not n or starts[n - 1][0] == ms or n > 1 and starts[n - 2][0] == starts[n - 1][0]:
+        return None
+    return starts[n - 1][1]
+
+
+def _hits_key(hit, number):
+    p = hit["parameters"]
+    # Presence is important. Zero is an explicit null on newer layouts.
+    actor = p.get("KillCreditPlayerState", p["DamagerPlayerState"])
+    return hit["time_ms"], actor, _state(hit["victim"]), number, p["DamageType"]
+
+
+def _kill_key(row):
+    m = row["members"]
+    return row["time_ms"], row["actor_net_guid"], m["victim_ref"], m["round_number"], m["damage_type_ref"]
+
+
+def _physical(row):
+    return row["physical_parent_row_ordinal"], row["element_index"]
+
+
+class _Reports:
+    """Keep pair flags, fresh assist tuples and reporter continuity independently."""
+
+    def __init__(self):
+        self.flags = defaultdict(list)
+        self.tuples = defaultdict(list)
+        self.changes = defaultdict(list)
+        self.parents = defaultdict(list)
+        self.broken = []
+        self.regions = 0
+        self.interactions = []
+
+    def observe(self, record):
+        ordinal = record["parent_row_ordinal"]
+        reporter = _state(record["reporter"])
+        if not reporter:
+            self.broken.append(ordinal)
+            return
+        time, packet = record["time_ms"], record["packet_id"]
+        self.parents[reporter].append(ordinal)
+        for view in record["views"]:
+            number = view["round_num"]
+            if number is None or number != view["round_number"]:
+                self.broken.append(ordinal)
+                continue
+            for interaction in view["interactions"]:
+                peer = _state(interaction["participant"])
+                if not peer:
+                    continue
+                key = reporter, peer, number
+                slot = (record["actor_net_guid"], record["object_net_guid"], view["round_index"],
+                        view["report_index"], interaction["interaction_index"],
+                        interaction["participant_row_ordinal"])
+                self.changes[key].append((ordinal, slot))
+                self.regions += len(interaction["regions"])
+                self.interactions.append(Interaction(
+                    ordinal, time, packet, reporter, peer, number, slot,
+                    interaction["dealt"], interaction["received"], interaction["assist"],
+                    tuple(interaction["regions"])))
+                for direction in ("dealt", "received"):
+                    side = interaction[direction]
+                    if side and side["kill_change"]:
+                        self.flags[time, *key, direction].append((ordinal, packet, side["basis"]))
+                a = interaction["assist"]
+                if a and a["type"] and a["killer_player_state_net_guid"] and a["adjacent_writes"]:
+                    self.tuples[*key, a["killer_player_state_net_guid"]].append(
+                        (ordinal, time, packet, slot, a["type"]))
+
+    def paired(self, hit, dealer, victim, number):
+        def flag(a, b, direction):
+            rows = self.flags.get((hit["time_ms"], a, b, number, direction), ())
+            return (len(rows) == 1 and rows[0][0] > hit["last_row_ordinal"]
+                    and rows[0][1] > hit["packet_id"] and rows[0][2] == "flag_only")
+        return flag(dealer, victim, "dealt") and flag(victim, dealer, "received")
+
+    def continuous(self, key, hit, later):
+        """The next update of this reporter must continue a bound interaction."""
+        ordinal, _, _, slot, _ = later
+        start = hit["last_row_ordinal"]
+        prior = self.changes[key[:3]]
+        i = bisect_left(prior, start, key=lambda r: r[0])
+        if not i or prior[i - 1][1] != slot:
+            return False
+        parents = self.parents[key[0]]
+        n = bisect_right(parents, start)
+        return (n < len(parents) and parents[n] == ordinal
+                and not any(prior[i - 1][0] < bad <= ordinal for bad in self.broken))
+
+
+class _Pass(Combat):
+    """Reuse the checked packet decoders. Retain no account strings or raw arrays in results."""
+
+    def __init__(self, roster):
+        super().__init__(roster, None)
+        self.pairs = _Reports()
+        self.by_hit = {}
+        self.complete = []
+        self.failures = Counter()
+        self.possession = controlled_pawns.Possession(roster)
+        self.notifications = defaultdict(list)
+        self.alarms = []
+        self.transitions = []
+        self.state_writes = []
+        self.revives = []
+        self.owners = defaultdict(list)
+
+    def emit(self, name, row):
+        self.counts[name] += 1
+        if row.get("status", "decoded") != "decoded":
+            self.failures[name] += 1
+            if name == "reports":
+                self.pairs.broken.append(row["last_row_ordinal"])
+        elif name == "deaths":
+            self.by_hit[row["first_row_ordinal"]] = row
+        elif name == "reports":
+            self.pairs.observe(row)
+        elif name == "kill_updates":
+            self.complete.extend(x for x in row["updates"] if x["members_complete"])
+
+    def _signals(self, rows, life):
+        for i, row in rows:
+            name = row["field_name"] or ""
+            if name == "PlayerState" and row["object_net_guid"] is None:
+                self.state_writes.append((i, row))
+            if name == "Owner" and row["object_net_guid"] is None:
+                active = self.roster.actors.on_channel(row)
+                try:
+                    value = actor_ref(row, self.roster.declared)
+                    if (not active or row["group_path"] != active["class_path"]
+                            or not value or value & 1 or value == row["actor_net_guid"]):
+                        value = None
+                except WireError:
+                    value = None
+                self.owners[row["actor_net_guid"]].append((i, row["time_ms"], row["packet_id"], value))
+            if controlled_pawns.relevant(row):
+                self.possession.observe(i, row)
+            if name.startswith(life_stream.ROUTES) or (row["group_path"] in life_stream.CACHES
+                                                        and row["handle"] in life.handles):
+                life.rows.append((i, row))
+            elif name.partition(".")[0] in (signals.ALARM, signals.KILL):
+                yield i, row
+
+    def scan(self, export, events):
+        life = life_stream.Stream(self.roster)
+        calls = group_slots(life_stream.CACHES, life.handles)
+        pattern = "^(?:" + "|".join((*life_stream.ROUTES, signals.KILL, signals.ALARM,
+                                      "PlayerState$", "Owner$", "Instigator$")) + ")"
+
+        def selected(batch):
+            named = text_mask(batch, "field_name", pc.match_substring_regex, pattern)
+            return pc.or_kleene(named, calls(batch))
+
+        extra = PendingTuples(selected, FIELDS, limit_bytes=16 << 20)
+        self.read(export, extra, events=events)
+        self.ledger()
+        for group in signals.calls(self._signals(extra.dict_rows(export / "fields.parquet"), life)):
+            try:
+                result = signals.decode(self.roster, group)
+            except WireError:
+                self.failures["signals"] += 1
+                continue
+            if result["name"] == signals.ALARM:
+                spots = result["sightings"]
+                self.alarms.append(Spotting(
+                    result["first_row_ordinal"], result["last_row_ordinal"],
+                    result["time_ms"], result["packet_id"], result["caller_net_guid"],
+                    None if spots is None else tuple((s["character_net_guid"], tuple(s["position"]))
+                                                     for s in spots)))
+            else:
+                self.notifications[result["time_ms"], result["killed_net_guid"]].append(result)
+        for call in life.calls():
+            if call["status"] != "decoded":
+                self.transitions.append((call["first_row_ordinal"], None))
+            else:
+                target = call.get("target") or call.get("downed")
+                if target:
+                    transition = call["first_row_ordinal"], target.get("player_state_net_guid")
+                    self.transitions.append(transition)
+                    if call.get("target"):
+                        self.revives.append(transition)
+
+    def source(self, row, pawn):
+        if not pawn:
+            return "null", None
+        ordinal = row["first_row_ordinal"]
+        proof = self.possession.resolve(pawn, row, ordinal)
+        if proof:
+            return "controlled", _state(proof["source_body"])
+        body = self.roster.body(pawn, row, ordinal)
+        return ("body", _state(body)) if body else ("unresolved", None)
+
+    def controller(self, state, hit):
+        i = hit["first_row_ordinal"]
+        pair = self.roster.current_body(state, hit, i)
+        if not pair:
+            return None
+        pawn = pair["character_net_guid"]
+        refs = []
+        for actor in (state, pawn):
+            seq = self.owners.get(actor, ())
+            n = bisect_left(seq, (i,))
+            if not n:
+                return None
+            _, time, packet, owner = seq[n - 1]
+            if (time > hit["time_ms"] or packet > hit["packet_id"] or not owner
+                    or owner in (pawn, state)):
+                return None
+            refs.append(owner)
+        return refs[0] if refs[0] == refs[1] else None
+
+    def notification(self, hit, dealer):
+        calls = self.notifications.get((hit["time_ms"], hit["actor_net_guid"]), ())
+        if len(calls) != 1 or calls[0]["last_row_ordinal"] >= hit["first_row_ordinal"]:
+            return None
+        call = calls[0]
+        pawn = call["killer_net_guid"]
+        a, b = self.source(call, pawn), self.source(hit, pawn)
+        return a[0] if dealer and a == b and a[1] == dealer else "unresolved"
+
+
+def _native(reader, directory, events):
+    actors = list(column_records(read_parquet(directory / "actors.parquet", use_threads=False)))
+    identities = ledger.ActorIdentityIndex(actors, reader.state_writes)
+    starts, deaths = ledger._events(events, identities, Counter())
+    indices = {(x["object_net_guid"], x["element_index"]): i for i, x in enumerate(reader.complete)}
+    for strict in (True, False):
+        ledger._joins(deaths, reader.complete, range(len(reader.complete)), indices, require_instigator=strict)
+    return (sorted((x["time1"], x["word0"] if x["payload_issue"] is None else None)
+                   for x in starts if type(x["time1"]) is int),
+            {x["event_row_ordinal"]: x for x in deaths})
+
+
+def _member_checks(hit, kill, link, number, reverse):
+    if kill is None:
+        return ["missing_element"] if link["kill_data"] or link["damager_opposes_victim"] else []
+    checks = []
+    if len(link["kill_data"]) != 1 or reverse[_physical(kill)] != 1:
+        checks.append("ambiguous_claim")
+    elif _physical(kill) != (link["kill_data"][0]["parent_row_ordinal"], link["kill_data"][0]["element_index"]):
+        checks.append("different_element")
+    if not kill["actor_net_guid"] or kill["actor_net_guid"] != link["damager_player_state_net_guid"]:
+        checks.append("owner")
+    if (_hits_key(hit, number) != _kill_key(kill) or kill["packet_id"] <= hit["packet_id"]
+            or kill["physical_parent_row_ordinal"] <= hit["last_row_ordinal"]):
+        checks.append("coordinates")
+    m, p = kill["members"], hit["parameters"]
+    if m["damage_taken"] != p["DamageTaken"] or m["damage_region"] != p["RegionalDamage"]:
+        checks.append("damage")
+    ordered = [x["ref"] for x in m["assisting_players"] or ()]
+    received = [a["Assister"] for a in link["assists"]]
+    if ordered != received:
+        checks.append("assister_order" if Counter(ordered) == Counter(received) else "assister_membership")
+    return checks
+
+
+class _Claims:
+    def __init__(self, reader, starts):
+        self.reader, self.starts = reader, starts
+        self.fatals = []
+        self.reverse, self.marks, self.by_round = Counter(), Counter(), Counter()
+        self.victims, self.harm = Counter(), defaultdict(list)
+        for hit in reader.hits:
+            ref, p = _state(hit["victim"]), hit["parameters"]
+            if ref:
+                for state in {ref, p["DamagerPlayerState"]}:
+                    self.harm[state].append(hit["first_row_ordinal"])
+            if not (ref and p["bDamageKilledTarget"] and p["DamageType"]):
+                continue
+            number = _number(starts, hit["time_ms"])
+            link = reader.by_hit[hit["first_row_ordinal"]]
+            self.fatals.append((hit, number, link))
+            self.victims[ref, number] += 1
+            self.reverse.update((k["parent_row_ordinal"], k["element_index"]) for k in link["kill_data"])
+            for a in link["assists"]:
+                key = a["Assister"], ref, number, link["credit_player_state_net_guid"]
+                self.by_round[key] += 1
+                self.marks[hit["time_ms"], key] += 1
+
+    def delayed(self, key, hit, rows):
+        # Uniqueness comes before comparing codes. No fixed deadline and no
+        # selection by amount, ability, code, or next score.
+        if (not key[3] or len(rows) != 1 or self.by_round[key] != 1
+                or self.victims[key[1:3]] != 1 or not self.reader.pairs.continuous(key, hit, rows[0])):
+            return None
+        ordinal, time, packet, _, code = rows[0]
+        start = hit["last_row_ordinal"]
+        if (time <= hit["time_ms"] or packet <= hit["packet_id"] or ordinal <= start
+                or _number(self.starts, time) != key[2]):
+            return None
+        for state in (key[0], key[1], key[3]):
+            damage = self.harm[state]
+            if bisect_left(damage, ordinal) != bisect_right(damage, start):
+                return None
+        if any(start < i < ordinal and state in (None, key[0], key[1], key[3])
+               for i, state in self.reader.transitions):
+            return None
+        return time - hit["time_ms"], ordinal, code
+
+    def assistant(self, hit, link, number, a, verified):
+        key = a["Assister"], _state(hit["victim"]), number, link["credit_player_state_net_guid"]
+        rows = self.reader.pairs.tuples.get(key, ())
+        current = [r for r in rows if r[1] == hit["time_ms"]]
+        args = a["Assister"], a["AssistType"], a.get("tag_name"), a["opposes_victim"]
+        if current:
+            if (len(current) != 1 or self.marks[hit["time_ms"], key] != 1
+                    or current[0][0] <= hit["last_row_ordinal"] or current[0][2] <= hit["packet_id"]):
+                return Assist(*args, "ambiguous")
+            code = current[0][4]
+            return Assist(*args, "agrees" if code == args[1] else "conflict", code, current[0][0])
+        later = self.delayed(key, hit, rows) if verified and a["opposes_victim"] else None
+        return Assist(*args, "missing", None, None, *(later or (None, None, None)))
+
+    def records(self, native):
+        prior = {}
+        reader = self.reader
+        for hit, number, link in self.fatals:
+            p, victim = hit["parameters"], _state(hit["victim"])
+            i, pawn = hit["first_row_ordinal"], hit["actor_net_guid"]
+            dealer, origin = p["DamagerPlayerState"], p["EventInstigatorPawn"]
+            side, cause = _side(link, victim), _cause(reader.roster.registry, p)
+            source, state = reader.source(hit, origin)
+            event = kill = strict = by_victim = None
+            if link["death_event_status"] == "unique":
+                event = native.get(link["death_events"][0]["event_row_ordinal"])
+            if event:
+                strict, by_victim = event["killdata_join"], event["victim_time_join"]
+                if by_victim["status"] == "matched":
+                    kill = reader.complete[by_victim["observation_source_index"]]
+            checks = _member_checks(hit, kill, link, number, self.reverse)
+            if (not event or event["payload_issue"] is not None
+                    or event["victim_identity"]["player_state_ref"] != victim
+                    or number is None or event["round_identity"]["round_number"] != number
+                    or event["word1"] != pawn or event["word0"] != origin):
+                checks.append("native")
+            if link["credit_matches_damager"] is False:
+                checks.append("credit")
+            if side == "unknown" or kill and side != "opposed":
+                checks.append("opposition")
+            paired = reader.pairs.paired(hit, dealer, victim, number)
+            victim_owner = reader.controller(victim, hit)
+            dealer_owner = reader.controller(dealer, hit) if dealer else None
+            if source == "unresolved" or not origin and dealer:
+                checks.append("source")
+            elif origin and state != dealer:
+                if not (cause in ("fall_volume", "fall_null") and "DamagedComponent" not in p
+                        and source == "body" and origin == pawn == p["Character"]
+                        and state == victim and event and event["killer_identity"]["player_state_ref"] == victim
+                        and dealer_owner and victim_owner == p["EventInstigator"]
+                        and dealer_owner != victim_owner and side in ("opposed", "friendly")
+                        and (side == "friendly" or paired)):
+                    checks.append("fall")
+            # Preserve an order-only disagreement between identical multisets.
+            # It never creates a second assist or alters the confirmed owner.
+            verified = (kill["actor_net_guid"] if kill and
+                        all(issue == "assister_order" for issue in checks) else None)
+            earlier = prior.get((dealer, number))
+            dead = None
+            if dealer and number is not None:
+                dead = bool(earlier is not None and not any(
+                    earlier < j < i and who == dealer for j, who in reader.revives))
+            prior[victim, number] = i
+            yield Fatal(
+                i, hit["time_ms"], event and event["event_row_ordinal"], event and event["time1"],
+                number, victim, pawn, origin, state, source, dealer, p.get("KillCreditPlayerState"),
+                side, cause, strict["status"] if strict else "ineligible",
+                by_victim["status"] if by_victim else "ineligible",
+                kill and kill["physical_parent_row_ordinal"], kill and kill["element_index"],
+                kill and kill["actor_net_guid"], tuple(checks), paired, verified, cause != "blast",
+                tuple(self.assistant(hit, link, number, a, verified) for a in link["assists"]),
+                reader.notification(hit, dealer), dead, victim_owner, dealer_owner)
+
+
+def build(directory: Path | str) -> Evidence:
+    """Project main-stream credit from the same checked inputs as extract_combat.
+
+    Report type, onset lag, source pawn, controller references and sightings
+    remain independent. A candidate can be exposed even if its proof failed.
+    """
+    directory = Path(directory)
+    reader = _Pass(combat_stream.roster(directory))
+    events = list(event_rows(directory, all_columns=True))
+    reader.scan(directory, events)
+    starts, native = _native(reader, directory, events)
+    deaths = tuple(_Claims(reader, starts).records(native))
+    counters = reader.counts.copy()
+    counters.update({"invalid_" + name: n for name, n in reader.failures.items()})
+    counters.update({"alarms": len(reader.alarms), "invalid_reports": len(reader.pairs.broken),
+                     "strict": sum(d["killdata_join"]["status"] == "matched" for d in native.values()),
+                     "victim": sum(d["victim_time_join"]["status"] == "matched" for d in native.values()),
+                     "verified": sum(d.verified_owner is not None for d in deaths)})
+    scope = ("partial" if reader.failures or reader.pairs.broken else
+             "observed" if deaths or reader.alarms else "unobserved")
+    return Evidence(scope, deaths, tuple(reader.alarms), dict(counters), tuple(reader.pairs.interactions))

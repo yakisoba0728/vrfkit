@@ -99,12 +99,14 @@ pub use inputs::{
     RecordedInput, SlotContents, SlotSelection,
 };
 
+pub use summary::spike_evidence as spike;
 pub use summary::{
-    AresRoundOutcome, AresTeamRole, CustodyInterval, CustodySource, Death, DeathIdentity,
-    DeathLedger, DeathRound, DefuseEvidence, IdentityStatus, KillMatch, KillObservation,
-    MatchBuilder, MatchError, MatchSummary, PhaseTransition, PlantSite, PlayedRound, RewardEnd,
-    RewardLedger, RewardLife, RewardPosition, RoundCounts, RoundStart, RoundTable, RoundWin,
-    SiteSource, Spike, SpikeCarrier, SpikeCustody, SpikeHolder, Team, read_path,
+    AresRoundOutcome, AresTeamRole, Association, Associations, CustodyInterval, CustodySource,
+    Death, DeathIdentity, DeathLedger, DeathRound, DefuseEvidence, IdentityStatus, KillMatch,
+    KillObservation, MatchBuilder, MatchError, MatchSummary, PhaseTransition, PlantSite,
+    PlayedRound, RewardEnd, RewardLedger, RewardLife, RewardPosition, RoundCounts, RoundStart,
+    RoundTable, RoundWin, SiteSource, Spike, SpikeCarrier, SpikeCustody, SpikeHolder, Team, combat,
+    read_path, review,
 };
 
 pub use roster::{

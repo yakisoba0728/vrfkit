@@ -23,7 +23,7 @@ pub enum DeathRound {
 }
 
 impl DeathRound {
-    fn at(starts: &[RoundStart], time: u32) -> Self {
+    pub(super) fn at(starts: &[RoundStart], time: u32) -> Self {
         let end = starts.partition_point(|start| start.time_ms <= time);
         let Some(&last) = starts[..end].last() else {
             return Self::NoPriorRound;

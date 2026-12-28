@@ -18,7 +18,7 @@ mod ledger;
 mod source;
 #[cfg(test)]
 mod tests;
-#[cfg(all(test, feature = "export"))]
+#[cfg(test)]
 pub(crate) use tests::hit as example_hit;
 
 use super::{
@@ -339,6 +339,26 @@ impl History {
         self.hits
             .iter()
             .filter_map(|h| Some((h, h.prior_opposition?)))
+    }
+
+    /// All observed kill, death and assist counter intervals, including first
+    /// writes with no baseline. Does not include pending contributions.
+    pub fn kda(&self) -> impl Iterator<Item = &Interval> {
+        self.intervals
+            .iter()
+            .filter(|i| i.counter != Counter::Score)
+    }
+
+    /// Physical writes for a particular player and counter without sorting by time.
+    pub fn for_counter(&self, state: u32, counter: Counter) -> impl Iterator<Item = &Interval> {
+        self.intervals
+            .iter()
+            .filter(move |i| i.counter == counter && i.player_state_net_guid() == state)
+    }
+
+    /// Credits still pending a counter write remain separate from mismatches.
+    pub fn pending_kda(&self) -> impl Iterator<Item = &Pending> {
+        self.pending.iter().filter(|p| p.counter != Counter::Score)
     }
 
     pub fn scores(&self) -> impl Iterator<Item = &Interval> {

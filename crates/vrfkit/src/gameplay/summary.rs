@@ -1,7 +1,12 @@
 //! Whole-main-stream projections. All source ordinals are zero-based physical
 //! rows in the corresponding export table. No export files are needed.
 
+mod association;
+pub mod combat;
 mod custody;
+pub mod review;
+
+pub use association::{Association, Associations};
 mod ledger;
 mod rewards;
 mod rounds;
@@ -26,6 +31,7 @@ pub use rounds::{
     AresRoundOutcome, AresTeamRole, PhaseTransition, PlayedRound, RoundCounts, RoundStart,
     RoundTable, RoundWin, Team,
 };
+pub use spike::evidence as spike_evidence;
 pub use spike::{DefuseEvidence, PlantSite, SiteSource, Spike};
 
 /// Contradictory, incomplete or malformed evidence. No account identifiers,

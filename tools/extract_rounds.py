@@ -587,6 +587,163 @@ def _check_team_results(entry: dict, team, role, counts: Counter, problems: list
         seen.add(name)
 
 
+class SpikeWrite(NamedTuple):
+    row: int
+    time_ms: int
+    packet_id: int
+    bomb: int
+    opening: int
+    name: str
+    value: int | float | bool
+
+
+class DefuseCall(NamedTuple):
+    first_row: int
+    last_row: int
+    time_ms: int
+    packet_id: int
+    name: str
+    character: int | None
+    progress: float | None
+
+
+class DefuseWindow(NamedTuple):
+    bomb: int
+    opening: int
+    start: SpikeWrite | None
+    end: SpikeWrite | None
+    outcome: str
+    character: int | None
+    conflict: bool
+    completion_flag: SpikeWrite | None
+    completion_call: DefuseCall | None
+
+
+class SpikeEvidence(NamedTuple):
+    writes: tuple[SpikeWrite, ...]
+    calls: tuple[DefuseCall, ...]
+    windows: tuple[DefuseWindow, ...]
+    beeps: tuple[dict, ...]
+    refused: tuple[int, ...]
+
+    def for_bomb(self, bomb, opening=None):
+        """Return only writes on the requested bomb and optional actor opening."""
+        return (w for w in self.writes if w.bomb == bomb and (opening is None or w.opening == opening))
+
+    def completions(self):
+        """A completion requires a state of two. A beep cannot supply one."""
+        return (w for w in self.windows if w.outcome == "completed")
+
+
+def _defuse_windows(writes, calls):
+    import spike_calls as spike
+
+    pending, prior, windows, flags, completions = {}, {}, [], {}, {}
+    for call in calls:
+        if call.name == spike.DONE:
+            completions.setdefault((call.time_ms, call.character), []).append(call)
+
+    def close(key, entry, end, outcome):
+        start, who, conflict = entry
+        windows.append(DefuseWindow(*key, start, end, outcome, who, conflict, None, None))
+
+    for row in writes:
+        key = row.bomb, row.opening
+        if row.name == spike.FLAG:
+            flags.setdefault((*key, row.packet_id), []).append(row)
+        elif row.name == spike.DEFUSER:
+            prior[key] = row
+            if row.value and key in pending:
+                start, who, conflict = pending[key]
+                pending[key] = start, who or row.value, conflict or who not in (None, row.value)
+        elif row.name == spike.STATE:
+            last = prior.pop(key, None)
+            who = last.value if last and last.value and last.packet_id == row.packet_id else None
+            previous = pending.pop(key, None)
+            if row.value == 1:
+                if previous:
+                    close(key, previous, row, "superseded")
+                pending[key] = row, who, False
+            elif row.value == 2:
+                close(key, previous or (None, who, False), row, "completed")
+            elif previous:
+                close(key, previous, row, "cancelled")
+    for key, entry in pending.items():
+        close(key, entry, None, "censored")
+
+    claims = Counter((w.end.time_ms, w.character) for w in windows if w.outcome == "completed")
+    for w in sorted(windows, key=lambda w: (w.start or w.end).row):
+        if w.outcome == "completed":
+            changes = flags.get((w.bomb, w.opening, w.end.packet_id), ())
+            key = (w.end.time_ms, w.character)
+            options = completions.get(key, ())
+            if len(changes) == 1:
+                w = w._replace(completion_flag=changes[0])
+            if w.character and not w.conflict and len(options) == claims[key] == 1:
+                w = w._replace(completion_call=options[0])
+        yield w
+
+
+def spike_evidence(export: Path | str) -> SpikeEvidence:
+    """Read validated bomb properties, defuse calls and independent beep clocks.
+
+    This opt-in query does not change round rows, tap counts, or native outcomes.
+    Beep observations keep the nearest clock and both original brackets, including
+    omitted tick arguments. Defuse windows use only explicit bomb state writes.
+    """
+    import combat_stream
+    import continuous_values
+    import spike_calls as spike
+    import spike_clock as clock
+    from wire_bits import FIELDS, WireError, group_slots
+
+    export = Path(export)
+    roster = combat_stream.roster(export)
+    decoder = spike.Decoder(roster.build, roster.declared, roster.registry, roster.actors)
+    beeps = clock.Beeps(roster.declared, roster.actors)
+    calls, writes, refused = [], [], []
+    bomb = group_slots((spike.BOMB,), (15, 17, 18, 19, 20, 22))
+    beep = group_slots((clock.CACHE,), (1,))
+    rpc = group_slots((spike.CACHE,), (1, 2, 4, 5))
+
+    def mask(batch):
+        return pc.or_kleene(bomb(batch), pc.or_kleene(beep(batch), rpc(batch)))
+
+    def records():
+        for i, row in iter_selected(export / "fields.parquet", FIELDS, mask):
+            if row["group_path"] == clock.CACHE:
+                try:
+                    beeps.observe(i, row)
+                except WireError:
+                    refused.append(i)
+                continue
+            if row["group_path"] == spike.BOMB and row["handle"] == 15:
+                try:
+                    row["value"] = continuous_values.scalar(row, "<d", "value_f64")
+                    beeps.clock(i, row)
+                except WireError:
+                    refused.append(i)
+                continue
+            yield i, row
+
+    for rows in spike.grouped(records()):
+        i, row = rows[0]
+        try:
+            info = decoder.decode(rows)
+        except WireError:
+            refused.append(i)
+            continue
+        if "function" in info:
+            calls.append(DefuseCall(i, rows[-1][0], row["time_ms"], row["packet_id"], info["function"],
+                                    info.get("character_net_guid"), info.get("progress")))
+        else:
+            actor = roster.actors.on_channel(row)
+            writes.append(SpikeWrite(i, row["time_ms"], row["packet_id"], row["actor_net_guid"],
+                                     actor["physical_row_ordinal"], info["property"], info["value"]))
+    return SpikeEvidence(tuple(writes), tuple(calls), tuple(_defuse_windows(writes, calls)),
+                         tuple(beeps.finish()["beeps"]), tuple(sorted(refused)))
+
+
 def main(argv=None) -> int:
     return parquet_cli(__doc__, build, SCHEMA, "round start(s)", argv, source=Path(__file__))
 
