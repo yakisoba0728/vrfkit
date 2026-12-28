@@ -1745,8 +1745,8 @@ counters match ([resource comparisons](RESOURCE_BENCHMARKS.md)).
 
 See [CONTRIBUTING.md](../CONTRIBUTING.md#before-you-open-a-pr) for local
 and CI checks. On 64-bit targets the default workspace suite includes
-1677 Rust tests (Linux), 1658 Rust tests (Windows) or 1671 Rust tests (other Unix).
-The tools suite has 5168 Python tests. Run the example tests separately with
+1956 Rust tests (Linux), 1936 Rust tests (Windows) or 1950 Rust tests (other Unix).
+The tools suite has 5430 Python tests. Run the example tests separately with
 `cargo +1.86.0 test -p vrfkit --examples --locked`.
 
 Keep Rust source and comments ASCII for compatibility with Windows

@@ -194,9 +194,13 @@ fn output_errors_name_the_path() {
     let json = blocker.join("report.json");
     let run = vrfkit(&["diag", path_arg(&input), "--json", path_arg(&json)]);
     assert_eq!(run.code, Some(1), "{}", run.stderr);
+    let diag_error = run
+        .stderr
+        .lines()
+        .find(|line| line.starts_with("error: I/O error: "))
+        .unwrap_or_else(|| panic!("no I/O error line: {}", run.stderr));
     assert!(
-        run.stderr
-            .contains(&format!("I/O error: {}", blocker.display())),
+        diag_error.contains(&blocker.display().to_string()),
         "{}",
         run.stderr
     );

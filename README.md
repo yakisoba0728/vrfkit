@@ -238,9 +238,9 @@ preserves selected values and row order. It does not infer gameplay events.
 
 **Test suites.** On 64-bit targets, a local
 `cargo +1.86.0 test --workspace --locked` run passed
-**1677 Rust tests (Linux)** with zero failures or ignored tests. Platform
-gates select **1658 Rust tests (Windows)** and **1671 Rust tests (other Unix)**.
-The full Python suite has **5168 Python tests**. The
+**1956 Rust tests (Linux)** with zero failures or ignored tests. Platform
+gates select **1936 Rust tests (Windows)** and **1950 Rust tests (other Unix)**.
+The full Python suite has **5430 Python tests**. The
 [documentation guard](tools/check_docs.py) measures the suites on the
 current platform. Run [the example tests](CONTRIBUTING.md) separately.
 
