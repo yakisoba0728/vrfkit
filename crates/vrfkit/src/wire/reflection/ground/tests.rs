@@ -63,6 +63,10 @@ fn five_layouts_two_receivers_and_only_measured_streams() {
             };
             let entry = read(v, Scope::Main).unwrap().pop().unwrap();
             assert_eq!(entry.changes[0].status, Some(2));
+            let code = fragment_status(&entry.changes[0]).unwrap();
+            assert_eq!(code.value, 2);
+            assert_eq!(code.signature.cpp_type, "EGroundVolumeFragmentStatus");
+            assert!(code.observed());
             assert_eq!(entry.changes[0].points, None);
             assert_eq!(read(v, Scope::Checkpoint), Err(Error::Scope));
             assert_eq!(read("13.09", Scope::Main), Err(Error::Scope));

@@ -48,6 +48,8 @@ class GroundFragments(unittest.TestCase):
                 entry, = read(*args)
                 self.assertEqual(entry.deleted, (5,))
                 self.assertEqual(entry.changes, (ground.Fragment(8, status=2),))
+                self.assertEqual(ground.fragment_status(entry.changes[0]), (ground.FRAGMENT, 2))
+                self.assertIsNone(ground.fragment_status(ground.Fragment(8)))
                 self.assertEqual(entry.bit_offset + entry.bit_count, args[0]["bit_count"])
                 with self.assertRaises(WireError):
                     read(*args, saved=True)

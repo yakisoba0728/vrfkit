@@ -26,10 +26,10 @@ pub use calls::{
     AttributeChange, ForceModule, GunRequest, ItemPickup, KillNotice, NodeGrid, Placement,
     PlacementProjectile, Playspace, PredictionReset,
 };
-pub use ground::{Fragment, GroundEntry};
+pub use ground::{Fragment, GroundEntry, fragment_status};
 pub use instances::{
-    Instance, InstanceArgument, InstanceCall, InstanceMethod, InstanceObservation, InstancePacket,
-    InstanceReader, InstanceSource,
+    Instance, InstanceArgument, InstanceBinding, InstanceCall, InstanceMethod, InstanceObservation,
+    InstancePacket, InstanceProperty, InstanceReader, InstanceSource,
 };
 pub use methods::{
     Body, Method, MethodCall, Parameter, ParameterBinding, ParameterGroup, ParameterKind,

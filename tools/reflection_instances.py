@@ -1,4 +1,4 @@
-"""Recover single retained ClassNetCache calls using live receiver evidence.
+"""Recover retained ClassNetCache calls and anonymous instance properties.
 
 Each replay and each checkpoint has an independent InstanceReader. Supply
 the current packet's Declarations (including the live slot counts), object
@@ -12,12 +12,13 @@ from functools import cache
 import re
 from typing import NamedTuple
 
-from checksum_model import repeated_array_element
+from checksum_model import EnumSignature, compatible_checksum, repeated_array_element
 from export_scan import is_u32
 from recovered_rpcs import _value as _instance_value
+from reflection_enums import DOOR, TRANSITION
 from reflection_methods import ParameterGroup
 from reflection_schema import declares, group_fields, measured, rows, spelling
-from reflection_values import Delta, Field, read_delta, window
+from reflection_values import Delta, Field, decode, delta, read_delta, window
 from wire_bits import VALUE_COLUMNS, WireError
 
 UNRESOLVED = "__vrfkit_unresolved_class_net_cache_payload__"
@@ -145,6 +146,14 @@ def _matches(spec, row, registry, opened):
         return False
     if spec.source == "actor":
         return obj is None
+    if spec.source == "nested":
+        if not is_u32(obj) or not obj & 1:
+            return False
+        name, parent = registry.get(obj, (None, None))
+        if name != group or not is_u32(parent) or not parent or parent & 1 or parent == actor:
+            return False
+        label, outer = registry.get(parent, (None, None))
+        return label == "GroundVolume" and is_u32(outer) and outer == actor
     component = "MapTargetingState" if spec.source == "map" else group
     if not is_u32(obj) or not obj or obj == actor or obj & 1:
         return False
@@ -293,14 +302,198 @@ def instance_call(row, build, declarations, registry, opened, *, saved):
     return InstanceCall(method, offset, width, tuple(args))
 
 
+_CODES = {spec.checksum: (spec, observed) for spec, observed in (
+    (DOOR, range(4)), (TRANSITION, range(2)),
+    (EnumSignature("AuthCurrentState", "ETrapState", 3, 0, 419838340), range(1, 6)),
+    (EnumSignature("NewGamePhase", "EAresGamePhase", 8, 0, 3610393292), range(2, 6)),
+    (EnumSignature("Role", "TEnumAsByte<ENetRole>", 3, 0, 1710918439), (3,)),
+    (EnumSignature("RemoteRole", "TEnumAsByte<ENetRole>", 3, 0, 4109980037), (1,)),
+)}
+
+
+class _Fact(NamedTuple):
+    name: str
+    spelling: int | None
+    kind: str
+    child: int | None
+    cpp: str | None
+    widths: tuple[int, ...]
+
+
+class InstanceBinding(NamedTuple):
+    """Witness path and checksum, separate from the original anonymous row."""
+    instance: Instance
+    support: str
+    slots: int
+    handle: int
+    name: str
+    checksum: int
+    child_checksum: int | None
+    coverage: str
+
+
+class InstanceProperty(NamedTuple):
+    binding: InstanceBinding
+    value: object
+
+    def scalar(self):
+        return None if isinstance(self.value, Delta) else self.value
+
+    def array(self):
+        return self.value if isinstance(self.value, Delta) else None
+
+    def enum_code(self):
+        spec = _CODES.get(self.binding.checksum)
+        return (spec[0], self.value) if spec else None
+
+
+@cache
+def _facts():
+    return {int(crc): _Fact(name, None if fp == "-" else int(fp), kind,
+                            None if child == "-" else int(child), None if cpp == "-" else cpp,
+                            tuple(map(int, widths.split(","))))
+            for crc, name, fp, kind, child, cpp, widths in rows("instance_values")}
+
+
+@cache
+def _properties():
+    index = defaultdict(list)
+    for leaf, mode, context, support, size, pairs, mask in rows("instance_properties"):
+        instance = Instance(leaf, mode, context)
+        for pair in pairs.split(","):
+            h, crc = map(int, pair.split("="))
+            f = _facts()[crc]
+            index[leaf, h].append(InstanceBinding(instance, support, int(size), h,
+                                                  f.name, crc, f.child, mask))
+    return index
+
+
+def instance_bindings(build, group, handle, *, saved):
+    """Candidates before owner, group size and live declaration checks."""
+    if is_u32(handle):
+        for spec in _properties().get((_key(group), handle), ()):
+            if measured(spec.coverage, build, saved):
+                yield spec
+
+
+def _live_fields(binding, fact, declarations):
+    b = binding
+    fields = group_fields(declarations, b.support, b.slots, True)
+    if fields is None:
+        raise WireError("instance_support")
+    name, crc = fields.get(b.handle, (None, None))
+    if not is_u32(crc) or crc != b.checksum or not spelling(name, fact.name, fact.spelling):
+        raise WireError("instance_declaration")
+    if b.instance.source in ("level", "placed", "actor"):
+        if not declares(fields, 3, "216", 4109980037) or not declares(fields, 12, "215", 1710918439):
+            raise WireError("instance_roles")
+    if b.instance.source == "map" and group_fields(declarations, b.instance.name, 5, True) is None:
+        raise WireError("instance_native")
+    if fact.kind.startswith("code") and _CODES[crc][0].classify(name, crc) != "accepted":
+        raise WireError("instance_enum")
+    if fact.spelling is not None and compatible_checksum(name, "int32", parent=1080220422) != crc:
+        raise WireError("instance_generated")
+    return fields
+
+
+def _read_property(b, row, declarations, registry):
+    fact = _facts()[b.checksum]
+    fields = _live_fields(b, fact, declarations)
+    raw, width = row["raw_bits"], row["bit_count"]
+    if width not in fact.widths:
+        raise WireError("instance_width")
+    patch = b.instance.name == "PatchVolume"
+
+    def shape(guid):
+        return guid & 1 and registry.get(guid) == ("CapsuleComponent_0", row["object_net_guid"])
+
+    if fact.child is None:
+        value = decode(fact.kind, raw, width)
+        if b.checksum in _CODES and value not in _CODES[b.checksum][1]:
+            raise WireError("instance_code")
+        if patch and b.handle == 2 and (value & 1 or value == row["object_net_guid"]
+                                        or registry.get(value) != ("SceneRoot", row["actor_net_guid"])):
+            raise WireError("instance_attached")
+        if patch and b.handle == 19 and not shape(value):
+            raise WireError("instance_shape")
+        return value
+
+    root = Field(b.handle, b.checksum)
+
+    def resolve(parent, handle):
+        if parent != root or handle != b.handle + 1 or not declares(fields, handle, b.name, fact.child):
+            return None
+        if repeated_array_element(fields, parent.handle, fact.cpp) is None:
+            return None
+        return fact.child, "ref"
+
+    value = delta(raw, width, root, resolve, resize=fact.kind == "resize")
+    for edit in value.edits:
+        if len(edit.members) != 1:
+            raise WireError("instance_children")
+        guid = edit.members[0].value
+        if patch and b.checksum == 810359350 and not shape(guid):
+            raise WireError("instance_capsule")
+        if b.checksum in (2412573141, 3019321445) and (not guid & 1 or registry.get(guid) is None):
+            raise WireError("instance_static")
+    return value
+
+
+def instance_property(row, build, declarations, registry, opened, *, saved):
+    """Query one unnamed write using this packet's live schema and actor open."""
+    if row["field_name"] is not None or row["compatible_checksum"] is not None:
+        return None
+    group, h = row["group_path"], row["handle"]
+    if (_key(group), h) not in _properties():
+        return None
+    if not is_u32(h) or any(row[k] is not None for k in VALUE_COLUMNS):
+        raise WireError("instance_projection")
+    if h in declarations.members.get(group, {}):
+        raise WireError("instance_conflict")
+    candidates = [b for b in instance_bindings(build, group, h, saved=saved)
+                  if _matches(b.instance, row, registry, opened) and declarations.slots.get(b.support) == b.slots]
+    if len(candidates) != 1:
+        raise WireError("instance_scope")
+    b, = candidates
+    return InstanceProperty(b, _read_property(b, row, declarations, registry))
+
+
+_FLAGS = {
+    "DamageHandlerComponent": ("/Script/ShooterGame.DamageableComponent", "bAlive",
+                               622178691, "CCCCCCCCCBCCBCCC---BBCBCCCBBC"),
+    "InternalBool_NeedsToConsumePoints": (
+        "/Game/Characters/States/InternalBool_StateComponent.InternalBool_StateComponent_C",
+        "InternalBool", 3345644790, "---B--B--------B---BBBB---BBB"),
+}
+
+
+def component_flag(row, build, declarations, registry, *, saved):
+    """Damage-handler and consume-point flags shared with wire::aliases."""
+    group, h = row["group_path"], row["handle"]
+    if group not in _FLAGS or h != 2:
+        return None
+    path, name, crc, mask = _FLAGS[group]
+    actor, obj = row["actor_net_guid"], row["object_net_guid"]
+    if (not measured(mask, build, saved) or not is_u32(h) or not is_u32(actor) or not is_u32(obj)
+            or not obj or not actor or actor == obj or (actor | obj) & 1
+            or registry.get(obj) != (group, actor) or h in declarations.members.get(group, {})
+            or not declares(declarations.members.get(path, {}), h, name, crc)):
+        raise WireError("instance_flag")
+    if (row["field_name"] is not None or row["compatible_checksum"] is not None
+            or any(row[k] is not None for k in VALUE_COLUMNS)):
+        raise WireError("instance_projection")
+    return name, decode("flag", row["raw_bits"], row["bit_count"])
+
+
 class InstanceObservation(NamedTuple):
     row_index: int
-    value: InstanceCall | None
+    value: InstanceCall | InstanceProperty | None
     error: str | None
 
 
 class InstancePacket(NamedTuple):
     calls: tuple[InstanceObservation, ...]
+    properties: tuple[InstanceObservation, ...]
 
 
 class InstanceReader:
@@ -333,19 +526,20 @@ class InstanceReader:
                 if previous and previous["class_path"] != a["class_path"]:
                     raise WireError("instance_actor")
                 self._actors[key] = dict(a)
-        calls = []
+        calls, properties = [], []
         for i, row in enumerate(records):
             if row["compatible_checksum"] is not None:
                 continue
             opened = self._actors.get((row["channel_index"], row["actor_net_guid"]))
-            try:
-                call = instance_call(row, self.build, declarations, registry, opened, saved=self.saved)
-            except WireError as exc:
-                calls.append(InstanceObservation(i, None, str(exc)))
-            else:
-                if call is not None:
-                    calls.append(InstanceObservation(i, call, None))
+            for read, output in ((instance_call, calls), (instance_property, properties)):
+                try:
+                    value = read(row, self.build, declarations, registry, opened, saved=self.saved)
+                except WireError as exc:
+                    output.append(InstanceObservation(i, None, str(exc)))
+                else:
+                    if value is not None:
+                        output.append(InstanceObservation(i, value, None))
         for a in actors:
             if a["event"] in ("close", "dormant"):
                 self._actors.pop((a["channel_index"], a["actor_net_guid"]), None)
-        return InstancePacket(tuple(calls))
+        return InstancePacket(tuple(calls), tuple(properties))

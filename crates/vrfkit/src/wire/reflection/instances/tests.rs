@@ -76,6 +76,7 @@ fn fixture(
             }
         }
         InstanceSource::Actor => row.object_net_guid = None,
+        InstanceSource::Nested => unreachable!(),
         InstanceSource::Level | InstanceSource::Placed => {
             row.actor_net_guid = 5;
             row.object_net_guid = None;

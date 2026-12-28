@@ -100,6 +100,9 @@ macro_rules! signatures {
 
 #[rustfmt::skip]
 signatures! {
+    (1168757683, "DoorState", "EAresDoorState", 1562472373, 3, false, 0..=3),
+    (3431642597, "Transition", "EAresDoorTransition", 1562472373, 2, false, 0..=1),
+    (2380676387, "Status", "EGroundVolumeFragmentStatus", 1254803148, 3, true, 0..=3),
     (2280432031, "Status", "EMissionStatus", 1190129640, 8, false, 1..=2),
     (3401222917, "Status", "EObjectiveStatus", 4138210737, 8, false, 1..=2),
     (2250887200, "State", "TEnumAsByte<SmokeState>", 0, 3, false, 1),

@@ -12,6 +12,7 @@ from typing import NamedTuple
 
 from checksum_model import repeated_array_element
 from export_scan import is_u32
+from reflection_enums import FRAGMENT
 from reflection_schema import declares, group_fields, measured, owned, rows
 from reflection_values import read, window
 from wire_bits import MAX_ELEMENTS, VALUE_COLUMNS, WireError, fastarray_header
@@ -53,6 +54,11 @@ class Fragment:
     travel_distance: float | None = None
     ceiling: float | None = None
     floor: float | None = None
+
+
+def fragment_status(fragment):
+    """Numeric status descriptor and code, or None for sparse omissions."""
+    return (FRAGMENT, fragment.status) if fragment.status is not None else None
 
 
 class Header(NamedTuple):
@@ -98,6 +104,8 @@ def _resolver(build, saved, declarations, path, handle):
         name, crc, label, mask = spec
         if not measured(mask, build, saved) or not declares(fields, h, name, crc):
             raise WireError("ground_member")
+        if label == "Status" and FRAGMENT.classify(name, crc) != "accepted":
+            raise WireError("ground_status_declaration")
         if label in _REPEATED and repeated_array_element(fields, h - 1, _REPEATED[label]) is None:
             raise WireError("ground_element")
         return label

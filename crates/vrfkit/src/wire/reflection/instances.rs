@@ -6,6 +6,7 @@
 
 mod calls;
 mod checks;
+mod properties;
 mod registry;
 #[cfg(test)]
 mod tests;
@@ -14,6 +15,7 @@ use super::{Decoder, Error, Scope};
 use crate::reader::RecordOrder;
 use crate::{ActorRecord, FieldRecord, PacketSchema, ReplayRecords};
 pub use calls::{InstanceArgument, InstanceCall};
+pub use properties::{InstanceBinding, InstanceProperty};
 pub use registry::InstanceMethod;
 use vrf_schema::FxHashMap;
 
@@ -22,6 +24,8 @@ use vrf_schema::FxHashMap;
 #[non_exhaustive]
 pub enum InstanceSource {
     Component,
+    /// A static child of the actor's dynamic GroundVolume component.
+    Nested,
     /// A child actor with its exact generated class on the actor open.
     Actor,
     /// A named static actor below a registered PersistentLevel.
@@ -68,6 +72,7 @@ impl Instance {
             context,
             source: match mode {
                 "component" => InstanceSource::Component,
+                "nested" => InstanceSource::Nested,
                 "actor" => InstanceSource::Actor,
                 "level" => InstanceSource::Level,
                 "placed" => InstanceSource::Placed,
@@ -118,6 +123,17 @@ impl Instance {
         let Some(id) = row.object_net_guid else {
             return false;
         };
+        if self.source == InstanceSource::Nested {
+            let Some((name, Some(parent))) = schema.guid(id) else {
+                return false;
+            };
+            return id & 1 != 0
+                && name == group
+                && parent != 0
+                && parent != actor
+                && parent & 1 == 0
+                && schema.guid(parent) == Some(("GroundVolume", Some(actor)));
+        }
         let registered = if self.source == InstanceSource::MapTargeting {
             "MapTargetingState"
         } else {
@@ -138,6 +154,7 @@ pub struct InstanceObservation<T> {
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct InstancePacket {
     pub calls: Vec<InstanceObservation<InstanceCall>>,
+    pub properties: Vec<InstanceObservation<InstanceProperty>>,
 }
 
 /// Actor-open evidence for a single ordered stream. Feed all packets,
@@ -189,6 +206,13 @@ impl InstanceReader {
                 .instance_call(packet.schema, row, self.scope, open)
             {
                 out.calls.push(InstanceObservation { row_index, value });
+            }
+            if let Some(value) =
+                self.decoder
+                    .instance_property(packet.schema, row, self.scope, open)
+            {
+                out.properties
+                    .push(InstanceObservation { row_index, value });
             }
         }
         for close in packet

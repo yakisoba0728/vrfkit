@@ -5,6 +5,7 @@ use super::table::{Coverage, number, rows};
 use super::{Decoder, Error, Scope};
 use crate::UNRESOLVED_CLASS_NET_CACHE_PAYLOAD_FIELD_NAME as UNRESOLVED;
 use crate::wire::UNPARSED_REP_LAYOUT_TAIL_FIELD_NAME as TAIL;
+use crate::wire::enums;
 use crate::{FieldRecord, PacketSchema, ReplayRecords};
 use std::sync::LazyLock;
 use vrf_decode::replicated::fragments::{self, Member};
@@ -15,6 +16,15 @@ const CLASS: &str = "/Script/DynamicVolume.GroundVolumeComponent";
 const CACHE: &str = "/Script/DynamicVolume.GroundVolumeComponent_ClassNetCache";
 const INSTANCE: &str = "PatchVolume";
 const ROOT: (&str, u32) = ("FragmentInfo", 2_225_407_835);
+
+/// Numeric fragment status, only for updates that supplied this member.
+#[must_use]
+pub fn fragment_status(fragment: &Fragment) -> Option<enums::Code> {
+    Some(enums::Code {
+        signature: enums::signature(2_380_676_387)?,
+        value: fragment.status?,
+    })
+}
 
 struct Source {
     path: &'static str,
@@ -87,6 +97,10 @@ fn member(decoder: Decoder, scope: Scope, group: &NetFieldExportGroup, h: u32) -
         return None;
     }
     let repeated = match fact.member {
+        Member::Status => {
+            let descriptor = enums::signature(fact.checksum)?;
+            return descriptor.verifies(&live.name).then_some(fact.member);
+        }
         Member::Point => "FVector",
         Member::PointCeiling | Member::PointDistance => "float",
         _ => return Some(fact.member),
