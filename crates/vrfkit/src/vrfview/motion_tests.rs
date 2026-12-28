@@ -28,10 +28,10 @@ fn ten_players() -> Players {
     }
 }
 
-// Run one process per case to measure peak RSS separately. The generated input
-// lives for only one batch, and the output is hashed through a buffered writer.
+// Run one release process per MOTION_ROWS and MOTION_HZ pair to measure peak
+// RSS separately. The ordinary suite exercises a smaller deterministic case.
+// Only one batch of generated input and one output buffer are live at a time.
 #[test]
-#[ignore = "release benchmark, set MOTION_ROWS and MOTION_HZ"]
 fn benchmark_motion() {
     use std::hash::{DefaultHasher, Hasher};
     use std::io::{BufWriter, Write};
@@ -49,11 +49,8 @@ fn benchmark_motion() {
         }
     }
 
-    let rows = std::env::var("MOTION_ROWS")
-        .unwrap()
-        .parse::<u32>()
-        .unwrap();
-    let hz = std::env::var("MOTION_HZ").unwrap().parse::<u16>().unwrap();
+    let rows = std::env::var("MOTION_ROWS").map_or(20_000, |s| s.parse::<u32>().unwrap());
+    let hz = std::env::var("MOTION_HZ").map_or(12, |s| s.parse::<u16>().unwrap());
     let mut diag = Counters::new();
     let mut input = Movement::default();
     let players = ten_players();
@@ -77,9 +74,19 @@ fn benchmark_motion() {
     digest.flush().unwrap();
     let json = start.elapsed() - read - group;
     assert_eq!(tracks.len(), 10);
+    let samples = tracks.iter().map(Track::len).sum::<u64>();
+    // Independently recorded from the pre-regrouping producer.
+    match (rows, hz) {
+        (20_000, 0) => assert_eq!(samples, 19_530),
+        (20_000, 12) => assert_eq!(samples, 8_020),
+        (200_000, 0) => assert_eq!(samples, 195_340),
+        (200_000, 12) => assert_eq!(samples, 79_650),
+        (300_000, 0) => assert_eq!(samples, 293_020),
+        (300_000, 12) => assert_eq!(samples, 119_440),
+        _ => assert!(samples > 0 && samples <= u64::from(rows)),
+    }
     println!(
-        "rows={rows} hz={hz} samples={} move_bytes={} sample_bytes={} read_us={} group_us={} write_us={} digest={:016x}",
-        tracks.iter().map(Track::len).sum::<u64>(),
+        "rows={rows} hz={hz} samples={samples} move_bytes={} sample_bytes={} read_us={} group_us={} write_us={} digest={:016x}",
         size_of::<Move>(),
         size_of::<Sample>(),
         read.as_micros(),
