@@ -29,6 +29,8 @@ from wire_bits import (FIELDS, PendingTuples, WireError, check_typed_column, emp
                        require_field_clock, same_coordinates, text_mask)
 
 AFK = "/Script/ShooterGame.RoundBasedAFKDetectionComponent"
+AFK_PERCENTAGE = ("/Game/GameModes/Components/Comp_AFKDetection_RoundPercentage"
+                  ".Comp_AFKDetection_RoundPercentage_C")
 PENALTY = "bIsPenalizedForBeingAway"
 CLOVE = "/Game/Characters/Smonk/Smonk_PC.Smonk_PC_C"
 POST_DEATH = "/Game/Characters/Smonk/Smonk_PostDeath_PC.Smonk_PostDeath_PC_C"
@@ -215,9 +217,10 @@ class Reader:
             self._links[a, key].append((at, actor_ref(row, r.declared)))
         elif key == PENALTY:
             _value(r, row, 2, 3910849007, key, "value_bool")
-            if group != AFK or a not in r.states or not obj or obj & 1 or obj in r.registry:
+            if (group not in (AFK, AFK_PERCENTAGE) or a not in r.states or not obj or obj & 1
+                    or obj == a or obj in r.registry and r.registry[obj][1] != a):
                 raise WireError("penalty_component")
-            # The component is absent from the registry. Only the live channel is proved.
+            # A dynamic component can lack a registry entry. Check any declared outer.
             self.markers.append(Marker(a, "penalty", at, bool(values.small(row, 1, "value_bool")), source=obj))
         elif group in (CACHE, COOLDOWN) and (key in (TEMP, START) or
                 row["handle"] == (2 if group == COOLDOWN else 0)):

@@ -6,6 +6,7 @@ import unittest
 import support  # noqa: F401
 from ultimate_evidence import (Change, Observation, Pulse, _debit, _grant, _reset, compare, gate, modeled_cost)
 import ultimate_orbs as orbs
+import ultimate_signals as signals
 from ultimate_rewards import Binding, Fold, Position, Reader, STREAK, TEAM
 from ultimate_signals import Action, Marker, Life, Return, TEMP, objective_actions
 from wire_bits import WireError
@@ -145,6 +146,23 @@ class Orbs(unittest.TestCase):
 
 
 class Accounting(unittest.TestCase):
+    def test_penalty_on_dynamic_percentage_component(self):
+        for path in (signals.AFK, signals.AFK_PERCENTAGE):
+            player, obj = 2, 6
+            row = dict(actor_net_guid=player, time_ms=20, packet_id=3, channel_index=4, object_net_guid=obj,
+                       handle=2, group_path=path, field_name=signals.PENALTY, compatible_checksum=3910849007,
+                       raw_bits=bytes([1]), bit_count=1, value_bool=None, value_str=None, value_i64=None,
+                       value_f64=None)
+            roster = SimpleNamespace(build="++Ares-Core+release-13.11", actors=SimpleNamespace(on_channel=lambda _: True),
+                                     states={player}, registry={}, declared={path: {2: (signals.PENALTY, 3910849007)}})
+            reader = SimpleNamespace(roster=roster, markers=[])
+            signals.Reader._signal(reader, Position.at(0, row), row, path, signals.PENALTY)
+            self.assertEqual([(m.player, m.value) for m in reader.markers], [(player, True)])
+            roster.registry[obj] = ("Other", 10)
+            with self.assertRaises(WireError):
+                signals.Reader._signal(reader, Position.at(1, row), row, path, signals.PENALTY)
+
+
     def test_cost_bands_and_unmeasured_modes(self):
         prefix = "++Ares-Core+release-"
         for stem, early, late, old, new in (("Breach", "11.07", "11.08", 9, 8),

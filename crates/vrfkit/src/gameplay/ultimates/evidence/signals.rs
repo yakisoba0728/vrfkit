@@ -22,6 +22,7 @@ const TEMP: &str =
 const FORM: &str = "/Game/Characters/Smonk/Smonk_PostDeath_PC.Smonk_PostDeath_PC_C";
 const SCORES: &str = "/Script/ShooterGame.BasicCombatStatsComponent";
 const INVENTORY: &str = "/Script/ShooterGame.AresInventory";
+const AFK_PERCENTAGE: &str = "/Game/GameModes/Components/Comp_AFKDetection_RoundPercentage.Comp_AFKDetection_RoundPercentage_C";
 const AFK: &str = "/Script/ShooterGame.RoundBasedAFKDetectionComponent";
 
 pub(super) struct Switch {
@@ -195,7 +196,7 @@ impl Reader {
                         }
                         self.controllers.push((at, controller, group == FORM));
                     } else if (group == SCORES && matches!(row.handle, 2 | 3))
-                        || (group == AFK && row.handle == 2)
+                        || (matches!(group, AFK | AFK_PERCENTAGE) && row.handle == 2)
                         || (group == INVENTORY && row.handle == respawn)
                         || group == TEMP && row.handle == 2
                         || row.handle == 0 && group.strip_suffix("_ClassNetCache") == Some(TEMP)
@@ -251,9 +252,11 @@ impl Reader {
                     previous,
                 }
             }
-            AFK => {
+            AFK | AFK_PERCENTAGE => {
                 if !counters::player(class)
-                    || schema.guid(obj).is_some()
+                    || schema
+                        .guid(obj)
+                        .is_some_and(|(_, outer)| outer != Some(actor))
                     || !counters::declared(schema, row, 2, "bIsPenalizedForBeingAway", 3910849007)
                 {
                     return None;
@@ -608,6 +611,62 @@ impl History {
                     },
                 });
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        FieldValue,
+        gameplay::tests::{declaration, group, open, packet},
+        groups::BOMB_PLAYER_STATE,
+    };
+    use vrf_schema::NetGuidCache;
+
+    #[test]
+    fn away_flag_can_be_raw_on_the_percentage_component() {
+        let state = open(2, BOMB_PLAYER_STATE);
+        let mut actors = Actors::default();
+        actors.observe(&state, |_| true);
+        let mut cache = NetGuidCache::default();
+        for (index, path) in [(1, AFK), (2, AFK_PERCENTAGE)] {
+            group(
+                &mut cache,
+                index,
+                path,
+                &[(2, "bIsPenalizedForBeingAway", 3910849007)],
+            );
+            let mut f = FieldRecord {
+                object_net_guid: Some(8),
+                group_path: path.into(),
+                handle: 2,
+                field_name: Some("bIsPenalizedForBeingAway".into()),
+                compatible_checksum: Some(3910849007),
+                raw_bits: Some(vec![1].into()),
+                bit_count: 1,
+                value: FieldValue::None,
+                ..declaration(1, 2, 4)
+            };
+            let read = |f: &FieldRecord| {
+                Reader::default().marker(
+                    &actors,
+                    packet(&cache, &[], &[]),
+                    f,
+                    Position::new(f, 0),
+                    0,
+                )
+            };
+            assert!(matches!(
+                read(&f).map(|m| m.signal),
+                Some(Signal::Penalty(true))
+            ));
+            f.value = FieldValue::Bool(false);
+            assert!(read(&f).is_none());
+            f.value = FieldValue::None;
+            f.object_net_guid = Some(2);
+            assert!(read(&f).is_none());
         }
     }
 }
