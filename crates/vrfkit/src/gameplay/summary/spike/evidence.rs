@@ -155,8 +155,52 @@ impl History {
     pub fn for_bomb(&self, bomb: Bomb) -> impl Iterator<Item = &Write> {
         self.writes.iter().filter(move |w| w.bomb == bomb)
     }
+    pub fn windows_for(&self, bomb: Bomb) -> impl Iterator<Item = &Window> {
+        self.windows.iter().filter(move |w| w.bomb == bomb)
+    }
+
+    pub fn beeps_for(&self, bomb: Bomb) -> impl Iterator<Item = &Beep> {
+        self.beeps.iter().filter(move |b| b.bomb == bomb)
+    }
+
+    pub fn clocks_for(&self, bomb: Bomb) -> impl Iterator<Item = &Clock> {
+        self.clocks.iter().filter(move |c| c.bomb == bomb)
+    }
+
+    /// Require both state edges and exclude the closing field. This does
+    /// not extend a censored attempt or backdate an orphan completion.
+    #[must_use]
+    pub fn defusing_at(&self, bomb: Bomb, row: u64) -> Option<&Window> {
+        self.windows_for(bomb).find(|w| {
+            let at = |i| {
+                self.writes
+                    .get(i)
+                    .map(|v: &Write| v.position.field_row_ordinal)
+            };
+            w.start.and_then(at).is_some_and(|start| start <= row)
+                && w.end.and_then(at).is_some_and(|end| row < end)
+        })
+    }
+
+    /// Explicit completion states, including those with no corroborating call.
     pub fn completions(&self) -> impl Iterator<Item = &Window> {
         self.windows.iter().filter(|w| w.outcome == End::Completed)
+    }
+
+    /// Restrict to a unique true flag and a unique call naming this character.
+    pub fn confirmed_completions(&self) -> impl Iterator<Item = &Window> {
+        self.completions().filter(|w| {
+            !w.conflict
+                && w.character.is_some()
+                && w.completion_flag
+                    .and_then(|i| self.writes.get(i))
+                    .is_some_and(|f| f.bomb == w.bomb && f.value == Value::CompletionFlag(true))
+                && w.completion_call
+                    .and_then(|i| self.calls.get(i))
+                    .is_some_and(
+                        |c| matches!(c.event, Event::Defused(who) if Some(who) == w.character),
+                    )
+        })
     }
 }
 
@@ -426,29 +470,44 @@ impl Builder {
 fn windows(writes: &[Write], calls: &[Call]) -> Vec<Window> {
     let mut previous = BTreeMap::new();
     let mut open = BTreeMap::<Bomb, usize>::new();
+    let mut completed = BTreeMap::<Bomb, (u32, u32, usize)>::new();
+    let mut completions = BTreeMap::<_, usize>::new();
     let mut result = Vec::<Window>::new();
     let mut flags = BTreeMap::new();
     for (i, w) in writes.iter().enumerate() {
         let bomb = w.bomb;
         let packet = w.position.source.packet_id;
+        let ms = w.position.source.time_ms;
         match w.value {
             Value::CompletionFlag(_) => {
                 flags
-                    .entry((bomb, packet))
+                    .entry((bomb, packet, ms))
                     .and_modify(|v| *v = None)
                     .or_insert(Some(i));
             }
             Value::Defuser(character) => {
-                previous.insert(bomb, (packet, character));
-                if let Some(&id) = open.get(&bomb).filter(|_| character != 0) {
-                    let current = &mut result[id];
-                    current.conflict |= *current.character.get_or_insert(character) != character;
+                // A same-packet write may follow an orphan completion. Once
+                // consumed it cannot identify a second attempt in that packet.
+                previous.remove(&bomb);
+                if character != 0 {
+                    let current = open.get(&bomb).copied().or_else(|| {
+                        let &(p, t, id) = completed.get(&bomb)?;
+                        (packet == p && ms == t).then_some(id)
+                    });
+                    if let Some(id) = current {
+                        let current = &mut result[id];
+                        current.conflict |=
+                            *current.character.get_or_insert(character) != character;
+                    } else {
+                        previous.insert(bomb, (packet, ms, character));
+                    }
                 }
             }
             Value::State(state) => {
+                completed.remove(&bomb);
                 let who = previous
                     .remove(&bomb)
-                    .and_then(|(p, c)| (p == packet && c != 0).then_some(c));
+                    .and_then(|(p, t, c)| (p == packet && t == ms).then_some(c));
                 let prior = open.remove(&bomb);
                 if let Some(id) = prior {
                     let window = &mut result[id];
@@ -458,6 +517,11 @@ fn windows(writes: &[Write], calls: &[Call]) -> Vec<Window> {
                         State::Completed => End::Completed,
                         State::Defusing => End::Superseded,
                     };
+                }
+                if state == State::Completed {
+                    let id = prior.unwrap_or(result.len());
+                    completed.insert(bomb, (packet, ms, id));
+                    *completions.entry((bomb, packet, ms)).or_default() += 1;
                 }
                 let start = state == State::Defusing;
                 if start || prior.is_none() && state == State::Completed {
@@ -494,8 +558,11 @@ fn windows(writes: &[Write], calls: &[Call]) -> Vec<Window> {
     for (window, association) in result.iter_mut().zip(links.forward) {
         if window.outcome == End::Completed {
             if let Some(end) = window.end {
-                let packet = writes[end].position.source.packet_id;
-                window.completion_flag = flags.get(&(window.bomb, packet)).copied().flatten();
+                let p = writes[end].position.source;
+                let key = (window.bomb, p.packet_id, p.time_ms);
+                if completions.get(&key) == Some(&1) {
+                    window.completion_flag = flags.get(&key).copied().flatten();
+                }
             }
             if !window.conflict {
                 window.completion_call = association.index();
@@ -562,6 +629,92 @@ mod tests {
         assert_eq!(window.completion_call, None);
         assert_eq!(window.completion_flag, Some(2));
         assert!(windows(&writes[2..], &[call]).is_empty());
+    }
+
+    #[test]
+    fn a_late_defuser_requires_the_completion_packet_and_is_used_once() {
+        let bomb = Bomb {
+            net_guid: 8,
+            opening: 1,
+        };
+        let writes = [
+            sample(bomb, 0, Value::State(State::Completed)),
+            sample(bomb, 1, Value::Defuser(12)),
+            sample(bomb, 2, Value::State(State::Defusing)),
+            sample(bomb, 3, Value::Defuser(20)),
+            sample(bomb, 4, Value::State(State::Defusing)),
+        ];
+        let spans = windows(&writes, &[]);
+        assert_eq!(spans[0].character, Some(12));
+        assert_eq!(spans[1].character, Some(20));
+        assert_eq!(spans[2].character, None);
+        let mut late = writes;
+        late[1].position.source.packet_id += 1;
+        assert_eq!(windows(&late, &[])[0].character, None);
+        let mut late = writes;
+        late[1].position.source.time_ms += 1;
+        assert_eq!(windows(&late, &[])[0].character, None);
+    }
+
+    #[test]
+    fn duplicate_states_and_false_flags_cannot_confirm_a_completion() {
+        let bomb = Bomb {
+            net_guid: 8,
+            opening: 1,
+        };
+        let mut writes = vec![
+            sample(bomb, 0, Value::State(State::Completed)),
+            sample(bomb, 1, Value::Defuser(14)),
+            sample(bomb, 2, Value::CompletionFlag(true)),
+        ];
+        let calls = vec![Call {
+            first: writes[0].position,
+            last_row: 0,
+            event: Event::Defused(14),
+        }];
+        let mut h = History {
+            windows: windows(&writes, &calls),
+            writes: writes.clone(),
+            calls,
+            ..History::default()
+        };
+        assert_eq!(h.confirmed_completions().count(), 1);
+        h.writes[2].value = Value::CompletionFlag(false);
+        assert_eq!(h.completions().count(), 1);
+        assert_eq!(h.confirmed_completions().count(), 0);
+        writes.push(sample(bomb, 3, Value::State(State::Completed)));
+        assert!(
+            windows(&writes, &h.calls)
+                .iter()
+                .all(|w| w.completion_flag.is_none())
+        );
+    }
+
+    #[test]
+    fn defusing_requires_a_bounded_interval_in_this_generation() {
+        let bomb = Bomb {
+            net_guid: 8,
+            opening: 1,
+        };
+        let other = Bomb { opening: 2, ..bomb };
+        let writes = vec![
+            sample(bomb, 0, Value::Defuser(14)),
+            sample(bomb, 1, Value::Defuser(0)),
+            sample(bomb, 2, Value::State(State::Defusing)),
+            sample(other, 3, Value::State(State::Defusing)),
+            sample(bomb, 4, Value::State(State::Idle)),
+        ];
+        let h = History {
+            windows: windows(&writes, &[]),
+            writes,
+            ..History::default()
+        };
+        assert!(h.defusing_at(bomb, 1).is_none());
+        assert_eq!(h.defusing_at(bomb, 2).unwrap().character, None);
+        assert!(h.defusing_at(bomb, 3).is_some());
+        assert!(h.defusing_at(bomb, 4).is_none());
+        assert!(h.defusing_at(other, 3).is_none());
+        assert_eq!(h.windows_for(other).count(), 1);
     }
 
     #[test]

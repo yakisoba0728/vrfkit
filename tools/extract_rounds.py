@@ -619,26 +619,82 @@ class DefuseWindow(NamedTuple):
     completion_call: DefuseCall | None
 
 
+class SpikeClock(NamedTuple):
+    row: int
+    time_ms: int
+    packet_id: int
+    bomb: int
+    opening: int
+    remaining_s: float
+
+
+class SpikeBeep(NamedTuple):
+    row: int
+    time_ms: int
+    packet_id: int
+    bomb: int
+    opening: int
+    state_code: int | None
+    previous_gap_ms: int | None
+    prior_clock: SpikeClock | None
+    next_clock: SpikeClock | None
+
+    def nearest(self) -> SpikeClock | None:
+        """Return the prior sample in a tie. Never extrapolate the clock."""
+        return min((c for c in (self.prior_clock, self.next_clock) if c),
+                   key=lambda c: abs(c.time_ms - self.time_ms), default=None)
+
+    def band_agrees(self) -> bool | None:
+        """Compare the prior clock with an omitted or known nonzero tick code."""
+        if self.prior_clock is None or self.state_code not in (None, 1, 2, 3, 4):
+            return None
+        band = sum(self.prior_clock.remaining_s <= cut for cut in (20, 10, 5, 0.9))
+        return band == (self.state_code or 0)
+
+
 class SpikeEvidence(NamedTuple):
     writes: tuple[SpikeWrite, ...]
     calls: tuple[DefuseCall, ...]
     windows: tuple[DefuseWindow, ...]
     beeps: tuple[dict, ...]
     refused: tuple[int, ...]
+    clocks: tuple[SpikeClock, ...] = ()
+    ticks: tuple[SpikeBeep, ...] = ()
 
     def for_bomb(self, bomb, opening=None):
         """Return only writes on the requested bomb and optional actor opening."""
         return (w for w in self.writes if w.bomb == bomb and (opening is None or w.opening == opening))
 
+    def windows_for(self, bomb, opening):
+        return (w for w in self.windows if w.bomb == bomb and w.opening == opening)
+
+    def beeps_for(self, bomb, opening):
+        return (b for b in self.ticks if b.bomb == bomb and b.opening == opening)
+
+    def clocks_for(self, bomb, opening):
+        return (c for c in self.clocks if c.bomb == bomb and c.opening == opening)
+
+    def defusing_at(self, bomb, opening, row) -> DefuseWindow | None:
+        """Require two state edges and exclude the closing write."""
+        return next((w for w in self.windows_for(bomb, opening)
+                     if w.start and w.end and w.start.row <= row < w.end.row), None)
+
     def completions(self):
         """A completion requires a state of two. A beep cannot supply one."""
         return (w for w in self.windows if w.outcome == "completed")
+
+    def confirmed_completions(self):
+        """Require a true flag and an unambiguous call naming this character."""
+        return (w for w in self.completions() if not w.conflict and w.character
+                and w.completion_flag and w.completion_flag.value is True
+                and w.completion_call and w.completion_call.character == w.character)
 
 
 def _defuse_windows(writes, calls):
     import spike_calls as spike
 
     pending, prior, windows, flags, completions = {}, {}, [], {}, {}
+    completed, states = {}, Counter()
     for call in calls:
         if call.name == spike.DONE:
             completions.setdefault((call.time_ms, call.character), []).append(call)
@@ -649,22 +705,35 @@ def _defuse_windows(writes, calls):
 
     for row in writes:
         key = row.bomb, row.opening
+        clock = row.packet_id, row.time_ms
         if row.name == spike.FLAG:
-            flags.setdefault((*key, row.packet_id), []).append(row)
+            flags.setdefault((*key, *clock), []).append(row)
         elif row.name == spike.DEFUSER:
-            prior[key] = row
-            if row.value and key in pending:
+            prior.pop(key, None)
+            if not row.value:
+                continue
+            if key in pending:
                 start, who, conflict = pending[key]
                 pending[key] = start, who or row.value, conflict or who not in (None, row.value)
+            elif key in completed and completed[key][0] == clock:
+                index = completed[key][1]
+                w = windows[index]
+                windows[index] = w._replace(character=w.character or row.value,
+                                            conflict=w.conflict or w.character not in (None, row.value))
+            else:
+                prior[key] = row
         elif row.name == spike.STATE:
+            completed.pop(key, None)
             last = prior.pop(key, None)
-            who = last.value if last and last.value and last.packet_id == row.packet_id else None
+            who = last.value if last and (last.packet_id, last.time_ms) == clock else None
             previous = pending.pop(key, None)
             if row.value == 1:
                 if previous:
                     close(key, previous, row, "superseded")
                 pending[key] = row, who, False
             elif row.value == 2:
+                completed[key] = clock, len(windows)
+                states[(*key, *clock)] += 1
                 close(key, previous or (None, who, False), row, "completed")
             elif previous:
                 close(key, previous, row, "cancelled")
@@ -674,10 +743,11 @@ def _defuse_windows(writes, calls):
     claims = Counter((w.end.time_ms, w.character) for w in windows if w.outcome == "completed")
     for w in sorted(windows, key=lambda w: (w.start or w.end).row):
         if w.outcome == "completed":
-            changes = flags.get((w.bomb, w.opening, w.end.packet_id), ())
+            packet = (w.bomb, w.opening, w.end.packet_id, w.end.time_ms)
+            changes = flags.get(packet, ())
             key = (w.end.time_ms, w.character)
             options = completions.get(key, ())
-            if len(changes) == 1:
+            if len(changes) == states[packet] == 1:
                 w = w._replace(completion_flag=changes[0])
             if w.character and not w.conflict and len(options) == claims[key] == 1:
                 w = w._replace(completion_call=options[0])
@@ -701,7 +771,7 @@ def spike_evidence(export: Path | str) -> SpikeEvidence:
     roster = combat_stream.roster(export)
     decoder = spike.Decoder(roster.build, roster.declared, roster.registry, roster.actors)
     beeps = clock.Beeps(roster.declared, roster.actors)
-    calls, writes, refused = [], [], []
+    calls, writes, refused, clocks = [], [], [], {}
     bomb = group_slots((spike.BOMB,), (15, 17, 18, 19, 20, 22))
     beep = group_slots((clock.CACHE,), (1,))
     rpc = group_slots((spike.CACHE,), (1, 2, 4, 5))
@@ -721,6 +791,9 @@ def spike_evidence(export: Path | str) -> SpikeEvidence:
                 try:
                     row["value"] = continuous_values.scalar(row, "<d", "value_f64")
                     beeps.clock(i, row)
+                    actor = roster.actors.on_channel(row)
+                    clocks[i] = SpikeClock(i, row["time_ms"], row["packet_id"], row["actor_net_guid"],
+                                           actor["physical_row_ordinal"], row["value"])
                 except WireError:
                     refused.append(i)
                 continue
@@ -740,8 +813,21 @@ def spike_evidence(export: Path | str) -> SpikeEvidence:
             actor = roster.actors.on_channel(row)
             writes.append(SpikeWrite(i, row["time_ms"], row["packet_id"], row["actor_net_guid"],
                                      actor["physical_row_ordinal"], info["property"], info["value"]))
+    def tick(record):
+        guid = record["bomb_net_guid"]
+        opening = roster.actors.opens[guid]["physical_row_ordinal"]
+
+        def bracket(key):
+            sample = record[key]
+            return clocks[sample["physical_row_ordinal"]] if sample else None
+
+        return SpikeBeep(record["physical_row_ordinal"], record["time_ms"], record["packet_id"],
+                         guid, opening, record["state_code"], record["previous_gap_ms"],
+                         bracket("prior_clock"), bracket("next_clock"))
+
+    raw = tuple(beeps.finish()["beeps"])
     return SpikeEvidence(tuple(writes), tuple(calls), tuple(_defuse_windows(writes, calls)),
-                         tuple(beeps.finish()["beeps"]), tuple(sorted(refused)))
+                         raw, tuple(sorted(refused)), tuple(clocks.values()), tuple(map(tick, raw)))
 
 
 def main(argv=None) -> int:

@@ -7,7 +7,7 @@ import support  # noqa: F401
 import combat_evidence as e
 from combat_history import History
 from combat_reports import Patch, Write
-from extract_rounds import SpikeWrite, DefuseCall, _defuse_windows
+from extract_rounds import DefuseCall, SpikeBeep, SpikeClock, SpikeEvidence, SpikeWrite, _defuse_windows
 import spike_calls as spike
 
 
@@ -141,3 +141,54 @@ class DefuseTests(unittest.TestCase):
         window, = _defuse_windows(rows, [DefuseCall(1, 1, 200, 10, spike.DONE, 8, None)])
         self.assertTrue(window.conflict)
         self.assertIsNone(window.completion_call)
+
+    def test_late_defuser_is_scoped_to_completion_and_consumed(self):
+        rows = [self.write(0, spike.STATE, 2), self.write(1, spike.DEFUSER, 12),
+                self.write(2, spike.STATE, 1), self.write(3, spike.DEFUSER, 20),
+                self.write(4, spike.STATE, 1)]
+        self.assertEqual([w.character for w in _defuse_windows(rows, [])], [12, 20, None])
+        for late in (rows[1]._replace(time_ms=201), rows[1]._replace(packet_id=11)):
+            self.assertIsNone(next(_defuse_windows([rows[0], late], [])).character)
+
+    def test_flag_and_state_require_unique_reciprocal_confirmation(self):
+        rows = [self.write(1, spike.STATE, 2), self.write(2, spike.DEFUSER, 12),
+                self.write(3, spike.FLAG, True)]
+        calls = (DefuseCall(4, 4, 200, 10, spike.DONE, 12, None),)
+
+        def confirmed():
+            data = SpikeEvidence(tuple(rows), calls, tuple(_defuse_windows(rows, calls)), (), ())
+            return list(data.confirmed_completions())
+
+        self.assertEqual(len(confirmed()), 1)
+        rows[-1] = self.write(3, spike.FLAG, False)
+        self.assertFalse(confirmed())
+        rows[-1] = self.write(3, spike.FLAG, True)
+        rows.append(self.write(4, spike.STATE, 2))
+        self.assertTrue(all(w.completion_flag is None for w in _defuse_windows(rows, calls)))
+        self.assertFalse(confirmed())
+
+    def test_bounded_windows_and_bomb_generation(self):
+        rows = (self.write(0, spike.DEFUSER, 12), self.write(1, spike.DEFUSER, 0),
+                self.write(2, spike.STATE, 1), self.write(3, spike.STATE, 1, 2),
+                self.write(4, spike.STATE, 0))
+        data = SpikeEvidence(rows, (), tuple(_defuse_windows(rows, [])), (), ())
+        self.assertIsNone(data.defusing_at(8, 1, 1))
+        self.assertIsNone(data.defusing_at(8, 1, 2).character)
+        self.assertIsNotNone(data.defusing_at(8, 1, 3))
+        self.assertIsNone(data.defusing_at(8, 1, 4))
+        self.assertIsNone(data.defusing_at(8, 2, 3))
+
+    def test_typed_beep_exposes_both_clocks_and_distinguishes_omitted_from_zero(self):
+        prior = SpikeClock(1, 90, 1, 8, 1, 21.0)
+        after = SpikeClock(3, 110, 3, 8, 1, 19.0)
+        tick = SpikeBeep(2, 100, 2, 8, 1, None, None, prior, after)
+        data = SpikeEvidence((), (), (), (), (), (prior, after), (tick,))
+        self.assertEqual(list(data.clocks_for(8, 1)), [prior, after])
+        self.assertEqual(list(data.beeps_for(8, 1)), [tick])
+        self.assertEqual(list(data.beeps_for(8, 2)), [])
+        self.assertEqual(tick.nearest(), prior)
+        self.assertIs(tick.band_agrees(), True)
+        self.assertIs(tick._replace(state_code=1).band_agrees(), False)
+        for code in (0, 5, 7):
+            self.assertIsNone(tick._replace(state_code=code).band_agrees())
+        self.assertIsNone(tick._replace(prior_clock=None).band_agrees())
