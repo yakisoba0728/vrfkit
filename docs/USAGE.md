@@ -1560,6 +1560,7 @@ python tools/minimap.py --export match-export --maps maps.json
 
 | Tool | What it produces |
 |---|---|
+| `aggregate_matches.py` | Aggregate verified role rates (`win`, `plant`, `post_plant`, `retake`, `half`) across multiple `--gameplay-json` or `--match-report` inputs into count-only `vrfkit.aggregate` or `vrfkit.compare` v1 JSON without modifying or exposing source paths. |
 | `extract_ultimate_balance.py` | Use `--export-dir DIR --out-dir DIR [--with-checkpoints]` for point writes, balance steps, active spans, native uses and saved comparisons. The zero origin is conditional. |
 | `extract_wall_paths.py` | Use `--export DIR --out FILE [--with-directions]` for accepted wall points, rejected observations and optional yaw comparisons. |
 
@@ -1746,7 +1747,7 @@ counters match ([resource comparisons](RESOURCE_BENCHMARKS.md)).
 See [CONTRIBUTING.md](../CONTRIBUTING.md#before-you-open-a-pr) for local
 and CI checks. On 64-bit targets the default workspace suite includes
 1956 Rust tests (Linux), 1936 Rust tests (Windows) or 1950 Rust tests (other Unix).
-The tools suite has 5430 Python tests. Run the example tests separately with
+The tools suite has 5467 Python tests. Run the example tests separately with
 `cargo +1.86.0 test -p vrfkit --examples --locked`.
 
 Keep Rust source and comments ASCII for compatibility with Windows
