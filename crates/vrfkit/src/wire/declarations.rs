@@ -131,11 +131,15 @@ pub(super) struct Plan {
     voice: voice::Layout,
 }
 
+fn character_build(version: &str) -> bool {
+    !matches!(version, "12.10" | "12.11" | "13.00")
+}
+
 impl Plan {
     pub fn new(branch: &str) -> Option<Self> {
         let modifiers = ModifierLayout::for_branch(branch)?;
         let version = branch.strip_prefix("++Ares-Core+release-")?;
-        let characters = !matches!(version, "12.10" | "12.11" | "13.00");
+        let characters = character_build(version);
         Some(Self {
             reflection: super::reflection::Decoder::for_branch(branch)?,
             modifiers,
@@ -147,7 +151,7 @@ impl Plan {
             zoom: zoom::Layout::new(version),
             input: InputLayout::for_branch(branch),
             effects: EffectLayout::for_branch(branch)?,
-            gameplay: gameplay::Layout::new(version, characters),
+            gameplay: gameplay::Layout::new(version),
             health: health::Layout::new(branch, version),
             hits: hits::Layout::new(version),
             life: life::Layout::new(branch, version),

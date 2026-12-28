@@ -6,6 +6,7 @@
 
 mod calls;
 mod checks;
+mod preserved;
 mod properties;
 mod registry;
 #[cfg(test)]
@@ -15,6 +16,7 @@ use super::{Decoder, Error, Scope};
 use crate::reader::RecordOrder;
 use crate::{ActorRecord, FieldRecord, PacketSchema, ReplayRecords};
 pub use calls::{InstanceArgument, InstanceCall};
+pub use preserved::{PreservedValue, PreservedWindow};
 pub use properties::{InstanceBinding, InstanceProperty};
 pub use registry::InstanceMethod;
 use vrf_schema::FxHashMap;
@@ -183,6 +185,29 @@ impl InstanceReader {
     /// Opens apply to the current packet, closes after its field rows.
     /// A packet order error invalidates this reader. Row errors are local.
     pub fn packet(&mut self, packet: ReplayRecords<'_>) -> Result<InstancePacket, Error> {
+        let mut out = InstancePacket::default();
+        let (decoder, scope) = (self.decoder, self.scope);
+        self.visit(packet, |row_index, row, live| {
+            if row.compatible_checksum.is_some() {
+                return;
+            }
+            let open = live.get(&(row.channel_index, row.actor_net_guid));
+            if let Some(value) = decoder.instance_call(packet.schema, row, scope, open) {
+                out.calls.push(InstanceObservation { row_index, value });
+            }
+            if let Some(value) = decoder.instance_property(packet.schema, row, scope, open) {
+                out.properties
+                    .push(InstanceObservation { row_index, value });
+            }
+        })?;
+        Ok(out)
+    }
+
+    fn visit(
+        &mut self,
+        packet: ReplayRecords<'_>,
+        mut read: impl FnMut(usize, &FieldRecord, &FxHashMap<(u32, u32), ActorRecord>),
+    ) -> Result<(), Error> {
         self.order.record(packet).ok_or(Error::Order)?;
         for open in packet.actors.iter().filter(|a| a.event == "open") {
             let key = (open.channel_index, open.actor_net_guid);
@@ -195,25 +220,8 @@ impl InstanceReader {
             }
             self.live.insert(key, open.clone());
         }
-        let mut out = InstancePacket::default();
         for (row_index, row) in packet.fields.iter().enumerate() {
-            if row.compatible_checksum.is_some() {
-                continue;
-            }
-            let open = self.live.get(&(row.channel_index, row.actor_net_guid));
-            if let Some(value) = self
-                .decoder
-                .instance_call(packet.schema, row, self.scope, open)
-            {
-                out.calls.push(InstanceObservation { row_index, value });
-            }
-            if let Some(value) =
-                self.decoder
-                    .instance_property(packet.schema, row, self.scope, open)
-            {
-                out.properties
-                    .push(InstanceObservation { row_index, value });
-            }
+            read(row_index, row, &self.live);
         }
         for close in packet
             .actors
@@ -223,6 +231,6 @@ impl InstanceReader {
             self.live
                 .remove(&(close.channel_index, close.actor_net_guid));
         }
-        Ok(out)
+        Ok(())
     }
 }

@@ -304,6 +304,147 @@ fn active_open_is_local_to_one_reader_and_ends_after_close() {
 }
 
 #[test]
+fn preserved_packet_reports_one_original_call_and_rejects_unknown_windows() {
+    let d = decoder("13.11");
+    let m = signature(
+        "ZoomStateMachine",
+        "ClientResetStateMachine",
+        Body::ZeroBits,
+        d,
+    );
+    let (cache, mut a, r) = fixture(m, &[], &[]);
+    a.packet_id = r.packet_id;
+    let mut unknown = r.clone();
+    unknown.group_path = "Undeclared".into();
+    let mut other = r.clone();
+    other.field_name = Some("Named".into());
+    let fields = [other, r.clone(), unknown];
+    let mut reader = d.instances(Scope::Main);
+    let packet = ReplayRecords {
+        schema: PacketSchema(&cache),
+        actors: std::slice::from_ref(&a),
+        fields: &fields,
+        ..batch(&[], &[])
+    };
+    let out = reader.preserved_packet(packet).unwrap();
+    assert_eq!(out.len(), 2);
+    let ok = out[0].value.as_ref().unwrap();
+    assert_eq!(
+        (out[0].row_index, ok.tail, ok.bit_count),
+        (1, false, r.bit_count)
+    );
+    assert_eq!(
+        ok.value,
+        PreservedValue::Rpc(decode(d, &cache, &a, &r).unwrap())
+    );
+    assert_eq!(
+        (out[1].row_index, &out[1].value),
+        (2, &Err(Error::Declaration))
+    );
+    assert_eq!(reader.preserved_packet(packet), Err(Error::Order));
+}
+
+#[test]
+fn primary_effect_keeps_its_header_and_never_counts_the_extracted_child() {
+    use crate::wire::{ABILITIES_AND_BUFFS_COMPONENT, GameplayEffectSource};
+    use vrf_testkit::gameplay_effects::tail;
+    let mut cache = NetGuidCache::new();
+    group_sized(
+        &mut cache,
+        1,
+        "/Script/ShooterGame.AresAbilitySystemComponent",
+        63,
+        [],
+    );
+    group_sized(
+        &mut cache,
+        2,
+        "/Script/ShooterGame.AresAbilitySystemComponent_ClassNetCache",
+        37,
+        [(1, "ActiveGameplayEffects", 1607966964)],
+    );
+    cache
+        .set_net_guid_path(6, ABILITIES_AND_BUFFS_COMPONENT, Some(NetworkGuid(4)))
+        .unwrap();
+    let mut body = BitWriter::new();
+    body.bit(true).i32(9).i32(8).i32(1).i32(0).i32(5);
+    let (raw, bits) = tail(1, &body).finish();
+    let mut primary = field(ABILITIES_AND_BUFFS_COMPONENT, u32::MAX, UNRESOLVED, 0, &raw);
+    primary.compatible_checksum = None;
+    primary.bit_count = bits;
+    let (raw, width) = body.finish();
+    let mut child = field(ABILITIES_AND_BUFFS_COMPONENT, 1, "_cnc_h1", 0, &raw);
+    child.compatible_checksum = None;
+    child.bit_count = width;
+    let d = decoder("13.11");
+    let fields = [primary.clone(), child];
+    let mut reader = d.instances(Scope::Main);
+    let out = reader
+        .preserved_packet(ReplayRecords {
+            schema: PacketSchema(&cache),
+            fields: &fields,
+            ..batch(&[], &[])
+        })
+        .unwrap();
+    assert_eq!(out.len(), 1);
+    let w = out[0].value.as_ref().unwrap();
+    assert_eq!((out[0].row_index, w.bit_count, w.tail), (0, bits, false));
+    let PreservedValue::GameplayEffects { source, delta } = &w.value else {
+        panic!()
+    };
+    assert_eq!(*source, GameplayEffectSource::AbilitiesAndBuffs);
+    assert_eq!(delta.deleted_replication_ids, [5]);
+    assert!(
+        d.preserved_window(PacketSchema(&cache), &primary, Scope::Checkpoint, None)
+            .unwrap()
+            .is_err()
+    );
+    for bad in [
+        FieldRecord {
+            bit_count: bits - 1,
+            ..primary.clone()
+        },
+        FieldRecord {
+            handle: 1,
+            ..primary.clone()
+        },
+        FieldRecord {
+            actor_net_guid: 6,
+            ..primary.clone()
+        },
+        FieldRecord {
+            compatible_checksum: Some(1607966964),
+            ..primary.clone()
+        },
+    ] {
+        assert!(
+            d.preserved_window(PacketSchema(&cache), &bad, Scope::Main, None)
+                .unwrap()
+                .is_err()
+        );
+    }
+    cache
+        .set_net_guid_path(8, "AresAbilitySystem", Some(NetworkGuid(4)))
+        .unwrap();
+    let mut r = primary;
+    r.handle = 0;
+    r.object_net_guid = Some(8);
+    r.group_path = "/Script/ShooterGame.AresAbilitySystemComponent".into();
+    r.field_name = Some(crate::wire::UNPARSED_REP_LAYOUT_TAIL_FIELD_NAME.into());
+    assert!(
+        d.preserved_window(PacketSchema(&cache), &r, Scope::Checkpoint, None)
+            .unwrap()
+            .unwrap()
+            .tail
+    );
+    set_field(&mut cache, 2, 1, "ActiveGameplayEffects", 1);
+    assert_eq!(
+        d.preserved_window(PacketSchema(&cache), &r, Scope::Checkpoint, None),
+        Some(Err(Error::Declaration))
+    );
+}
+
+#[test]
 fn damage_response_is_a_null_object_distinct_from_an_omitted_parameter() {
     let d = decoder("13.11");
     for (name, crc) in [("Response", 1483554659), ("DamageResponse", 3137896242)] {

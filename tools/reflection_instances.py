@@ -16,12 +16,13 @@ from checksum_model import EnumSignature, compatible_checksum, repeated_array_el
 from export_scan import is_u32
 from recovered_rpcs import _value as _instance_value
 from reflection_enums import DOOR, TRANSITION
+from reflection_ground import GroundEntry, ground_volume
 from reflection_methods import ParameterGroup
+from reflection_preserved import GameplayEffects, TAIL, UNRESOLVED, gameplay_effects
 from reflection_schema import declares, group_fields, measured, rows, spelling
 from reflection_values import Delta, Field, decode, delta, read_delta, window
 from wire_bits import VALUE_COLUMNS, WireError
 
-UNRESOLVED = "__vrfkit_unresolved_class_net_cache_payload__"
 NATIVE = "/Script/ShooterGame.MapTargetingStateComponent_ClassNetCache"
 
 
@@ -494,9 +495,33 @@ def component_flag(row, build, declarations, registry, *, saved):
     return name, decode("flag", row["raw_bits"], row["bit_count"])
 
 
+class PreservedWindow(NamedTuple):
+    bit_count: int
+    tail: bool
+    value: InstanceCall | tuple[GroundEntry, ...] | GameplayEffects
+
+
+def preserved_window(row, build, declarations, registry, opened, *, saved):
+    """One primary whole block or tail, including its original header.
+
+    Additive children and named entries are outside the transport skip total.
+    A retained row with no matching declaration raises WireError.
+    """
+    if row["field_name"] not in (UNRESOLVED, TAIL):
+        return None
+    value = ground_volume(row, build, declarations, registry, saved=saved)
+    if value is None:
+        value = instance_call(row, build, declarations, registry, opened, saved=saved)
+    if value is None:
+        value = gameplay_effects(row, build, declarations, registry, opened, saved=saved)
+    if value is None:
+        raise WireError("unclassified_window")
+    return PreservedWindow(row["bit_count"], row["field_name"] == TAIL, value)
+
+
 class InstanceObservation(NamedTuple):
     row_index: int
-    value: InstanceCall | InstanceProperty | None
+    value: InstanceCall | InstanceProperty | PreservedWindow | None
     error: str | None
 
 
@@ -516,6 +541,18 @@ class InstanceReader:
 
     def packet(self, records, actors, declarations, registry):
         """A packet order error invalidates the reader. Row errors stay local."""
+        calls, properties = [], []
+        reads = ((instance_call, calls), (instance_property, properties))
+        self._packet(records, actors, declarations, registry, reads, retained=False)
+        return InstancePacket(tuple(calls), tuple(properties))
+
+    def preserved_packet(self, records, actors, declarations, registry):
+        """Feed one stream once, with a separate reader for ordinary packet queries."""
+        out = []
+        self._packet(records, actors, declarations, registry, ((preserved_window, out),), retained=True)
+        return tuple(out)
+
+    def _packet(self, records, actors, declarations, registry, reads, *, retained):
         records, actors = tuple(records), tuple(actors)
         packet = None
         for source in (records, actors):
@@ -535,12 +572,13 @@ class InstanceReader:
                 if previous and previous["class_path"] != a["class_path"]:
                     raise WireError("instance_actor")
                 self._actors[key] = dict(a)
-        calls, properties = [], []
         for i, row in enumerate(records):
-            if row["compatible_checksum"] is not None:
+            if retained and row["field_name"] not in (UNRESOLVED, TAIL):
+                continue
+            if not retained and row["compatible_checksum"] is not None:
                 continue
             opened = self._actors.get((row["channel_index"], row["actor_net_guid"]))
-            for read, output in ((instance_call, calls), (instance_property, properties)):
+            for read, output in reads:
                 try:
                     value = read(row, self.build, declarations, registry, opened, saved=self.saved)
                 except WireError as exc:
@@ -551,4 +589,3 @@ class InstanceReader:
         for a in actors:
             if a["event"] in ("close", "dormant"):
                 self._actors.pop((a["channel_index"], a["actor_net_guid"]), None)
-        return InstancePacket(tuple(calls), tuple(properties))

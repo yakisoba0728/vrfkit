@@ -32,7 +32,8 @@ pub use calls::{
 pub use ground::{Fragment, GroundEntry, fragment_status};
 pub use instances::{
     Instance, InstanceArgument, InstanceBinding, InstanceCall, InstanceMethod, InstanceObservation,
-    InstancePacket, InstanceProperty, InstanceReader, InstanceSource,
+    InstancePacket, InstanceProperty, InstanceReader, InstanceSource, PreservedValue,
+    PreservedWindow,
 };
 pub use methods::{
     ArgumentSource, Body, Method, MethodCall, ModifierChange, Parameter, ParameterBinding,
@@ -69,6 +70,8 @@ pub enum Error {
     Framing,
     #[error("out-of-order instance observations or inconsistent actor lifetime")]
     Order,
+    #[error(transparent)]
+    GameplayEffect(#[from] vrf_decode::gameplay_effects::Error),
     #[error(transparent)]
     Wire(#[from] vrf_decode::replicated::Error),
 }
