@@ -70,7 +70,7 @@ pub struct Edit {
     pub position: Position,
     pub binding: Binding,
     pub first_row: u64,
-    /// Bits 0–8 select reward words. Bits 9–13 select name, localized text,
+    /// Bits 0-8 select reward words. Bits 9-13 select name, localized text,
     /// instances, grant strategy and source respectively.
     pub presence: u16,
     pub value: RewardWrite,

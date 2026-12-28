@@ -75,7 +75,7 @@ class Edit:
     previous_r5: int | None
 
     def transmitted(self, i: int) -> bool:
-        """Zero-based word index. Bits 9–13 describe label, text, count, strategy and source."""
+        """Zero-based word index. Bits 9-13 describe label, text, count, strategy and source."""
         if not 0 <= i < 9:
             raise IndexError("reward word")
         return bool(self.mask & (1 << i))
