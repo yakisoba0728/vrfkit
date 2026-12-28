@@ -2,7 +2,7 @@
 //! differ from parameter handles, and tagged values have two more children.
 use crate::{FieldRecord, PacketSchema, wire::EffectSource};
 use vrf_bitio::BitReader;
-use vrf_decode::{EffectArrayKind, FVector, decode_effect_blob_json};
+use vrf_decode::{EffectArrayKind, decode_effect_blob_json};
 
 pub(super) fn source(f: &FieldRecord, expected: EffectSource) -> Option<()> {
     if f.bit_count != expected.bit_count()
@@ -38,11 +38,6 @@ pub(super) fn raw_id(f: &FieldRecord) -> Option<i64> {
 pub(super) fn id(f: &FieldRecord) -> Option<i64> {
     let n = raw_id(f)?;
     (f.bit_count == 64 && n > 0 && (f.value.is_none() || f.value_i64() == Some(n))).then_some(n)
-}
-
-pub(super) fn vector(f: &FieldRecord) -> Option<[f64; 3]> {
-    let p = FVector::from_finite_doubles(f.raw_bits.as_deref()?, f.bit_count)?;
-    (f.value.is_none() || f.value_str().is_some_and(|s| s == p.to_string())).then_some(p.to_array())
 }
 
 fn window(f: &FieldRecord) -> Option<BitReader<'_>> {

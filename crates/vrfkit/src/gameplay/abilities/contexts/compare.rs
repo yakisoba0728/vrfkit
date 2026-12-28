@@ -15,7 +15,7 @@ const WINDOW_MS: u32 = 20_000;
 // zero the same key, and exclude an all-zero or incomplete spawn.
 type Point = [u32; 3];
 
-fn point(position: [Option<f32>; 3]) -> Option<Point> {
+pub(in crate::gameplay::abilities) fn point(position: [Option<f32>; 3]) -> Option<Point> {
     let [Some(x), Some(y), Some(z)] = position else {
         return None;
     };
@@ -24,7 +24,7 @@ fn point(position: [Option<f32>; 3]) -> Option<Point> {
         .then(|| p.map(|f| if f == 0. { 0 } else { f.to_bits() }))
 }
 
-fn quantize(location: FVector) -> Option<Point> {
+pub(in crate::gameplay::abilities) fn quantize(location: FVector) -> Option<Point> {
     point([location.x, location.y, location.z].map(|f| {
         // Round halves away from zero before narrowing to the actor format.
         let tenths = (f.abs() * 10. + 0.5).floor();

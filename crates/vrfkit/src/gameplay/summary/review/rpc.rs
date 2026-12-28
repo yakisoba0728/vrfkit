@@ -81,6 +81,25 @@ pub fn member(rendered: &str, base: &str) -> bool {
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_lowercase())
 }
 
+pub fn asset(s: PacketSchema<'_>, id: u32) -> Option<&str> {
+    let (name, Some(parent)) = s.guid(id)? else {
+        return None;
+    };
+    let (package, None) = s.guid(parent)? else {
+        return None;
+    };
+    (id & 1 == 1
+        && parent & 1 == 1
+        && package.starts_with("/Game/")
+        && package.rsplit('/').next()? == name.strip_suffix("_C")?)
+    .then_some(package)
+}
+
+pub fn vector(f: &FieldRecord) -> Option<[f64; 3]> {
+    let p = vrf_decode::FVector::from_finite_doubles(f.raw_bits.as_deref()?, f.bit_count)?;
+    (f.value.is_none() || f.value_str().is_some_and(|s| s == p.to_string())).then_some(p.to_array())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

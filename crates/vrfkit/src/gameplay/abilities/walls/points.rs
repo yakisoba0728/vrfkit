@@ -112,11 +112,6 @@ const VALVE: &[(&str, u32)] = &[
     ("CreatingProjectile", 1904779440),
 ];
 
-fn vector(f: &FieldRecord) -> Option<[f64; 3]> {
-    let p = vrf_decode::FVector::from_finite_doubles(f.raw_bits.as_deref()?, f.bit_count)?;
-    (f.value.is_none() || f.value_str().is_some_and(|s| s == p.to_string())).then_some(p.to_array())
-}
-
 fn double(f: &FieldRecord) -> Option<f64> {
     let value = f64::from_le_bytes(f.raw_bits.as_deref()?.try_into().ok()?);
     (f.bit_count == 64
@@ -202,9 +197,9 @@ fn decode(
             return Err(Issue::Declaration);
         }
     }
-    let rotation_xyz = vector(first).ok_or(Issue::Geometry)?;
-    let translation = vector(&rows[1]).ok_or(Issue::Geometry)?;
-    let scale = vector(&rows[2]).ok_or(Issue::Geometry)?;
+    let rotation_xyz = rpc::vector(first).ok_or(Issue::Geometry)?;
+    let translation = rpc::vector(&rows[1]).ok_or(Issue::Geometry)?;
+    let scale = rpc::vector(&rows[2]).ok_or(Issue::Geometry)?;
     if rotation_xyz[0] != 0.
         || rotation_xyz[1] != 0.
         || rotation_xyz[2].abs() > 1.
@@ -214,7 +209,7 @@ fn decode(
     }
     let projectile = if wall == Wall::Pandemic {
         Some(Projectile {
-            location: vector(&rows[3]).ok_or(Issue::Geometry)?,
+            location: rpc::vector(&rows[3]).ok_or(Issue::Geometry)?,
             valve_distance: double(&rows[4]).ok_or(Issue::Geometry)?,
             reference: health::field_guid(&rows[5]).map_err(|_| Issue::Arguments)?,
             target: None,

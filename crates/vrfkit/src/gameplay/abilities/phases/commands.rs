@@ -19,20 +19,6 @@ const ID: &str = "MulticastPlayContinuousEffect.EffectID";
 const STOP_ID: &str = "MulticastStopContinuousEffect.EffectID";
 const CLIENT_ID: &str = "MulticastPlayContinuousEffectFromClient.EffectID";
 
-pub(super) fn asset(s: PacketSchema<'_>, id: u32) -> Option<&str> {
-    let (name, Some(parent)) = s.guid(id)? else {
-        return None;
-    };
-    let (package, None) = s.guid(parent)? else {
-        return None;
-    };
-    (id & 1 == 1
-        && parent & 1 == 1
-        && package.starts_with("/Game/")
-        && package.rsplit('/').next()? == name.strip_suffix("_C")?)
-    .then_some(package)
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Cue {
     Blind(Rule),
@@ -122,7 +108,7 @@ impl Collector {
             if name == Some(CONTAINER) && f.group_path.as_ref() == MANAGER {
                 let Some(cue) = health::field_guid(f)
                     .ok()
-                    .and_then(|id| asset(batch.schema, id))
+                    .and_then(|id| rpc::asset(batch.schema, id))
                     .and_then(Cue::named)
                 else {
                     continue;
@@ -178,7 +164,7 @@ impl Collector {
             match value {
                 Value::ActiveBlinds(delta) => {
                     for id in delta.writes.iter().filter_map(|w| w.blind_config_net_guid) {
-                        let rule = asset(batch.schema, id).and_then(Rule::config);
+                        let rule = rpc::asset(batch.schema, id).and_then(Rule::config);
                         self.configs
                             .entry(id)
                             .and_modify(|old| {
@@ -211,7 +197,7 @@ impl Collector {
                             continue;
                         }
                         let Some(cue) =
-                            asset(batch.schema, item.effect_type_net_guid).and_then(Cue::named)
+                            rpc::asset(batch.schema, item.effect_type_net_guid).and_then(Cue::named)
                         else {
                             continue;
                         };
@@ -303,9 +289,9 @@ fn play(
     }
     if args[0].is_none()
         || health::field_guid(args[1]?).ok()? != 0
-        || argument::vector(args[22]?)? != [0.; 3]
-        || argument::vector(args[23]?)? != [0.; 3]
-        || argument::vector(args[24]?)? != [1.; 3]
+        || rpc::vector(args[22]?)? != [0.; 3]
+        || rpc::vector(args[23]?)? != [0.; 3]
+        || rpc::vector(args[24]?)? != [1.; 3]
         || rpc::raw_byte(args[32]?, 3)? != 3
     {
         return None;
