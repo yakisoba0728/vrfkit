@@ -9,6 +9,7 @@
 mod bolts;
 mod capture;
 mod commands;
+pub mod damage;
 mod forecast;
 mod groups;
 mod placements;

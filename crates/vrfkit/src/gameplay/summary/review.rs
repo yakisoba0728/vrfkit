@@ -9,7 +9,8 @@ pub(in crate::gameplay) use context::{Context, Cursor};
 
 use super::{MatchBuilder, MatchError, MatchSummary, RosterBuilder, combat};
 use crate::gameplay::{
-    InputTimeline, abilities, counters::Origin, economy, items, lives, scores, spike, ultimates,
+    InputTimeline, abilities, abilities::contacts::damage, counters::Origin, economy, items, lives,
+    scores, spike, ultimates,
 };
 use crate::{ReadError, ReadOptions, ReplayEvent, ReplayReader, ReplaySummary, wire::Route};
 use thiserror::Error;
@@ -33,6 +34,8 @@ pub struct Selection {
     pub lineage: bool,
     /// Ordered projectile movements, counter groups, forecasts, contact cues and placement witnesses.
     pub contacts: bool,
+    /// Complete damage broadcasts with an explicit ability actor as causer.
+    pub ability_damage: bool,
     /// Per-recipient changes, command witnesses and observed active intervals.
     pub phases: bool,
     /// Ordered transforms, Tidal Wave chunks, rewind and missile paths.
@@ -54,6 +57,7 @@ impl Selection {
             item_inputs: true,
             lineage: true,
             contacts: true,
+            ability_damage: true,
             phases: true,
             walls: true,
         }
@@ -70,7 +74,7 @@ impl Selection {
         if self.item_inputs {
             routes.extend_from_slice(InputTimeline::WIRE_ROUTES);
         }
-        if self.combat {
+        if self.combat || self.ability_damage {
             routes.extend_from_slice(scores::Builder::WIRE_ROUTES);
         }
         if self.phases {
@@ -122,6 +126,7 @@ pub struct History {
     pub items: Option<items::History>,
     pub lineage: Option<abilities::lineage::History>,
     pub contacts: Option<abilities::contacts::History>,
+    pub ability_damage: Option<Result<damage::History, damage::Error>>,
     pub phases: Option<abilities::phases::History>,
     pub walls: Option<abilities::walls::History>,
 }
@@ -142,6 +147,7 @@ pub struct Builder {
     items: Option<items::Builder>,
     lineage: Option<abilities::lineage::Builder>,
     contacts: Option<abilities::contacts::Builder>,
+    ability_damage: Option<Result<damage::Builder, damage::Error>>,
     phases: Option<abilities::phases::Builder>,
     walls: Option<abilities::walls::Builder>,
 }
@@ -177,6 +183,9 @@ impl Builder {
                 .then(ultimates::rewards::Builder::default),
             streaks: selection.streaks.then(economy::streaks::Builder::default),
             lineage: selection.lineage.then(abilities::lineage::Builder::default),
+            ability_damage: selection
+                .ability_damage
+                .then(|| Ok(damage::Builder::default())),
             contacts: selection
                 .contacts
                 .then(abilities::contacts::Builder::default),
@@ -238,6 +247,11 @@ impl Builder {
                 .ok_or(Error::Unsupported)?;
             if let Some(b) = &mut self.walls {
                 b.observe(self.context.actors(), *batch, row, version);
+            }
+            if let Some(Ok(b)) = &mut self.ability_damage {
+                if let Err(e) = b.observe(self.context.actors(), *batch, row) {
+                    self.ability_damage = Some(Err(e));
+                }
             }
             if let Some(b) = &mut self.contacts {
                 b.observe(self.context.actors(), *batch, row, version);
@@ -325,6 +339,9 @@ impl Builder {
         });
         Ok(History {
             contacts: self.contacts.map(|b| b.finish(self.context.actors())),
+            ability_damage: self
+                .ability_damage
+                .map(|b| b.and_then(|b| b.finish(replay, self.context.actors()))),
             phases: self.phases.map(|b| b.finish(replay, &self.context)),
             walls: self.walls.map(|b| b.finish(self.context.actors())),
             lineage: self

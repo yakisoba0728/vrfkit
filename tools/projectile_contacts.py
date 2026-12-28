@@ -23,6 +23,7 @@ from ability_classes import ABILITY_CLASSES
 from ability_lineage import Lifetime, Position
 import blind_cues
 from check_checksum_types import compatible_checksum
+import combat_damage
 import combat_stream
 import continuous_effects as fx
 import continuous_values as values
@@ -39,6 +40,11 @@ from validate_type_evidence import decode_exact, exported_value, rep_movement_lo
 from wire_bits import (FIELDS, InputError, WireError, array_window, check_typed_column, exact_ref,
                        field_scope, iter_selected, read_parquet, require_field_keys, same_coordinates,
                        text_mask, valid_window)
+
+
+def damage(directory: Path | str) -> combat_damage.History:
+    """Read explicit damage causers independently of flight, stops and cues."""
+    return combat_damage.build(directory)
 
 
 PROJECTILES = frozenset(p for p, v in ABILITY_CLASSES.items() if v.actor_category == "projectile")
