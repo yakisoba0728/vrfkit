@@ -599,15 +599,14 @@ def build(directory: Path | str, *, with_combat=True) -> History:
         actions.append(signals.Action(a.player, "O", a.time_ms, None, a.time_ms, a.first_row, b.last_row))
         pickups.append(Pickup(receipt, compare(histories[a.player], a.time_ms, 1, cost, after=b.last_row)))
     actions.sort(key=lambda a: a.time_ms)
-    pulses, rd = [], reader.rewards
-    for edit in rd.fold.edits:
-        if edit.amount:
-            player = edit.binding.player
-            cost = _cost(roster, mode, player, edit.at) if player else None
-            pulses.append(Pulse(edit, compare(histories[player], edit.at.time_ms, edit.amount, cost)))
+    pulses, rd = [], reader.rewards.finish()
+    for edit, amount in rd.pulses():
+        player = edit.binding.player
+        cost = _cost(roster, mode, player, edit.at) if player else None
+        pulses.append(Pulse(edit, compare(histories[player], edit.at.time_ms, amount, cost)))
     rows = _steps(observations, reader, mode, timeline, starts, switches, pulses, actions, life, casts, uses, spans)
-    refused = reader.refused + rd.refused + [i for i, _ in rd.children] + list(orb.refused)
-    return History(tuple(rows), tuple(rd.fold.edits), tuple(rd.fold.retirements), tuple(pulses), orb,
-                   tuple(pickups), tuple(rd.streaks), tuple(actions), tuple(reader.markers), tuple(reader.returns),
-                   life, casts, tuple(uses), spans, tuple(sorted(refused)), rd.windows, rd.words, rd.zeros,
+    refused = (*reader.refused, *rd.refused, *orb.refused)
+    return History(tuple(rows), rd.edits, rd.retirements, tuple(pulses), orb,
+                   tuple(pickups), rd.streaks, tuple(actions), tuple(reader.markers), tuple(reader.returns),
+                   life, casts, tuple(uses), spans, tuple(sorted(refused)), rd.windows, rd.transmitted_words, rd.zero_words,
                    with_combat, tuple(reader.ability_rules))

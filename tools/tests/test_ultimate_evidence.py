@@ -2,12 +2,16 @@
 from types import SimpleNamespace
 from dataclasses import replace
 import unittest
+from unittest.mock import patch
+
+import pyarrow as pa
 
 import support  # noqa: F401
 from ultimate_evidence import (History, Change, Observation, Pulse, Totals, _debit, _grant, _reset,
                                compare, gate, modeled_cost)
 import ultimate_points as points
 import ultimate_orbs as orbs
+import ultimate_rewards as rewards
 import ultimate_signals as signals
 from ultimate_rewards import Binding, Fold, Position, Reader, STREAK, TEAM
 from ultimate_signals import Action, Marker, Life, Return, TEMP, objective_actions
@@ -137,6 +141,12 @@ class Rewards(unittest.TestCase):
         self.assertEqual(list(History.streaks_for(reader, 4)), [first, clear, count])
         self.assertEqual(list(History.streaks_for(reader, 0)), [])
         self.assertEqual(list(History.streak_writes(reader)), [first, count])
+        view = reader.finish()
+        self.assertEqual(list(view.for_game(4)), [first, clear, count])
+        self.assertEqual(list(view.counts()), [first, count])
+        self.assertEqual(list(view.recipients()), [first, clear])
+        with self.assertRaisesRegex(WireError, "loss_order"):
+            send(2, TEAM, 0)
         self.assertEqual(list(History.recipient_writes(reader)), [first, clear])
         with self.assertRaises(WireError):
             send(3, STREAK, 9)
@@ -388,3 +398,57 @@ class Accounting(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class StandaloneQueries(unittest.TestCase):
+    def test_mask_includes_unreadable_names_on_the_measured_slots(self):
+        state = rewards.PLAYER_STATE_GROUPS[0]
+        game = orbs.GAME[0]
+        batch = pa.record_batch({
+            "group_path": [state, rewards.OEPI, game, game, orbs.wire.USABLE, orbs.wire.USER,
+                           game + "_ClassNetCache", game],
+            "field_name": pa.array([None] * 8, type=pa.string()),
+            "handle": pa.array([29, 18, 137, 138, 4, 5, 9, 4], type=pa.uint32()),
+        })
+        mask = rewards._selection("++Ares-Core+release-13.11")
+        self.assertEqual([i for i, x in enumerate(mask(batch).to_pylist()) if x], [0, 1, 2, 3])
+        self.assertEqual([i for i, x in enumerate(orbs._selection()(batch).to_pylist()) if x], [4, 5, 6])
+
+    def test_unreadable_known_slots_invalidate_their_prior_observations(self):
+        roster = SimpleNamespace(build="++Ares-Core+release-13.11", actors=SimpleNamespace(on_channel=lambda _: None))
+        reader = Reader(roster)
+        value = reward(reader.fold, 1, {6: 1, 10: "Kill", 13: 0, 14: 1})
+        reader.players[4] = value.at, 6
+        reader.owners[4] = value.at, 8
+        reader.latest[4] = 0
+        slots = [(rewards.OEPI, 18), (rewards.PLAYER_STATE_GROUPS[0], 29),
+                 (rewards.PLAYER_STATE_GROUPS[0], 11), (orbs.GAME[0], 138)]
+        for i, (group, handle) in enumerate(slots, 2):
+            reader.observe(i, dict(actor_net_guid=4, group_path=group, field_name=None,
+                                   time_ms=200, packet_id=4, handle=handle))
+        self.assertEqual(reader.fold.slots, {})
+        self.assertEqual((reader.players, reader.owners, reader.latest), ({}, {}, {}))
+        reader.children.append((10, {}))
+        data = reader.finish()
+        self.assertEqual(data.refused, (2, 3, 4, 5, 10))
+        self.assertEqual(list(data.pulses()), [(value, 1)])
+        self.assertEqual(list(data.life(4, 1, 1)), [value])
+        self.assertFalse(list(data.life(4, 1, 2)))
+
+    def test_broken_spawn_key_invalidates_the_body_in_both_readers(self):
+        group = rewards.PLAYER_STATE_GROUPS[0]
+        roster = SimpleNamespace(history={(4, orbs.wire.SPAWN): [(1, 20, 10, 8)]})
+        row = dict(group_path=group, field_name=None, actor_net_guid=4, time_ms=22, packet_id=12, handle=30)
+        self.assertTrue(orbs.balance._observe_body(roster, 3, row, 30))
+        self.assertEqual(roster.history[4, orbs.wire.SPAWN][-1], (3, 22, 12, None))
+        with self.assertRaisesRegex(WireError, "ultimate_body_order"):
+            orbs.balance._observe_body(roster, 4, dict(row, packet_id=11), 30)
+
+    def test_empty_standalone_queries_do_not_require_balance_or_damage(self):
+        roster = SimpleNamespace(build="++Ares-Core+release-13.11", actors=SimpleNamespace(opens={}, closes={}),
+                                 declared={}, registry={})
+        with (patch.object(orbs.combat_stream, "roster", return_value=roster),
+              patch.object(rewards, "iter_selected", return_value=()),
+              patch.object(orbs, "iter_selected", return_value=())):
+            self.assertFalse(orbs.build("empty").calls)
+            self.assertFalse(rewards.build("empty").edits)

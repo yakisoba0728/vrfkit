@@ -4,12 +4,21 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from itertools import groupby
+from pathlib import Path
+
+import pyarrow as pa
+import pyarrow.compute as pc
+
+import combat_stream
+import extract_ultimate_balance as balance
 
 import extract_hold_interactions as holds
 import hold_interactions as wire
 from inventory_slots import BUILDS, row_reference
+from player_identity import PLAYER_STATE_GROUPS
 from team_state import GAME
-from wire_bits import WireError, check_typed_column, same_coordinates
+from wire_bits import (FIELDS, WireError, check_typed_column, group_slots, iter_selected, same_coordinates,
+                       text_mask)
 
 ORB = "/Game/GameObjects/CollectibleOrbs/UltPointOrb.UltPointOrb_C"
 RECLAIM = ("/Game/Characters/AggroBot/S0/ReclaimOrbs/GameObject_Aggrobot_X_Reclaim_Orb"
@@ -170,6 +179,22 @@ def _confirmation(auth, samples, user, original, start):
     return None
 
 
+def _selection():
+    deliveries = group_slots([game + "_ClassNetCache" for game in GAME], [9])
+    targets = group_slots([wire.USABLE], [4, 5, 6])
+
+    def mask(batch):
+        target = pc.and_(text_mask(batch, "group_path", pc.equal, wire.USABLE),
+                         text_mask(batch, "field_name", pc.match_substring_regex,
+                                   "^(?:AuthUsingCharacters|HighestProgress$)"))
+        keep = pc.or_kleene(target, targets(batch))
+        keep = pc.or_kleene(keep, text_mask(batch, "group_path", pc.equal, wire.USER))
+        keep = pc.or_kleene(keep, text_mask(batch, "field_name", pc.starts_with, RPC))
+        return pc.or_kleene(keep, deliveries(batch))
+
+    return mask
+
+
 class Reader:
     """Collect physically ordered user windows and target progress without input guesses."""
 
@@ -197,7 +222,7 @@ class Reader:
                     continue
                 target = []
                 for i, row in rows:
-                    if row["field_name"] == "HighestProgress":
+                    if row["field_name"] == "HighestProgress" or row["handle"] == 4:
                         try:
                             if not roster.actors.on_channel(row):
                                 raise WireError("orb_progress_owner")
@@ -265,3 +290,32 @@ class Reader:
                         sum(len(v) for (a, _), v in self.samples.items()
                             if self.roster.actors.opens[a]["class_path"] == ORB),
                         tuple(self._attempts(RECLAIM)))
+
+
+def build(directory: Path | str) -> Evidence:
+    """Read orb calls, closed holds and interruptions without a balance model."""
+    directory = Path(directory)
+    roster = combat_stream.roster(directory)
+    reader = Reader(roster)
+    orbs = _selection()
+    spawn = wire.state_routes(roster.build)[wire.SPAWN][0]
+    states = group_slots(PLAYER_STATE_GROUPS, (spawn,))
+    groups = pa.array(PLAYER_STATE_GROUPS)
+    player = balance.ROSTER_FIELDS["PlayerState"][0]
+
+    def mask(batch):
+        body = text_mask(batch, "group_path", pc.ends_with, "_PC_C")
+        state = text_mask(batch, "group_path", pc.is_in, groups)
+        link = pc.or_kleene(pc.equal(batch.column("handle"), player),
+                            text_mask(batch, "field_name", pc.equal, "PlayerState"))
+        named = pc.and_(state, text_mask(batch, "field_name", pc.equal, wire.SPAWN))
+        keep = pc.or_kleene(states(batch), pc.or_kleene(named, pc.and_(body, link)))
+        return pc.or_kleene(keep, orbs(batch))
+
+    def records():
+        for i, row in iter_selected(directory / "fields.parquet", FIELDS, mask):
+            if not balance._observe_body(roster, i, row, spawn):
+                yield i, row
+
+    reader.observe(records())
+    return reader.finish()

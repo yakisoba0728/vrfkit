@@ -8,8 +8,15 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass
+from functools import lru_cache
 import json
+from pathlib import Path
 from typing import NamedTuple
+
+import pyarrow as pa
+import pyarrow.compute as pc
+
+import combat_stream
 
 import continuous_values
 from effect_links import actor_ref
@@ -18,7 +25,8 @@ from inventory_slots import row_reference, BUILDS
 from player_identity import PLAYER_STATE_GROUPS
 from team_state import GAME
 from validate_type_evidence import Bits, _ftext_tree
-from wire_bits import (InputError, WireError, array_window, check_typed_column, same_array_source, same_coordinates)
+from wire_bits import (FIELDS, InputError, WireError, array_window, check_typed_column, group_slots,
+                       iter_selected, require_field_clock, same_array_source, same_coordinates, text_mask)
 
 MEMBERS = ((ARRAY, 976048801),
            *(("Rewards", n) for n in (580216021, 2586379184, 2291969118, 807455547, 2918708098,
@@ -156,8 +164,7 @@ def _child(parent, child, slot, h, payload, width, value):
 
 def _patch(roster, rows):
     ordinal, parent = rows[-1]
-    version = roster.build.removeprefix("++Ares-Core+release-").removeprefix("china-")
-    handle = 21 if version <= "12.03" else 18
+    _, handle, _ = _handles(roster.build)
     decl = roster.declared.get(OEPI, {})
     active = roster.actors.on_channel(parent)
     if (roster.build not in BUILDS or not active or active["class_path"] != OEPI
@@ -245,6 +252,58 @@ def _check(roster, row, handle, name, crc):
         raise WireError("reward_identity")
 
 
+class History(NamedTuple):
+    """Reward edits and streak observations have independent presence bits."""
+    edits: tuple[Edit, ...]
+    retirements: tuple[Retirement, ...]
+    streaks: tuple[Streak, ...]
+    windows: int
+    transmitted_words: int
+    zero_words: int
+    refused: tuple[int, ...]
+
+    def pulses(self):
+        """Return each positive transmitted R5 change with its edit."""
+        return ((e, v) for e in self.edits if (v := e.amount) is not None)
+
+    def life(self, info, slot, first_row):
+        return (e for e in self.edits if (e.at.actor, e.slot, e.first_row) == (info, slot, first_row))
+
+    def for_game(self, state):
+        return (s for s in self.streaks if s.game == state)
+
+    def counts(self):
+        return (s for s in self.streaks if s.streak_present)
+
+    def recipients(self):
+        return (s for s in self.streaks if s.team_present)
+
+
+@lru_cache(maxsize=32)
+def _handles(build):
+    version = build.removeprefix("++Ares-Core+release-").removeprefix("china-")
+    return 26 if version <= "12.05" else 29, 21 if version <= "12.03" else 18, _streak_handle(build)
+
+
+def _selection(build):
+    info, parent, streak = _handles(build)
+    owners = pa.array([OEPI, *PLAYER_STATE_GROUPS])
+    by_slot = (group_slots(PLAYER_STATE_GROUPS, (11, info)), group_slots((OEPI,), (11, parent)),
+               group_slots(GAME, (streak, streak + 1)))
+
+    def mask(batch):
+        owner = pc.and_(text_mask(batch, "group_path", pc.is_in, owners),
+                        text_mask(batch, "field_name", pc.equal, "Owner"))
+        named = text_mask(batch, "field_name", pc.match_substring_regex,
+                          "^(?:TrackedRewards|PlayerInfo$|CurrentLossStreak$|LossStreakTeam$)")
+        keep = pc.or_kleene(owner, named)
+        for select in by_slot:
+            keep = pc.or_kleene(keep, select(batch))
+        return keep
+
+    return mask
+
+
 class Reader:
     def __init__(self, roster):
         self.roster = roster
@@ -252,6 +311,12 @@ class Reader:
         self.refused, self.children, self.streaks = [], [], []
         self.players, self.owners, self.latest = {}, {}, {}
         self.windows = self.words = self.zeros = 0
+
+    def finish(self):
+        """Keep an unterminated child sequence visible in diagnostics."""
+        refused = self.refused + [i for i, _ in self.children]
+        return History(tuple(self.fold.edits), tuple(self.fold.retirements), tuple(self.streaks),
+                       self.windows, self.words, self.zeros, tuple(sorted(refused)))
 
     def binding(self, at, row):
         def prior(mapping, actor):
@@ -270,7 +335,14 @@ class Reader:
     def observe(self, i, row):
         group, key = row["group_path"], row["field_name"] or ""
         at = Position.at(i, row)
+        info, parent, streak = _handles(self.roster.build)
+        h = row["handle"]
         try:
+            # A mangled name on a known handle must invalidate the old
+            # association or slot before a later sparse update arrives.
+            if group == OEPI and h == parent and key != ARRAY:
+                self.children.clear()
+                raise WireError("reward_parent")
             if group == OEPI and key.startswith(ARRAY + "["):
                 self.children.append((i, row))
             elif group == OEPI and key == ARRAY:
@@ -281,32 +353,38 @@ class Reader:
                 for patch in edits.values():
                     self.words += sum(h <= 9 for h in patch)
                     self.zeros += sum(h <= 9 and v == 0 for h, v in patch.items())
-            elif key == "Owner" and (group == OEPI or group in PLAYER_STATE_GROUPS):
-                _check(self.roster, row, 11, key, 1022089157)
+            elif (key == "Owner" or h == 11) and (group == OEPI or group in PLAYER_STATE_GROUPS):
+                _check(self.roster, row, 11, "Owner", 1022089157)
                 value = actor_ref(row, self.roster.declared)
                 self.owners[at.actor] = at, value if not value & 1 else None
-            elif key == "PlayerInfo" and group in PLAYER_STATE_GROUPS:
-                version = self.roster.build.removeprefix("++Ares-Core+release-").removeprefix("china-")
-                _check(self.roster, row, 26 if version <= "12.05" else 29, key, 2773443645)
+            elif (key == "PlayerInfo" or h == info) and group in PLAYER_STATE_GROUPS:
+                _check(self.roster, row, info, "PlayerInfo", 2773443645)
                 check_typed_column(row, "value_i64", "player_info")
                 value = row_reference(row)
                 self.players[at.actor] = at, value if not value & 1 else None
-            elif group in GAME and key in (TEAM, STREAK):
+            elif group in GAME and (key in (TEAM, STREAK) or h in (streak, streak + 1)):
+                if key not in (TEAM, STREAK):
+                    raise WireError("loss_name")
                 self._streak(at, row, key)
         except (WireError, InputError, ValueError, IndexError, OverflowError):
             self.refused.append(i)
-            if key == ARRAY:
+            if group == OEPI and (key == ARRAY or h == parent):
                 self.fold.slots.pop(at.actor, None)
-            elif key == "PlayerInfo":
+            if group in PLAYER_STATE_GROUPS and (key == "PlayerInfo" or h == info):
                 self.players.pop(at.actor, None)
-            elif key == "Owner":
+            if key == "Owner" or h == 11:
                 self.owners.pop(at.actor, None)
-            elif key in (TEAM, STREAK):
+            if group in GAME and (key in (TEAM, STREAK) or h in (streak, streak + 1)):
                 self.latest.pop(at.actor, None)
 
     def _streak(self, at, row, key):
         slot = _streak_handle(self.roster.build)
-        prior = self.latest.get(at.actor)
+        previous = self.latest.get(at.actor)
+        prior = self.streaks[previous] if previous is not None else None
+        if prior:
+            last = max(i for i in (prior.streak_row, prior.team_row) if i is not None)
+            if not Position(last, prior.time_ms, prior.packet_id, at.actor).before(at):
+                raise WireError("loss_order")
         same = prior is not None and prior.packet_id == at.packet_id
         count, index = (prior.streak, prior.streak_row) if prior else (None, None)
         team, team_row, color = (prior.team, prior.team_row, prior.color) if prior else (None, None, None)
@@ -324,9 +402,21 @@ class Reader:
         now = Streak(at.actor, at.time_ms, at.packet_id, count, index, team, team_row, color,
                      key == STREAK or same and prior.streak_present, key == TEAM or same and prior.team_present)
         if same:
-            if (prior.time_ms != at.time_ms or self.streaks[-1] is not prior
+            if (prior.time_ms != at.time_ms
                     or (prior.streak_present if key == STREAK else prior.team_present)):
                 raise WireError("loss_duplicate")
-            self.streaks.pop()
-        self.streaks.append(now)
-        self.latest[at.actor] = now
+            self.streaks[previous] = now
+        else:
+            self.latest[at.actor] = len(self.streaks)
+            self.streaks.append(now)
+
+
+def build(directory: Path | str) -> History:
+    """Collect reward slots and streaks without scanning balances or combat."""
+    directory = Path(directory)
+    roster = combat_stream.roster(directory)
+    reader = Reader(roster)
+    for i, row in iter_selected(directory / "fields.parquet", FIELDS, _selection(roster.build)):
+        require_field_clock(i, row)
+        reader.observe(i, row)
+    return reader.finish()

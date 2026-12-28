@@ -104,6 +104,26 @@ def _record(roster, i, row, scope=None):
     return item
 
 
+def _observe_body(roster, i, row, spawn_handle):
+    """Share the ordered reciprocal history with the standalone orb reader."""
+    name, group, handle = row["field_name"], row["group_path"], row["handle"]
+    if group in PLAYER_STATE_GROUPS and (name == SPAWN or handle == spawn_handle):
+        prop = SPAWN
+    elif (group or "").endswith("_PC_C") and (name == "PlayerState" or handle == ROSTER_FIELDS["PlayerState"][0]):
+        prop = "PlayerState"
+    else:
+        return False
+    require_field_clock(i, row)
+    seq = roster.history[row["actor_net_guid"], prop]
+    if seq and (seq[-1][1] > TIME(row) or seq[-1][2] > row["packet_id"]):
+        raise WireError("ultimate_body_order")
+    if name == prop:
+        roster.observe(i, row)
+    else:
+        seq.append((i, TIME(row), row["packet_id"], None))
+    return True
+
+
 def _read(export, roster, *, collect=()):
     phases = phase_clocks.Decoder(roster)
     routes = state_routes(roster.build)
@@ -123,20 +143,7 @@ def _read(export, roster, *, collect=()):
         elif phases.relevant(row):
             samples.append(phases.read(i, row))
         else:
-            if group in PLAYER_STATE_GROUPS and (name == SPAWN or handle == routes[SPAWN][0]):
-                prop = SPAWN
-            elif (group or "").endswith("_PC_C") and (name == "PlayerState" or handle == ROSTER_FIELDS["PlayerState"][0]):
-                prop = "PlayerState"
-            else:
-                continue
-            require_field_clock(i, row)
-            seq = roster.history[row["actor_net_guid"], prop]
-            if seq and (seq[-1][1] > TIME(row) or seq[-1][2] > row["packet_id"]):
-                raise WireError("ultimate_body_order")
-            if name == prop:
-                roster.observe(i, row)
-            else:
-                seq.append((i, TIME(row), row["packet_id"], None))
+            _observe_body(roster, i, row, routes[SPAWN][0])
     return samples, writes
 
 

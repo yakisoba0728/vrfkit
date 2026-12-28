@@ -141,28 +141,27 @@ def objective_actions(events, calls):
 
 
 def _selection(roster, lives):
-    groups = pa.array([orbs.wire.USER, COOLDOWN, CACHE, ability_stream.GROUP])
+    groups = pa.array([COOLDOWN, CACHE, ability_stream.GROUP])
+    reward_rows = rewards._selection(roster.build)
+    orb_rows = orbs._selection()
     references = pa.array(sorted({*ability_stream.OWNERS, *ability_stream.FORMS,
-                                  rewards.OEPI, GEKKO, spike.BOT}))
-    game = group_slots(life_stream.CACHES, (*lives.handles, 9))
+                                  GEKKO, spike.BOT}))
+    game = group_slots(life_stream.CACHES, lives.handles)
     stats = group_slots([combat_actors.SCORES], [2, 3])
     objective = group_slots([spike.CACHE], [2, 10])
     rule = group_slots([orbs.GAME[0]], [77])
-    names = "^(?:bIsInfiniteAbilitiesEnabled$|TrackedRewards|PlayerInfo$|CurrentLossStreak$|LossStreakTeam$|RespawnNumber$|"
-    names += "bIsPenalizedForBeingAway$|AggregateKills$|AggregateDeaths$|OrbPickedUpRPC|"
+    names = "^(?:bIsInfiniteAbilitiesEnabled$|RespawnNumber$|"
+    names += "bIsPenalizedForBeingAway$|AggregateKills$|AggregateDeaths$|"
     names += "BombPlantedRPC|BombDefusedRPC|" + "|".join(life_stream.ROUTES) + ")"
 
     def mask(batch):
         keep = text_mask(batch, "group_path", pc.is_in, groups)
-        target = pc.and_(text_mask(batch, "group_path", pc.equal, orbs.wire.USABLE),
-                         text_mask(batch, "field_name", pc.match_substring_regex,
-                                   "^(?:AuthUsingCharacters|HighestProgress$)"))
         links = pc.and_(text_mask(batch, "group_path", pc.is_in, references),
                         text_mask(batch, "field_name", pc.match_substring_regex,
                                   "^(?:Owner|Instigator|PlayerState|Controller|UniqueId)$"))
         if roster.build == INFINITE_BUILD:
             keep = pc.or_kleene(keep, rule(batch))
-        for selection in (target, links, game(batch), stats(batch), objective(batch),
+        for selection in (orb_rows(batch), reward_rows(batch), links, game(batch), stats(batch), objective(batch),
                           text_mask(batch, "field_name", pc.match_substring_regex, names)):
             keep = pc.or_kleene(keep, selection)
         return keep
