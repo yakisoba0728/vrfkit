@@ -33,6 +33,81 @@ def pulse(step, amount=1):
     return Pulse(edit, compare([step], 200, amount, 8))
 
 
+class RewardDetails(unittest.TestCase):
+    @staticmethod
+    def context(roles, gain):
+        o = observation(delta=gain)
+        prior = observation(100)._replace(held=3, first_row=20, last_row=21)
+        actions = tuple(Action(6, r, 150, i, 200, 42, 42) for i, r in enumerate(roles))
+        markers = tuple(Marker(6, r, Position(44, 200, 30, 8), roles.count(r), None)
+                        for r in sorted(set(roles)))
+        pulses = []
+        for role in sorted(set(roles)):
+            n = roles.count(role)
+            label, source = ("Kill", 1) if role == "K" else ("Death", 2)
+            edit = reward(Fold(), 50, {6: n, 10: label, 12: n, 13: 0, 14: source})
+            pulses.append(Pulse(edit, compare([prior, o], 200, n, 4)))
+        step = SimpleNamespace(observation=o, conditional=o.conditional, cost=4, actions=actions,
+                               markers=markers, pulses=tuple(pulses), action_gate=None)
+        return SimpleNamespace(steps=[step], pulses=tuple(pulses))
+
+    def test_two_distinct_native_events_and_stats(self):
+        h = self.context("DK", 2)
+        item = History.reward_detail(h, 0)
+        self.assertTrue(item.initial_stat)
+        self.assertEqual((item.kind, tuple(p.edit.role for p in item.pulses)), ("KillAndDeath", ("K", "D")))
+        s = h.steps[0]
+        self.assertEqual(gate(s.observation, s.actions, s.pulses, s.markers), (None, None))
+        a, b = s.actions
+        s.actions = a, replace(b, event=a.event)
+        self.assertIsNone(History.reward_detail(h, 0))
+        s.actions = a, b
+        s.markers = s.markers[:1]
+        self.assertIsNone(History.reward_detail(h, 0))
+        self.assertIsNone(History.reward_detail(h, -1))
+
+    def test_partial_cap_requires_one_point_of_headroom_and_agreeing_costs(self):
+        h = self.context("KK", 1)
+        self.assertEqual(History.reward_detail(h, 0).kind, "DoubleKillAtCap")
+        s = h.steps[0]
+        self.assertEqual(gate(s.observation, s.actions, s.pulses, s.markers), (None, None))
+        p, = s.pulses
+        c = p.comparison
+        old = c.prior._replace(held=2)
+        for check in (c._replace(prior=old), c._replace(cost=None), c._replace(candidates=(old, *c.candidates))):
+            s.pulses = (Pulse(p.edit, check),)
+            self.assertIsNone(History.reward_detail(h, 0))
+
+    def late(self):
+        h = self.context("K", 1)
+        s = h.steps[0]
+        p, = s.pulses
+        s.pulses = ()
+        h.pulses = (Pulse(replace(p.edit, at=Position(60, 1200, 60, 4), first_row=60),
+                          compare([s.observation], 1200, 1, 4)),)
+        return h
+
+    def test_delayed_edit_bounds_and_preceding_step(self):
+        h = self.late()
+        detail = History.reward_detail(h, 0)
+        self.assertEqual((detail.kind, detail.delay_ms), ("LateEdit", 1000))
+        p, = h.pulses
+        for ms, row, packet in ((1201, 60, 60), (1200, 41, 60), (1200, 60, 29), (200, 60, 60)):
+            h.pulses = (Pulse(replace(p.edit, at=Position(row, ms, packet, 4), first_row=row), p.comparison),)
+            self.assertIsNone(History.reward_detail(h, 0))
+        h.pulses = (Pulse(p.edit, p.comparison._replace(prior=observation(201))),)
+        self.assertIsNone(History.reward_detail(h, 0))
+
+    def test_delayed_edit_rejects_competition_and_slot_repeats(self):
+        h = self.late()
+        p, = h.pulses
+        witness = rewards.SlotWitness(0, Position(10, 100, 1, 4), 1)
+        for pulses in ((p, p), (Pulse(p.edit, p.comparison._replace(candidates=(observation(1300),))),),
+                       (Pulse(replace(p.edit, prior_slot=witness), p.comparison),)):
+            h.pulses = pulses
+            self.assertIsNone(History.reward_detail(h, 0))
+
+
 class Arithmetic(unittest.TestCase):
     @staticmethod
     def series(pairs):

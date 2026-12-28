@@ -82,6 +82,7 @@ fn compare(
     });
     Comparison {
         prior,
+        cost,
         at_cap,
         candidates,
         first,
@@ -264,6 +265,7 @@ impl History {
                     .unwrap_or_default();
                 self.pulses.push(Pulse {
                     edit,
+                    prior_slot: r.prior_slot,
                     player,
                     amount,
                     role: r.role(),
@@ -515,6 +517,26 @@ impl History {
         None
     }
 
+    pub(super) fn statistic(&self, step: &Entry, role: Role, count: i64) -> Option<bool> {
+        if !matches!(role, Role::Kill | Role::Death) {
+            return Some(false);
+        }
+        let (n, prior) = one(step.markers.iter().filter_map(|&i| {
+            let m = self.markers.get(i)?;
+            match m.signal {
+                Signal::Statistic {
+                    role: r,
+                    value,
+                    previous,
+                } if r == role && m.position.source.time_ms == step.step.time_ms => {
+                    Some((value, previous))
+                }
+                _ => None,
+            }
+        }))?;
+        (i64::from(n) - i64::from(prior.unwrap_or_default()) == count).then_some(prior.is_none())
+    }
+
     fn gate(&self, s: &Entry) -> Option<Gate> {
         let ms = s.step.time_ms;
         let c = s.conditional?;
@@ -556,24 +578,7 @@ impl History {
         {
             return None;
         }
-        let mut initial_stat = false;
-        if matches!(role, Role::Kill | Role::Death) {
-            let (n, old) = one(s
-                .markers
-                .iter()
-                .filter_map(|&i| match self.markers[i].signal {
-                    Signal::Statistic {
-                        role: r,
-                        value,
-                        previous,
-                    } if r == role => Some((value, previous)),
-                    _ => None,
-                }))?;
-            if i64::from(n) - i64::from(old.unwrap_or_default()) != c.grant {
-                return None;
-            }
-            initial_stat = old.is_none();
-        }
+        let initial_stat = self.statistic(s, role, c.grant)?;
         Some(Gate { role, initial_stat })
     }
 
@@ -751,6 +756,8 @@ impl History {
 
 #[cfg(test)]
 mod tests {
+    mod reward_detail;
+
     use super::*;
     use crate::gameplay::{
         PhaseTransition, RoundStart,
@@ -875,6 +882,7 @@ mod tests {
             amount: 1,
             role: Some(Role::Death),
             position: at(200, 42),
+            prior_slot: None,
             comparison: Comparison::default(),
         });
         h.steps[0].pulses.push(0);
@@ -914,6 +922,7 @@ mod tests {
             role: Some(Role::Kill),
             amount: 1,
             position: at(200, 46),
+            prior_slot: None,
             comparison: Comparison::default(),
         });
         for (role, ms) in [(Role::Kill, 200), (Role::Plant, 210)] {
@@ -1118,6 +1127,7 @@ mod tests {
             role: Some(Role::Kill),
             amount: 2,
             position: at(200, 46),
+            prior_slot: None,
             comparison: Comparison::default(),
         });
         for (n, t) in [150, 190].into_iter().enumerate() {
@@ -1188,6 +1198,7 @@ mod tests {
             role: Some(Role::Death),
             amount: 1,
             position: at(200, 46),
+            prior_slot: None,
             comparison: Comparison::default(),
         });
         s.pulses.push(0);

@@ -196,6 +196,14 @@ class Totals(NamedTuple):
                    granted, removed, mixed, flat_mixed)
 
 
+class RewardDetail(NamedTuple):
+    """Additional multi-action or delayed evidence for a point step, independent of its gate."""
+    kind: str
+    pulses: tuple[Pulse, ...]
+    initial_stat: bool
+    delay_ms: int | None = None
+
+
 class RespawnEvidence(NamedTuple):
     """One rise with a reset and a respawn increment. A prior death alone is not a grant."""
     reset: signals.Life
@@ -227,6 +235,63 @@ class History:
     zero_words: int
     combat_checked: bool
     ability_rules: tuple[signals.AbilityRule, ...] = ()
+
+    def reward_detail(self, index: int) -> RewardDetail | None:
+        """Check two near actions or a later edit without widening the first-rise window."""
+        if type(index) is not int or not 0 <= index < len(self.steps):
+            return None
+        step = self.steps[index]
+        o, c = step.observation, step.conditional
+        if not c or c.removed or c.acquired not in (1, 2) or step.action_gate is not None:
+            return None
+        ms = o.time_ms
+        near = [a for a in step.actions if 0 <= ms - a.time_ms <= 50]
+        if not 1 <= len(near) <= 2 or any(a.witness_ms != ms or a.player != o.player or a.event is None
+                                         for a in near):
+            return None
+        initial = False
+        for role in {a.role for a in near}:
+            check = _statistic(step.markers, ms, role, sum(a.role == role for a in near))
+            if check is None:
+                return None
+            initial |= check == "initial_stat"
+
+        # Only the immediately preceding step may supply this association.
+        # Other players' clocks and balance rows cannot change this test.
+        if len(near) == 1:
+            if step.pulses or c.acquired != 1 or near[0].role == "O":
+                return None
+            p = _one(p for p in self.pulses if p.comparison.prior == o
+                     and 0 < p.edit.at.time_ms - ms <= 1000)
+            if (not p or p.comparison.candidates or p.edit.prior_slot is not None
+                    or p.edit.binding.player != o.player
+                    or p.edit.amount != 1 or p.edit.role != near[0].role
+                    or p.edit.at.row <= o.last_row or p.edit.at.packet_id < o.packet_id):
+                return None
+            return RewardDetail("LateEdit", (p,), initial, p.edit.at.time_ms - ms)
+
+        if near[0].event == near[1].event:
+            return None
+        if any(p.edit.prior_slot is not None or p.edit.at.time_ms != ms or p.edit.binding.player != o.player
+               or not p.comparison.candidates or p.comparison.candidates[0] != o for p in step.pulses):
+            return None
+        roles = {a.role for a in near}
+        if roles == {"K", "D"} and c.acquired == 2 and len(step.pulses) == 2:
+            k, d = sorted(step.pulses, key=lambda p: p.edit.role != "K")
+            if (k.edit.role, d.edit.role, k.edit.amount, d.edit.amount) == ("K", "D", 1, 1):
+                return RewardDetail("KillAndDeath", (k, d), initial)
+        if roles == {"K"} and c.acquired == 1 and len(step.pulses) == 1:
+            p, = step.pulses
+            prior = p.comparison.prior
+            if (p.edit.role == "K" and p.edit.amount == 2 and prior and step.cost is not None
+                    and p.comparison.cost == step.cost == o.held and prior.held == step.cost - 1):
+                return RewardDetail("DoubleKillAtCap", (p,), initial)
+        return None
+
+    def reward_details(self):
+        for i, step in enumerate(self.steps):
+            if detail := self.reward_detail(i):
+                yield step, detail
 
     def respawn_evidence(self, index: int) -> RespawnEvidence | None:
         """Check the same body at the prior life boundary without changing the action gate."""
@@ -315,6 +380,16 @@ def compare(series, time_ms, amount, cost, *, after=None):
     return Match(prior, cost, candidates, first, first.time_ms - time_ms if first else None)
 
 
+def _statistic(markers, ms, role, count):
+    if role in ("K", "D"):
+        stat = _one(m for m in markers if m.kind == role and m.at.time_ms == ms)
+        if stat is None or stat.value - (stat.previous or 0) != count:
+            return None
+        if stat.previous is None:
+            return "initial_stat"
+    return "prior"
+
+
 def gate(step, actions, pulses, markers):
     """The same tests apply to measured and explicitly conditional observations."""
     change, ms = step.conditional, step.time_ms
@@ -335,13 +410,8 @@ def gate(step, actions, pulses, markers):
             or not (change.delta == 1 or role == "K" and change.delta == 2)
             or len(near) != change.delta or role != "D" and any(a.witness_ms != ms for a in near)):
         return None, None
-    if role in ("K", "D"):
-        stat = _one(m for m in markers if m.kind == role and m.at.time_ms == ms)
-        if stat is None or stat.value - (stat.previous or 0) != change.delta:
-            return None, None
-        if stat.previous is None:
-            return role, "initial_stat"
-    return role, "prior"
+    check = _statistic(markers, ms, role, change.delta)
+    return (role, check) if check else (None, None)
 
 
 def _reset(mode, step, transitions, switches, starts, edits):

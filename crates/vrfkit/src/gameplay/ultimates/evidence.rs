@@ -7,10 +7,12 @@
 
 mod account;
 mod arithmetic;
+mod reward_detail;
 mod signals;
 mod witnesses;
 
 pub use arithmetic::{Check, Totals};
+pub use reward_detail::{RewardDetail, RewardPattern};
 pub use witnesses::{AbilityRule, RespawnEvidence};
 
 use super::{
@@ -142,6 +144,8 @@ impl Active {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Comparison {
     pub prior: Option<usize>,
+    /// Cost modeled at the physical reward edit or first orb call.
+    pub cost: Option<i32>,
     pub at_cap: Option<bool>,
     pub candidates: Vec<usize>,
     /// Only the first candidate can qualify, and only for an equal amount.
@@ -153,6 +157,7 @@ pub struct Comparison {
 pub struct Pulse {
     /// Index in the selected [`rewards::History::edits`].
     pub edit: usize,
+    pub prior_slot: Option<rewards::SlotWitness>,
     pub player: Option<u32>,
     pub amount: u32,
     pub role: Option<Role>,
