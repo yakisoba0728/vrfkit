@@ -66,7 +66,7 @@ pub enum Signal {
         value: i32,
         previous: Option<i32>,
     },
-    /// Channel proof only. The dynamic component has no registered outer.
+    /// A dynamic component can lack a registered outer.
     Penalty(bool),
     TemporaryCharge(bool),
     CooldownStart,
@@ -185,6 +185,16 @@ pub enum Grant {
     BothKillDeath,
     Later(Role),
     LaterDeathKill,
+    /// Several near native events, one same-ms reward and replication witness.
+    Overlap(Role),
+    /// A death reward and removal share a balance step.
+    MixedDeath,
+    /// A reward and death statistic match separately from the native event.
+    DelayedDeathReward,
+    /// Respawn increment only, without a complete possession chain.
+    Respawn,
+    /// Balance reaches the modeled cost with no action or reward witness.
+    BalanceFill,
     ReturnBuy,
     ReturnLive,
     SwiftOpening,
@@ -206,6 +216,8 @@ pub enum Debit {
     FlagStart,
     OtherUse,
     CrossEnd,
+    /// The prior flag ends exactly on reset and the debit on the next buy phase.
+    ResetThenBuy,
     OtherReset,
     CastOnly,
     Other,
@@ -239,6 +251,8 @@ pub struct Entry {
     pub life: Vec<usize>,
     pub near_uses: Vec<usize>,
     pub active: Vec<usize>,
+    /// Index of a prior active span ending at the reset just before this buy.
+    pub reset_span: Option<usize>,
     pub casts: Vec<usize>,
     pub grant_pattern: Option<Grant>,
     pub debit_pattern: Option<Debit>,
@@ -291,6 +305,17 @@ impl History {
                     Origin::Zero => s.conditional?,
                 },
             ))
+        })
+    }
+
+    /// Conditional increases without an identified action or reset.
+    pub fn unattributed_grants(&self) -> impl Iterator<Item = &Entry> {
+        self.steps.iter().filter(|e| {
+            e.conditional.is_some_and(|c| c.grant > 0)
+                && matches!(
+                    e.grant_pattern,
+                    None | Some(Grant::Respawn | Grant::BalanceFill)
+                )
         })
     }
 

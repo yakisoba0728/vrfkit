@@ -49,6 +49,7 @@ impl Entry {
             life: vec![],
             near_uses: vec![],
             active: vec![],
+            reset_span: None,
             casts: vec![],
             grant_pattern: None,
             debit_pattern: None,
@@ -410,8 +411,117 @@ impl History {
                     && e.value.grant_strategy == Some(0)
             });
         s.action_gate = self.gate(s);
-        s.grant_pattern = self.grant(s, table, at_open, ot);
+        s.grant_pattern = self
+            .grant(s, table, at_open, ot)
+            .or_else(|| self.additional_pattern(s, at_open));
         s.debit_pattern = self.debit(s, at_open, &same_round, ot);
+        if s.debit_pattern == Some(Debit::Other)
+            && s.phase == Some(RoundPhase::RoundStart)
+            && at_open.is_some()
+        {
+            s.reset_span = table.and_then(|t| self.prior_reset_span(t, s.player, s.step.time_ms));
+            if s.reset_span.is_some() {
+                s.debit_pattern = Some(Debit::ResetThenBuy);
+            }
+        }
+    }
+
+    fn prior_reset_span(&self, table: &RoundTable, player: u32, ms: u32) -> Option<usize> {
+        let end = table.transitions.partition_point(|p| p.time_ms <= ms);
+        let [.., reset, buy] = &table.transitions[..end] else {
+            return None;
+        };
+        if reset.phase != RoundPhase::Reset
+            || buy.phase != RoundPhase::RoundStart
+            || buy.time_ms != ms
+        {
+            return None;
+        }
+        one(self.spans.iter().enumerate().filter_map(|(i, s)| {
+            (s.player == player && s.end.is_some_and(|e| e.source.time_ms == reset.time_ms))
+                .then_some(i)
+        }))
+    }
+
+    /// These are patterns only. The stricter, independent gate stays unchanged.
+    fn additional_pattern(&self, s: &Entry, open: Option<u32>) -> Option<Grant> {
+        let c = s.conditional.filter(|c| c.grant > 0)?;
+        let ms = s.step.time_ms;
+        let pulse = one(s
+            .pulses
+            .iter()
+            .map(|&i| &self.pulses[i])
+            .filter(|p| i64::from(p.amount) == c.grant));
+        let death = one(s
+            .markers
+            .iter()
+            .filter_map(|&i| match self.markers[i].signal {
+                Signal::Statistic {
+                    role: Role::Death,
+                    value,
+                    previous,
+                } => Some(i64::from(value) - i64::from(previous.unwrap_or_default())),
+                _ => None,
+            }));
+        let actions = || s.actions.iter().map(|&i| &self.actions[i]);
+        if let Some(p) = pulse.filter(|p| p.role == Some(Role::Death) && death == Some(c.grant)) {
+            if p.comparison.delay_ms.is_some_and(|lag| lag > 0)
+                && p.position.source.time_ms < ms
+                && p.position
+                    .source
+                    .time_ms
+                    .saturating_add(p.comparison.delay_ms?)
+                    == ms
+            {
+                return Some(Grant::DelayedDeathReward);
+            }
+            if c.removed>0 && p.position.source.time_ms==ms
+                && one(actions().filter(|a|a.role==Role::Death && a.witness.source.time_ms==ms)).is_some(){
+                return Some(Grant::MixedDeath);
+            }
+        }
+        if c.removed != 0 {
+            return None;
+        }
+        if let Some(p) = pulse.filter(|p| p.position.source.time_ms == ms) {
+            let close = || actions().filter(|a| ms - a.time_ms <= 50);
+            if close().map(|a| a.role).collect::<BTreeSet<_>>().len() > 1 {
+                if let Some(direct) = one(close().filter(|a| a.witness.source.time_ms == ms)) {
+                    if p.role == Some(direct.role) {
+                        return Some(Grant::Overlap(direct.role));
+                    }
+                }
+            }
+        }
+        if open.is_some() && c.grant == 1 && s.phase == Some(RoundPhase::RoundStart) {
+            let call = one(s
+                .life
+                .iter()
+                .map(|&i| &self.life[i])
+                .filter(|l| l.caster.is_none()));
+            let marker = one(s
+                .markers
+                .iter()
+                .map(|&i| &self.markers[i])
+                .filter(|m| matches!(m.signal, Signal::Respawn { .. })));
+            if let (Some(l), Some(m)) = (call, marker) {
+                if l.body == m.position.source.actor_net_guid
+                    && matches!(m.signal,Signal::Respawn{previous:Some(old),value} if old.checked_add(1)==Some(value))
+                {
+                    return Some(Grant::Respawn);
+                }
+            }
+        }
+        if s.actions.is_empty()
+            && s.pulses.is_empty()
+            && s.markers.is_empty()
+            && s.life.is_empty()
+            && s.cost
+                .is_some_and(|cost| s.step.balance.held == Some(cost) && c.grant <= i64::from(cost))
+        {
+            return Some(Grant::BalanceFill);
+        }
+        None
     }
 
     fn gate(&self, s: &Entry) -> Option<Gate> {
@@ -699,6 +809,71 @@ mod tests {
             &rewards::History::default(),
             &orbs::History::default(),
         )
+    }
+
+    #[test]
+    fn overlap_needs_one_same_time_wire_witness_and_preserves_the_gate() {
+        let mut h = fixture();
+        let mut s = entry(200, 1);
+        s.cost = Some(4);
+        assert_eq!(h.additional_pattern(&s, None), Some(Grant::BalanceFill));
+        h.pulses.push(Pulse {
+            edit: 0,
+            player: Some(2),
+            role: Some(Role::Kill),
+            amount: 1,
+            position: at(200, 46),
+            comparison: Comparison::default(),
+        });
+        for (role, ms) in [(Role::Kill, 200), (Role::Plant, 210)] {
+            h.actions.push(Action {
+                player: 2,
+                role,
+                time_ms: 190,
+                native_event: Some(1),
+                witness: at(ms, 48),
+                last_row: 48,
+                indirect: false,
+            });
+        }
+        s.pulses.push(0);
+        s.actions.extend([0, 1]);
+        assert_eq!(
+            h.additional_pattern(&s, None),
+            Some(Grant::Overlap(Role::Kill))
+        );
+        assert_eq!(h.gate(&s), None);
+        h.actions[1].witness = at(200, 49);
+        assert_eq!(h.additional_pattern(&s, None), None);
+    }
+
+    #[test]
+    fn prior_flag_must_end_on_the_reset_itself() {
+        let mut h = fixture();
+        let mut table = RoundTable::default();
+        table.transitions.extend([
+            PhaseTransition {
+                time_ms: 50,
+                phase: RoundPhase::Reset,
+                field_row_ordinal: 10,
+            },
+            PhaseTransition {
+                time_ms: 200,
+                phase: RoundPhase::RoundStart,
+                field_row_ordinal: 50,
+            },
+        ]);
+        h.spans.push(Active {
+            player: 2,
+            start: at(45, 9),
+            end: Some(at(50, 11)),
+            uses: vec![],
+        });
+        assert_eq!(h.prior_reset_span(&table, 2, 200), Some(0));
+        assert_eq!(h.prior_reset_span(&table, 2, 201), None);
+        assert_eq!(h.prior_reset_span(&table, 4, 200), None);
+        h.spans[0].end = Some(at(51, 12));
+        assert_eq!(h.prior_reset_span(&table, 2, 200), None);
     }
 
     #[test]

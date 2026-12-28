@@ -176,6 +176,27 @@ class Accounting(unittest.TestCase):
         self.assertIsNone(modeled_cost(prefix + "13.11", orbs.GAME[0], "Unknown"))
         self.assertIsNone(modeled_cost(prefix + "14.00", orbs.GAME[0], "Phoenix"))
 
+    def test_competing_terminal_writes_do_not_strengthen_action_gate(self):
+        from ultimate_evidence import _additional_pattern
+        row = observation()
+        witness = pulse(row)
+        actions = [Action(6, "K", 180, 11, 200, 8, 9), Action(6, "P", 191, 12, 210, 12, 13)]
+        self.assertEqual(_additional_pattern(row, 4, None, 8, [], [], actions, [witness]), "OverlapK")
+        self.assertEqual(gate(row, actions, [witness], []), (None, None))
+        actions[1] = replace(actions[1], witness_ms=200)
+        self.assertIsNone(_additional_pattern(row, 4, None, 8, [], [], actions, [witness]))
+        self.assertIsNone(_additional_pattern(row, 4, None, 8, [], [], [], []))
+        self.assertEqual(_additional_pattern(row, 4, None, 4, [], [], [], []), "BalanceFill")
+
+    def test_reset_end_requires_adjacent_exact_phase_clocks(self):
+        from ultimate_evidence import _reset_span
+        t = SimpleNamespace(transitions=[dict(time_ms=50, phase=2), dict(time_ms=200, phase=3)])
+        spans = [dict(end_ms=50)]
+        self.assertEqual(_reset_span(t, 200, spans), spans[0])
+        self.assertIsNone(_reset_span(t, 201, spans))
+        self.assertIsNone(_reset_span(t, 200, spans * 2))
+        self.assertIsNone(_reset_span(t, 200, [dict(end_ms=51)]))
+
     def test_comparison_is_bounded_and_does_not_cherry_pick_later_amounts(self):
         rows = [observation(100), observation(210, 2), observation(700), observation(701)]
         result = compare(rows, 200, 1, 4)

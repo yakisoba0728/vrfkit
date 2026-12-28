@@ -133,6 +133,7 @@ class Step:
     debit_pattern: str | None
     action_gate: str | None
     statistic: str | None
+    reset_span_start: int | None = None
 
     @property
     def measured(self):
@@ -178,6 +179,11 @@ class History:
             change = step.conditional if conditional_zero else step.measured
             if change is not None:
                 yield step, change
+
+    def unattributed_grants(self):
+        """Positive conditional changes without an identified action or reset."""
+        return (s for s, c in self.changes(conditional_zero=True)
+                if c.acquired and s.grant_pattern in (None, "BalanceFill", "Respawn"))
 
     def use_markers(self):
         return (e for e in self.uses if e.get("payload_index") == 0)
@@ -298,6 +304,48 @@ def _grant(step, mode, phase, round_start, reset, markers, possession, life, ear
     return None
 
 
+def _additional_pattern(row, phase, current, cost, markers, lives, actions, pulses):
+    """An overlapping action or a balance pattern never upgrades the action gate."""
+    c, ms = row.conditional, row.time_ms
+    if not c or c.acquired <= 0:
+        return None
+    pulse = _one(p for p in pulses if p.edit.amount == c.acquired)
+    death = _one(m for m in markers if m.kind == "D")
+    if pulse and pulse.edit.role == "D" and death and death.value - (death.previous or 0) == c.acquired:
+        if pulse.comparison.delay_ms and pulse.comparison.first == row:
+            return "DelayedDeathReward"
+        if (c.removed and pulse.edit.at.time_ms == ms
+                and _one(a for a in actions if a.role == "D" and a.witness_ms == ms)):
+            return "MixedDeath"
+    if c.removed:
+        return None
+    if pulse and pulse.edit.at.time_ms == ms and len({a.role for a in actions if ms - a.time_ms <= 50}) > 1:
+        direct = _one(a for a in actions if a.witness_ms == ms and ms - a.time_ms <= 50)
+        if direct and direct.role == pulse.edit.role:
+            return "Overlap" + direct.role
+    if phase == 3 and current and c == Change(1, 1, 0):
+        call = _one(l for l in lives if l.caster is None)
+        marker = _one(m for m in markers if m.kind == "respawn")
+        if (call and marker and marker.at.actor == call.body and marker.previous is not None
+                and marker.value == marker.previous + 1):
+            return "Respawn"
+    if (not actions and not pulses and not markers and not lives and cost is not None
+            and row.held == cost and 0 < c.acquired <= cost):
+        return "BalanceFill"
+    return None
+
+
+def _reset_span(timeline, ms, spans):
+    # Require adjacent phase 2 and 3 transitions, with the flag ending exactly
+    # on the reset. Keep this out of the +/-50 ms active evidence window.
+    n = bisect_right(timeline.transitions, ms, key=balance.TIME)
+    if n >= 2:
+        reset, buy = timeline.transitions[n-2:n]
+        if reset["phase"] == 2 and buy["phase"] == 3 and buy["time_ms"] == ms:
+            return _one(s for s in spans if s["end_ms"] == reset["time_ms"])
+    return None
+
+
 def _debit(step, phase, round_start, reset, markers, spans, near, same_round, casts):
     if not step.conditional or step.conditional.removed <= 0:
         return None
@@ -406,9 +454,17 @@ def _steps(observations, reader, mode, timeline, starts, switches, pulses, actio
                 grant = "OvertimeMarker"
             if row.conditional.removed:
                 debit = "OvertimeMarker"
+        if grant is None:
+            grant = _additional_pattern(row, phase, current, cost, markers, lives, recent, matches)
+        previous = None
+        if debit == "Other" and current and phase == 3:
+            previous = _reset_span(timeline, ms, active[player])
+            if previous:
+                debit = "ResetThenBuy"
         role, statistic = gate(row, recent, matches, markers)
         yield Step(row, phase, number, cost, reset, recent, matches, markers, lives, possession, near,
-                   tuple(s["start_row_ordinal"] for s in flag), observed, grant, debit, role, statistic)
+                   tuple(s["start_row_ordinal"] for s in flag), observed, grant, debit, role, statistic,
+                   previous and previous["start_row_ordinal"])
 
 
 def build(directory: Path | str, *, with_combat=True) -> History:
