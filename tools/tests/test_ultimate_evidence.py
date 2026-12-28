@@ -66,6 +66,20 @@ class RewardDetails(unittest.TestCase):
         self.assertIsNone(History.reward_detail(h, 0))
         self.assertIsNone(History.reward_detail(h, -1))
 
+    def test_single_point_at_cap_does_not_choose_between_equal_claims(self):
+        h = self.context("KD", 1)
+        self.assertEqual(len(list(History.matching_pulses(h, 0))), 2)
+        self.assertFalse(list(History.matching_pulses(h, -1)))
+        self.assertEqual(History.reward_detail(h, 0).kind, "KillAndDeathAtCap")
+        s = h.steps[0]
+        self.assertEqual(gate(s.observation, s.actions, s.pulses, s.markers), (None, None))
+        p, q = s.pulses
+        s.pulses = p, Pulse(q.edit, q.comparison._replace(cost=5))
+        self.assertIsNone(History.reward_detail(h, 0))
+        h.pickups = (SimpleNamespace(comparison=p.comparison),)
+        self.assertEqual(len(list(History.matching_pickups(h, 0))), 1)
+        self.assertFalse(list(History.matching_pickups(h, 1)))
+
     def test_partial_cap_requires_one_point_of_headroom_and_agreeing_costs(self):
         h = self.context("KK", 1)
         self.assertEqual(History.reward_detail(h, 0).kind, "DoubleKillAtCap")

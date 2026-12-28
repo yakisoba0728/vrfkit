@@ -134,3 +134,28 @@ fn delayed_edit_rejects_competition_and_repeated_slot_values() {
     });
     assert!(h.reward_detail(1).is_none());
 }
+
+#[test]
+fn one_point_of_room_never_selects_a_winner_between_equal_claims() {
+    let mut h = sample(&[Role::Kill, Role::Death], 1);
+    for p in &mut h.pulses {
+        p.comparison.first = Some(1);
+        p.comparison.delay_ms = Some(0);
+    }
+    assert_eq!(h.matching_pulses(1).count(), 2);
+    assert_eq!(h.matching_pulses(0).count(), 0);
+    assert_eq!(h.matching_pulses(usize::MAX).count(), 0);
+    assert!(matches!(
+        h.reward_detail(1).unwrap().pattern,
+        RewardPattern::KillAndDeathAtCap { .. }
+    ));
+    assert!(h.gate(&h.steps[1]).is_none());
+    h.pulses[0].comparison.cost = Some(5);
+    assert!(h.reward_detail(1).is_none());
+    h.pickups.push(Pickup {
+        receipt: 0,
+        comparison: h.pulses[1].comparison.clone(),
+    });
+    assert_eq!(h.matching_pickups(1).count(), 1);
+    assert_eq!(h.matching_pickups(0).count(), 0);
+}

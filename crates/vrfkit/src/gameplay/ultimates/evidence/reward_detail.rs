@@ -1,6 +1,6 @@
 //! Secondary comparisons for overlapping actions and delayed sparse edits.
 //! These never modify the first-rise comparison, the action gate, or balances.
-use super::{Action, Entry, History, Pulse, Role, account::one};
+use super::{Action, Entry, History, Pickup, Pulse, Role, account::one};
 
 /// A second explanation for a change without a single-action gate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -9,6 +9,8 @@ pub enum RewardPattern<'a> {
     LateEdit { pulse: &'a Pulse, delay_ms: u32 },
     /// Two separate +1 edits and statistics, one +2 point step.
     KillAndDeath { kill: &'a Pulse, death: &'a Pulse },
+    /// Both +1 pulses match a single +1 step. Neither is the sole claimant.
+    KillAndDeathAtCap { kill: &'a Pulse, death: &'a Pulse },
     /// Two kills and a +2 edit, but only one point of modeled headroom.
     DoubleKillAtCap { kill: &'a Pulse },
 }
@@ -21,6 +23,24 @@ pub struct RewardDetail<'a> {
 }
 
 impl History {
+    /// Every positive R5 pulse whose first unmixed candidate matches this step.
+    /// This includes shared matches, modeled caps and repeated reward values.
+    pub fn matching_pulses(&self, index: usize) -> impl Iterator<Item = &Pulse> {
+        self.steps
+            .get(index)
+            .into_iter()
+            .flat_map(|s| &s.pulses)
+            .filter_map(|&i| self.pulses.get(i))
+            .filter(move |p| p.comparison.first == Some(index))
+    }
+
+    /// Reverse lookup of paired orb receipts with an equal first candidate.
+    pub fn matching_pickups(&self, index: usize) -> impl Iterator<Item = &Pickup> {
+        self.pickups
+            .iter()
+            .filter(move |p| p.comparison.first == Some(index))
+    }
+
     /// Inspect a step by index. Timing is measured relative to its balance
     /// write. The previous-write test never searches past an intervening step.
     #[must_use]
@@ -99,6 +119,20 @@ impl History {
                 && p.comparison.candidates.first() == Some(&index))
             .then_some(p)
         };
+        let at_cap = |p: &Pulse| {
+            let prior = p
+                .comparison
+                .prior
+                .and_then(|i| self.steps.get(i))?
+                .step
+                .balance
+                .held?;
+            let cost = step.cost?;
+            (p.comparison.cost == Some(cost)
+                && step.step.balance.held == Some(cost)
+                && prior.checked_add(1) == Some(cost))
+            .then_some(())
+        };
         use Role::{Death, Kill};
         match (
             a.role,
@@ -106,25 +140,29 @@ impl History {
             step.conditional?.grant,
             step.pulses.as_slice(),
         ) {
-            (Death, Kill, 2, &[i, j]) | (Kill, Death, 2, &[i, j]) => {
+            (Death, Kill, grant, &[i, j]) | (Kill, Death, grant, &[i, j]) => {
                 let (p, q) = (pulse(i)?, pulse(j)?);
                 let (kill, death) = if p.role == Some(Kill) { (p, q) } else { (q, p) };
-                (kill.role == Some(Kill)
-                    && death.role == Some(Death)
-                    && kill.amount == 1
-                    && death.amount == 1)
-                    .then_some(RewardPattern::KillAndDeath { kill, death })
+                if kill.role != Some(Kill)
+                    || death.role != Some(Death)
+                    || kill.amount != 1
+                    || death.amount != 1
+                {
+                    return None;
+                }
+                if grant == 2 {
+                    return Some(RewardPattern::KillAndDeath { kill, death });
+                }
+                at_cap(kill)?;
+                at_cap(death)?;
+                (kill.comparison.prior == death.comparison.prior)
+                    .then_some(RewardPattern::KillAndDeathAtCap { kill, death })
             }
             (Kill, Kill, 1, &[i]) => {
                 let kill = pulse(i)?;
-                let prior = self.steps.get(kill.comparison.prior?)?.step.balance.held?;
-                let cost = step.cost?;
-                (kill.role == Some(Kill)
-                    && kill.amount == 2
-                    && kill.comparison.cost == Some(cost)
-                    && step.step.balance.held == Some(cost)
-                    && prior.checked_add(1) == Some(cost))
-                .then_some(RewardPattern::DoubleKillAtCap { kill })
+                at_cap(kill)?;
+                (kill.role == Some(Kill) && kill.amount == 2)
+                    .then_some(RewardPattern::DoubleKillAtCap { kill })
             }
             _ => None,
         }

@@ -236,6 +236,18 @@ class History:
     combat_checked: bool
     ability_rules: tuple[signals.AbilityRule, ...] = ()
 
+    def matching_pulses(self, index: int):
+        """All equal first matches, including shared matches and repeated slots."""
+        if type(index) is int and 0 <= index < len(self.steps):
+            s = self.steps[index]
+            yield from (p for p in s.pulses if p.comparison.first == s.observation)
+
+    def matching_pickups(self, index: int):
+        """Paired receipts whose first eligible balance change matches this step."""
+        if type(index) is int and 0 <= index < len(self.steps):
+            o = self.steps[index].observation
+            yield from (p for p in self.pickups if p.comparison.first == o)
+
     def reward_detail(self, index: int) -> RewardDetail | None:
         """Check two near actions or a later edit without widening the first-rise window."""
         if type(index) is not int or not 0 <= index < len(self.steps):
@@ -275,16 +287,22 @@ class History:
         if any(p.edit.prior_slot is not None or p.edit.at.time_ms != ms or p.edit.binding.player != o.player
                or not p.comparison.candidates or p.comparison.candidates[0] != o for p in step.pulses):
             return None
+        def at_cap(p):
+            prior = p.comparison.prior
+            return (prior is not None and step.cost is not None
+                    and p.comparison.cost == step.cost == o.held and prior.held == step.cost - 1)
+
         roles = {a.role for a in near}
-        if roles == {"K", "D"} and c.acquired == 2 and len(step.pulses) == 2:
+        if roles == {"K", "D"} and len(step.pulses) == 2:
             k, d = sorted(step.pulses, key=lambda p: p.edit.role != "K")
             if (k.edit.role, d.edit.role, k.edit.amount, d.edit.amount) == ("K", "D", 1, 1):
-                return RewardDetail("KillAndDeath", (k, d), initial)
+                if c.acquired == 2:
+                    return RewardDetail("KillAndDeath", (k, d), initial)
+                if at_cap(k) and at_cap(d) and k.comparison.prior == d.comparison.prior:
+                    return RewardDetail("KillAndDeathAtCap", (k, d), initial)
         if roles == {"K"} and c.acquired == 1 and len(step.pulses) == 1:
             p, = step.pulses
-            prior = p.comparison.prior
-            if (p.edit.role == "K" and p.edit.amount == 2 and prior and step.cost is not None
-                    and p.comparison.cost == step.cost == o.held and prior.held == step.cost - 1):
+            if p.edit.role == "K" and p.edit.amount == 2 and at_cap(p):
                 return RewardDetail("DoubleKillAtCap", (p,), initial)
         return None
 
