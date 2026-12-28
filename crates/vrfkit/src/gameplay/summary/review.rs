@@ -29,6 +29,8 @@ pub struct Selection {
     pub items: bool,
     /// Includes items and the independent input timeline.
     pub item_inputs: bool,
+    /// Ordered ability role and infrastructure observations.
+    pub lineage: bool,
 }
 
 impl Selection {
@@ -44,6 +46,7 @@ impl Selection {
             streaks: true,
             items: true,
             item_inputs: true,
+            lineage: true,
         }
     }
 
@@ -105,6 +108,7 @@ pub struct History {
     pub rewards: Option<ultimates::rewards::History>,
     pub streaks: Option<economy::streaks::History>,
     pub items: Option<items::History>,
+    pub lineage: Option<abilities::lineage::History>,
 }
 
 /// One physical record scan shared by the selected projections.
@@ -121,6 +125,7 @@ pub struct Builder {
     rewards: Option<ultimates::rewards::Builder>,
     streaks: Option<economy::streaks::Builder>,
     items: Option<items::Builder>,
+    lineage: Option<abilities::lineage::Builder>,
 }
 
 impl Default for Builder {
@@ -153,6 +158,7 @@ impl Builder {
             rewards: (selection.rewards || selection.ultimates)
                 .then(ultimates::rewards::Builder::default),
             streaks: selection.streaks.then(economy::streaks::Builder::default),
+            lineage: selection.lineage.then(abilities::lineage::Builder::default),
             items: (selection.items || selection.item_inputs)
                 .then(|| items::Builder::new(selection.item_inputs)),
         }
@@ -180,7 +186,7 @@ impl Builder {
             (Some(_), ReplayEvent::ContainerEvent(_) | ReplayEvent::Checkpoint(_)) => None,
             _ => return Err(Error::Incomplete),
         };
-        if self.game.is_some() || self.economy.is_some() {
+        if self.game.is_some() || self.economy.is_some() || self.lineage.is_some() {
             let roster = self.roster.observe(event);
             if let Some(Ok(b)) = &mut self.game {
                 if let Err(e) = roster
@@ -207,6 +213,9 @@ impl Builder {
                 .as_deref()
                 .and_then(vrf_decode::measured_version)
                 .ok_or(Error::Unsupported)?;
+            if let Some(b) = &mut self.lineage {
+                b.observe(self.context.actors(), *batch, row, version);
+            }
             if let Some(b) = &mut self.spike {
                 b.observe(self.context.actors(), *batch, row);
             }
@@ -283,6 +292,9 @@ impl Builder {
             )
         });
         Ok(History {
+            lineage: self
+                .lineage
+                .map(|b| b.finish(&self.context, roster.as_ref().map_err(|e| *e))),
             items,
             game,
             economy,
