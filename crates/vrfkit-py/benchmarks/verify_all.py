@@ -21,10 +21,10 @@ def compare(path):
         try:
             left = normalize(operation, cli(path, operation), "cli")
             right = normalize(operation, sdk(data, operation), "bytes")
-            checks[operation] = left == right
+            checks[operation] = int(left == right)
             del left, right
         except Exception:  # noqa: BLE001
-            checks[operation] = False
+            checks[operation] = 0
     return checks
 
 
