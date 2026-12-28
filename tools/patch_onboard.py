@@ -217,7 +217,7 @@ def add_groups(s, stream, groups):
         s.groups.add((stream, path, size))
         seen = set()
         for f, (h, name, crc) in zip(fields, scan.declaration_members(fields), strict=True):
-            if size is not None and h >= size:
+            if (size is not None and h >= size) or ("slot" in f and uint(f["slot"]) != h):
                 s.issues.add("invalid_slot")
             if h in seen:
                 s.issues.add("duplicate_handle")
@@ -280,10 +280,15 @@ def checkpoints(s, directory):
     if indexed and (joined["path_name_index"].null_count or joined["group_path_index"].null_count
                     or pc.any(pc.not_equal(joined["path_name_index"], joined["group_path_index"])).as_py()):
         s.issues.add("checkpoint_index_conflict")
-    if "size" in joined.column_names:
-        slot = joined["slot"] if "slot" in joined.column_names else joined["handle"]
-        if slot.null_count or pc.any(pc.greater_equal(slot, joined["size"])).as_py():
+    # Native checkpoint decoding rejects a populated slot claiming a different
+    # wire handle. Apply the same rule to independently supplied exports.
+    if "slot" in joined.column_names:
+        slot = joined["slot"]
+        if (not pa.types.is_integer(slot.type) or slot.null_count
+                or pc.any(pc.not_equal(slot, joined["handle"])).as_py()):
             s.issues.add("invalid_slot")
+    if "size" in joined.column_names and pc.any(pc.greater_equal(joined["handle"], joined["size"])).as_py():
+        s.issues.add("invalid_slot")
     if len(groups.group_by(["checkpoint_index", "group_path"], use_threads=False).aggregate([])) != len(groups):
         s.issues.add("duplicate_group")
     if len(fields.group_by([*scan.CHECKPOINT_KEYS, "handle"], use_threads=False).aggregate([])) != len(fields):

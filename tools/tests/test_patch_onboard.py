@@ -377,6 +377,24 @@ class Parquet(TempDirTestCase):
         checkpoints(directory, [[dict(group("g", (1, "a", 10), (1, "b", 20)), declared_slots=1)]])
         self.assertEqual(p.from_export(directory, manifest()).issues, {"invalid_slot", "duplicate_handle"})
 
+        groups = route_groups("movement")
+        groups[1]["declared_slots"] = 6
+        checkpoints(directory, [groups])
+        valid = p.from_export(directory, manifest())
+        self.assertEqual(p.compare(valid, valid)["routes"]["movement"]["verdict"], "READY")
+        # The wire identity is untouched, but an in-range physical slot lies about its handle.
+        path = directory / "checkpoint_export_fields.parquet"
+        with pq.ParquetFile(path) as source:
+            rows = source.read().to_pylist()
+        rows[0]["slot"] += 1
+        pq.write_table(pa.Table.from_pylist(rows), path)
+        damaged = p.from_export(directory, manifest())
+        self.assertEqual(damaged.fields, valid.fields)
+        self.assertEqual(damaged.issues, {"invalid_slot"})
+        self.assertEqual(p.compare(valid, damaged)["routes"]["movement"]["verdict"], "HOLD")
+        groups[0]["fields"][0]["slot"] = rows[0]["slot"]
+        self.assertIn("invalid_slot", sample(manifest(checkpoints=groups)).issues)
+
     def test_dictionary_field_codes_and_signatures(self):
         directory = self.tmp()
         base = dict(group_path="test", field_name="241", compatible_checksum=965928656,

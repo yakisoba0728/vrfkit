@@ -96,6 +96,8 @@ def verify_ready(kind, a, b, routes):
     changed_groups = {g for _, g, _ in a.groups ^ b.groups}
     changed_fields = {(f.group, f.name) for _, f in a.fields ^ b.fields}
     changed_paths = {g for g, _ in changed_fields}
+    issues = a.issues | b.issues
+    incomplete = any(stream + "_declarations" in a.missing | b.missing for stream in patch.STREAMS)
     present = set()
     for stream, f in a.fields & b.fields:
         present.add((stream, *f[:4]))
@@ -104,7 +106,9 @@ def verify_ready(kind, a, b, routes):
         if row["verdict"] != "READY":
             continue
         spec = new[name]
-        if (kind == "regional" or not spec.enabled or old[name] != spec or row["reasons"]
+        if (kind == "regional" or incomplete or issues - {"blind_shape", "bookmark_layout"}
+                or (name == "ActiveBlinds" and "blind_shape" in issues)
+                or not spec.enabled or old[name] != spec or row["reasons"]
                 or not row["witnesses"] or not spec.required or name in a.conflicts | b.conflicts):
             raise ValueError("inconsistent ready verdict")
         identities = {(f.group, f.name) for f in spec.required}

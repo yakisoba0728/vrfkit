@@ -114,6 +114,9 @@ class Historical(TempDirTestCase):
         rows = {"movement": dict(verdict="READY", reasons=[], witnesses=["main"])}
         with self.assertRaisesRegex(ValueError, "changed declaration"):
             m.verify_ready("adjacent", old, new, rows)
+        new.issues.add("invalid_slot")
+        with self.assertRaisesRegex(ValueError, "inconsistent ready"):
+            m.verify_ready("adjacent", old, new, rows)
 
     def test_handle_evidence_does_not_substitute_expected_layout(self):
         doc = build("13.11")
