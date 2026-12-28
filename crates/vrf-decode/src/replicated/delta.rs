@@ -200,7 +200,10 @@ impl<F: FnMut(Field, u32) -> Option<(u32, Layout)>> Walk<F> {
                     Layout::Scalar(kind) => {
                         if matches!(
                             kind,
-                            value::Kind::String | value::Kind::Name | value::Kind::Text
+                            value::Kind::String
+                                | value::Kind::TaggedString
+                                | value::Kind::Name
+                                | value::Kind::Text
                         ) {
                             self.text_bytes = self
                                 .text_bytes

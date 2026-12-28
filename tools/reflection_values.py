@@ -8,6 +8,7 @@ to the beginning of the supplied array, including for nested members.
 from __future__ import annotations
 
 import math
+import re
 import struct
 from typing import NamedTuple
 
@@ -15,7 +16,8 @@ from wire_bits import ExactBits, MAX_ELEMENTS, MAX_FIELDS, WireError
 
 _NUMBERS = {"i32": "<i", "u32": "<I", "i64": "<q", "u64": "<Q", "f32": "<f", "f64": "<d"}
 _CODES = {f"code{i}": i for i in range(1, 9)}
-KINDS = frozenset((*_NUMBERS, *_CODES, "flag", "ref", "packed", "name", "string", "text",
+KINDS = frozenset((*_NUMBERS, *_CODES, "flag", "ref", "packed", "word", "name", "string", "text",
+                   "tagged", "subject", "unique_subject",
                    "vector", "triple", "rotation", "normal"))
 
 
@@ -168,10 +170,21 @@ def read(kind, bits):
         value = bool(bits.read(1))
     elif kind in ("ref", "packed"):
         value = bits.packed()
+    elif kind == "word":
+        value = bits.take_bytes(32)
     elif kind == "name":
         value = Name(bits.packed(), None, None) if bits.read(1) else _inline(bits)
-    elif kind == "string":
+    elif kind in ("string", "tagged"):
+        if kind == "tagged" and not bits.read(1):
+            raise WireError("string_tag")
         value = _string(bits)
+    elif kind in ("subject", "unique_subject"):
+        if kind == "unique_subject" and bits.take_bytes(80) != b"\xf8\x05\0\0\0Riot\0":
+            raise WireError("subject_envelope")
+        if (bits.i32() != 37 or not re.fullmatch(
+                rb"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\0", bits.take_bytes(296))):
+            raise WireError("subject_shape")
+        value = None
     elif kind == "text":
         value = _text(bits, [256], 0)
     elif kind in ("vector", "triple"):
@@ -245,7 +258,7 @@ def read_delta(bits, root, resolve, *, resize=False):
                 elif (kind == "empty" and not width) or (kind == "opaque" and width):
                     v = None
                 else:
-                    if kind in ("name", "string", "text"):
+                    if kind in ("name", "string", "tagged", "text"):
                         text_bytes -= (width + 7) // 8
                         if text_bytes < 0:
                             raise WireError("array_text_limit")

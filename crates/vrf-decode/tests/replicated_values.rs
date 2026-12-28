@@ -90,6 +90,30 @@ fn widths_and_integer_conventions_are_explicit() {
 }
 
 #[test]
+fn separate_tagged_strings_words_and_sensitive_envelopes() {
+    let mut tag = BitWriter::new();
+    tag.bit(true).fstring("sky");
+    assert_eq!(
+        read(&tag, Kind::TaggedString),
+        Ok(Value::String("sky".into()))
+    );
+    tag[0] = false;
+    assert!(read(&tag, Kind::TaggedString).is_err());
+    assert_eq!(
+        value::decode(&[255; 4], 32, Kind::Word),
+        Ok(Value::Word([255; 4]))
+    );
+    assert_eq!(
+        value::decode(&[0; 41], 328, Kind::Subject),
+        Err(Error::Value)
+    );
+    assert_eq!(
+        value::decode(&[0; 51], 408, Kind::UniqueSubject),
+        Err(Error::Value)
+    );
+}
+
+#[test]
 fn scalar_windows_stay_finite_and_unaligned() {
     let mut w = BitWriter::new();
     w.bits(5, 3).f32(-1.5).bits(6, 3);

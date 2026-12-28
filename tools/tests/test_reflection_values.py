@@ -24,6 +24,17 @@ def resolve(parent, handle):
 
 
 class ReflectionValuesTests(unittest.TestCase):
+    def test_tagged_words_and_redacted_subjects(self):
+        payload = BitWriter().write(1, 1).write(4, 32).raw(b"sky\0", 32)
+        self.assertEqual(v.decode("tagged", *payload.to_bytes()), "sky")
+        payload.bits[0] = 0
+        with self.assertRaises(WireError):
+            v.decode("tagged", *payload.to_bytes())
+        self.assertEqual(v.decode("word", bytes([255] * 4), 32), bytes([255] * 4))
+        for kind, size in [("subject", 41), ("unique_subject", 51)]:
+            with self.assertRaises(WireError):
+                v.decode(kind, bytes(size), size * 8)
+
     def test_scalar_width_sign_and_minimal_packing(self):
         for kind, raw, n, expected in (
             ("flag", b"\x01", 1, True), ("code3", b"\x07", 3, 7),

@@ -17,6 +17,8 @@ pub enum Kind {
     Code(u8),
     I32,
     U32,
+    /// A bit pattern with no signedness, units or currency implied.
+    Word,
     I64,
     U64,
     F32,
@@ -26,6 +28,12 @@ pub enum Kind {
     Packed,
     Name,
     String,
+    /// A set bit followed by a terminated FString.
+    TaggedString,
+    /// Validate the subject envelope, then discard its sensitive contents.
+    Subject,
+    /// Validate the network subsystem and subject, then discard both.
+    UniqueSubject,
     Text,
     Vector,
     /// Three doubles whose coordinate system is unspecified.
@@ -52,6 +60,7 @@ pub enum Value {
     Code(u8),
     I32(i32),
     U32(u32),
+    Word([u8; 4]),
     I64(i64),
     U64(u64),
     F32(f32),
@@ -60,6 +69,7 @@ pub enum Value {
     Packed(u32),
     Name(Name),
     String(String),
+    Redacted,
     Text(Box<FTextTree>),
     Vector(FVector),
     Triple([f64; 3]),
@@ -88,6 +98,7 @@ pub fn read(mut r: BitReader<'_>, kind: Kind) -> Result<Value> {
         Kind::Code(_) => return Err(Error::Scope),
         Kind::I32 => Value::I32(r.read_i32()?),
         Kind::U32 => Value::U32(r.read_u32()?),
+        Kind::Word => Value::Word(r.read_u32()?.to_le_bytes()),
         Kind::I64 => Value::I64(r.read_u64()? as i64),
         Kind::U64 => Value::U64(r.read_u64()?),
         Kind::F32 => {
@@ -117,6 +128,24 @@ pub fn read(mut r: BitReader<'_>, kind: Kind) -> Result<Value> {
             Name::Inline { text, number }
         }),
         Kind::String => Value::String(string(&mut r)?),
+        Kind::TaggedString => {
+            if !r.read_bit()? {
+                return Err(Error::Value);
+            }
+            Value::String(string(&mut r)?)
+        }
+        Kind::Subject | Kind::UniqueSubject => {
+            let mut bytes = [0; 51];
+            if kind == Kind::Subject {
+                r.copy_bits_to(&mut bytes[..41], 328)?;
+                crate::unique_net_id::subject_string(&bytes[..41], 328)
+            } else {
+                r.copy_bits_to(&mut bytes, 408)?;
+                crate::unique_net_id::subject_bytes(&bytes, 408)
+            }
+            .map_err(|_| Error::Value)?;
+            Value::Redacted
+        }
         Kind::Text => Value::Text(Box::new(crate::ftext::decode_ftext_tree_from(&mut r)?)),
         Kind::Vector | Kind::Triple => {
             let v = FVector::read_doubles(&mut r)?;
