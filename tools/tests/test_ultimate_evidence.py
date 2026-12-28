@@ -29,7 +29,7 @@ def pulse(step, amount=1):
     return Pulse(edit, compare([step], 200, amount, 8))
 
 
-class Accounting(unittest.TestCase):
+class Arithmetic(unittest.TestCase):
     @staticmethod
     def series(pairs):
         writes = [dict(actor_net_guid=6, time_ms=i, packet_id=i, channel_index=10,
@@ -192,6 +192,18 @@ class Orbs(unittest.TestCase):
 
 
 class Accounting(unittest.TestCase):
+    def test_death_action_retains_complete_damage_call_and_separate_kill_parent(self):
+        hit = SimpleNamespace(event_ms=100, event_row=4, time_ms=120, checks=(), victim=8,
+                              hit_row=10, character_row=28, last_hit_row=39, pawn=2,
+                              verified_owner=6, kill_parent=53, kill_ms=120)
+        combat = SimpleNamespace(deaths=[hit])
+        death, kill = signals.combat_actions(combat)
+        self.assertEqual((death.first_row, death.last_row, death.victim_pawn), (10, 39, 2))
+        self.assertEqual((kill.first_row, kill.last_row), (53, 53))
+        for character_row in (9, 40, None):
+            hit.character_row = character_row
+            self.assertFalse(list(signals.combat_actions(combat)))
+
     def test_game_rule_needs_the_exact_branch_channel_and_boolean(self):
         path = orbs.GAME[0]
         row = dict(actor_net_guid=2, time_ms=200, packet_id=30, channel_index=4, object_net_guid=None,

@@ -115,7 +115,10 @@ def combat_actions(combat):
                 or not 0 <= hit.time_ms - hit.event_ms <= 50):
             continue
         # A blast still has a native death marker even when it grants no scoreboard death.
-        yield Action(hit.victim, "D", hit.event_ms, hit.event_row, hit.time_ms, hit.hit_row, hit.hit_row,
+        if (hit.last_hit_row is None or hit.character_row is None
+                or not hit.hit_row <= hit.character_row <= hit.last_hit_row):
+            continue
+        yield Action(hit.victim, "D", hit.event_ms, hit.event_row, hit.time_ms, hit.hit_row, hit.last_hit_row,
                      victim_pawn=hit.pawn)
         if hit.verified_owner is not None and hit.kill_parent is not None and hit.kill_ms is not None:
             yield Action(hit.verified_owner, "K", hit.event_ms, hit.event_row, hit.kill_ms,

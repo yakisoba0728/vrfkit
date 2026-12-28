@@ -421,14 +421,17 @@ impl History {
             if hit.checks.contains(&combat::Issue::Native) {
                 continue;
             }
+            let Some((first, last)) = combat.scores.hits[hit.hit].call_bounds() else {
+                continue;
+            };
             let d = &game.ledger.deaths[index];
             let death = Action {
                 player: hit.victim,
                 role: Role::Death,
                 time_ms: d.time_ms,
                 native_event: Some(d.event_row_ordinal),
-                witness: hit.position,
-                last_row: hit.position.field_row_ordinal,
+                witness: first,
+                last_row: last.field_row_ordinal,
                 indirect: false,
             };
             self.actions.push(death);

@@ -55,6 +55,8 @@ pub struct Action {
     pub role: Role,
     pub time_ms: u32,
     pub native_event: Option<u64>,
+    /// First row of the complete witness. Death uses the full damage RPC,
+    /// kill uses the exact KillData parent. The final row is inclusive.
     pub witness: Position,
     pub last_row: u64,
     pub indirect: bool,

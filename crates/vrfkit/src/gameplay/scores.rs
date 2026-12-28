@@ -102,6 +102,21 @@ pub struct Hit {
 }
 
 impl Hit {
+    /// Inclusive first and last field of the entire damage RPC. The
+    /// `position` field identifies its Character argument separately.
+    #[must_use]
+    pub fn call_bounds(&self) -> Option<(Position, Position)> {
+        self.fields
+            .contains(&self.position.field_row_ordinal)
+            .then(|| {
+                let at = |field_row_ordinal| Position {
+                    field_row_ordinal,
+                    ..self.position
+                };
+                (at(self.fields.start), at(self.fields.end - 1))
+            })
+    }
+
     /// Damage term before measured exceptions, independently of team eligibility.
     #[must_use]
     pub fn unsuppressed_damage_points(&self) -> Option<u32> {

@@ -105,6 +105,9 @@ class Fatal:
     dealer_controller: int | None
     kill_ms: int | None = None
     fatal_health: bool = False
+    # Inclusive call bounds. The verified Character argument has its own row.
+    last_hit_row: int | None = None
+    character_row: int | None = None
 
     @property
     def opposed_credit(self):
@@ -280,6 +283,7 @@ class _Pass(Combat):
         self.history = _RoundHistory()
         self.pairs = _Reports()
         self.by_hit = {}
+        self.characters = {}
         self.complete = []
         self.failures = Counter()
         self.possession = controlled_pawns.Possession(roster)
@@ -296,6 +300,10 @@ class _Pass(Combat):
             self.failures[name] += 1
             if name == "reports":
                 self.pairs.broken.append(row["last_row_ordinal"])
+        elif name == "damage" and row["parameters"]["bDamageKilledTarget"]:
+            fields = [w["physical_row_ordinal"] for w in row["windows"] if w["name"] == "Character"]
+            if len(fields) == 1:
+                self.characters[row["first_row_ordinal"]] = fields[0]
         elif name == "deaths":
             self.by_hit[row["first_row_ordinal"]] = row
         elif name == "reports":
@@ -558,7 +566,7 @@ class _Claims:
                 kill and kill["actor_net_guid"], tuple(checks), paired, verified, cause != "blast",
                 tuple(self.assistant(hit, link, number, a, verified) for a in link["assists"]),
                 reader.notification(hit, dealer), dead, victim_owner, dealer_owner, kill and kill["time_ms"],
-                fatal_health)
+                fatal_health, hit["last_row_ordinal"], reader.characters.get(i))
 
 
 def build(directory: Path | str) -> Evidence:

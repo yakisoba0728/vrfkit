@@ -72,6 +72,21 @@ pub(crate) fn hit(victim: u32, amount: f32, kills: i32, row: u64) -> Hit {
     }
 }
 
+#[test]
+fn damage_call_boundaries_are_distinct_from_the_character_argument() {
+    let mut h = hit(2, 10., 1, 10);
+    let (first, last) = h.call_bounds().unwrap();
+    assert_eq!(first.field_row_ordinal, 10);
+    assert_eq!(last.field_row_ordinal, 39);
+    assert_eq!(h.position.field_row_ordinal, 28);
+    assert_eq!(first.source, h.position.source);
+    assert_eq!(last.source, h.position.source);
+    h.fields.end = 28;
+    assert_eq!(h.call_bounds(), None);
+    h.fields = 0..0;
+    assert_eq!(h.call_bounds(), None);
+}
+
 fn assists(h: &mut Hit, items: &[(u32, u8)]) {
     h.assists_position = Some(at(h.damage.character, h.fields.start + 23));
     h.damage.assists = Some(
