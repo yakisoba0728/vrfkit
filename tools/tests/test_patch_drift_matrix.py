@@ -42,10 +42,15 @@ class Historical(TempDirTestCase):
         self.assertIn(("13.06", "13.08"), labels)
         self.assertIn("inventory_slots", labels["12.03", "12.04"]["changed_profiles"])
         self.assertIn("armor_rpc", labels["12.09", "12.10"]["changed_profiles"])
+        self.assertIn("team_code", labels["12.09", "12.10"]["changed_profiles"])
+        self.assertIn("bomb_score", labels["12.05", "12.06"]["changed_profiles"])
+        self.assertIn("bomb_phase", labels["13.06", "13.08"]["changed_profiles"])
         self.assertIn("movement", labels["11.10", "11.11"]["changed_profiles"])
         self.assertIn("bomb_economy", labels["13.01", "13.02"]["changed_profiles"])
         self.assertIn("ActiveBlinds", labels["13.10", "13.11"]["changed_profiles"])
         self.assertIn("bookmarks", labels["13.10", "13.11"]["changed_profiles"])
+        self.assertIn("controller_phase", labels["13.10", "13.11"]["changed_profiles"])
+        self.assertIn("input", labels["13.10", "13.11"]["changed_profiles"])
         region = labels["13.11", "china-13.11"]
         self.assertIn("swiftplay_resurrection", region["changed_profiles"])
         self.assertNotIn("READY", region["verdict_counts"])
@@ -113,8 +118,9 @@ class Historical(TempDirTestCase):
     def test_handle_evidence_does_not_substitute_expected_layout(self):
         doc = build("13.11")
         doc["net_field_export_groups"] = [dict(path=p.OWNER, fields=[
-            dict(name="RoundInfos", handle=100, compatible_checksum=1)])]
-        self.assertEqual(m.evidence(p.from_export(None, doc)), {"RoundInfos": [100]})
+            dict(name="RoundInfos", handle=100, compatible_checksum=1)]),
+            dict(path=p.team_state.TEAM, fields=[dict(name="241", handle=9, compatible_checksum=2)])]
+        self.assertEqual(m.evidence(p.from_export(None, doc)), {"RoundInfos": [100], "team_code": [9]})
 
     def test_inconsistent_ready_fails_closed(self):
         data = samples(build("13.10"), build("13.11"))

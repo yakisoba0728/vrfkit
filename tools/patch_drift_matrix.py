@@ -124,12 +124,17 @@ def evidence(sample):
     for stream, f in sample.fields:
         if stream != "main" or (f.name == "TeamStates" and f.crc != 929598027):
             continue
+        if f.group == patch.team_state.TEAM and f.name == "241":
+            observed["team_code"].add(f.handle)
         if ((f.group == patch.MONEY and f.name == "TotalMoneyGranted")
                 or (f.group == patch.OWNER and f.name in {"TrackedRewards", "RoundInfos"})
                 or (f.group == patch.slots.INVENTORY and f.name in {"ItemSlots", "SlotModifiers"})
+                or (f.group in patch.team_state.PLAYER_STATE_GROUPS and f.name in {
+                    "PlayerScoreComponent", "SpawnedCharacter"})
                 or (f.group in patch.team_state.GAME and f.name in {
-                    "TeamEconomy", "TeamStates", "RoundResults", "RoundParticipantsInfos"})
-                or (f.group.endswith(patch.CNC) and f.name == patch.MOVE)):
+                    "TeamEconomy", "TeamStates", "RoundResults", "RoundParticipantsInfos", "Phase"})
+                or (f.group.endswith(patch.CNC) and f.name in {
+                    patch.MOVE, "ClientGamePhaseBegin", "ClientGamePhaseEnded", "MulticastSetPhase"})):
             observed["movement" if f.name == patch.MOVE else f.name].add(f.handle)
     return {name: sorted(handles) for name, handles in sorted(observed.items())}
 
@@ -206,6 +211,16 @@ def markdown(report):
             values = item["main_handles"].get(key, [])
             cells.append(str(len(values)) if key == "ItemSlots" and values else ", ".join(map(str, values)) or "—")
         lines.append("| " + " | ".join(cells) + " |")
+    lines.extend(["", "## Phase and player handles", "",
+                  "| Release | Phase | Set phase | Begin | End | Team code | Score pointer | Spawned character |",
+                  "|---|---|---|---|---|---|---|---|"])
+    for item in report["builds"]:
+        handles = item["main_handles"]
+        cells = [label(item["branch"])]
+        for key in ("Phase", "MulticastSetPhase", "ClientGamePhaseBegin", "ClientGamePhaseEnded",
+                    "team_code", "PlayerScoreComponent", "SpawnedCharacter"):
+            cells.append(", ".join(map(str, handles.get(key, []))) or "—")
+        lines.append("| " + " | ".join(cells) + " |")
     lines.extend(["", "## Adjacent releases and regional comparisons", "",
                   "Stream columns list exact / shifted / changed checksum or type / added / removed. "
                   "Added and removed include RPCs. Catalog, enum and raw columns count new observations.", "",
@@ -247,6 +262,7 @@ def main(argv=None):
 
     def audit():
         paths = sources(args.inputs)
+
         def progress(count, data):
             if count == len(paths) or count % 25 == 0:
                 print(f"{count}/{len(paths)} inputs · {len(data)} builds", file=sys.stderr, flush=True)

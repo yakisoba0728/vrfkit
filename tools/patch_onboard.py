@@ -43,6 +43,7 @@ import extract_wall_paths as walls
 import input_event
 import inventory_slots as slots
 import match_results
+import phase_clocks as phase
 import summary_counters
 import team_state
 import temporary_sections
@@ -223,8 +224,6 @@ def add_groups(s, stream, groups):
             seen.add(h)
             kind = f.get("field_type")
             s.fields.add((stream, Decl(path, word(name), h, crc, word(kind) if kind is not None else "")))
-
-
     witness(s, stream, (f for key, f in s.fields if key == stream))
 
 
@@ -595,12 +594,24 @@ def controller_routes(build):
                                ("ShooterCharacterNetGuidValue", 1346155746),
                                ("ComponentDataStream", 639077222)], 1)), (MOVE_PARAMS,))
     input_rpc = "ClientReplayReceiveInputEventProcessingCapture"
-    specs["input"] = Route(build in input_event.BUILDS,
-                           "late" if build in input_event.LATE_SELECTION else
-                           "early" if build in input_event.EARLY_SELECTION else "zero_only", (
+    selection = "zero_only"
+    if build in input_event.EARLY_SELECTION:
+        selection = "early"
+    elif build in input_event.LATE_SELECTION:
+        selection = "late_four_in_slot_14" if version == "13.11" else "late"
+    elif build in input_event.NO_RELINQUISH:
+        selection = "zero_only_no_relinquish"
+    specs["input"] = Route(build in input_event.BUILDS, selection, (
         Decl(cache_path, input_rpc, 0, 1158893449),
         *members("/Script/ShooterGame.ReplayPlayerController:" + input_rpc,
                  [("PlayerID", 2396673102), ("InputEventData", 2690731358)])))
+    first = 19 if version in {"11.06", "11.07", "11.08", "11.09", "11.10"} else (
+        21 if version in {"13.11", "china-13.11"} else 20)
+    begin, end = "ClientGamePhaseBegin", "ClientGamePhaseEnded"
+    specs["controller_phase"] = Route(True, f"{controller}_{first}", (
+        Decl(cache_path, begin, first, 2539044092), Decl(cache_path, end, first + 1, 506138309),
+        Decl(phase.CLIENT + begin, "NewPhase", 0, phase.NEW),
+        Decl(phase.CLIENT + end, "OldPhase", 0, phase.OLD)), (phase.CLIENT + begin, phase.CLIENT + end))
     return specs
 
 
@@ -758,6 +769,14 @@ def game_routes(build):
     specs = {}
     swift_raise = version in {"13.01", "13.02", "13.04", "13.05", "13.09", "13.10", "13.11"}
     reset = 31 if version in {"11.06", "11.07", "11.08", "11.09"} else 33
+    team = 3 if build in team_state.THIRD else 2
+    specs["team_code"] = Route(True, f"slot_{team}", (Decl(team_state.TEAM, "241", team, 965928656),))
+    pointer = 34 if build in team_state.EARLY else 37
+    parent = match_results.handle(build)
+    # wire::enums::context::phase_slot has two exceptions to the result-relative layout.
+    phase_slot = 115 if version in {"13.05", "13.06"} else 96 if version == "13.08" else (
+        103 if shifted else parent + 30)
+    phase_call = 23 if version in {"11.06", "11.07", "11.08", "11.09"} else 25
     for mode, path in zip(("bomb", "swiftplay"), team_state.GAME):
         bomb = mode == "bomb"
         supported = version != "13.09" if bomb else swift_raise or version in {"11.06", "china-13.11"}
@@ -770,6 +789,13 @@ def game_routes(build):
             195 if build in team_state.EARLY else 198)
         specs[mode + "_spawn"] = Route(supported and character, f"slot_{spawn}", (
             Decl(state, "SpawnedCharacter", spawn, 1413303948),))
+        specs[mode + "_score"] = Route(supported, f"pointer_{pointer}", (
+            Decl(state, "PlayerScoreComponent", pointer, 2775027286),
+            Decl("/Script/ShooterGame.PlayerScoreComponent", "Score", 2, 2734335126)))
+        specs[mode + "_phase"] = Route(supported, f"phase_{phase_slot}_call_{phase_call}", (
+            Decl(path, "Phase", phase_slot, phase.INITIAL),
+            Decl(path + CNC, "MulticastSetPhase", phase_call, 1520891497),
+            Decl(phase.STATE + "MulticastSetPhase", "NewPhase", 0, phase.NEW)), (phase.STATE + "MulticastSetPhase",))
         specs[mode + "_reset"] = Route(supported, f"slot_{reset}", (
             Decl(path + CNC, "MulticastResetForRespawn", reset, 3355081948),
             *members("/Script/ShooterGame.AresGameStateBase:MulticastResetForRespawn",
@@ -781,7 +807,6 @@ def game_routes(build):
                      [("ResurrectorPlayer", 2881757195), ("ResurrectedPlayer", 2839967083),
                       ("KillNumberInRoundForResurrector", 3208007951),
                       ("KillNumberInRoundForResurrected", 2047129552)])))
-        parent = match_results.handle(build)
         specs[mode + "_results"] = Route(supported, f"{parent}_" + ("expanded" if shifted else "legacy"),
             tuple(Decl(path, n, parent + h, c) for h, (n, c) in (
                 match_results.EXPANDED if shifted else match_results.MEMBERS).items()

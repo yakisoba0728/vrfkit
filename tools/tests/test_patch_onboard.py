@@ -191,6 +191,7 @@ class Gates(TempDirTestCase):
     def test_ready_and_mutate_each_critical_route(self):
         for name in ("movement", "input", "inventory_slots", "armor_rpc", "wall_phoenix", "projectile",
                      "money_management", "purchases", "before_rewards", "bomb_participants", "bomb_spawn",
+                     "controller_phase", "bomb_phase", "swiftplay_phase", "team_code", "bomb_score", "swiftplay_score",
                      "ActiveBlinds", "TrackedRewards", "round_economy", "temporary_point", "temporary_base",
                      "swiftplay_resurrection", "swiftplay_reset", "bomb_reset", "bomb_economy", "bomb_results"):
             with self.subTest(route=name):
@@ -287,6 +288,37 @@ class Gates(TempDirTestCase):
         routes = report(doc("13.06", 124), doc("13.08", 105))["routes"]
         self.assert_fields(routes["bomb_participants"], verdict="HANDLE_SHIFTED", profile_changed=True)
         self.assertFalse(routes["bomb_results"]["profile_changed"])
+
+    def test_phase_call_and_input_policy_change_on_distinct_evidence(self):
+        old = manifest(*route_groups("input", "13.10"), release="13.10")
+        new = dict(old, replay_build=p.PREFIX + "13.11")
+        result = report(old, new)
+        self.assertEqual(result["changes"], [])
+        self.assert_fields(result["routes"]["input"], verdict="HOLD", profile_changed=True)
+        self.assertEqual(p.profiles(p.PREFIX + "12.10")["input"].profile, "zero_only_no_relinquish")
+        self.assertEqual(p.profiles(p.PREFIX + "china-13.11")["input"].profile, "zero_only")
+        ctrl = p.phase.REPLAY + p.CNC
+        before = manifest(group(ctrl, (20, "ClientGamePhaseBegin", 2539044092),
+                                (21, "ClientGamePhaseEnded", 506138309)), release="13.10")
+        after = manifest(group(ctrl, (21, "ClientGamePhaseBegin", 2539044092),
+                               (22, "ClientGamePhaseEnded", 506138309)))
+        routes = report(before, after)["routes"]
+        self.assert_fields(routes["controller_phase"], verdict="HANDLE_SHIFTED", profile_changed=True)
+        self.assertFalse(routes["bomb_phase"]["profile_changed"])
+
+    def test_score_pointer_team_and_phase_are_independent(self):
+        score = p.team_state.PLAYER_STATE_GROUPS[0]
+        before = manifest(group(score, (34, "PlayerScoreComponent", 2775027286)), release="12.05")
+        after = manifest(group(score, (37, "PlayerScoreComponent", 2775027286)), release="12.06")
+        self.assertEqual(report(before, after)["routes"]["bomb_score"]["verdict"], "HANDLE_SHIFTED")
+        before = manifest(group(p.team_state.TEAM, (2, "241", 965928656)), release="12.09")
+        after = manifest(group(p.team_state.TEAM, (3, "241", 965928656)), release="12.10")
+        routes = report(before, after)["routes"]
+        self.assert_fields(routes["team_code"], verdict="HANDLE_SHIFTED", profile_changed=True)
+        self.assertFalse(routes["bomb_score"]["profile_changed"])
+        for version, expected in (("13.04", 111), ("13.05", 115), ("13.06", 115), ("13.08", 96),
+                                  ("13.09", 103), ("13.11", 103), ("china-13.11", 103)):
+            self.assertEqual(p.profiles(p.PREFIX + version)["bomb_phase"].required[0].handle, expected)
 
     def test_actual_result_siblings_have_independent_checksums(self):
         # WinningTeam at 50 is a match result. The other is a nested round result.
