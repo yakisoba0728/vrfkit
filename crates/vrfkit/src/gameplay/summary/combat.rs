@@ -126,7 +126,11 @@ pub struct Fatal {
     pub dealer_controller: Option<Controller>,
     /// Prior eligible same-round death with no intervening reset or resurrection.
     pub dealer_died_earlier: Option<bool>,
-    /// A separate call observed before damage with a confirmed sender.
+    /// Index into [`History::spotting`]. The call concerns the victim and
+    /// does not supply an instigator, a damage dealer or a kill.
+    pub alarm: Option<usize>,
+    /// Index into [`History::notifications`] with the same sender proof
+    /// before the call and before damage.
     pub notification: Option<usize>,
 }
 
@@ -149,6 +153,21 @@ pub struct History {
 }
 
 impl History {
+    /// A caller and a reciprocal victim body, unique in both directions,
+    /// in distinct ordered packets of the same millisecond. An omitted list
+    /// is preserved even when the caller and lethal are confirmed.
+    pub fn confirmed_alarms(&self) -> impl Iterator<Item = (&Fatal, &Spotting)> {
+        self.deaths
+            .iter()
+            .filter_map(|d| Some((d, self.spotting.get(d.alarm?)?)))
+    }
+
+    pub fn confirmed_notifications(&self) -> impl Iterator<Item = (&Fatal, &Notification)> {
+        self.deaths
+            .iter()
+            .filter_map(|d| Some((d, self.notifications.get(d.notification?)?)))
+    }
+
     /// Only interactions with both participants resolved at the parent.
     pub fn bound_interactions(&self) -> impl Iterator<Item = (&Report, &Interaction)> {
         self.reports

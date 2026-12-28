@@ -157,7 +157,6 @@ struct Index {
     deaths: BTreeMap<(u32, u32), usize>,
     by_round: BTreeMap<Key, usize>,
     marks: BTreeMap<(u32, Key), usize>,
-    calls: BTreeMap<(u32, u32), Vec<usize>>,
     broken: Vec<u64>,
 }
 
@@ -223,13 +222,6 @@ impl Index {
                 *index.marks.entry((time, key)).or_default() += 1;
             }
         }
-        for (i, call) in history.notifications.iter().enumerate() {
-            index
-                .calls
-                .entry((call.position.source.time_ms, call.victim_net_guid))
-                .or_default()
-                .push(i);
-        }
         index
     }
 
@@ -241,23 +233,6 @@ impl Index {
         };
         let (dealer, victim) = (hit.damage.damager_player_state, hit.victim_player_state);
         flag(dealer, victim, Direction::Dealt) && flag(victim, dealer, Direction::Received)
-    }
-
-    fn notification(&self, cursor: &Cursor<'_>, hit: &Hit, history: &History) -> Option<usize> {
-        let at = hit.position.source;
-        let &[index] = self
-            .calls
-            .get(&(at.time_ms, hit.damage.character))?
-            .as_slice()
-        else {
-            return None;
-        };
-        let call = &history.notifications[index];
-        let source = cursor.source(call.position.source.actor_net_guid, at);
-        (call.fields.end <= hit.fields.start
-            && source == call.source
-            && source.player() == Some(hit.damage.damager_player_state))
-        .then_some(index)
     }
 }
 
@@ -487,6 +462,7 @@ impl Evidence<'_> {
 
     fn deaths(&self, volumes: &BTreeSet<(u32, u32)>) -> Vec<Fatal> {
         let mut cursor = self.context.cursor();
+        let links = super::signals::Links::new(self.history, eligible);
         let mut earlier = BTreeMap::new();
         let mut fatalities = Vec::new();
         for (i, hit) in self
@@ -545,7 +521,8 @@ impl Evidence<'_> {
                 victim_controller: cursor.controller(victim, at),
                 dealer_controller: cursor.controller(dealer, at),
                 dealer_died_earlier,
-                notification: self.index.notification(&cursor, hit, self.history),
+                alarm: links.alarm(self.history, i, hit),
+                notification: links.notification(self.history, i, hit, &cursor),
             };
             self.check(&cursor, &mut death);
             fatalities.push(death);

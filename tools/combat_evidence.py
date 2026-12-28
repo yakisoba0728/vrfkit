@@ -47,6 +47,56 @@ class Assist:
 
 
 @dataclass(frozen=True)
+class Body:
+    pawn: int
+    player: int
+    state_row: int
+    spawn_row: int
+
+    @classmethod
+    def read(cls, body):
+        if body:
+            return cls(body["character_net_guid"], body["player_state_net_guid"],
+                       body["player_state_row_ordinal"], body["spawned_row_ordinal"])
+        return None
+
+
+@dataclass(frozen=True)
+class Possession:
+    opening: int
+    state_row: int
+    instigator_row: int
+    controller: int
+    pawn_owner_row: int
+    body_owner_row: int
+    state_owner_row: int
+
+
+@dataclass(frozen=True)
+class Source:
+    pawn: int
+    kind: str
+    body: Body | None = None
+    possession: Possession | None = None
+
+    @property
+    def player(self):
+        return self.body.player if self.body else None
+
+
+@dataclass(frozen=True)
+class Notification:
+    first_row: int
+    last_row: int
+    time_ms: int
+    packet_id: int
+    victim_pawn: int
+    victim_body: Body | None
+    multikill_level: int | None
+    source: Source
+
+
+@dataclass(frozen=True)
 class Spotting:
     first_row: int
     last_row: int
@@ -55,6 +105,10 @@ class Spotting:
     caller: int
     # None means the optional array was not transmitted.
     sightings: tuple[tuple[int, tuple[float, ...]], ...] | None
+    caller_body: Body | None = None
+    target_bodies: tuple[Body | None, ...] | None = None
+    # Character and position child rows, in transmitted order.
+    target_rows: tuple[tuple[int, int], ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -108,6 +162,10 @@ class Fatal:
     # Inclusive call bounds. The verified Character argument has its own row.
     last_hit_row: int | None = None
     character_row: int | None = None
+    packet_id: int | None = None
+    source_proof: Source | None = None
+    alarm: int | None = None
+    notification: int | None = None
 
     @property
     def opposed_credit(self):
@@ -122,6 +180,15 @@ class Evidence:
     sightings: tuple[Spotting, ...]
     counts: dict[str, int]
     interactions: tuple[Interaction, ...] = ()
+    notifications: tuple[Notification, ...] = ()
+
+    def confirmed_alarms(self):
+        """Verified same-victim, same-ms calls in strictly earlier packets."""
+        return ((d, self.sightings[d.alarm]) for d in self.deaths if d.alarm is not None)
+
+    def confirmed_notifications(self):
+        """Require the same source proof at notification and at damage."""
+        return ((d, self.notifications[d.notification]) for d in self.deaths if d.notification is not None)
 
     def for_player(self, state: int):
         """Return each fatal involving the player once, without requiring a kill."""
@@ -287,8 +354,10 @@ class _Pass(Combat):
         self.complete = []
         self.failures = Counter()
         self.possession = controlled_pawns.Possession(roster)
-        self.notifications = defaultdict(list)
+        self.notifications = []
         self.alarms = []
+        self.calls = defaultdict(list)
+        self.callers = defaultdict(list)
         self.transitions = []
         self.state_writes = []
         self.revives = []
@@ -353,15 +422,7 @@ class _Pass(Combat):
             except WireError:
                 self.failures["signals"] += 1
                 continue
-            if result["name"] == signals.ALARM:
-                spots = result["sightings"]
-                self.alarms.append(Spotting(
-                    result["first_row_ordinal"], result["last_row_ordinal"],
-                    result["time_ms"], result["packet_id"], result["caller_net_guid"],
-                    None if spots is None else tuple((s["character_net_guid"], tuple(s["position"]))
-                                                     for s in spots)))
-            else:
-                self.notifications[result["time_ms"], result["killed_net_guid"]].append(result)
+            self.signal(result)
         for call in life.calls():
             if call["status"] != "decoded":
                 self.transitions.append((call["first_row_ordinal"], None))
@@ -373,15 +434,43 @@ class _Pass(Combat):
                     if call.get("target"):
                         self.revives.append(transition)
 
+    def signal(self, result):
+        first, last = result["first_row_ordinal"], result["last_row_ordinal"]
+        time, packet = result["time_ms"], result["packet_id"]
+
+        def body(pawn):
+            return Body.read(self.roster.body(pawn, result, first))
+
+        if result["name"] == signals.ALARM:
+            caller, spots = result["caller_net_guid"], result["sightings"]
+            self.callers[time, caller].append(len(self.alarms))
+            self.alarms.append(Spotting(
+                first, last, time, packet, caller,
+                None if spots is None else tuple((s["character_net_guid"], tuple(s["position"]))
+                                                 for s in spots), body(caller),
+                None if spots is None else tuple(body(s["character_net_guid"]) for s in spots),
+                None if spots is None else tuple((s["character_row_ordinal"], s["position_row_ordinal"])
+                                                 for s in spots)))
+        else:
+            pawn = result["killed_net_guid"]
+            self.calls[time, pawn].append(len(self.notifications))
+            self.notifications.append(Notification(
+                first, last, time, packet, pawn, body(pawn), result["multikill_level"],
+                self.source(result, result["killer_net_guid"])))
+
     def source(self, row, pawn):
         if not pawn:
-            return "null", None
+            return Source(0, "null")
         ordinal = row["first_row_ordinal"]
         proof = self.possession.resolve(pawn, row, ordinal)
         if proof:
-            return "controlled", _state(proof["source_body"])
-        body = self.roster.body(pawn, row, ordinal)
-        return ("body", _state(body)) if body else ("unresolved", None)
+            return Source(pawn, "controlled", Body.read(proof["source_body"]), Possession(
+                proof["pawn_open_ordinal"], proof["pawn_player_state_row_ordinal"],
+                proof["instigator_row_ordinal"], proof["shared_owner_net_guid"],
+                proof["pawn_owner_row_ordinal"], proof["body_owner_row_ordinal"],
+                proof["state_owner_row_ordinal"]))
+        body = Body.read(self.roster.body(pawn, row, ordinal))
+        return Source(pawn, "body", body) if body else Source(pawn, "unresolved")
 
     def controller(self, state, hit):
         i = hit["first_row_ordinal"]
@@ -401,15 +490,6 @@ class _Pass(Combat):
                 return None
             refs.append(owner)
         return refs[0] if refs[0] == refs[1] else None
-
-    def notification(self, hit, dealer):
-        calls = self.notifications.get((hit["time_ms"], hit["actor_net_guid"]), ())
-        if len(calls) != 1 or calls[0]["last_row_ordinal"] >= hit["first_row_ordinal"]:
-            return None
-        call = calls[0]
-        pawn = call["killer_net_guid"]
-        a, b = self.source(call, pawn), self.source(hit, pawn)
-        return a[0] if dealer and a == b and a[1] == dealer else "unresolved"
 
 
 def _native(reader, directory, events):
@@ -453,6 +533,7 @@ class _Claims:
         self.fatals = []
         self.reverse, self.marks, self.by_round = Counter(), Counter(), Counter()
         self.victims, self.harm = Counter(), defaultdict(list)
+        self.lethals = Counter()
         for hit in reader.hits:
             ref, p = _state(hit["victim"]), hit["parameters"]
             if ref:
@@ -463,12 +544,39 @@ class _Claims:
             number = _number(starts, hit["time_ms"])
             link = reader.by_hit[hit["first_row_ordinal"]]
             self.fatals.append((hit, number, link))
+            self.lethals[hit["time_ms"], hit["actor_net_guid"]] += 1
             self.victims[ref, number] += 1
             self.reverse.update((k["parent_row_ordinal"], k["element_index"]) for k in link["kill_data"])
             for a in link["assists"]:
                 key = a["Assister"], ref, number, link["credit_player_state_net_guid"]
                 self.by_round[key] += 1
                 self.marks[hit["time_ms"], key] += 1
+
+    def signals(self, hit, dealer):
+        """Require unique calls in both directions before considering corroboration."""
+        key = hit["time_ms"], hit["actor_net_guid"]
+        if self.lethals[key] != 1:
+            return None, None
+        victim = Body.read(hit["victim"])
+
+        def precedes(call, body):
+            return (body and body == victim and call.time_ms == key[0]
+                    and call.packet_id < hit["packet_id"] and call.last_row < hit["first_row_ordinal"])
+
+        alarm = notification = None
+        callers = self.reader.callers.get(key, ())
+        if len(callers) == 1:
+            row = self.reader.alarms[callers[0]]
+            if (precedes(row, row.caller_body)
+                    and (row.sightings is None or 1 <= len(row.sightings) <= 5)):
+                alarm = callers[0]
+        calls = self.reader.calls.get(key, ())
+        if len(calls) == 1:
+            call = self.reader.notifications[calls[0]]
+            if (precedes(call, call.victim_body) and dealer and call.source.player == dealer
+                    and call.source == self.reader.source(hit, call.source.pawn)):
+                notification = calls[0]
+        return alarm, notification
 
     def delayed(self, key, hit, rows):
         # Uniqueness comes before comparing codes. No fixed deadline and no
@@ -512,7 +620,9 @@ class _Claims:
             i, pawn = hit["first_row_ordinal"], hit["actor_net_guid"]
             dealer, origin = p["DamagerPlayerState"], p["EventInstigatorPawn"]
             side, cause = _side(link, victim), _cause(reader.roster.registry, p)
-            source, state = reader.source(hit, origin)
+            proof = reader.source(hit, origin)
+            source, state = proof.kind, proof.player
+            alarm, notification = self.signals(hit, dealer)
             event = kill = strict = by_victim = None
             if link["death_event_status"] == "unique":
                 event = native.get(link["death_events"][0]["event_row_ordinal"])
@@ -565,8 +675,9 @@ class _Claims:
                 kill and kill["physical_parent_row_ordinal"], kill and kill["element_index"],
                 kill and kill["actor_net_guid"], tuple(checks), paired, verified, cause != "blast",
                 tuple(self.assistant(hit, link, number, a, verified) for a in link["assists"]),
-                reader.notification(hit, dealer), dead, victim_owner, dealer_owner, kill and kill["time_ms"],
-                fatal_health, hit["last_row_ordinal"], reader.characters.get(i))
+                reader.notifications[notification].source.kind if notification is not None else None,
+                dead, victim_owner, dealer_owner, kill and kill["time_ms"], fatal_health,
+                hit["last_row_ordinal"], reader.characters.get(i), hit["packet_id"], proof, alarm, notification)
 
 
 def build(directory: Path | str) -> Evidence:
@@ -589,4 +700,5 @@ def build(directory: Path | str) -> Evidence:
                      "verified": sum(d.verified_owner is not None for d in deaths)})
     scope = ("partial" if reader.failures or reader.pairs.broken else
              "observed" if deaths or reader.alarms else "unobserved")
-    return Evidence(scope, deaths, tuple(reader.alarms), dict(counters), tuple(reader.pairs.interactions))
+    return Evidence(scope, deaths, tuple(reader.alarms), dict(counters), tuple(reader.pairs.interactions),
+                    tuple(reader.notifications))

@@ -1,5 +1,6 @@
 """Adversarial joins for the opt-in combat and Spike queries."""
 from collections import Counter
+from dataclasses import replace
 from types import SimpleNamespace
 import unittest
 
@@ -110,6 +111,51 @@ class CombatEvidenceTests(unittest.TestCase):
         self.assertIsNone(e._number([(101, 0)], 101))
         self.assertIsNone(e._number([(101, 0), (101, 1)], 102))
         self.assertEqual(e._number([(101, 0), (121, 1)], 120), 0)
+
+
+class SignalTests(unittest.TestCase):
+    def setUp(self):
+        h, _, link = fatal()
+        h["victim"].update(character_net_guid=10, player_state_row_ordinal=1, spawned_row_ordinal=2)
+        h["packet_id"] = 4
+        self.hit = h
+        victim = e.Body.read(h["victim"])
+        self.proof = e.Source(20, "body", e.Body(20, 2, 1, 2))
+        self.alarm = e.Spotting(3, 4, 200, 3, 10, None, victim)
+        self.call = e.Notification(3, 4, 200, 3, 10, victim, None, self.proof)
+        self.reader = SimpleNamespace(hits=[h], by_hit={5: link}, alarms=[self.alarm],
+                                      notifications=[self.call], source=lambda hit, pawn: self.proof,
+                                      callers={(200, 10): [0]}, calls={(200, 10): [0]})
+
+    def links(self):
+        return e._Claims(self.reader, [(100, 2)]).signals(self.hit, 2)
+
+    def test_alarm_omission_and_later_independent_lethal(self):
+        self.assertEqual(self.links(), (0, 0))
+        for changes in (dict(first_row=5, last_row=5), dict(packet_id=4), dict(time_ms=199),
+                        dict(caller_body=None), dict(caller_body=replace(self.alarm.caller_body, spawn_row=3)),
+                        dict(sightings=()), dict(sightings=((30, (1., 2., 3.)),) * 6)):
+            self.reader.alarms[0] = replace(self.alarm, **changes)
+            self.assertEqual(self.links(), (None, 0))
+
+    def test_uniqueness_precedes_signal_verification(self):
+        self.reader.callers[200, 10].append(0)
+        self.assertEqual(self.links(), (None, 0))
+        self.reader.callers[200, 10].pop()
+        self.reader.calls[200, 10].append(0)
+        self.assertEqual(self.links(), (0, None))
+        self.reader.calls[200, 10].pop()
+        self.reader.hits.append(self.hit)
+        self.assertEqual(self.links(), (None, None))
+
+    def test_notification_source_has_to_survive_until_damage(self):
+        for changes in (dict(packet_id=4), dict(last_row=5), dict(victim_body=None),
+                        dict(source=replace(self.proof, body=replace(self.proof.body, state_row=3)))):
+            self.reader.notifications[0] = replace(self.call, **changes)
+            self.assertEqual(self.links(), (0, None))
+        self.reader.notifications[0] = self.call
+        self.proof = replace(self.proof, kind="controlled", possession=e.Possession(1, 2, 3, 6, 4, 5, 6))
+        self.assertEqual(self.links(), (0, None))
 
 
 class DefuseTests(unittest.TestCase):
