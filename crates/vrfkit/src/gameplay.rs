@@ -95,6 +95,7 @@ pub(crate) mod tests;
 pub mod ultimates;
 pub mod weapons;
 
+pub use crate::reader_input::read_gameplay as read;
 pub use inputs::{
     InputAssociation, InputSpawn, InputSummary, InputTimeline, InputTimelineError, Inventory,
     RecordedInput, SlotContents, SlotSelection,

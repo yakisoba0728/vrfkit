@@ -31,7 +31,7 @@ mod sources;
 mod statistic;
 #[cfg(test)]
 mod tests;
-#[cfg(all(test, feature = "export"))]
+#[cfg(all(test, feature = "vrfview"))]
 pub(crate) use tests::example_cast;
 pub mod contacts;
 pub mod phases;
