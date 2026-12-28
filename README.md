@@ -240,7 +240,7 @@ preserves selected values and row order. It does not infer gameplay events.
 `cargo +1.86.0 test --workspace --locked` run passed
 **1956 Rust tests (Linux)** with zero failures or ignored tests. Platform
 gates select **1936 Rust tests (Windows)** and **1950 Rust tests (other Unix)**.
-The full Python suite has **5430 Python tests**. The
+The full Python suite has **5467 Python tests**. The
 [documentation guard](tools/check_docs.py) measures the suites on the
 current platform. Run [the example tests](CONTRIBUTING.md) separately.
 
