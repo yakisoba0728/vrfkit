@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pyarrow.compute as pc
 
+from combat_history import History as ReportHistory
 import combat_stream
 from combat_scores import _bomb
 import controlled_pawns
@@ -266,11 +267,17 @@ class _Reports:
                 and not any(prior[i - 1][0] < bad <= ordinal for bad in self.broken))
 
 
+class _RoundHistory(ReportHistory):
+    """A reused round or report slot starts a new evidence population."""
+    _identity_handles = (3, 5, *ReportHistory._identity_handles)
+
+
 class _Pass(Combat):
     """Reuse the checked packet decoders. Retain no account strings or raw arrays in results."""
 
     def __init__(self, roster):
         super().__init__(roster, None)
+        self.history = _RoundHistory()
         self.pairs = _Reports()
         self.by_hit = {}
         self.complete = []

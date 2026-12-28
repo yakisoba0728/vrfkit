@@ -5,7 +5,7 @@ import unittest
 
 import support  # noqa: F401
 import combat_evidence as e
-from combat_history import _apply
+from combat_history import History
 from combat_reports import Patch, Write
 from extract_rounds import SpikeWrite, DefuseCall, _defuse_windows
 import spike_calls as spike
@@ -100,9 +100,11 @@ class CombatEvidenceTests(unittest.TestCase):
 
     def test_sparse_round_replacement_clears_a_previous_kill(self):
         for key in (3, 5):
-            saved, _ = _apply({2: {key: Write(4, 2), 22: Write(5, True)}},
-                              Patch(3, {2: {key: Write(13, 4)}}))
-            self.assertNotIn(22, saved[2])
+            for history in (History(), e._RoundHistory()):
+                row = {"actor_net_guid": 2, "object_net_guid": 8}
+                history.apply(row, Patch(3, {2: {key: Write(4, 2), 22: Write(5, True)}}))
+                history.apply(row, Patch(3, {2: {key: Write(13, 4)}}))
+                self.assertEqual(22 in history.reports[2, 8][2], type(history) is History)
 
     def test_only_strictly_earlier_unique_round(self):
         self.assertIsNone(e._number([(101, 0)], 101))
