@@ -41,10 +41,16 @@ pub(super) const VERSIONS: [&str; 29] = [
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Coverage(u64);
+pub(crate) struct Coverage(u64);
 
 impl Coverage {
     pub(super) fn parse(s: &str) -> Self {
+        let coverage = Self::parse_optional(s);
+        assert_ne!(coverage.0, 0);
+        coverage
+    }
+
+    pub(crate) fn parse_optional(s: &str) -> Self {
         assert_eq!(s.len(), VERSIONS.len());
         let mut mask = 0;
         for (i, b) in s.bytes().enumerate() {
@@ -57,17 +63,16 @@ impl Coverage {
             };
             mask |= streams << (2 * i);
         }
-        assert_ne!(mask, 0);
         Self(mask)
     }
 
-    pub(super) fn contains(self, decoder: Decoder, scope: Scope) -> bool {
+    pub(crate) fn contains(self, decoder: Decoder, scope: Scope) -> bool {
         let bit = 2 * decoder.version + u8::from(scope == Scope::Checkpoint);
         self.0 & (1 << bit) != 0
     }
 }
 
-pub(super) fn rows<const N: usize>(text: &'static str) -> impl Iterator<Item = [&'static str; N]> {
+pub(crate) fn rows<const N: usize>(text: &'static str) -> impl Iterator<Item = [&'static str; N]> {
     text.lines()
         .filter(|line| !line.starts_with('#'))
         .map(|line| {
