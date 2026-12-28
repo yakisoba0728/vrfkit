@@ -30,6 +30,22 @@ def source(group, h, name, crc, raw, bits, obj=None):
 
 
 class ReflectionEnums(unittest.TestCase):
+    def test_particle_variant_color_has_a_separate_direct_binding(self):
+        from reflection_properties import scalar_bindings
+
+        build = RELEASE_PREFIX + "13.11"
+        sig = enums.VARIANT_COLOR
+        b, = scalar_bindings(build, sig.checksum, saved=False)
+        row, decl = source(b.receiver, b.handle, sig.name, sig.checksum, b"\0", 3)
+        decl.slots[b.receiver] = b.slots
+        self.assertEqual(enums.direct(row, build, decl, saved=False), ("VariantColor", 0))
+        self.assertEqual(enums.direct(row, build, decl, saved=True), ("VariantColor", 0))
+        with self.assertRaises(WireError):
+            enums.direct(row, RELEASE_PREFIX + "china-13.11", decl, saved=False)
+        for key, value in [("bit_count", 4), ("value_i64", 1), ("object_net_guid", 4), ("raw_bits", b"\x08")]:
+            with self.assertRaises(WireError):
+                enums.direct(dict(row, **{key: value}), build, decl, saved=False)
+
     def test_smoke_is_scoped_to_main_actor_and_rendered_name(self):
         for group in SMOKES:
             row, declarations = source(group, 15, "200", 2250887200, b"\1", 3)

@@ -277,6 +277,10 @@ class ArrayDeclarations(unittest.TestCase):
             b = binding(root)
             sig = arrays.particle_time_dilation(root)
             self.assertTrue(sig.generated)
+            variant = arrays.particle_variant(root)
+            self.assertTrue(variant.generated)
+            self.assertEqual((variant.parent, variant.width, variant.cpp_type),
+                             (sig.parent, 3, "EAresParticleVariantColor"))
             seeds.add(sig.parent)
             row, decl = fixture(b)
             self.assertEqual(arrays.array(row, CURRENT, decl, saved=False).particles(), ())
@@ -287,14 +291,17 @@ class ArrayDeclarations(unittest.TestCase):
                 self.assertTrue(arrays._particle_member(root, h, "Synthetic", crc))
                 self.assertFalse(arrays._particle_member(root, h, "Changed", crc))
                 self.assertFalse(arrays._particle_member(root, h, "Synthetic", crc ^ 1))
-            label = sig.name + "_" + "01" * 16
-            value = array([(0, [(b.handle + 27, 2, bytes(1))])])
-            row, decl = fixture(b, value, [(27, label, sig.checksum)])
-            with self.assertRaises(WireError):
-                arrays.array(row, CURRENT, decl, saved=False)
+            for rel, desc in [(26, variant), (27, sig)]:
+                label = desc.name + "_" + "01" * 16
+                value = array([(0, [(b.handle + rel, desc.width, bytes(1))])])
+                row, decl = fixture(b, value, [(rel, label, desc.checksum)])
+                with self.assertRaises(WireError):
+                    arrays.array(row, CURRENT, decl, saved=False)
         self.assertEqual(len(seeds), 5)
         self.assertIsNone(arrays.particle_time_dilation(0))
         self.assertIsNone(arrays.particle_time_dilation(2128990497.0))
+        self.assertIsNone(arrays.particle_variant(0))
+        self.assertIsNone(arrays.particle_variant(2128990497.0))
 
     def test_particle_view_preserves_omissions_and_empty_attachment_slot(self):
         from reflection_values import Delta, Edit, Field, Member
@@ -302,13 +309,14 @@ class ArrayDeclarations(unittest.TestCase):
         members = (
             Member(Field(b.handle + 3, 1082532516), 0, 32, "string", ""),
             Member(Field(b.handle + 9, 3660196024), 0, 32, "i32", -1),
+            Member(Field(b.handle + 26, 1865242507), 0, 3, "code3", 0),
             Member(Field(b.handle + 27, 3109464256), 0, 2, "code2", 1),
         )
         value = arrays.ArrayUpdate(b, Delta(4, (Edit(2, members),)))
         item, = value.particles()
         self.assertEqual((item.index, item.attachment_slot, item.sort_priority, item.time_dilation), (2, "", -1, 1))
         self.assertIsNone(item.first_person)
-        self.assertIsNone(item.variant)
+        self.assertEqual(item.variant, 0)
 
     def test_slot_modifier_component_inline_and_shifted_layouts(self):
         root = compatible_checksum("SlotModifiers", "TArray")

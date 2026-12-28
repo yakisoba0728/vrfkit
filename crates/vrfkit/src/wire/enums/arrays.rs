@@ -258,6 +258,7 @@ impl Decoder<'_> {
             (785905880, _) if h == slot + 1 => 3629164937,
             (3860219720, _) if h == slot + 2 => 3499119048,
             (3860219720, _) if h == slot + 3 => 1663795092,
+            (_, _) if h == slot + 26 => super::particle_variant(parent)?.compatible_checksum,
             (_, _) if h == slot + 27 => super::particle_time_dilation(parent)?.compatible_checksum,
 
             _ => return None,

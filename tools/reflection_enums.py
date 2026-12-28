@@ -21,7 +21,8 @@ INLINE_SLOT = EnumSignature("TargetSlot", "EAresItemSlot", 8, 3445281665, 117149
 INLINE_COMPATIBILITY = EnumSignature("AddedCompatibility", "EAresItemSlot", 8, 3445281665, 615017706)
 WINNING_TEAM_MODE = EnumSignature("WinningTeamMode", "EAresRoundWinningTeamMode", 3, 2344899009, 3386225255)
 TEAM_OUTCOME = EnumSignature("TeamOutcome", "EAresRoundTeamOutcome", 3, 317912611, 188413519)
-_DIRECT = {s.checksum: s for s in (STATE, EXTERNAL, COMPATIBILITY)}
+VARIANT_COLOR = EnumSignature("VariantColor", "EAresParticleVariantColor", 3, 0, 1744653283)
+_DIRECT = {s.checksum: s for s in (STATE, EXTERNAL, COMPATIBILITY, VARIANT_COLOR)}
 MISSION = EnumSignature("Status", "EMissionStatus", 8, 1190129640, 2280432031)
 OBJECTIVE = EnumSignature("Status", "EObjectiveStatus", 8, 4138210737, 3401222917)
 DOOR = EnumSignature("DoorState", "EAresDoorState", 3, 1562472373, 1168757683)
@@ -45,6 +46,20 @@ _PARTICLE = {
 def particle_time_dilation(root_checksum):
     """Descriptor of the generated two-bit member at relative slot 27."""
     return _PARTICLE.get(root_checksum) if type(root_checksum) is int else None
+
+
+_VARIANTS = {
+    root: EnumSignature("Variant_87", VARIANT_COLOR.cpp_type, 3, _PARTICLE[root].parent, crc, True)
+    for root, crc in [
+        (2128990497, 1865242507), (641767524, 1469509420), (1307891182, 4092523408),
+        (3082188509, 3249809017), (1006746728, 3773712020),
+    ]
+}
+
+
+def particle_variant(root_checksum):
+    """Generated variant at relative slot 26, before checking its live suffix."""
+    return _VARIANTS.get(root_checksum) if type(root_checksum) is int else None
 
 
 def _byte(raw, bits, width):

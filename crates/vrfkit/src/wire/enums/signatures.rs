@@ -65,6 +65,17 @@ impl Signature {
     }
 }
 
+const fn generated(crc: u32) -> bool {
+    matches!(
+        crc,
+        // Cast slot, phase and both statistic declarations.
+        4228208913 | 2267879547 | 1046360960 | 2902927578
+        // Particle variant and time dilation in five independent structs.
+        | 1865242507 | 1469509420 | 4092523408 | 3249809017 | 3773712020
+        | 3109464256 | 1785262224 | 585227713 | 1747296000 | 384910933
+    )
+}
+
 macro_rules! signatures {
     ($(($crc:literal, $name:literal, $cpp:literal, $parent:literal, $width:literal, $nested:literal, $codes:pat),)+) => {
         /// Find a measured descriptor. A checksum alone does not select a decoder.
@@ -74,7 +85,7 @@ macro_rules! signatures {
                 $($crc => Some(&Signature {
                     property: $name, cpp_type:$cpp, parent:$parent,
                     compatible_checksum:$crc, width:$width, nested:$nested,
-                    generated: const { matches!($crc as u32, 4228208913 | 2267879547 | 1046360960 | 2902927578 | 3109464256 | 1785262224 | 585227713 | 1747296000 | 384910933) },
+                    generated: const { generated($crc) },
                 }),)+
                 _ => None,
             }
@@ -103,6 +114,12 @@ signatures! {
     (916064802, "AddedCompatibility", "EAresItemSlot", 0, 8, false, 1),
     (117149320, "TargetSlot", "EAresItemSlot", 3445281665, 8, true, 14..=16),
     (615017706, "AddedCompatibility", "EAresItemSlot", 3445281665, 8, true, 0..=1),
+    (1744653283, "VariantColor", "EAresParticleVariantColor", 0, 3, false, 1..=3),
+    (1865242507, "Variant_87", "EAresParticleVariantColor", 2477473199, 3, true, 0..=3),
+    (1469509420, "Variant_87", "EAresParticleVariantColor", 507684172, 3, true, 0 | 2..=3),
+    (4092523408, "Variant_87", "EAresParticleVariantColor", 3233482759, 3, true, 0..=3),
+    (3249809017, "Variant_87", "EAresParticleVariantColor", 1658024473, 3, true, 0..=3),
+    (3773712020, "Variant_87", "EAresParticleVariantColor", 2845895341, 3, true, 0 | 2..=3),
     (3109464256, "TimeDilationOverrideBehaviour_91", "TEnumAsByte<EAres_ParticleTimeDilationOverrideBehaviour>", 2477473199, 2, true, 0),
     (1785262224, "TimeDilationOverrideBehaviour_91", "TEnumAsByte<EAres_ParticleTimeDilationOverrideBehaviour>", 507684172, 2, true, 0),
     (585227713, "TimeDilationOverrideBehaviour_91", "TEnumAsByte<EAres_ParticleTimeDilationOverrideBehaviour>", 3233482759, 2, true, 0),
@@ -210,6 +227,20 @@ pub const fn particle_time_dilation(root_checksum: u32) -> Option<&'static Signa
         1307891182 => 585227713,
         3082188509 => 1747296000,
         1006746728 => 384910933,
+        _ => return None,
+    })
+}
+
+/// Three-bit variant at relative slot 26. The standalone VariantColor
+/// declaration has its own checksum and requires a scalar receiver.
+#[must_use]
+pub const fn particle_variant(root_checksum: u32) -> Option<&'static Signature> {
+    signature(match root_checksum {
+        2128990497 => 1865242507,
+        641767524 => 1469509420,
+        1307891182 => 4092523408,
+        3082188509 => 3249809017,
+        1006746728 => 3773712020,
         _ => return None,
     })
 }

@@ -45,7 +45,7 @@ impl Decoder<'_> {
                 );
         }
         match field.compatible_checksum {
-            2280432031 | 3401222917 | 2250887200 | 4096927958 | 916064802 => {
+            2280432031 | 3401222917 | 2250887200 | 4096927958 | 916064802 | 1744653283 => {
                 super::super::reflection::scalar_context(self.version, schema, row, field, scope)
             }
             1595458491 if field.group_path == "/Script/ShooterGame.SlotModifierComponent" => {

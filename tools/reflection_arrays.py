@@ -15,6 +15,7 @@ from continuous_values import check_values
 from export_scan import is_u32
 from reflection_enums import (
     INLINE_COMPATIBILITY, INLINE_SLOT, TEAM_OUTCOME, WINNING_TEAM_MODE, particle_time_dilation,
+    particle_variant,
 )
 from reflection_schema import Binding, bindings, measured, resolve, rows, spelling as _spelling
 from reflection_values import Delta, Field, Name, delta
@@ -228,6 +229,8 @@ def _particle_member(root, rel, label, crc):
     sig = particle_time_dilation(root)
     if sig is None:
         return True
+    if rel == 26:
+        return particle_variant(root).classify(label, crc) == "accepted"
     if rel == 27:
         return sig.classify(label, crc) == "accepted"
     if rel not in _PARTICLE_TYPES:

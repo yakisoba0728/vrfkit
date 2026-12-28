@@ -2,7 +2,7 @@
 //! struct seeds. A slot in each declaration is relative to its own parent.
 
 use super::{ArrayUpdate, MemberValue, Name, Value};
-use crate::wire::enums::{Code, particle_time_dilation};
+use crate::wire::enums::{Code, particle_time_dilation, particle_variant};
 use vrf_decode::{FRotator, FVector};
 
 /// An explicit particle edit, preserving omitted fields and numeric codes.
@@ -28,7 +28,7 @@ pub struct Particle<'a> {
     pub hide_on_ads: Option<bool>,
     pub hide_on_inspect: Option<bool>,
     pub hide_time_after_fire: Option<f32>,
-    pub variant: Option<u8>,
+    pub variant: Option<Code>,
     pub time_dilation: Option<Code>,
 }
 
@@ -47,9 +47,9 @@ pub(super) fn verifies(root: u32, relative: u32, name: &str, crc: u32) -> bool {
         6 => "FRotator",
         9 => "int32",
         25 => "float",
-        // The table checks the exact name, slot and CRC. Only the widths
-        // of these two codes are established, not their enum types.
-        7 | 26 => return true,
+        // MirroringIgnoreType has a known location and width only.
+        7 => return true,
+        26 => return particle_variant(root).is_some_and(|v| v.compatible_checksum == crc),
         27 => return sig.compatible_checksum == crc,
         _ => return false,
     };
@@ -61,6 +61,7 @@ impl ArrayUpdate {
     /// binding identifies the phase. No defaults are filled for sparse edits.
     pub fn particles(&self) -> Option<impl ExactSizeIterator<Item = Particle<'_>>> {
         let signature = particle_time_dilation(self.binding.compatible_checksum)?;
+        let variant = particle_variant(self.binding.compatible_checksum)?;
         let h = self.binding.field_handle();
         Some(self.delta.edits.iter().map(move |edit| {
             let mut p = Particle {
@@ -89,7 +90,12 @@ impl ArrayUpdate {
                     (Some(23), Value::Flag(v)) => p.hide_on_ads = Some(*v),
                     (Some(24), Value::Flag(v)) => p.hide_on_inspect = Some(*v),
                     (Some(25), Value::F32(v)) => p.hide_time_after_fire = Some(*v),
-                    (Some(26), Value::Code(v)) => p.variant = Some(*v),
+                    (Some(26), Value::Code(value)) => {
+                        p.variant = Some(Code {
+                            signature: variant,
+                            value: *value,
+                        });
+                    }
                     (Some(27), Value::Code(value)) => {
                         p.time_dilation = Some(Code {
                             signature,

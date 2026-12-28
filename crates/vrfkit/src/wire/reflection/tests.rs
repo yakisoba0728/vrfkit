@@ -437,20 +437,25 @@ fn particle_declarations_bind_five_distinct_structs_and_refuse_suffix_drift() {
             earlier.decode(schema, &row, Scope::Main),
             Some(Err(enums::Error::Scope))
         );
-        let bad = format!("{}_{}", sig.property, "01".repeat(16));
-        let (cache, row) = source(
-            b,
-            &one(b.handle + 27, &[0]),
-            &[(27, &bad, sig.compatible_checksum)],
-        );
-        assert_eq!(
-            d.array(PacketSchema(&cache), &row, Scope::Main),
-            Some(Err(Error::Declaration))
-        );
-        assert_eq!(
-            codes.decode(PacketSchema(&cache), &row, Scope::Main),
-            Some(Err(enums::Error::Declaration))
-        );
+        let variant = enums::particle_variant(root).unwrap();
+        assert_eq!((variant.parent, variant.width), (sig.parent, 3));
+        assert!(variant.nested && variant.generated);
+        for (h, desc) in [(26, variant), (27, sig)] {
+            let bad = format!("{}_{}", desc.property, "01".repeat(16));
+            let (cache, row) = source(
+                b,
+                &one(b.handle + h, &[0]),
+                &[(h, &bad, desc.compatible_checksum)],
+            );
+            assert_eq!(
+                d.array(PacketSchema(&cache), &row, Scope::Main),
+                Some(Err(Error::Declaration))
+            );
+            assert_eq!(
+                codes.decode(PacketSchema(&cache), &row, Scope::Main),
+                Some(Err(enums::Error::Declaration))
+            );
+        }
         for (h, cpp) in [
             (1, "TSoftObjectPtr<UParticleSystem>"),
             (3, "FString"),
@@ -465,6 +470,41 @@ fn particle_declarations_bind_five_distinct_structs_and_refuse_suffix_drift() {
         }
     }
     assert!(enums::particle_time_dilation(0).is_none());
+    assert!(enums::particle_variant(0).is_none());
+}
+
+#[test]
+fn standalone_variant_code_has_its_own_actor_scope_and_observed_values() {
+    use crate::wire::enums;
+    let crc = 1744653283;
+    let b = decoder("13.11")
+        .scalar_bindings(crc, Scope::Main)
+        .next()
+        .unwrap();
+    let (cache, mut row) = source(b, &[0], &[]);
+    row.bit_count = 3;
+    let current = enums::Decoder::for_branch("++Ares-Core+release-13.11").unwrap();
+    let china = enums::Decoder::for_branch("++Ares-Core+release-china-13.11").unwrap();
+    let schema = PacketSchema(&cache);
+    let enums::Update::Direct(code) = current.decode(schema, &row, Scope::Main).unwrap().unwrap()
+    else {
+        panic!()
+    };
+    assert!(!code.observed());
+    let begin = enums::particle_variant(PARTICLES[0]).unwrap();
+    assert_eq!(code.signature.cpp_type, begin.cpp_type);
+    assert!(begin.observed(0));
+    assert!(begin.observed(1));
+    assert!(!enums::particle_variant(PARTICLES[1]).unwrap().observed(1));
+    assert_eq!(
+        china.decode(schema, &row, Scope::Main),
+        Some(Err(enums::Error::Scope))
+    );
+    row.bit_count = 4;
+    assert_eq!(
+        current.decode(schema, &row, Scope::Main),
+        Some(Err(enums::Error::Value))
+    );
 }
 
 #[test]
@@ -485,6 +525,7 @@ fn particle_offsets_keep_an_empty_slot_negative_priority_and_unseen_code() {
         members: vec![
             member(3, 1082532516, 32, Value::String(String::new())),
             member(9, 3660196024, 32, Value::I32(-1)),
+            member(26, 1865242507, 3, Value::Code(0)),
             member(27, sig.compatible_checksum, 2, Value::Code(1)),
         ],
     };
@@ -500,7 +541,8 @@ fn particle_offsets_keep_an_empty_slot_negative_priority_and_unseen_code() {
     assert_eq!(item.attachment_slot, Some(""));
     assert_eq!(item.sort_priority, Some(-1));
     assert_eq!(item.first_person, None);
-    assert_eq!(item.variant, None);
+    assert_eq!(item.variant.unwrap().value, 0);
+    assert!(item.variant.unwrap().observed());
     assert_eq!(item.time_dilation.unwrap().value, 1);
     assert!(!item.time_dilation.unwrap().observed());
 }
