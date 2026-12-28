@@ -1,7 +1,9 @@
 # Section, healing and timeline observations
 
-Three commands derive views of the five measured `DamageableComponent` routes
-from one export:
+Use a [CLI export](USAGE.md#export) to inspect section writes, check
+heal sources or follow a section through time. The reports include raw
+windows and replay-local identities. Keep them outside the export and
+private.
 
 ```powershell
 python tools/extract_section_observations.py --export out/replay --out out/sections.json
@@ -61,9 +63,10 @@ disagrees with its typed value, an array parent has a typed value, or a raw
 window to be preserved contains non-binary data. A boolean mismatch makes
 the section state invalid and keeps the source rows for inspection.
 
-Each JSON write is atomic. The tools refuse an `--out` path that resolves
-to the export's `manifest.json`, an existing case variant, any existing
-Parquet table in the export or any existing `.py` file directly in `tools/`.
+Each JSON write is atomic. The tools reserve `manifest.json` and every
+standard export table path, including absent checkpoint tables. They
+also protect existing case variants, other existing Parquet tables in
+the export and existing `.py` files directly in `tools/`.
 
 ## Sections
 
@@ -145,8 +148,8 @@ checkpoint packet IDs are a separate counter never spliced in
 
 ## Measured corpus
 
-All 714 exports of builds 13.01, 13.02, 13.04 and 13.05 were compared with
-independent readers:
+An earlier study compared 714 exports of builds 13.01, 13.02, 13.04 and
+13.05 with independent readers.
 
 | Population | Count |
 |---|---:|
@@ -174,5 +177,6 @@ overheal-decay and reset outer handles 3/4/5 on 11.06-12.00). It found 69
 scalar warnings, all Damage Point and all matching iterative f32 accumulation,
 and 19 packet-eligible route-arithmetic disagreements, all OverhealDecay
 ending at `LifeResult` 0 with a positive one-step residual (9.5e-7 to 7.6e-5);
-17 were also time-order eligible. These are wire clamping/accumulation
-semantics, not parser or ordering defects; values remain as sent.
+17 were also time-order eligible. These discrepancies are consistent
+with clamping and accumulation effects. Preserve the reported values
+and keep the arithmetic check separate.

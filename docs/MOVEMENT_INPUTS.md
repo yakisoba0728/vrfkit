@@ -40,7 +40,10 @@ separately.
 Rebuild the `movement_wire` example and regenerate the export together.
 Version 2 of the private pipe also compares skipped movement properties,
 their payload bits and the separate one-bit fast-forward flag count.
-The CLI returns a failure for unknown properties, including empty ones.
+`extract_movement_inputs.py` returns 1 for skipped properties, even
+when their payload is empty. Check `movement_skipped_properties` as
+well as `movement_skipped_property_bits` in `receipt.json`. The reader
+counts the known fast-forward flag separately.
 
 The example streams main samples over a private binary pipe. Each record
 carries the 14 ordinary movement fields, the additional values and the
@@ -61,6 +64,13 @@ reader, checked before and after the read. The pipe is internal to these
 tools. Save the original replay to preserve complete component and RPC
 payloads, including bit windows that have no decoded sample.
 
+The `status` column records the first failed check, in order. An
+unresolved character gives `movement_actor`. An unsupported move type,
+state, control mask or mode gives `movement_header`. A triple outside
+the direction rule gives `movement_direction`. An accepted row has
+`decoded`. Even on a decoded row, crouch, reduced speed and posture
+require a primary body.
+
 An independent bit reader and the optional replay reader agreed on all
 31,246,238 main samples in a one-replay-per-build pilot over 29 builds.
 This included 92,279 samples whose source packet and completion packet
@@ -75,7 +85,8 @@ The RPC's controller is `BaseJanusController_C` through 12.06 and
 the three declared parameters and the optional fast-forward parameter.
 The controller must cover both the initial and completion packets on
 that channel. A change of channel after dormancy can invalidate a split
-update even when its last packet matches. Look up `character_net_guid` separately. `character_body` matches
+update even when its last packet matches. Look up `character_net_guid`
+separately. `character_body` matches
 the primary `/Game/Characters/X/X_PC.X_PC_C` class shape. It makes no
 player-identity claim. For example, Smonk's post-death form has its own
 track. Use the [separate ownership evidence](INPUT_EVENTS.md) for identity.
@@ -129,8 +140,8 @@ zero in the pilot. `flag48` remains uninterpreted.
 
 Each comparison checks the actor's opening, channel and exact field
 declaration. The crouch handle changes from 51 in 11.x to 53 in
-12.00 through 12.03, then to 58, with no observed 12.11 declaration. The mode
-handle changes from 27 to 30 at 12.04. Rows without a usable neighbor,
+12.00 through 12.03, then to 58. The checker rejects a crouch write
+on 12.11, where no declaration was observed. The mode handle changes from 27 to 30 at 12.04. Rows without a usable neighbor,
 same-packet observations, clock gaps and invalid samples remain distinct.
 
 On primary bodies, mode 1 had zero vertical velocity on all 32,027,622
@@ -173,8 +184,8 @@ actor, the ordered parameter declarations and the positive binary32
 Look for a unique sample on that same actor with the indicated tick offset
 and a replay time within 100 ms of `cue time_ms + offset * 1000 / 128`.
 Multiple or missing samples stay unresolved. A repeated tick in a later
-round is a different observation. See `movement_cue_routes.py` for the
-full paths and measured builds.
+round is a different observation. See [the cue rules](../tools/movement_cue_routes.py) for
+the full paths and measured builds.
 
 | Cue (short description) | Movement tick minus effect tick |
 |---|---:|

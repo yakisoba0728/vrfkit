@@ -2,67 +2,49 @@
 
 The CLI, output schemas, library use, `tools/` scripts, and validation suite.
 
-The project overview is [`../README.md`](../README.md); every document is
-indexed in [`README.md`](README.md). For a first checkout, source pin and
+See the [project overview](../README.md) and [documentation index](README.md). For a first checkout, source pin and
 executable Rust/Python recipes, start with the [adoption guide](ADOPTION.md).
-Upgrading: read the [changelog](../CHANGELOG.md), and from 0.5.x or earlier
-also the [output counter and Reader API migration](archive/PHASE_C_MIGRATION.md)
-and the [error, network and publication changes](archive/FINAL_CONSOLIDATION_MIGRATION.md).
+For upgrades, check the [changelog](../CHANGELOG.md) and
+[Rust API changes](RUST_API.md#additions-after-090).
 
 ## Jump to a task
 
 | I want to... | Go to |
 |---|---|
 | Build the CLI and choose its features | [1. Build](#1-build) |
-| Check a replay's container or framing, summarize a match, or export it | [`inspect`](#inspect), [`validate`](#validate), [`gameplay`](#gameplay), [`export`](#export) |
+| Check a replay's container or framing, summarize a match, or export it | [`inspect`](#inspect), [`validate`](#validate), [`diag`](#diag), [`gameplay`](#gameplay), [`export`](#export) |
 | Recover from an interrupted export | [If an export is interrupted](#if-an-export-is-interrupted) |
 | Process a folder of replays incrementally | [Incremental folders and replay timelines](#incremental-folders-and-replay-timelines) |
-| Look up a table, column or manifest key | [3. Output](#3-output), [`manifest.json`](#manifestjson) |
+| Look up a table, column or manifest key | [3. Output](#3-output), [checkpoint tables](#checkpoint_fieldsparquet), [`manifest.json`](#manifestjson) |
 | Read the export from Rust or depend on a crate | [4. Using it as a library](#4-using-it-as-a-library) |
-| Find the `tools/` script for a job | [5. `tools/` reference](#5-tools-reference) |
+| Find the `tools/` script for a job | [5. `tools/` reference](#5-tools-reference), [generators](#generators), [validation](#validation) |
 | Convert an export for Python, JSONL or another consumer | [Downstream conversion tools](#downstream-conversion-tools) |
 | Derive rounds, economy, damage, spike custody or effects | [Analysis helpers](#analysis-helpers) |
+| Check the evidence for a type or an array expansion | [Type and array evidence](#type-and-array-evidence), [raw-property inventory](#raw-property-inventory) |
+| Measure export performance | [Timing](#timing), [paired comparisons](RESOURCE_BENCHMARKS.md) |
 | Prove a change did not move output | [6. Validation suite](#6-validation-suite), [Regression guards](#regression-guards----after-non-trivial-changes) |
 | See which builds are supported and what is not | [7. Supported builds](#7-supported-builds), [8. Known limits](#8-known-limits) |
 
-## Table of contents
-
-1. [Build](#1-build)
-2. [CLI](#2-cli) -- [`inspect`](#inspect) / [`validate`](#validate) / [`diag`](#diag) / [`gameplay`](#gameplay) / [`export`](#export)
-3. [Output](#3-output) -- [`fields`](#fieldsparquet) / [`movement`](#movementparquet) / [`actors`](#actorsparquet) / [`net_guids`](#net_guidsparquet) / [`events`](#eventsparquet) / [`partials`](#partialsparquet) / [`checkpoint_fields`](#checkpoint_fieldsparquet) / [`manifest.json`](#manifestjson)
-4. [Using it as a library](#4-using-it-as-a-library)
-5. [`tools/` reference](#5-tools-reference) -- [Generators](#generators) / [Validation](#validation) / [Reading the installed game](#reading-the-installed-game) / [Downstream conversion](#downstream-conversion-tools) / [Analysis helpers](#analysis-helpers)
-6. [Validation suite](#6-validation-suite)
-7. [Supported builds](#7-supported-builds)
-8. [Known limits](#8-known-limits)
-
----
-
 ## 1. Build
 
-This page describes the source tree it ships in: the target release 0.9.0 plus
-the [Unreleased](../CHANGELOG.md#unreleased) changes, whose tools and output
-keys the release (tag `v0.9.0`) does not have. On that tag, read the tag's own
-copy. Use the [source checkout instructions](ADOPTION.md#select-and-record-the-source)
-and record `git rev-parse HEAD`. Source API compatibility is not promised across
-revisions, and the crates are not yet published to crates.io.
+This checkout contains the target release 0.9.0 plus
+[unreleased changes](../CHANGELOG.md#unreleased). The `v0.9.0` tag lacks
+`gameplay` and some tools and output keys. Use the documentation in the
+[source checkout](ADOPTION.md#select-and-record-the-source) you build.
+The crates are source dependencies. Record `git rev-parse HEAD` for upgrades.
 
-Build commands are in [CONTRIBUTING.md](../CONTRIBUTING.md#build). `export` is
-a default feature: without it (`--no-default-features`) `arrow`/`parquet`/`zstd`
-never enter the dependency tree (`cargo +1.86.0 tree -p vrfkit
---no-default-features --locked | grep -E "arrow|parquet|zstd"` prints nothing),
-and the binary **refuses** `export` rather than exiting 0 having written
-nothing.
-
----
+See [build instructions](../CONTRIBUTING.md#build). The default `export` feature
+adds the Parquet writers. With `--no-default-features`, `inspect`, `validate`,
+`gameplay` and `diag` still work. Help lists `export` but the command refuses
+to run. That build omits Arrow, Parquet and Zstd.
 
 ## 2. CLI
 
 ```
 vrfkit inspect  <file.vrf> [--redact-identifiers] [--json]
 vrfkit validate <file.vrf> [--diagnostics]
-vrfkit diag     <file.vrf> [--json <path>] [--include-payloads]
 vrfkit gameplay <file.vrf> [--json]
+vrfkit diag     <file.vrf> [--json <path>] [--include-payloads]
 vrfkit export   <file.vrf> --out <dir> [--checkpoints] [--low-resource] [--progress] [--cancel-file <path>]
 vrfkit --help | -h       # also `vrfkit <subcommand> --help`
 vrfkit --version | -V    # also `vrfkit <subcommand> --version`
@@ -87,7 +69,9 @@ with `-` needs `./` or `--` (for example `./-x.vrf` or `-- -x.vrf`). Note
 
 `--help` and `--version` print to stdout and exit 0. An input or output that
 cannot be opened is reported with its path (`error: I/O error: <path>: ...`),
-and a directory given as the replay says `is a directory`.
+and a directory given as the replay says `is a directory`. Usage and I/O
+errors exit 1. The executable rejects non-UTF-8 arguments with exit 2 before
+dispatch. For `validate`, distinguish this from a printed no-content verdict.
 
 **File input.** All five commands read the replay through the same read-only,
 chunk-buffered file input: `validate`, `gameplay`, `export` and `diag` retain no owned copy
@@ -98,8 +82,9 @@ unchanged until the command completes. This does not impose a fixed
 process-memory limit.
 
 `export --low-resource` disables parallel decompression, table workers and
-concurrent checkpoint decoding: the same encoders run synchronously. It limits
-concurrency, not CPU percentage, and peak RSS is the lowest of the modes.
+concurrent checkpoint decoding. It runs the same encoders synchronously.
+Memory use still depends on the input and buffers. See the
+[resource benchmark procedure](RESOURCE_BENCHMARKS.md) to compare modes.
 `--progress` reports the main file cursor on stderr, then checkpoint and table
 completion; only `export: complete` means publication succeeded. Create the
 file named by `--cancel-file` to request cancellation at a chunk boundary or
@@ -108,9 +93,13 @@ restarting).
 
 ### Incremental folders and replay timelines
 
+The first command creates one verified export per input. For the timeline,
+set `EXPORT_DIR` to a single completed `export/` directory. For the patch
+comparison, `exports` must contain samples from both builds.
+
 ```bash
 python tools/export_replays.py --exe ./target/release/vrfkit --corpus demos --out processed --low-resource --checkpoints
-python tools/replay_timeline.py --export <export-directory> --out timeline.json --from-ms 60000 --to-ms 90000 --pawn 1234 --abilities --effects
+python tools/replay_timeline.py --export "$EXPORT_DIR" --out timeline.json --from-ms 60000 --to-ms 90000 --pawn 1234 --abilities --effects
 python tools/check_entry_survival.py --root exports --compare 13.10 13.11 --json patch.json
 ```
 
@@ -153,51 +142,69 @@ always an error.
 
 ### `gameplay`
 
-Run `vrfkit gameplay match.vrf` for a main-stream summary or
-`vrfkit gameplay match.vrf --json > match.json` for schema version 1 (source-branch
-feature). The report includes replay-local players, teams when evidenced, played
-rounds and surrender awards, spike evidence and custody at each plant, deaths,
-KillData, reward lifetimes and coverage counters. It omits player names and
-account identifiers; keep the report private because local references and replay
-text can still be sensitive. Missing optional values are JSON `null`. Success
-means the command produced a report; check `coverage.block_verdict` separately.
-See [the gameplay API](GAMEPLAY_API.md#cli-output) for evidence rules and field
-definitions.
+Run `vrfkit gameplay match.vrf` for a main-stream summary. Use
+`vrfkit gameplay match.vrf --json > match.json` for schema version 1.
+It covers replay-local players, team evidence, played rounds and surrender
+awards, spike custody at each plant, deaths, KillData, reward lifetimes and
+coverage counters. Missing optional values are JSON `null`.
+
+A successful command produced a report. Check `coverage.block_verdict`
+separately. Player names and account identifiers are omitted. Keep the
+file private because local references and replay text can still be
+sensitive. See [the gameplay API](GAMEPLAY_API.md#cli-output) for the
+fields and evidence rules.
 
 ### `inspect`
 
-What the file is: ReplayInfo, header, branch, chunk summary, parsed without
-decoding replication payloads. Use the branch to check the supported-build list
+Read ReplayInfo, the header, branch and chunk summary without decoding
+replication payloads. Use the branch to check the supported-build list
 and the info flags to check container encryption.
 
-```
+The [public 12.09 match](MOVEMENT_COMPARISON.md#executed-public-input-verification)
+produces these header and chunk summaries at `cb96bd5b`.
+
+```text
 === Header ===
-  Replay version:   5.3.2 (changelist 2152573997)
-  Branch:           ++Ares-Core+release-13.01
+  Replay version:   5.3.2 (changelist 2152135172)
+  Branch:           ++Ares-Core+release-12.09
+  Network version:  19
+  Engine net proto: 32
+  Game net proto:   0
+  Flags:            0x0002
+    HasStreamingFixes:      true
+    GameSpecificFrameData:  false
   Platform:         LinuxServer
+  Levels:           1
+
 === Chunks ===
-  ReplayData:       19 chunks (43394226 bytes)
-  Checkpoint:       18 chunks
-  Event:           195 chunks
+  ReplayData:       22 chunks (54933362 bytes)
+  Checkpoint:       21 chunks
+  Event:           254 chunks
   Unknown:           0 chunks
   Header (extra):    0 chunks
 ```
 
-`Unknown` counts chunks of a type no reader knows and `Header (extra)` header
-chunks after the first; both print their zero.
+`Unknown` counts unrecognized chunk types. `Header (extra)` counts header
+chunks after the first. Both lines appear even at zero.
 
-**`--json`** prints one JSON document instead: `file_size_bytes`,
-`replay_info` (`length_in_ms`, `network_version`, `changelist`,
-`friendly_name`, `is_live`, `timestamp_ticks`, `compressed`, `encrypted`,
-`encryption_key_bytes`, `custom_versions`), `header` (the validated
-`network_version`, `network_checksum`, both protocol versions, `guid`,
-`replay_version`, `flags`, `platform`, `build_config`, record limits,
-`custom_versions`, `valorant_header_extension` as text and
-`valorant_header_extension_hex` as bytes, `level_names_and_times`,
-`game_specific_data_lengths`) and the chunk counts. The text output escapes
-control characters so each value stays on one line. Non-finite record limits are `null`, and
-the game-specific data entries (match rosters) are never printed, only their
-byte lengths.
+**`--json`** writes one object with the following keys.
+
+| Key | Contents |
+|---|---|
+| `file_size_bytes` | Encoded input size |
+| `replay_info` | `length_in_ms`, `network_version`, `changelist`, `friendly_name`, `is_live`, `timestamp_ticks`, `compressed`, `encrypted`, `encryption_key_bytes` and `custom_versions`. Only the key length is reported. |
+| `header` | Validated network version, session GUID, engine and build settings, level names and times, record limits and extension data |
+| `chunks` | `replay_data.count`, `replay_data.bytes` and counts for `checkpoint`, `event`, `unknown` and `header_extra` |
+
+Use `header.replay_version.branch` to identify the build. The
+[manifest](#manifestjson) explains the two network versions.
+Non-finite record limits are `null`. On the extended layout,
+`header.valorant_header_extension_hex` preserves the bytes as a hex string
+and `header.valorant_header_extension` supplies text when the extension is
+one NUL-terminated string. Both are `null` on the legacy layout.
+`header.game_specific_data_lengths` gives byte lengths and omits the
+contents, which can include match rosters. Text mode escapes control
+characters so each value stays on one line.
 
 **`--redact-identifiers`** prints `Friendly name: [redacted]` in text and
 sets `replay_info.friendly_name`, `replay_info.timestamp_ticks` and the session
@@ -208,32 +215,37 @@ only to `inspect`. Both `diag` and the export manifest retain the input path.
 
 ### `validate`
 
-Grammar oracle. It walks ReplayData payloads that reach content-block framing
-and reports a block pass rate. **It writes no files.**
+The grammar oracle walks ReplayData payloads that reach content-block
+framing and reports a block pass rate. It writes no files. These are
+selected lines for the [same 12.09 match](MOVEMENT_COMPARISON.md#executed-public-input-verification).
 
-```
-  Total content blocks: 608080
-    Unopened channel:   0 bunches / 0 bits  <- whole bunches dropped: their channel had no open actor. Must stay zero
-    Malformed framing:  0      <- blocks whose framing slipped. Nonzero is serious
-    Transform failed:   0      <- payload transform failed. Signals an unsupported build
+```text
+  Total content blocks: 792498
+    Deleted:            0
+    Unopened channel:   0 bunches / 0 bits
+    Malformed framing:  0
+    Transform failed:   0
     Field stream failed:0
-    RPC payload lost:   0      <- unresolved payloads that were not preserved. Must stay zero; `?` = more preserved than failed (broken bookkeeping, also counted in content_blocks_lost)
-    RPC unresolved/raw:6490    <- full decoded payload preserved, but inner handles cannot be named
+    RPC payload lost:   0
+    RPC unresolved/raw:9151
   Unknown chunks:       0
-  NOT COVERED:          18 Checkpoint chunk(s) were NOT walked - this verdict covers the ReplayData stream only (use `export --checkpoints` to decode them)
+  NOT COVERED:          21 Checkpoint chunk(s) were NOT walked - this verdict covers the ReplayData stream only (use `export --checkpoints` to decode them)
 
-  ORACLE PASS RATE:     100.000000% (608071 / 608071 blocks passed)
+  ORACLE PASS RATE:     100.000000% (792498 / 792498 blocks passed)
   VERDICT: PASS - ReplayData block validation passed (exit 0)
 ```
 
-(`02d4d478`; the 608,080 blocks include 9 deleted ones, which the pass rate
-does not score.)
+The denominator counts RepLayout and ClassNetCache blocks. Deletions
+are excluded. All 792,498 scored blocks passed here, even though 9,151
+RPC payloads remained unresolved. The reader retained those payloads.
+A `?` for `RPC payload lost` means the count preserved exceeds the count
+of failures, an accounting error that also contributes to
+`content_blocks_lost`.
 
-**Exit code**: `0` ReplayData block validation passed, `1` validation found a
-counted failure, `2` there was nothing to validate (no ReplayData blocks). A
-file it cannot read, an unsupported build and a wrong argument also exit 1, with
-an `error:` line and no `VERDICT`, so a file this command cannot read is never
-reported as a file that passed.
+A printed verdict gives exit 0 on a pass, 1 on counted failures and 2 if
+there are no RepLayout or ClassNetCache blocks to score. No content takes
+precedence over the failure count. An unreadable file, unsupported build or
+usage error produces an `error:` line and no `VERDICT`.
 
 - `ReplayData unread` (`replay_data_trailing_bytes` in the manifest and the
   diag JSON) counts ReplayData bytes no reader consumed (an outer chunk longer
@@ -244,17 +256,18 @@ reported as a file that passed.
   rejections discard payloads before block framing and are also reported there:
   they are excluded from the score and the exit verdict, so a pass does not
   establish end-to-end preservation.
-- Other counted transport failures fail the verdict: unfinished partials,
-  resource limits, bunches dropped because their channel had no open actor, and
-  package-map export bunches (`Package map exports:`; nothing after the exports
-  is read). A rejected partial open remains outside the block score. If it
-  displaced a live actor, that actor is retired. Later complete bunches dropped
-  on the unopened channel count as loss. An older partial open that fails on
-  completion cannot retire a newer actor. An explicit close on the final
-  fragment still closes the channel.
-- A pass means each measured block was decoded or explicitly preserved, not that
-  values have known types or meanings; `RPC unresolved/raw` includes whole
-  unparsed tails as well as unresolved standalone RPC blocks.
+- The verdict also fails on malformed packets, bad bunch headers, unfinished
+  partials, channel and partial resource limits, bunches dropped because their
+  channel had no open actor, and package-map export bunches. The reader
+  counts the latter under `Package map exports:` and stops reading that
+  bunch at the exports. A rejected partial open remains outside the block
+  score. If it displaced a live actor, that actor is retired. Later complete
+  bunches dropped on the unopened channel count as loss. An older partial
+  open that fails on completion cannot retire a newer actor. An explicit
+  close on the final fragment still closes the channel.
+- A pass covers the measured blocks. Values can still lack a known type
+  or meaning. `RPC unresolved/raw` includes whole unparsed tails and
+  unresolved standalone RPC blocks.
 - Validation prints up to 32 stream failures
   (`=== Stream failures (N shown) ===`) and always prints the
   `=== Diagnostic Events (N total) ===` header, even for an empty log. The
@@ -296,7 +309,12 @@ closure and resource limits. The unclassified and overclassified residuals are
 error events, not a rejected-fragment percentage (one fragment can trigger
 more than one cause).
 
-Payload samples are off by default; `--include-payloads` adds bounded decoded
+The `net_main` and `net_checkpoint` objects include `malformed_packet_bits`,
+`rep_layout_export_bits`, `package_map_tails` and `package_map_tail_bits`.
+See [Reader counters](RUST_API.md#scope-and-quality) for the counting rules.
+These four diagnostics are absent from the export manifest.
+
+Payload samples are off by default. `--include-payloads` adds bounded decoded
 byte samples (prefixes marked truncated). The file path and group identifiers
 remain in either output. A successful exit means the walk completed, not that
 the replay was lossless: use `validate` for the ReplayData verdict.
@@ -322,11 +340,10 @@ according to the filesystem's rules for newly created entries.
 `--checkpoints` reads the Checkpoint chunks too and **additionally** writes
 `checkpoint_fields`, `checkpoint_actors`, `checkpoint_net_guids`,
 `checkpoint_blocks`, `checkpoint_guid_entries`, `checkpoint_export_groups` and
-`checkpoint_export_fields` (`.parquet`). It is a separate pass reading roughly
-10% more of the file, and **with or without it the five original tables
-(`fields`, `movement`, `actors`, `net_guids`, `events`) are byte-for-byte
-identical.** `partials.parquet` is shared by both passes; checkpoint partial
-rejections land there too, distinguished by `source`.
+`checkpoint_export_fields` (`.parquet`). The separate checkpoint pass leaves
+`fields`, `movement`, `actors`, `net_guids` and `events` unchanged. Both passes
+share `partials.parquet`. Use `source` to distinguish them. Checkpoint movement
+is counted in the manifest and omitted from `movement.parquet`.
 
 #### If an export is interrupted
 
@@ -351,20 +368,19 @@ storage device, including how they persist newly created ancestor directories.
   sibling. Check the manifest and tables before recovering any leftover.
 - **The next export to the same `--out`** prints one warning per leftover
   and leaves it alone. Check for a running export before removing anything.
-- **The corpus tools never read a leftover as an export.**
-  `validate_type_evidence.py`, `summarize_value_coverage.py` and
+- **When scanning a directory of exports**, `validate_type_evidence.py`, `summarize_value_coverage.py` and
   `summarize_unresolved_fields.py` skip these names and list them under
   `skipped_generated_dirs`, as they do the `.working-*` directories of a killed
   `export_replays.py`; `export_scan.py` is the one definition. They also
   refuse a directory without `manifest.json`, since only a finished export has
   one.
 
-#### Lines to actually watch in the summary
+#### Export summary
 
-The `export` summary (`=== Export complete ===` and below) goes to **stderr**
-(`export` writes nothing to stdout); `validate` and `inspect` print to stdout
-(progress lines go to stderr), and `diag` prints its JSON to stdout unless
-`--json` is given. Redirect `2>` to capture an export summary.
+The `export` summary (`=== Export complete ===` and below) and progress
+lines go to **stderr**. Redirect `2>` to capture them. `export` leaves
+stdout empty. `inspect`, `validate` and `gameplay` print to stdout.
+`diag` prints JSON to stdout unless you supply `--json <path>`.
 
 ```
   Sink tally:       1299168 fields / 342990 RPCs / 2028 opens / 1799 closes / 608080 content blocks
@@ -381,12 +397,12 @@ The `export` summary (`=== Export complete ===` and below) goes to **stderr**
   ActorListActors refused: 0 parent updates with a mismatched declaration
   PlayspaceAuthPlayspaces refused: 0 parent updates with a mismatched declaration
   RPC param walks:  113215
-  Decode errors:    0        <- nonzero means an overlay type is wrong
+  Decode errors:    0        <- check type, layout and payload integrity
 ```
 
-(The lines appear in this order with others between them; `Decode errors`
-belongs to the overlay block printed after the counters. Values are
-`02d4d478`'s, a 13.01 replay, from `tools/baselines/export_02d4d478.json`.)
+The excerpt omits intervening lines. `Decode errors` appears in the
+overlay block after the counters. Figures come from the
+[13.01 reference export](../tools/baselines/export_02d4d478.json).
 
 `Sink tally` counts what the sink wrote (its `fields` equals the
 `fields.parquet` rows); `Route children` counts each measured array route's
@@ -432,20 +448,18 @@ member and handle.
   Typed:            85.3% (properties + RPC parameters)
 ```
 
-That figure is `02d4d478`'s, `overlay_decoded_ok / overlay_rows_offered` =
-843,283 / 988,995 (`tools/baselines/export_02d4d478.json`); it moves as overlay
-entries are added, so re-measure before quoting it. The denominator is **every
-row offered** to the overlay, replicated properties and RPC parameters alike,
-two populations with very different coverage (the descriptor set grew up
-property-first), so a ratio without its denominator makes added parameters read
-like a regression. **Untyped != lost**: for unknown properties `raw_bits`
-preserves the input (see [`fields.parquet`](#fieldsparquet)).
+The reference export reports `overlay_decoded_ok / overlay_rows_offered`,
+or 843,283 / 988,995. The denominator includes both replicated properties
+and RPC parameters offered to the overlay. Their coverage differs, so
+adding parameters can lower the ratio while improving the export. Always
+quote both counts and check the overlay revision. See [field
+rows](#fieldsparquet) for what `raw_bits` and the parent row preserve.
 
 ---
 
 ## 3. Output
 
-Measured on `02d4d478` (48,215,213 bytes):
+The 13.01 reference input was 48,215,213 bytes.
 
 | File | Rows | Bytes | Notes |
 |---|---|---|---|
@@ -464,14 +478,17 @@ Measured on `02d4d478` (48,215,213 bytes):
 | `checkpoint_export_fields.parquet` | 49,314 | 106,370 | requires `--checkpoints` |
 | `manifest.json` | -- | ~672,600 | varies: it records `elapsed_ms` |
 
-Use [`bench_export.py`](#analysis-helpers) to measure runtime on your machine.
-String columns are dictionary-encoded + ZSTD; other columns are PLAIN + ZSTD
-unless a dictionary measured smaller for that column ([per-table
-lists](PERFORMANCE_NOTES.md#dictionary-encoding-is-chosen-per-column)).
+Use [`bench_export.py`](#timing) to measure runtime on your machine.
+In the schemas below `?` means nullable. `str` denotes UTF-8, including Arrow
+dictionary columns. The Parquet writer uses ZSTD and enables dictionaries
+[per column](PERFORMANCE_NOTES.md#dictionary-encoding-is-chosen-per-column).
+The [Rust declarations](../crates/vrf-export/src/schema.rs) give the exact
+Arrow types and column order.
 
 ### `fields.parquet`
 
-Replicated properties and RPC parameters.
+Replicated properties, RPCs, parameters, raw preservation rows and expanded
+children. At most one `value_*` column is populated per row.
 
 | Column | Type | Description |
 |---|---|---|
@@ -479,14 +496,17 @@ Replicated properties and RPC parameters.
 | `packet_id` | u32 | Packet sequence number |
 | `channel_index` | u32 | Actor channel |
 | `actor_net_guid` | u32 | Actor NetGUID |
-| `object_net_guid` | u32? | Subobject NetGUID |
+| `object_net_guid` | u32? | Subobject NetGUID. Null means an actor block. A transmitted zero remains zero |
 | `group_path` | str | Export group path; expanded RPC parameters retain the enclosing `_ClassNetCache` group |
 | `handle` | u32 | Property handle, enclosing function handle for expanded RPC parameters/children, or 0 for synthesized struct members and `MultiContents` items |
-| `field_name` | str? | Name the replay declares for that handle |
-| `compatible_checksum` | u32? | The replay's own checksum for that handle -- see below |
+| `field_name` | str? | Declared name, qualified parameter, indexed path or reserved preservation marker. Null when unnamed |
+| `compatible_checksum` | u32? | Checksum from the relevant field or parameter declaration when available |
 | `bit_count` | u32 | Payload size in bits, or 0 for synthesized rows with no separate payload |
-| `raw_bits` | bytes? | Raw payload |
-| `value_i64` / `value_f64` / `value_bool` / `value_str` | | Only when the type is known; at most one per row |
+| `raw_bits` | bytes? | Retained payload. Use `bit_count` for its logical length |
+| `value_i64` | i64? | Integer or reference |
+| `value_f64` | f64? | Floating-point value |
+| `value_bool` | bool? | Boolean |
+| `value_str` | str? | Text or a structured value rendered as text |
 
 Children synthesized from `RoundResults`, `TeamEconomy`, `RoundInfos` and
 `MultiContents` carry a decoded value and an indexed name. They share the
@@ -500,38 +520,25 @@ parent, whose inner declaration handle differs from the exported enclosing
 function handle. Heal and overheal-decay references (`HealCauser`,
 `DecayCauser`, both RPCs' `EventInstigator` and `EventInstigatorPawn`) use
 `value_i64`: a `DecayCauser` of 0 is the null NetGUID, and `EventInstigator` is a
-PlayerController that never joins to `actors.parquet` (expected, not a decode
-fault). The player-state GUID words `A`..`D` are `UInt32`, so their `value_i64`
-is never negative even with the high bit set. Arrays are flattened
-(`Rounds[3].Reports[1].Interactions[0].DamageDealt`); filter with
-`LIKE 'Rounds[%].Reports[%].DamageDealt'`.
+PlayerController reference that may have no actor row. The player-state GUID
+words `A` through `D` are `UInt32`, so their `value_i64` values are nonnegative.
+Flattened names carry indices, for example
+`Rounds[3].Reports[1].Interactions[0].DamageDealt`. Filter with
+`LIKE 'Rounds[%].Reports[%].Interactions[%].DamageDealt'`.
 
-**`compatible_checksum` separates "nobody described this" from "we missed
-this".** Unreal hashes a property's type into it alongside its name, so it
-identifies the property across builds (the overlay already uses it as a
-last-resort type lookup). Bucket the untyped rows by it:
+Use `compatible_checksum` to investigate missing values. A matching
+`CHECKSUM_TYPES` entry is a **fallback**, and cannot override an explicit
+`Raw` or `Skip`, a stronger declaration or a failed decode. A field without
+a name may lack a permitted lookup. A missing table entry can still have a
+group-specific type. A null checksum says only that the exported row carries
+none. Expanded children can have separately checked declarations. See
+[overlay resolution](OVERLAY_RESOLUTION.md) and the
+[checksum audit](CHECKSUM_TYPES.md).
 
-| bucket | meaning |
-|---|---|
-| checksum present, **in** `CHECKSUM_TYPES` | the type is known and was not applied -- a resolution bug |
-| checksum present, **not** in the table | a real coverage gap: a described property nothing has typed |
-| **no checksum** | the row carries none; a nested member may still have a separate replay declaration |
-
-`None` means the third, not that the export failed to carry a value (targeting
-array children have null checksums though their member declaration is checked
-before decoding). Over 20 replays on 13.02 the split is 0.5% / 48.6% / 51.0% of
-10,062,142 untyped rows, and barely moves replay to replay. The middle bucket is
-a work list. Its largest member, `InputEventData`, now has a separate
-[variant reader](INPUT_EVENTS.md). An RPC whose parameters were resolved
-gets a checksum per parameter and lands in the second bucket; one whose payload
-could not be split is emitted whole with no declared handle and lands in the
-third (`ClientPlayOneShotEffectAtLocation.249` is a parameter -- the hardcoded
-FName index of `Rotation`, whose sibling `248` is typed `VectorDouble`).
-
-`raw_bits` is nullable: unnamed properties and unresolved whole RPC payloads
-keep it, while successfully decoded movement RPCs and synthesized child rows
-may be represented by their decoded output instead, so reinterpretation without
-re-parsing needs the raw payload to have survived. A ClassNetCache block whose
+A zero-bit marker can have null `raw_bits` or an empty buffer. A clean
+movement RPC keeps its bit count and omits the raw body. A failed or partial
+movement decode retains the whole RPC alongside any decoded prefix. Check
+for stored bytes before attempting reinterpretation. A ClassNetCache block whose
 group cannot be identified cannot be walked, so it is one **preservation row**
 (`field_name` `__vrfkit_unresolved_class_net_cache_payload__`, `handle`
 `u32::MAX`, the full payload in `raw_bits`), counted under `validate`'s
@@ -568,19 +575,17 @@ cm/s.
 | `yaw` / `pitch` | f32 | Rotation (degrees) |
 | `vel_x` / `vel_y` / `vel_z` | f32 | Velocity (cm/s) |
 | `timestamp` | u32 | Server tick |
-| `movement_state` | u8 | Posture byte |
+| `movement_state` | u8 | Transmitted state byte. See `bCrouchHeld` for posture evidence |
 | `move_type` | u8 | 0=variant0 (no velocity) / 1=variant1 (velocity) |
 
-- `timestamp` is a **128.0 Hz global server tick that resets at each round
-  boundary**: use it for in-round alignment, not as a global timeline (that is
-  `time_ms`).
+- Observed `timestamp` values follow a [128 Hz clock](DATA.md#the-tick-is-128-hz-by-a-313-pattern-not-by-alternating)
+  within rounds. Use `time_ms` for the replay timeline.
 - `movement_state` and `move_type` were constant (0, 1) on every row of a
-  527-replay 13.01-13.04 corpus; both are exported verbatim in case a build
-  breaks that. Posture detail is `bCrouchHeld` in `fields.parquet`.
-- `mode_flags` is omitted: it is assigned from the same local as
-  `movement_state`, so it would only add a byte-identical column on ~1.8M rows.
-  (The Rust API's opt-in `decode_movement_rpc_raw` does expose the raw wire
-  bytes; see [RUST_API.md](RUST_API.md#migrating-from-082-to-090).)
+  527-replay sample spanning 13.01, 13.02 and 13.04. Both values are
+  exported verbatim. Posture detail is `bCrouchHeld` in `fields.parquet`.
+- For additional wire fields and exact packet identities, see
+  [movement provenance](MOVEMENT_PROVENANCE.md). These companion values
+  are available from Rust and separate from the Parquet schema.
 
 ### `actors.parquet`
 
@@ -625,11 +630,11 @@ The timeline the server wrote itself, one row per Event chunk.
 
 | Column | Type | Description |
 |---|---|---|
-| `id` | | Event identifier |
+| `id` | str | Event identifier |
 | `group` | str | `characterDeath`, `characterUltimateUsed`, `roundStarted`, `spikePlanted`, `spikeDefused`, `spikeExploded`, `switchTeams` ... |
-| `metadata` | | Metadata |
-| `time1` / `time2` | | Timestamp pair |
-| `payload_size` | | Payload size |
+| `metadata` | str | Event metadata, possibly empty |
+| `time1` / `time2` | u32 | Header timestamps in milliseconds |
+| `payload_size` | i32 | Payload length in bytes |
 | `raw_payload` | bytes | Raw payload |
 | `word0` / `word1` | u32? | First two payload words |
 | `payload_tag` | u32? | Stable group tag, only for an exact known layout |
@@ -645,6 +650,9 @@ nullable overlay is populated atomically only when arity, tag, name and a
 1.001 ms time tolerance all match: for `characterDeath`, `(word0, word1)` is
 `(killer, killed)`; for `roundStarted`, `word0` is the round number. On any
 layout mismatch the overlay stays null and `raw_payload` keeps the original.
+The exporter uses `EventValidation::Layout`. Rust gameplay projections use
+`Strict`, which also checks the declared size, absence of trailing bytes and
+the enum name's terminator.
 
 For payload-validated analytics, a matching group, public enum name or
 integer tag selects an event for inspection. All three must agree with
@@ -671,7 +679,7 @@ block validation numerator. With `--checkpoints` both streams share it.
 | `channel_index` | u32 | Channel |
 | `channel_sequence` | i32 | The channel's reliable sequence, or the packet ID for an unreliable partial |
 | `open` / `close` / `dormant` / `replication_paused` / `reliable` / `partial` / `partial_initial` / `partial_final` / `has_package_map_exports` / `has_must_be_mapped_guids` | bool | Source bunch header flags |
-| `close_reason` | u8 | Source bunch close reason |
+| `close_reason` | u8 | Source bunch's raw close reason byte |
 | `source_payload_bit_count` | i32 | Source bunch's payload size in bits |
 | `bit_count` | u64 | Preserved bits |
 | `raw_bits` | bytes | The preserved bits; bits past `bit_count` in the last byte are zero |
@@ -685,17 +693,25 @@ rows`, `Checkpoint partial raw`) and the manifest (`quality.partial_rows` /
 
 ### `checkpoint_fields.parquet`
 
-The `fields.parquet` columns preceded by non-null `checkpoint_index` (UInt32,
-zero-based checkpoint chunk order) and `checkpoint_id` (Utf8, original wire
-ID). Each checkpoint has independent packet, channel and NetGUID state, so join
-on the checkpoint identity: a main-stream GUID matched by number alone does not
-identify the same actor. `checkpoint_actors.parquet` and
-`checkpoint_net_guids.parquet` carry the same two columns before their
-main-stream counterparts' columns; actor opens are snapshot observations, not
-spawns on the main timeline, and the GUID table records the cache after that
-checkpoint's frame walk (reset per checkpoint; wire IDs may repeat, the chunk
-index keeps snapshots distinct). Initial name-index path entries resolve through
-the zero-based table of literal paths earlier in the same checkpoint.
+Each checkpoint table starts with `checkpoint_index` (u32, zero-based chunk
+order) and `checkpoint_id` (str, original wire ID). Each snapshot has its own
+packet, channel and NetGUID state. Match the checkpoint identity before
+joining a GUID. Numeric equality with a main-stream GUID is insufficient.
+After these two columns, `checkpoint_fields.parquet` has the full
+[fields schema](#fieldsparquet).
+
+### `checkpoint_actors.parquet`
+
+The two checkpoint columns followed by the [actor columns](#actorsparquet).
+Opens describe actors observed in that snapshot. They do not establish a
+spawn time on the main timeline.
+
+### `checkpoint_net_guids.parquet`
+
+The two checkpoint columns followed by the [registry columns](#net_guidsparquet).
+This is the final cache after that snapshot's frame walk. Use
+[the declaration tables](#checkpoint-schema-declarations) for the initial
+entries, including any later replaced in the cache.
 
 Use the index to join snapshot tables within a replay. Fields and supporting
 rows for one index must agree on a nonempty text ID. For example, the armor,
@@ -705,29 +721,60 @@ ID at two indices still describes two independent snapshots.
 
 ### `checkpoint_blocks.parquet`
 
-One row per checkpoint content block, including deleted blocks and blocks that
-emit no fields; `block_index` restarts at zero per checkpoint. `field_row_start`
-is a zero-based physical row offset in the whole `checkpoint_fields.parquet`
-and `field_row_count` includes raw parents and additive children (zero is a
-real empty interval). The table keeps actor/object/class GUIDs, header flags,
-the resolved group, the resolver branch and the GUID paths available at that
-moment (shared with the GUID cache, so a row costs no copy). `resolution_memo_hit`
-marks a cached resolution; its source still describes the original branch. A
-null `class_net_guid` means the header carried none, zero means the invalid
-GUID was read. These are lookup observations, not proof that an unresolved
-numeric group is the enclosing actor's class.
+One row per checkpoint content block, including deletions and blocks with
+no fields. The two checkpoint columns are followed by these columns.
+
+| Column | Type | Description |
+|---|---|---|
+| `block_index` | u32 | Zero-based block within this snapshot |
+| `time_ms` / `packet_id` / `channel_index` / `actor_net_guid` | u32 | Packet time, ordinal, channel and actor within this snapshot |
+| `object_net_guid` / `class_net_guid` / `outer_net_guid` | u32? | Subobject, header class and effective outer. An absent GUID and a transmitted zero are distinct |
+| `has_rep_layout` / `is_actor` / `is_deleted` / `is_stably_named` | bool | Content-block header flags |
+| `delete_flags` | u8 | Raw flags, meaningful for a deletion |
+| `resolved_group_path` / `group_resolution_source` | str | Selected group or placeholder, and the branch that selected it |
+| `group_declared` / `resolution_memo_hit` | bool | Whether the group was declared and whether the lookup reused a cached result |
+| `function_count` | u32 | ClassNetCache function count used by the decoder |
+| `function_count_source` | str | How the decoder selected the count |
+| `actor_archetype_path` / `actor_archetype_outer_path` | str? | Archetype and its outer at resolution time |
+| `actor_guid_path` / `class_guid_path` / `object_guid_path` / `object_outer_path` | str? | Available paths at resolution time. A numeric group alone cannot identify an actor class |
+| `field_row_start` | u64 | Zero-based physical row in the entire `checkpoint_fields.parquet` file |
+| `field_row_count` | u32 | Raw parents and children in this block. Zero means an empty interval |
 
 ### Checkpoint schema declarations
 
-Three tables preserve the declarations before each checkpoint's frame. All
-carry `checkpoint_index` and `checkpoint_id` (join on index; the wire ID may
-repeat).
+Each table starts with the same two checkpoint columns. Join on
+`checkpoint_index` and verify the wire ID. The remaining columns preserve
+declarations made before each checkpoint frame.
 
-| Table | Preserved columns after checkpoint identity |
-|---|---|
-| `checkpoint_guid_entries.parquet` | `ordinal`, `net_guid`, `outer_net_guid`, `path_is_string`, `literal_path`, `name_index`, `flags` |
-| `checkpoint_export_groups.parquet` | `ordinal`, `path_name_index`, `group_path`, `declared_slots` |
-| `checkpoint_export_fields.parquet` | `group_ordinal`, `path_name_index`, `slot`, `handle`, `compatible_checksum`, `rendered_name`, `exported_flag`, `fname_kind`, `fname_base`, `fname_index`, `fname_number` |
+#### `checkpoint_guid_entries.parquet`
+
+| Column | Type | Description |
+|---|---|---|
+| `ordinal` / `net_guid` / `outer_net_guid` | u32 | Wire order, declared GUID and raw outer including zero |
+| `path_is_string` | bool | True for a literal path |
+| `literal_path` | str? | Present for a literal |
+| `name_index` | u32? | Index among preceding literals for a reference |
+| `flags` | u8 | Original flags byte |
+
+#### `checkpoint_export_groups.parquet`
+
+| Column | Type | Description |
+|---|---|---|
+| `ordinal` / `path_name_index` | u32 | Declaration order and group path index |
+| `group_path` | str | Declared path |
+| `declared_slots` | u32 | Number of slots including holes |
+
+#### `checkpoint_export_fields.parquet`
+
+| Column | Type | Description |
+|---|---|---|
+| `group_ordinal` / `path_name_index` | u32 | Declaring group's ordinal and path index |
+| `slot` / `handle` / `compatible_checksum` | u32 | Slot in the group, wire handle and property checksum |
+| `rendered_name` | str | Parser rendering of the name |
+| `exported_flag` / `fname_kind` | u8 | Original export and FName flags |
+| `fname_base` | str? | Inline name base |
+| `fname_index` | u32? | Hardcoded name index |
+| `fname_number` | i32? | Inline name instance number |
 
 GUID entry order is the initial wire order, including entries later overwritten
 in the cache (`checkpoint_net_guids.parquet` still describes the cache after the
@@ -751,59 +798,67 @@ remaining provenance limit: [Checkpoint path resolution](CHECKPOINT_PATH_RESOLUT
 
 ### `manifest.json`
 
-The full ReplayInfo plus the header, statistics, and **every export group the
-replay declares** (`net_field_export_groups`; 475 for `02d4d478`, the
-handle-to-name mapping). `game_specific_data` carries the `playerLoadouts` JSON
-(per-subject-UUID `characterId`, skins, sprays). `timestamp_ticks` is a UE
-`FDateTime` (100-nanosecond ticks since 0001-01-01), **not** a Windows FILETIME
-(read as one it gives the year 3626).
+The manifest includes source metadata, ReplayInfo and header fields,
+counts, quality counters, players and the final main-stream schema.
+`net_field_export_groups` lists populated handles, names and checksums
+for each group. The [12.09 example](#inspect) has 500 groups and the
+[13.01 reference export](#export-summary) has 475. For earlier declarations see [field declaration chronology](RUST_API.md#field-declaration-chronology).
 
-Version and header keys (0.9.0; the entries themselves are
-[`inspect --json`](#inspect)'s): `info_network_version` (the info section's
-unvalidated copy, 480767974 on `02d4d478`), `header_network_version` (the
-header's validated copy, 19), `engine_network_protocol_version` (32),
-`network_checksum`, `game_network_protocol_version`, `custom_version_count`,
-`info_custom_version_count` and `valorant_header_extension` (the 12.06+
-extension text; `null` for the legacy layout and for an extension that is not
-exactly one NUL-terminated string).
+**Keep the manifest private.** `source_file` can reveal the input path.
+`game_specific_data` can contain `playerLoadouts`, including account
+identifiers, characters and cosmetics. `timestamp_ticks` counts
+100-nanosecond intervals since 0001-01-01 (UE `FDateTime`).
 
-The `players` array gives each `BombPlayerState` actor's triple:
+Version fields follow [`inspect --json`](#inspect). `info_network_version`
+is the unvalidated ReplayInfo value. Read `header_network_version` for
+the validated header value. `engine_network_protocol_version`,
+`network_checksum`, `game_network_protocol_version`,
+`custom_version_count` and `info_custom_version_count` are separate
+fields. `valorant_header_extension` contains the 12.06+ extension text
+when it is exactly one NUL-terminated string. It is null for other
+encodings and the legacy layout.
+
+`players` summarizes observed PlayerStates, including the Swiftplay alias.
 
 | Field | Description |
 |---|---|
-| `actor_net_guid` | BombPlayerState actor NetGUID |
-| `subject` | Account UUID |
-| `character_net_guid` | The last non-zero `SpawnedCharacter` NetGUID |
-| `character_net_guids` | Every non-zero `SpawnedCharacter` value in write order: a reconnect gives a player a second pawn |
+| `actor_net_guid` | PlayerState actor NetGUID |
+| `subject` | Last captured account subject, or null |
+| `character_net_guid` | Last nonzero `SpawnedCharacter`, or null |
+| `character_net_guids` | Distinct nonzero `SpawnedCharacter` values, ordered by their last write |
 
-`character_net_guid` exactly matches `movement.parquet`'s, so actor-level
-tables join on a stable account identifier. **When two players pick the same
-agent**, `playerLoadouts`'s `characterId` cannot tell them apart; `subject` can.
+A reconnect can change a player's body. A final pawn alone will miss earlier
+movement. Use the [identity timeline](GAMEPLAY_API.md#packet-scoped-body-identity-and-movement)
+for time-aware joins. Check for absent or conflicting evidence before
+assigning an account. The agent's `characterId` can be shared by players.
 
 #### `quality` -- the completeness accounting
 
-Every loss and fallback counter for the run, including the checkpoint pass when
-`--checkpoints` is used. One key is the verdict and the rest the evidence:
+Inspect the main counters and the separate `quality.checkpoints` object
+when `--checkpoints` is enabled. A complete export can still report losses.
+The four [additional framing measurements](#diag) and optional
+[Rust wire observations](RUST_API.md#declaration-checked-wire-values) are
+outside this manifest.
 
 | Field | Meaning |
 |---|---|
 | `content_blocks_lost` | Content blocks whose payload never reached the tables. **Non-zero means the exported tables are missing replicated state.** |
 | `unknown_chunks` | Chunks of a type no reader knows, printed as `Unknown chunks:` by `export` and `validate`. |
-| `net`, `sink` (and under `checkpoints`) | Every replication and sink counter, zeros included: among them the ten `partial_*` cause counters (`partial_missing_initial` with its `_final`, `_reliable` and `_bits` breakdowns, `partial_overlapping_initial`, `partial_mismatched_continuation`, `partial_non_byte_aligned`, `partial_payload_overrun`, `partial_channel_close`, `partial_resource_limit_failures`) and `fields_emitted` (the `fields.parquet` rows, the `Sink tally` figure). The derived `partial_unclassified_errors` / `partial_overclassified_errors` residuals are not manifest keys: they appear in `diag` JSON and on the `Partial causes:` line. |
+| `net`, `sink` (and under `checkpoints`) | Flat replication and sink counters, zeros included. Examples include the ten `partial_*` cause counters (`partial_missing_initial` with its `_final`, `_reliable` and `_bits` breakdowns, `partial_overlapping_initial`, `partial_mismatched_continuation`, `partial_non_byte_aligned`, `partial_payload_overrun`, `partial_channel_close`, `partial_resource_limit_failures`) and `fields_emitted` (the `fields.parquet` rows, the `Sink tally` figure). The derived `partial_unclassified_errors` / `partial_overclassified_errors` residuals are not manifest keys: they appear in `diag` JSON and on the `Partial causes:` line. |
 | `event_payloads_decoded` | Event payloads whose exact known arity, tag, public enum name and time relation populated the structural overlay. |
 | `event_payload_unknown_groups` | Event groups outside that measured vocabulary; their raw payload remains preserved. |
 | `event_layout_mismatches` | Known groups that failed any structural guard; all nullable overlay columns remain empty. |
 | `movement_skipped_properties`, `movement_skipped_property_bits`, `movement_fast_forward_flags` | In both passes, the first two count unknown properties and their payload bits. The third counts one-bit top-level handle 0 occurrences. |
-| `array_leaf_refusals` | Both `sink` blocks and both summary passes report measured array members rejected by their name, checksum, width or overlay, including zero. The corpus checks require zero. See [the leaf rules](DATA.md#structured-array-routes). |
+| `array_leaf_refusals` | Both `sink` blocks and both summary passes report measured array members rejected by their name, checksum, width or overlay, including zero. The corpus checks require zero. See [the leaf rules](DATA.md#structured-array-children). |
 | `movement_component_streams`, `movement_component_complete`, `movement_component_errors`, `movement_component_empty` | In each `sink` block: native component attempts, complete decodes, failures and complete empty arrays. Attempts must equal complete decodes plus failures; unsupported bodies count as failures and preserve the whole raw RPC alongside any decoded movement prefix. |
 | `movement_component_envelopes`, `movement_component_payload_bytes`, `movement_component_unused_bits` | Valid signed-32-bit native envelopes, their payload bytes and declared unused high bits (outside the logical payload). A valid envelope can still hold an unsupported or malformed body. |
 | `movement_component_input_headers`, `movement_component_discrepancy_headers` | Recognized A3 input headers and optional A4 discrepancy headers; only header-only bodies are decoded. They replace the former tail/trailer counters ([migration](NATIVE_MOVEMENT_COMPONENTS.md#counter-and-source-api-migration)). |
 | `route_children_*` | In each `sink` block, one required key per measured array route, present even at zero: `player_information`, `tracked_rewards`, `selected_v2`, `kill_data`, `server_active_effects`, `requested_ignore_actors`, `active_blinds`, `projectile_path`, `focus_projectiles` and, since 0.9.0, `visible_character_overrides`, `auth_using_characters`, `spawned_attributes` and, after 0.9.0, `spotted_characters`, `ability_effect_locations`, `actor_list_actors`, `playspace_auth_playspaces`, `attach_children`, `attachment_data_assets`. The original raw parent stays beside the child rows. |
 | `active_blinds_empty_trailers`, `visible_character_overrides_empty_trailers`, `focus_projectiles_empty_trailers`, `actor_list_actors_empty_trailers`, `playspace_auth_playspaces_empty_trailers`, `attach_children_empty_trailers`, `attachment_data_assets_empty_trailers` | In each `sink` block: empty deltas of that route whose one trailing zero byte the strict array walker was spared; the parent row keeps it. Printed as `ActiveBlinds trailers:`, `VisibleOverrides trailers:`, `FocusProjectiles trailers:`, `ActorListActors trailers:`, `PlayspaceAuthPlayspaces trailers:`, `AttachChildren trailers:`, `AttachmentDataAssets trailers:` (and `Checkpoint ...`), required even at zero. |
 | `ability_effect_locations_empty_trailers` | In each `sink` block: empty `EffectLocations` deltas whose one trailing zero byte was spared (the parent row keeps it). Printed as `EffectLocations trailers:` (`Checkpoint EffectLocations trailers:`), required even at zero; absent from an older executable's output, never read as zero. |
-| `focus_projectiles_declaration_refusals`, `actor_list_actors_declaration_refusals`, `playspace_auth_playspaces_declaration_refusals`, `attach_children_declaration_refusals`, `attachment_data_assets_declaration_refusals` | In each `sink` block: parent updates routed on an admitted build whose live declarations do not match the measured parent/member pair; the raw parent remains, no child. Printed as `FocusProjectiles refused:`, `ActorListActors refused:`, `PlayspaceAuthPlayspaces refused:`, `AttachChildren refused:`, `AttachmentDataAssets refused:` (and `Checkpoint ...`), required even at zero. See [the routes](archive/PHASE_C_FOCUS_PROJECTILES.md). |
+| `focus_projectiles_declaration_refusals`, `actor_list_actors_declaration_refusals`, `playspace_auth_playspaces_declaration_refusals`, `attach_children_declaration_refusals`, `attachment_data_assets_declaration_refusals` | In each `sink` block, these count admitted parent updates with a declaration mismatch. Only the raw parent remains. The log uses `FocusProjectiles refused:`, `ActorListActors refused:`, `PlayspaceAuthPlayspaces refused:`, `AttachChildren refused:`, `AttachmentDataAssets refused:` (and `Checkpoint ...`), required even at zero. See [the routes](DATA.md#structured-array-children). |
 | `frame_non_finite_times` | DemoFrames whose time was NaN or infinite (their packets carry 0 ms); `checkpoints.checkpoint_frame_non_finite_times` counts the snapshot frames. Printed as `Frame times:` (`Checkpoint frame times:`), and by `validate`. |
-| `checkpoints.checkpoint_trailing_bytes` | Checkpoint bytes no reader consumed (bytes after an archive inside its chunk, archive bytes the Oodle codec never read): the twin of `replay_data_trailing_bytes`. Printed as `Trailing bytes:` under `=== Checkpoints ===` and in `diag --json` as `checkpoint_meta.trailing_bytes`. 0 in all 19,166 checkpoint archives of 1,014 replays, 11.06-13.06; `verify_build_corpus.py` fails a replay where it is not. |
+| `checkpoints.checkpoint_trailing_bytes` | Checkpoint bytes no reader consumed (bytes after an archive inside its chunk, archive bytes the Oodle codec never read): the twin of `replay_data_trailing_bytes`. Printed as `Trailing bytes:` under `=== Checkpoints ===` and in `diag --json` as `checkpoint_meta.trailing_bytes`. `verify_build_corpus.py` requires zero in both the manifest and the printed summary. |
 
 Beside `quality`, `dropped_field_exports`, `replaced_export_groups` and
 `renamed_field_exports` count net-field exports the cache could not place and
@@ -844,7 +899,7 @@ Take only the layer you need. Every crate is `#![forbid(unsafe_code)]`, and
 
 | Layer | Crate | Feature flags |
 |---|---|---|
-| Bit reader / UE wire format | `vrf-bitio` | `alloc` (default; drop it for `no_std`) |
+| Bit reader / UE wire format | `vrf-bitio` | `alloc` (default, enables allocating string readers). Non-test builds always use `no_std` |
 | Payload transform (29 builds) | `vrf-transform` | none |
 | Container (info/header/chunk/event/checkpoint, Oodle) | `vrf-container` | `oodle` `event` `checkpoint` |
 | DemoFrame traversal | `vrf-frame` | none |
@@ -852,19 +907,20 @@ Take only the layer you need. Every crate is `#![forbid(unsafe_code)]`, and
 | Replication (packet/bunch/content block/field) | `vrf-net` | `diagnostics` (kept for compatibility; diagnostics are always on) |
 | Field decoder + nested arrays + type overlay + effects | `vrf-decode` | `array` `effect` `overlay` `structs` |
 | Movement decoder | `vrf-movement` | none |
-| Parquet writer | `vrf-export` | `parquet` + per-table |
+| Parquet writer | `vrf-export` | `parquet`, `fields`, `movement`, `actors`, `net-guids`, `events`, `partials`, `checkpoint-context`. Optional `snappy` enables reading that codec when Parquet is present |
 | Main/checkpoint reader and CLI | `vrfkit` | `export` (default; optional for the reader) |
 
-ZSTD is deliberately *not* feature-gated out: every writer picks it, so
-disabling it would produce files this crate could not explain. CI compiles every
-crate's core-only build and each feature alone, a matrix derived from `cargo
+Every enabled Parquet writer compresses with ZSTD. For packages with features,
+CI compiles the core-only build and each feature alone, a matrix derived from `cargo
 metadata` ([`CONTRIBUTING.md`](../CONTRIBUTING.md#before-you-open-a-pr)).
 
 ---
 
 ## 5. `tools/` reference
 
-`pip install -r requirements.txt` first (pyarrow, numpy); everything below needs it.
+Use Python 3.11+ and install the analysis dependencies with
+`python -m pip install -r requirements.txt`. Some checks use only the standard
+library. Tools for local native evidence have additional prerequisites.
 
 ### Generators
 
@@ -875,7 +931,7 @@ maintained in the repository.
 | Script | Produces |
 |---|---|
 | `apply_type_corrections.py` | Pins measured types in `table.rs` (sets, inserts, sorts, resyncs the length) |
-| `extract_checksum_types.py` | `crates/vrf-decode/src/checksum_table.rs`: `compatible_checksum` -> `FieldType`, learned from the fields the overlay table already declares, from an export directory (checksums come from the replay). A write **merges** fresh mappings and stores disputed checksums in the same generated file so narrower runs cannot relearn them. Repeat `--export` to widen the basis. `--check` compares all shared entries and requires at least one. CI sets `--min-overlap 375` on the three public fixtures. A committed type changes only on purpose: when a correction retypes a checksum's donors, the merge refuses the disagreement until `--retype CHECKSUM` names it (write mode, real disagreements only) |
+| `extract_checksum_types.py` | `crates/vrf-decode/src/checksum_table.rs`: `compatible_checksum` -> `FieldType`, learned from the fields the overlay table already declares, from an export directory (checksums come from the replay). A write **merges** fresh mappings and stores disputed checksums in the same generated file so narrower runs cannot relearn them. Repeat `--export` to widen the basis. `--check` compares shared entries and requires at least one. CI sets `--min-overlap 375` on the three public fixtures. A committed type changes only on purpose: when a correction retypes a checksum's donors, the merge refuses the disagreement until `--retype CHECKSUM` names it (write mode, real disagreements only) |
 | `generate_scoped_types.py` | `crates/vrf-decode/src/scoped_types.rs` from the reviewed `tools/fixtures/scoped_type_evidence.json`; it owns that fixture's layout (write mode rewrites the fixture into it, `--check` fails on any other layout) |
 
 Each `apply_type_corrections.py` pin sets its entry's type, inserting an absent
@@ -921,7 +977,7 @@ and accepts only the measured packed zero velocity.
 | `validate_corpus.py` | Framing (preserved corpus, top level; `--recursive` for subdirectories), and every replay that still skips bits, most first. A replay with 0 content blocks is an error, an empty corpus exits 2 |
 | `validate_metrics_corpus.py` | Keep inputs and pinned summaries outside the work folders and separate from `out/xval_summary.json`. Both sides must contain metric sections. `--expect-exact FILE` requires a nonempty list of distinct metric sections in `always_exact`. Each must match on every replay, including number types (`1` differs from `1.0`). References without a replay are counted. Discovery accepts any case for the `.vrf` suffix and checks files only. An exact `<id>.vrf` wins, and multiple fallback spellings are ambiguous |
 | `check_corpus_baseline.py` | Per-build corpus baseline (`--jobs` parallelizes). A `--corpus` that is not a directory exits 2 |
-| `check_export_baseline.py` | Export counters + per-file rows/bytes/SHA-256 content identity, and the `Sink tally` fields against the `fields.parquet` rows; with `--checkpoints`, also every checkpoint GUID path against the main stream's own declaration ([method](CHECKPOINT_PATH_RESOLUTION.md#cross-check-against-the-main-stream)) |
+| `check_export_baseline.py` | Checks export counters, row counts, bytes and SHA-256 digests for each file. Compares `Sink tally` fields with `fields.parquet` rows. With `--checkpoints`, [rebuilds checkpoint GUID paths](CHECKPOINT_PATH_RESOLUTION.md#cross-check-against-the-main-stream) and compares them with main-stream declarations. |
 | `check_baseline_schemas.py` | All committed baseline schemas, measured SHA-256 hashes, and cross-file replay/counter/table identities |
 | `check_decode_errors_corpus.py` | Overlay type errors, struct blob failures, array errors, leaf refusals and decode errors, truncated RPCs, movement failures, unwalked CNC brute-force payloads and native component failures (the zero-required counters of `verify_build_corpus.py`), plus every network loss counter of that audit in the main pass and, with `--checkpoints`, in the checkpoint pass (malformed packets, bunch headers, framing, partial reassembly, reopens, unopened channels, resource limits, unread exports), and envelope/header counter consistency. Preserved RPC payloads, main-pass `RPC suffix bits` and `Checkpoint loss` skipped bits are legitimately nonzero: printed here, never gated. Fails when a work counter behind a gate never moves; gates lacking observed work print as unbacked. Top level; `--recursive` for subdirectories, `--checkpoints` to also decode Checkpoint chunks |
 | `corpus_scan.py` | Not a check: the `.vrf` discovery `validate_corpus.py` and `check_decode_errors_corpus.py` share, so the two cannot glob a directory differently without saying so (non-recursive by default) |
@@ -943,8 +999,8 @@ and accepts only the measured packed zero velocity.
 | `entry_catalog.py` | Reads overlay entries, remaps and measured routes for `check_entry_survival.py`. It matches declarations within each build and keeps regional releases distinct. |
 | `doc_claims.py` | Checks the documented build matrix, transform case counts, table sizes and platform-specific test counts for `check_docs.py`. |
 | `overlay_mirror.py` | Not a check: the Python mirror of the overlay shared by `check_checksum_types.py` and `check_entry_survival.py`. It parses `table.rs`, the generated `scoped_types.rs` and `checksum_table.rs` and the `overlay.rs` constants, refuses any table that does not parse whole, and follows `overlay::resolve_entry`'s order |
-| `check_metrics_baseline.py` | **Semantics**: rounds, score, K/D/A |
-| `compare_combat_report.py` | Metrics-input multiset |
+| `check_metrics_baseline.py` | Round, score and K/D/A invariants and pinned values using a separate valplay checkout |
+| `compare_combat_report.py` | Value multisets for ten combat-report path shapes used as metrics inputs |
 | `compare_rpc_params.py` | RPC parameters and records against the C# export, with its listed expected differences |
 | `compare_with_csharp.py` | Same-input C# comparison with matching count units and unique packet/character/movement-time joins. `--out` writes the report outside the export directory (omitting it writes `comparison_report.txt` inside, which makes a later `vrfkit export --out` refuse that directory). Unknown and ambiguous matches stay explicit, and rows with a non-finite value are counted and left out of the statistic; exit 0 is report coverage, not value equality, 1 means a comparison measured nothing and 2 bad input or an unwritable report ([scope](REFERENCE_COMPARISON.md)) |
 | `compare_movement_provenance.py` | Gates complete latest-update correspondence on actual initial-packet, actor/object/channel and wire update identities: unique groups, contiguous move counts, exact scalar and f32-bit parity; aggregates only ([MOVEMENT_COMPARISON.md](MOVEMENT_COMPARISON.md)) |
@@ -954,7 +1010,7 @@ and accepts only the measured packed zero velocity.
 | `movement_cues.py`, `movement_cue_routes.py` | Check one-shot and continuous effect containers, clock offsets and explicit recipient managers |
 | `check_effect_decoder.py` | Effect decoder (12 cases), run by `tools/tests/test_check_effect_decoder.py`; no command line of its own |
 | `check_ascii.py` | Rust source ASCII sweep |
-| `check_docs.py` | This document itself (below) |
+| `check_docs.py` | Repository links, source references, registered builds, tables and test counts. See below |
 | `atomic_io.py` | Internal containment, recursive-removal, atomic-replacement, streamed JSON and Parquet-CLI helpers shared by mutating tools |
 
 `validate_corpus.py` and `check_decode_errors_corpus.py` print a `corpus scope:`
@@ -964,17 +1020,13 @@ too) and how many linked directories it did not follow; pass `--recursive` on
 both when they must agree on a wider corpus. `export_replays.py` prints the same
 line for its top-level scan.
 
-`check_docs.py` checks this document and the others it lists: every `tools/`
-script mentioned, every crate in a table row, every link and `#anchor`
-resolving (link text may wrap), no Hangul or U+FFFD (a mis-decoded byte) in any checked doc, and the
-live value of each number it can re-derive in the phrasings it reads: the
-overlay and handle table sizes, the
-measured array route count (stated in README, USAGE and DATA), the test counts, the release version, the reference replay's printed overlay
-counters, `Typed` ratio and export rows/bytes, the build table's clean/checked
-counts, BUILD_VERIFICATION.md's transform-vector counts and the counts its
-`MEASURED_RE` names. Any other figure, DATA.md's measurements among them, is a
-measurement nothing re-runs, and nothing checks it. A stale sentence compiles
-and passes every test.
+`check_docs.py` checks the tool and crate lists, Markdown links and anchors,
+tracked source references into `docs/` and selected numerical claims. It
+checks registered builds, reference export sizes, overlay counters, version
+labels, transform evidence and measured route counts against repository data.
+It rejects Hangul and U+FFFD in the checked documents. The full run compares
+host test counts. The fast run checks consistency without running tests.
+Neither mode repeats the historical replay or benchmark measurements.
 
 ```bash
 python tools/check_docs.py           # also runs the test suites to compare counts
@@ -990,15 +1042,16 @@ which is where `KNOWN_SUBOBJECT_CLASS_PATHS` in
 shares them with every other handle, and writes only the requested listing.
 Use a regular file outside the input Paks tree for `--out`. The extractor
 resolves the parent, rejects links at the file name, and publishes by
-renaming a completed temporary file in that directory.
+renaming a completed temporary file in that directory. Set `VALORANT_DIR`
+to the installation directory containing `live`.
 
 ```bash
 cargo +1.86.0 build --release -p extract-component-classes --locked
 target/release/extract-component-classes \
-    "<VALORANT>/live/ShooterGame/Content/Paks" --out classes.tsv
+    "$VALORANT_DIR/live/ShooterGame/Content/Paks" --out classes.tsv
 # one lookup, JSON with provenance and every counter:
 target/release/extract-component-classes \
-    "<VALORANT>/live/ShooterGame/Content/Paks" --format json --name ZoomStateMachine
+    "$VALORANT_DIR/live/ShooterGame/Content/Paks" --format json --name ZoomStateMachine
 ```
 
 One row per component template, sorted: `instance` (the name the replay sends),
@@ -1049,26 +1102,30 @@ classify the RPC as a shot.
 
 ### Reading preserved windows
 
-Start with a `vrfkit export` made with `--checkpoints` to use all of these
-readers. The action, plain hold and item sequence readers also accept a main-only
-export. Give each command its own **new** output directory outside the
+Start with a `vrfkit export` made with `--checkpoints`. The action, plain
+hold and item sequence readers also accept a main-only export. For item
+sequences, choose one of the [15 builds with controller captures](INPUT_EVENTS.md#slots-and-item-references)
+and check the capture declarations. Earlier builds through 12.07 lack
+that layout. The examples below use `match-export` as the input directory.
+For levitation and hold interactions, omit `--with-effects` to skip the
+additional effects analysis. Give each command its own **new** output directory outside the
 export. The commands publish NDJSON and a receipt with input and output
 hashes. A rejected window stays available for inspection, and the command
 returns nonzero. Check the receipt even when the process succeeds. A replay
 can lack a stream or a particular kind of actor entirely.
 
 ```bash
-python tools/extract_gameplay_effects.py --export-dir <export> --out-dir <effects>
-python tools/extract_cast_effects.py --export-dir <export> --out-dir <casts>
-python tools/extract_patch_effects.py --export-dir <export> --out-dir <patches>
-python tools/extract_patch_geometry.py --export-dir <export> --out-dir <geometry>
-python tools/extract_cellular_patches.py --export-dir <export> --out-dir <cellular>
-python tools/extract_levitation.py --export-dir <export> --out-dir <lift> [--with-effects]
-python tools/extract_input_actions.py --export-dir <export> --out-dir <actions>
-python tools/extract_item_sequences.py --export-dir <export> --out-dir <sequences>
-python tools/extract_slot_modifiers.py --export-dir <export> --out-dir <modifiers>
-python tools/extract_hold_interactions.py --export-dir <export> --out-dir <holds> [--with-effects]
-python tools/extract_recovered_rpcs.py --export-dir <export> --out-dir <calls>
+python tools/extract_gameplay_effects.py --export-dir match-export --out-dir effects
+python tools/extract_cast_effects.py --export-dir match-export --out-dir casts
+python tools/extract_patch_effects.py --export-dir match-export --out-dir patches
+python tools/extract_patch_geometry.py --export-dir match-export --out-dir geometry
+python tools/extract_cellular_patches.py --export-dir match-export --out-dir cellular
+python tools/extract_levitation.py --export-dir match-export --out-dir lift --with-effects
+python tools/extract_input_actions.py --export-dir match-export --out-dir actions
+python tools/extract_item_sequences.py --export-dir match-export --out-dir sequences
+python tools/extract_slot_modifiers.py --export-dir match-export --out-dir modifiers
+python tools/extract_hold_interactions.py --export-dir match-export --out-dir holds --with-effects
+python tools/extract_recovered_rpcs.py --export-dir match-export --out-dir calls
 ```
 
 | Reader | What to open |
@@ -1219,15 +1276,15 @@ cast or section could not be linked. Use `health/balances.ndjson` to check
 the section, and `clocks.ndjson` to look up a sampled game time.
 
 ```bash
-python tools/extract_ability_outcomes.py --export-dir <export> --out-dir <outcomes>
-python tools/extract_effect_states.py --export-dir <export> --out-dir <timeline> --with-checkpoints
-python tools/extract_aim_targets.py --export-dir <export> --out-dir <targets> --with-checkpoints
-python tools/extract_ability_resources.py --export-dir <export> --out-dir <resources> --with-checkpoints
-python tools/extract_smoke_aim.py --export-dir <export> --out-dir <smokes> --with-checkpoints
-python tools/extract_blinds.py --export-dir <export> --out-dir <blinds> --with-checkpoints
-python tools/extract_lives.py --export-dir <export> --out-dir <lives> --with-checkpoints
-python tools/extract_round_participants.py --export-dir <export> --out-dir <participants> --with-checkpoints
-python tools/extract_respawn_counts.py --export-dir <export> --out-dir <respawn-counts>
+python tools/extract_ability_outcomes.py --export-dir match-export --out-dir outcomes
+python tools/extract_effect_states.py --export-dir match-export --out-dir timeline --with-checkpoints
+python tools/extract_aim_targets.py --export-dir match-export --out-dir targets --with-checkpoints
+python tools/extract_ability_resources.py --export-dir match-export --out-dir resources --with-checkpoints
+python tools/extract_smoke_aim.py --export-dir match-export --out-dir smokes --with-checkpoints
+python tools/extract_blinds.py --export-dir match-export --out-dir blinds --with-checkpoints
+python tools/extract_lives.py --export-dir match-export --out-dir lives --with-checkpoints
+python tools/extract_round_participants.py --export-dir match-export --out-dir participants --with-checkpoints
+python tools/extract_respawn_counts.py --export-dir match-export --out-dir respawn-counts
 ```
 
 For a checkpoint export, use
@@ -1311,9 +1368,9 @@ checkpoint export and generate the trace from **the same replay**. The
 numeric IDs in a trace cannot establish source identity. Keep it private.
 
 ```bash
-python tools/check_preserved_windows.py --export-dir <export>
-cargo run --release --locked -p vrfkit --example field_exports -- <file.vrf> > <trace.tsv>
-python tools/check_rpc_frames.py --export-dir <export> --trace <trace.tsv>
+python tools/check_preserved_windows.py --export-dir match-export
+cargo +1.86.0 run --release --locked -p vrfkit --example field_exports -- match.vrf > trace.tsv
+python tools/check_rpc_frames.py --export-dir match-export --trace trace.tsv
 ```
 
 `check_preserved_windows.py` accounts for whole unresolved ClassNetCache
@@ -1382,7 +1439,7 @@ The `losses` counters distinguish several kinds of information loss.
   ammo or projectile count stops conversion before publication.
 - `property_key_collisions` counts values overwritten by a same-named row
   of the same event, even when `handle` distinguishes them in the export
-  (28,845 on 02d4d478). `payload_shape_conflicts` was zero on that replay.
+  (28,845 on the reference replay). `payload_shape_conflicts` was zero on that replay.
 - `non_finite_movement_rows` counts rows containing `Infinity`, `-Infinity`
   or `NaN`. None occurred in the 1,018-export corpus.
 - `non_finite_event_values` counts the same numbers in `events.ndjson`, one by
@@ -1426,9 +1483,12 @@ times. `crates/vrfkit/tests/adapter_contract.rs` and
 `tools/tests/test_to_valplay_bundle.py` pin the shared constants, manifest
 shape and ordering.
 
+For the second command, set `VRFKIT_VALPLAY_DIR` to a separate valplay
+checkout with its metrics dependencies installed.
+
 ```bash
-python tools/to_valplay_bundle.py <export_dir> -o <bundle_dir>
-python "<valplay>/pipeline/metrics/compute_metrics.py" <bundle_dir> -o metrics.json
+python tools/to_valplay_bundle.py match-export -o match-bundle
+python "$VRFKIT_VALPLAY_DIR/pipeline/metrics/compute_metrics.py" match-bundle -o metrics.json
 ```
 
 Without `-o` the output is `out/valplay_bundle/<stem>-<12 hex digits>`.
@@ -1442,49 +1502,51 @@ and change timestamps of all six source files before and after conversion.
 A change cancels publication. Keep the source export stable throughout
 conversion, since a metadata comparison cannot detect every concurrent write.
 
-On `02d4d478`, medians of three runs:
-`vrfkit export` 0.84 s, `to_valplay_bundle.py` 6.02 s, valplay's
-`compute_metrics.py` 13.15 s, so **parallelizing across replays is the biggest
-lever**; timings move +/-10% on one machine, and only an A/B says whether a
-slower number is a regression.
+Historical medians over three reference runs were 0.84 s for
+`vrfkit export`, 6.02 s for the bundle and 13.15 s for the external metrics
+script. Compare revisions on the same machine and inputs before drawing
+performance conclusions.
 
 ### Analysis helpers
 
 Run the helpers from a source checkout. Each reads an export directory
 and keeps unresolved evidence visible, including counters that are zero.
 
-Choose a separate file for each analysis. The shared file writer refuses
+Choose a separate file for each analysis. The KillData tools refuse
+12.10, 12.11 and 13.00. Check the [measured build list](KILL_OBSERVATIONS.md#measured-builds)
+before running them. For map recovery, use a checkpoint export. The minimap
+example also requires a local maps JSON file. The shared file writer refuses
 `.vrf` and `.replay` names and checks existing destinations for a replay
 header before publication. It must be able to read that header when
 replacing a file. Keep the export's table names free even when a checkpoint
 table is absent. Use UTF-8 without a byte order mark for `manifest.json`.
 
 ```bash
-python tools/extract_match_observations.py --export <export-directory> --out observations.json
-python tools/extract_kill_observations.py --export <export-directory> --out kill-observations.json
-python tools/extract_kill_ledger.py --export <export-directory> --out kill-ledger.json
-python tools/extract_healing_observations.py --export <export-directory> --out healing.json
-python tools/extract_fastarray_observations.py --export-dir <export-directory> --out-dir <new-output-directory>
-python tools/extract_ground_volumes.py --export-dir <export-directory> --out-dir <new-output-directory>
-python tools/extract_section_observations.py --export <export-directory> --out sections.json
-python tools/section_timeline.py --export <export-directory> --out timeline.json
-python tools/extract_ability_lifecycle.py --export <export-directory> --out ability-lifecycle.json
-python tools/extract_rounds.py --export <export-directory> --out rounds.parquet
-python tools/extract_economy.py --export <export-directory> --out economy.json
-python tools/extract_ability_stats.py --export <export-directory> --out ability_stats.json
-python tools/extract_player_profiles.py --export <export-directory> --out player_profiles.json
-python tools/extract_unique_ids.py --export <export-directory> --out unique_ids.json
-python tools/extract_gunfight_state.py --export <export-directory> --out gunfight_state.json
-python tools/extract_spike_interactions.py --export <export-directory> --out spike_interactions.json
-python tools/extract_map_targeting.py --export <export-directory> --out map_targeting.json [--recover-unresolved]
-python tools/extract_input_events.py --export <export-directory> --out input_events.json [--include-events]
-python tools/extract_damage_events.py --export <export-directory> --out damage_events.parquet
-python tools/extract_active_effects.py --export <export-directory> --out active_effects.parquet --tracks actor_tracks.parquet
-python tools/extract_player_effects.py --export <export-directory> --out player-effects.json
-python tools/minimap.py --export <export-directory> --maps maps.json
+python tools/extract_match_observations.py --export match-export --out observations.json
+python tools/extract_kill_observations.py --export match-export --out kill-observations.json
+python tools/extract_kill_ledger.py --export match-export --out kill-ledger.json
+python tools/extract_healing_observations.py --export match-export --out healing.json
+python tools/extract_fastarray_observations.py --export-dir match-export --out-dir fastarray-output
+python tools/extract_ground_volumes.py --export-dir match-export --out-dir ground-output
+python tools/extract_section_observations.py --export match-export --out sections.json
+python tools/section_timeline.py --export match-export --out section-timeline.json
+python tools/extract_ability_lifecycle.py --export match-export --out ability-lifecycle.json
+python tools/extract_rounds.py --export match-export --out rounds.parquet
+python tools/extract_economy.py --export match-export --out economy.json
+python tools/extract_ability_stats.py --export match-export --out ability_stats.json
+python tools/extract_player_profiles.py --export match-export --out player_profiles.json
+python tools/extract_unique_ids.py --export match-export --out unique_ids.json
+python tools/extract_gunfight_state.py --export match-export --out gunfight_state.json
+python tools/extract_spike_interactions.py --export match-export --out spike_interactions.json
+python tools/extract_map_targeting.py --export match-export --out map_targeting.json --recover-unresolved
+python tools/extract_input_events.py --export match-export --out input_events.json --include-events
+python tools/extract_damage_events.py --export match-export --out damage_events.parquet
+python tools/extract_active_effects.py --export match-export --out active_effects.parquet --tracks actor_tracks.parquet
+python tools/extract_player_effects.py --export match-export --out player-effects.json
+python tools/minimap.py --export match-export --maps maps.json
 ```
 
-**Derived views (Parquet).**
+#### Derived Parquet tables
 
 | Script | Output |
 |---|---|
@@ -1494,7 +1556,7 @@ python tools/minimap.py --export <export-directory> --maps maps.json
 | `extract_spike_carrier.py` | `spike_carrier.parquet`, one row per spike custody interval resolved to the manifest `subject`. Reads `BombEquippable_C.Owner` on the spike's own channel (so backpack carrying counts, not just in-hand) and follows proxy carriers (Gekko's Wingman) back through `Instigator`; any `SpawnedCharacter` pawn of a player counts, `carrier_identity_provenance` says which |
 | `extract_round_rewards.py` | `round_rewards.parquet`, one row per `TrackedRewards` element life per player: reward name, grant strategy, source, instances and the nine `Rewards` windows read as little-endian int32 from the parent array window (index 1 is `credits`). The balance check prefers `Money` at the timestamp of `EndOfRoundBeforeRewardsMoney`, counting earlier writes separately. Every round end lands in one printed category, including overtime resets with a verified missing-player grant. An unexplained share over 1%, a conflicting balance projection or a duplicate, misplaced or contradictory reward or status child stops publication with exit 1 |
 
-**JSON observation documents.**
+#### Observation reports and minimap checks
 
 The section observations, section timeline, healing, player effects and
 `extract_input_events.py --include-events` commands stage large JSON arrays as
@@ -1505,17 +1567,17 @@ place. Calls to the Python library functions still return lists in memory.
 
 | Script | What it retains |
 |---|---|
-| `extract_economy.py` (new) | `economy.json`: one snapshot per player and round from the `RoundInfos` windows of `OwnerExclusivePlayerInfo` (read from the exporter's child rows and independently from the raw window; they must agree or the run exits 1) joined to the player's money, plus the purchase log of every `PurchasedItemComponent` actor with buyer, item and transaction source. A member absent from the wire is null. Each update needs a unique `Owner` join at its time and packet, and all updates to an element must agree. `money_low` includes starting credits, carried money and in-round writes. A side-switch reset counts toward the next round. Without `switchTeams`, the overtime reset requires a zero start with a 5,000 grant in the same packet and a 5,000 start in the next round. Streams `fields.parquet` in batches |
-| `extract_ability_stats.py` (new) | `ability_stats.json`: Riot's per-cast utility table (`AbilityCastsThisRound` of `Comp_AbilityStatisticsReplicator_C`): player, slot, round, cast time and location, effects with statistic, value and affected targets, and effect locations (from typed `EffectLocations` child rows when present, cross-checked against the raw window; the spared empty-delta trailer is decoded as an empty update and counted). Replays the array's delta writes per component and cuts nested arrays to their declared lengths. A malformed point clears every changed position in that update. An unreadable location array clears all prior positions for the affected cast. Invalid component changes and out-of-range child indices fail before publication. A build without the component yields no casts and says so |
-| `extract_player_profiles.py` (new) | `player_profiles.json`: per player the manifest loadout (opaque asset ids), competitive tier, crosshair profile, ultimate points and `activations` (runs of readable true writes including an initial true), ping, spectated players and callout regions, every force-module apply/remove (module and source named through `net_guids`), and the server frame-time distribution (`ServerFrameTimeMs`: min/median/p99/max). Current values stay null when the last write is unreadable. Force apply members recovered from a complete raw window and unreadable members are counted separately. |
-| `extract_unique_ids.py` (new) | `unique_ids.json`: the decoded `FUniqueNetIdRepl` evidence of `UniqueId` and `*SubjectUniqueId` rows from main `fields.parquet` and optional `checkpoint_fields.parquet`, streamed in batches. Each raw window must be exactly 408 bits: one u8 prefix byte and two FStrings (UTF-8 or UTF-16-LE, null-terminated, exact consumption). Malformed windows are counted by reason (wrong width, invalid raw window, truncated, missing terminator, residual bits, bad UTF-8) and never decoded. Typed `value_str` compact JSON (`{"prefix":248,"type":"Riot","id":"<uuid>"}`) is parsed and compared, with malformed JSON counted rather than fatal; decoded ids are compared with `manifest.players.subject` (matched/unmatched rows, distinct ids, duplicate subject/id counts). Tallies prefix bytes, type strings, group paths, field names and main/checkpoint rows; prints every counter including zeros. Ids are identity evidence only, never a player name or team; a readable export exits 0 and unusable input exits 1 |
-| `extract_gunfight_state.py` (new) | `gunfight_state.json`: per-weapon magazine and reserve ammo changes (`AmmoComponent` `AuthResourceAmount`, component named through `net_guids`: `MagazineAmmo`, `ReserveAmmo`), `ZoomMultiplierComponent` writes (`TargetFov`, `TargetZoomLevel`, `TotalTransitionTimeDuration`, plus `TransitionState` and `CooldownOption` as raw integers with no enum names), and `EquippableStateMachineComponent` transitions with the `ClientResetStateMachine` resets. The holder is the time-aware `Owner` at or before the packet, joined to a subject through `SpawnedCharacter`; a null, zero or non-player owner stays null and is counted. Same-packet writes stay separate records. Missing component keys or scalar projections that contradict the raw window stop publication |
-| `extract_spike_interactions.py` (new) | `spike_interactions.json`: plant attempts (`BombPlantStartRPC`, `BombPlantCancelRPC`, `BombPlantedRPC`) and defuse attempts (`TimedBomb_C` `BombDefuseState` 1/0/2, `CurrentDefuser`, `CurrentDefuseSection`, `DefuseProgress`, `TimeRemainingToExplode`, `BombHasBeenDefused`), each paired with its cancel or completion and carrying duration, round and subject. The site letter comes from the replicated `PlantedAtSite`/`PlantSite` values (omitted default = A), with a `BombDestination_<letter>` name matched on the same `time_ms` and exact `x,y,z` only as diagnostic path evidence; a differing name and conflicting replicated values are counted, never used to pick a wrong site. An ambiguous bomb join with a site write leaves the site unknown unless the RPC supplies it. A stop then a start by the same defuser in one frame splits a single open attempt when the same bomb writes usable progress without a state change. Unreadable timer or section updates clear the previous value. A fresh bomb open resets its state. A wake continues it. Numbered checkpoints require one matching attempt and defuser. The report counts RPC matches and misses. A start and stop too short to identify a bomb can add a round tap without a detailed attempt. Attempts whose player has no named body, and ambiguous site names, are tallied |
-| `extract_map_targeting.py` (new) | `map_targeting.json`: `MapTargetingStateComponent.CursorWorldLocation` samples (builds that name no member read the bare group's 192-bit handle-2 row as three little-endian doubles and say so in `source`), `MulticastRespondToValidSingleMapClick.ClickedLocation` and `MulticastRespondToValidMapClick.WorldLocation` clicks with exact x/y/z, the caster from the latest actor-level `Owner` through that row, and per-player summaries. Single clicks name their source in `locations_source`. A multi-click keeps the child rows when they disagree with the raw array window. Both sides need finite, byte-identical coordinates to count as agreement. The default counts unresolved payloads. `--recover-unresolved` on a checkpoint export adds declaration-checked [map and teleport calls](RECOVERED_RPCS.md), their raw evidence and rejection counts in schema 2 |
+| `extract_economy.py` | `economy.json` combines `OwnerExclusivePlayerInfo.RoundInfos` snapshots with the purchase log from `PurchasedItemComponent`. If both children and the raw window are available, disagreement exits 1. Each update needs a unique `Owner` join at its time and packet. All updates to the same element must agree. Missing members stay null. `money_low` includes starting credit, carried money and in-round writes. See [credit resets and the two start fields](GAMEPLAY_API.md#reading-a-credit-snapshot) and [purchase attribution](GAMEPLAY_API.md#reading-a-purchase). |
+| `extract_ability_stats.py` | `ability_stats.json` reconstructs `Comp_AbilityStatisticsReplicator_C.AbilityCastsThisRound` per component. It reports player, slot, round, cast time and location, effects, statistics, targets and effect locations. It checks typed `EffectLocations` children against the raw window, counts the empty-delta trailer and truncates nested arrays to their declared lengths. A malformed point clears changed positions in that update. An unreadable location array clears all previous positions for that cast. Invalid component changes and out-of-range child indices stop publication. A missing component yields no casts. |
+| `extract_player_profiles.py` | `player_profiles.json` collects loadout asset IDs, tier, crosshair, ultimate points, ping, spectated players and callout regions. [Ultimate activations](DATA.md#ultimate-activity) include an initial true. An unreadable last write leaves the current value null. Force module applies and removals include module and source names from `net_guids`. The report counts members recovered from complete raw windows and unreadable members separately. `ServerFrameTimeMs` includes minimum, median, p99 and maximum. |
+| `extract_unique_ids.py` | `unique_ids.json` groups `UniqueId` and `*SubjectUniqueId` evidence by prefix, type and ID. Each measured `FUniqueNetIdRepl` contains one prefix byte and two null-terminated FStrings (UTF-8 or UTF-16LE) consuming exactly 408 bits. Compares decoded values with typed `value_str` JSON and `manifest.players.subject`. Counts malformed windows by reason, malformed JSON, unmatched IDs and duplicate subjects or IDs. Tallies include field, group, prefix, type and stream, including zeros. Exit 0 means the export was readable. Unusable input exits 1. Keep this report private. |
+| `extract_gunfight_state.py` | `gunfight_state.json` lists each weapon’s magazine and reserve ammo changes, zoom values and state-machine transitions, including `ClientResetStateMachine`. `net_guids` names the `AmmoComponent` resources. Zoom transition and cooldown codes stay numeric. The holder comes from `Owner` at or before the packet and the `SpawnedCharacter` join. Missing, zero or non-player owners stay null and are counted. Same-packet writes remain separate. Missing component keys or a scalar projection that contradicts the raw window stop publication. |
+| `extract_spike_interactions.py` | `spike_interactions.json` traces plant and defuse attempts, outcomes, durations, rounds and subjects. It pairs plant RPCs by actor and component, retains unmatched calls and follows `BombDefuseState` per bomb lifetime. A missing enum can default to A only with intact, attributable evidence. A `BombDestination` name is diagnostic. A very short tap can count toward the round without identifying a detailed attempt. See [site ambiguity, restarts and checkpoint matching](DATA.md#spike-attempts-and-round-outcomes). |
+| `extract_map_targeting.py` | `map_targeting.json`: `MapTargetingStateComponent.CursorWorldLocation` samples (builds that name no member read the bare group's 192-bit handle-2 row as three little-endian doubles and say so in `source`), `MulticastRespondToValidSingleMapClick.ClickedLocation` and `MulticastRespondToValidMapClick.WorldLocation` clicks with exact x/y/z, the caster from the latest actor-level `Owner` through that row, and per-player summaries. Single clicks name their source in `locations_source`. A multi-click keeps the child rows when they disagree with the raw array window. Both sides need finite, byte-identical coordinates to count as agreement. The default counts unresolved payloads. `--recover-unresolved` on a checkpoint export adds declaration-checked [map and teleport calls](RECOVERED_RPCS.md), their raw evidence and rejection counts in schema 2 |
 | `extract_input_events.py` | The original framing and distribution report for `ClientReplayReceiveInputEventProcessingCapture`. `--include-events` includes raw slices per call. Its fifth bit and tag-0 `sequence` are mechanical slices. For the variant-specific readings and same-replay player associations use [the action reader](INPUT_EVENTS.md) |
 | `extract_match_observations.py` | Evidence-labelled ammo changes, equip/reload intervals, round balances, team loadouts, defuse observations and economic state. All-zero `RoundInfos.StartOfRoundMoney` observations are withheld and counted in `suppressed_zero_round_starts` (12.04 through 13.11). A populated export retains explicit zeros. Unreadable scalar writes interrupt the history. A repeated equip write after an actor close and a repeated reload write at or after a round reset each begin a fresh interval. The JSON summary counts unreadable values by field and missing component GUIDs, including inventory and purchase components. It also records the input and source file hashes and checks inputs again before publication. Money decreases and transaction snapshots stay separate; temporal association is not a purchase ledger. A decrease between `switchTeams` and the next `roundStarted` (the team-switch credit reset) is published as `money_decreases_in_team_switch_window` and is never a snapshot's nearest decrease |
-| `extract_kill_observations.py` | Main and checkpoint KillData element snapshots with physical parent-row identity, independently checked raw values, nullable missing members and scoped reference status. All clocks kept apart; updates are not deduplicated kills. Accepts 11.06-12.09, 13.01-13.06 and 13.08-13.11 plus china-13.11 (`MEASURED_BUILDS`), refusing 12.10, 12.11, 13.00 and any other build before reading a row ([KILL_OBSERVATIONS.md](KILL_OBSERVATIONS.md#measured-builds)) |
-| `extract_kill_ledger.py` | Character-death events, component-local KillData state and mutually unique same-round PlayerState links; unmatched events and observations preserved. Same measured builds ([ledger](KILL_OBSERVATIONS.md#ledger)) |
+| `extract_kill_observations.py` | Main and checkpoint KillData updates with physical parent rows, checked raw windows and separate clocks. Requires a checkpoint export on one of [26 measured builds](KILL_OBSERVATIONS.md#measured-builds). |
+| `extract_kill_ledger.py` | Matches native deaths to complete main updates by PlayerState, round and delay. Retains revisions, snapshots and unmatched observations. Same inputs plus `events.parquet`. See [the public example](KILL_OBSERVATIONS.md#public-example). |
 | `extract_healing_observations.py` | Serialized heal amounts, section state, raw source rows and separate identity corroboration; sums do not establish effective HP restored or healing credit ([SECTION_OBSERVATIONS.md](SECTION_OBSERVATIONS.md#healing)) |
 | `extract_section_observations.py` | Damage, healing, overheal-decay and reset section observations with raw parent/child checks; separates parentless records, known non-health sections and unresolved references ([SECTION_OBSERVATIONS.md](SECTION_OBSERVATIONS.md)) |
 | `section_timeline.py` | The main-stream section timeline: each state's exact predecessor with explicit ordering/lifetime gaps, a strict (time-ordered) and a packet-ordered continuity decision, separate eligibility and arithmetic counters ([timeline](SECTION_OBSERVATIONS.md#timeline)) |
@@ -1526,7 +1588,9 @@ place. Calls to the Python library functions still return lists in memory.
 | `replay_timeline.py` | The merged timeline of [section 2](#incremental-folders-and-replay-timelines) |
 | `minimap.py` | Minimap projection (`project`, crossed axes: u from `pos_y`, v from `pos_x`) and park-slot mask (`parked`, on both x and z), importable. As a command, `--export <dir> --maps <valorant-api /v1/maps JSON>` prints the share of live movement rows inside [0,1]^2 and the u/v range, exiting 1 for missing, conflicting or zeroed map constants, missing or nonfinite coordinates, no live row (the share prints as `?`), or a share below 99%. The constants file is the user's ([DATA.md](DATA.md#minimap-projection)) |
 
-**Python modules (not commands).** `kill_state.py` validates complete KillData
+#### Shared Python modules
+
+`kill_state.py` validates complete KillData
 bases and finisher revisions (the ledger's engine). `wire_bits.py` holds the
 bit reader, replicated-array and FastArray-header parsers and the
 Arrow-filtered Parquet row reader (row-group pruning, column projection,
@@ -1554,13 +1618,14 @@ an entry or exit is uncertain, and `reload_magazine_increases` links positive
 ammo transitions inside an observed interval through one weapon outer GUID.
 They support, but are not, completed reloads, shots or a purchase ledger.
 
-**Type and array evidence.** `validate_type_evidence.py <export-or-parent>
-<specifications.json>` independently reads raw payloads against explicit type
-proposals decoded from Unreal's wire layout rather than by the Rust readers:
-each specification names an exact group and field, the decoder requires full
-payload consumption, and it checks structure and observed ranges, not gameplay
-meaning. Use it before adding overlay types and with `--compare-typed` on fresh
-exports. It reads byte-aligned primitives such as `UInt32` and `VectorDouble`
+### Type and array evidence
+
+`validate_type_evidence.py <export-or-parent> <specifications.json>` uses a
+Python reader to test proposed types against raw payloads. Each specification
+names an exact group and field. The decoder requires full payload consumption
+and checks structure and observed ranges. Gameplay meaning needs separate
+evidence. Use it before adding overlay types and with `--compare-typed` on
+fresh exports. It reads byte-aligned primitives such as `UInt32` and `VectorDouble`
 (three finite doubles in 192 bits). The independent LSB-first reader
 handles `Bool`, `FString`, `ObjectNetGuid`, `EnumByte`, `EnumRemainingBits`,
 `FName`, `FTextTree`, `RotationShort`, `VectorNetQuantize100`,
@@ -1575,34 +1640,42 @@ Write `--output` to a separate report path, keeping all table and manifest
 names free, including missing checkpoint tables. A single field table
 passed directly as input is protected even if it has a different extension.
 
-`tools/fixtures/type_evidence.json` covers the `ADDITIONS` and the
-checksum-scoped wire entries, one entry per exported group that carries each,
-checked on every row of the 1,018-replay audit exports and with
-`--compare-typed` on fresh exports of all 24 builds; its last seven entries (the
-bomb-objective and ult-orb RPC parameters on the Bomb and Swiftplay game states)
-were checked on a 76-replay sample of 21 builds instead.
-`type_evidence_aliases.json` covers the Swiftplay alias propagation. On a sample
-the `missing` list names every absent entry and the exit is 1 for that alone;
-`--allow-missing` lists them without failing, yet still exits 1 when no entry is
-observed (use it with `scoped_type_evidence.json`; an RPC parameter's
-`Class:Function` group matches the exported `Class_ClassNetCache` group). With
-`--output <report.json>` an `incomplete` placeholder is written atomically
-first, so an unfinished run never leaves an earlier pass; an existing `--output`
-that is not this tool's report, the specification, the tool itself, a `.parquet`
-or a `manifest.json` is refused (exit 2). A report's `typed_mismatch_count` is
-null unless `--compare-typed` ran, and its provenance records both flags.
+The specifications in `tools/fixtures/type_evidence.json` cover additions
+and checksum-scoped types by exported group. Most were checked on the
+[original 1,018-replay audit](BUILD_VERIFICATION.md) and compared with typed
+values on fresh exports of those 24 builds. The last seven specifications
+cover plant and defuse parameters on `Comp_BombEvents` and orb pickups on
+the Bomb and Swiftplay game states. Their sample covered 76 replays on
+21 builds. Use `type_evidence_aliases.json` for Swiftplay aliases.
+`type_evidence_rejected.json` is a negative control. Its proposed
+`Byte` type cannot explain all of the observed `BombPlayerState_C.B` rows.
 
-`validate_ability_array_evidence.py <export-directory> [...] --compare-typed
---require-routes` checks the measured `ActiveBlinds` and
-`MulticastSetPath.NetworkedProjectilePath` routes: it re-reads each parent's raw
-bits, requires explicit terminators and exact consumption, and compares child
-paths, context, raw bits and typed values. Member handles are read from each
-export's own declarations by name and checksum, since 11.06 orders them
-differently. A run that finds neither route in any sample exits 2 (one replay
-may have neither); `--require-routes` rejects an aggregate missing either.
-`--compare-typed` fails on an 11.06 export, which holds no `ActiveBlinds`
-children. The tool reads main `fields.parquet`, checkpoints being covered by the
-export comparison and corpus guards.
+On a sample, `missing` lists absent entries. Any missing entry gives
+exit 1 unless you pass `--allow-missing`. Even with that flag, observing
+none gives exit 1. For `scoped_type_evidence.json`, an RPC parameter's
+`Class:Function` group matches the exported `Class_ClassNetCache` group.
+With `--output <report.json>`, the tool first publishes an `incomplete`
+placeholder atomically so an interrupted run cannot leave an earlier pass.
+It refuses other existing files. The report's `typed_mismatch_count` is
+null unless `--compare-typed` ran. Provenance records both flags.
+
+`validate_ability_array_evidence.py <export-directory> [...]` checks the
+main `fields.parquet` parents for `ActiveBlinds` and
+`MulticastSetPath.NetworkedProjectilePath`. It reads raw bits, requires
+explicit terminators and exact consumption, and checks declarations.
+It selects blind member handles by name and checksum in each manifest
+because 11.06 orders them differently. Across the supplied exports,
+finding neither route gives exit 2. With `--require-routes`, missing
+either route gives exit 1.
+
+Add `--compare-typed` to compare the emitted children's paths, context,
+raw bits and values. Check the [route plan](LEGACY_BUILD_SUPPORT.md#measured-array-routes)
+first. For example, through 12.09, the reader preserves blind parents
+without emitting blind children. On the [51 public inputs](BUILD_VERIFICATION.md#public-recheck),
+the raw check passed for 3,643 blind parents and 464 projectile paths.
+The child check matched all 22,272 path children but failed on 1,846
+nonempty blind updates in 44 exports. The other seven exports contained
+neither route. Use the export and corpus checks for checkpoint tables.
 
 `summarize_value_coverage.py <export-or-parent> [--jobs 4]` emits JSON on stdout
 counting each row once if any typed column is non-null, zero, false and empty
@@ -1610,12 +1683,17 @@ strings included. Main and checkpoint denominators stay separate, missing
 checkpoint tables are reported by export count, and malformed input gives
 `complete: false` and a nonzero exit. It measures value presence, not semantics.
 
-**Raw-property inventory.** `analyze_raw_properties.py` streams a deterministic
-size-stratified sample (six replays per selected build by default, or `--all`)
+### Raw-property inventory
+
+`analyze_raw_properties.py` streams a deterministic
+size-stratified sample (up to six replays per selected build by default, or `--all`)
 one temporary export at a time and inventories preserved unnamed/raw replicated
 properties: build-level counts, bit widths and anonymous recurrence ranks, never
 replay paths or names, group/actor/object/handle/checksum identifiers, hashes or
-payloads. Every explicitly selected build needs a matching replay. The
+payloads. By default it selects the three newest builds found at the top
+level. Use `--recursive` for subdirectories and repeat `--build` to select
+particular builds. Even `--all` stays within the selected builds.
+Every explicitly selected build needs a matching replay. The
 inventory requires exact unsigned update coordinates and bit lengths.
 It exits nonzero if an unnamed property row lacks exact-length `raw_bits`.
 Zero and variation counts ignore unused padding bits in the last byte.
@@ -1626,16 +1704,20 @@ and the integrity verdict, with `identifier_redacted: true` and
 schema drift, not meaning.
 
 ```bash
-python tools/analyze_raw_properties.py ./target/release/vrfkit <corpus> \
+python tools/analyze_raw_properties.py ./target/release/vrfkit "$VRFKIT_CORPUS_DIR" \
   --build 13.02 --build 13.04 --limit-per-build 8
-python tools/analyze_raw_properties.py ./target/release/vrfkit <corpus> \
+python tools/analyze_raw_properties.py ./target/release/vrfkit "$VRFKIT_CORPUS_DIR" \
   --build 13.04 --all --format json > raw-property-inventory.json
 ```
 
-**Timing.** `bench_export.py` times a full `export` against `tools/baselines/bench.json`
-(`--checkpoints` against its own `export_checkpoints` slot): a smoke detector,
-not a profiler, with a 25% default tolerance. It also reports a run *faster*
-than the baseline, since the recorded number then no longer describes the code.
+### Timing
+
+`bench_export.py` compares the median of five full exports by default
+with `tools/baselines/bench.json`. The `--checkpoints` option selects
+the separate `export_checkpoints` slot. A median more than 25% slower
+or faster than the recorded time gives exit 1. Recheck on a quiet host
+before attributing a difference to the parser.
+
 `benchmark_resources.py` alternates complete baseline/candidate exports with
 warmups, records wall/CPU time, peak RSS, throughput and output sizes, and
 refuses a comparison unless Parquet bytes, normalized manifests and quality
@@ -1645,85 +1727,83 @@ counters match ([resource comparisons](RESOURCE_BENCHMARKS.md)).
 
 ## 6. Validation suite
 
-The pre-PR sweep, and what CI runs, is in
-[CONTRIBUTING.md](../CONTRIBUTING.md#before-you-open-a-pr); the suites have
-1677 Rust tests (Linux), 1658 Rust tests (Windows), 1671 Rust tests (other Unix)
-and 5168 Python tests. Run the example tests separately with
+See [CONTRIBUTING.md](../CONTRIBUTING.md#before-you-open-a-pr) for local
+and CI checks. On 64-bit targets the default workspace suite includes
+1677 Rust tests (Linux), 1658 Rust tests (Windows) or 1671 Rust tests (other Unix).
+The tools suite has 5168 Python tests. Run the example tests separately with
 `cargo +1.86.0 test -p vrfkit --examples --locked`.
 
-**The ASCII rule is correctness, not style.** The Windows console is cp949, so a
-single non-ASCII character in a format string truncates output at that point.
-Rust sources are ASCII down to the comments.
+Keep Rust source and comments ASCII for compatibility with Windows
+console code pages. Use `python tools/check_ascii.py --check` to verify.
 
 ### Regression guards -- after non-trivial changes
 
+Set `VRFKIT_CORPUS_DIR` to a local corpus. These Bash examples assume the
+default Cargo output path. For a custom target directory or a Windows host,
+adjust `exe` to the built executable. Run from the repository root.
+
 ```bash
 cargo +1.86.0 build --release -p vrfkit --features export --locked
-
-python tools/check_export_baseline.py --baseline tools/baselines/export_02d4d478.json
-# The checkpoint baseline needs --checkpoints; without it every checkpoint
-# counter reads as missing and the check fails for that reason alone.
-python tools/check_export_baseline.py --baseline tools/baselines/checkpoint_02d4d478.json --checkpoints
-rc=0  # a loop alone reports only its last command
-for b in tools/baselines/build_*.json; do
-  python tools/check_corpus_baseline.py --baseline "$b" || rc=1
-done
-echo "corpus baselines: $rc"  # must be 0
-python tools/validate_corpus.py ./target/release/vrfkit.exe <corpus>
-python tools/check_decode_errors_corpus.py ./target/release/vrfkit.exe <corpus>
-python tools/check_metrics_baseline.py
-./target/release/vrfkit.exe export <corpus>/02d4d478-1dfb-4412-9a77-29ca29105a9d.vrf --out out/nested
-python tools/compare_combat_report.py
-
-# Optional, opt-in: also decode every Checkpoint chunk and check its counters.
-# The committed checkpoint check is the single pinned replay above; this is the
-# corpus-wide one, with real extra time and disk per replay.
-python tools/check_decode_errors_corpus.py ./target/release/vrfkit.exe <corpus> --checkpoints
+exe=./target/release/vrfkit
+python tools/validate_corpus.py "$exe" "$VRFKIT_CORPUS_DIR" --redact-identifiers
+python tools/check_decode_errors_corpus.py "$exe" "$VRFKIT_CORPUS_DIR" --redact-identifiers
+python tools/check_decode_errors_corpus.py "$exe" "$VRFKIT_CORPUS_DIR" --redact-identifiers --checkpoints
 ```
 
-`validate_corpus.py` and `check_decode_errors_corpus.py` also accept
-`--redact-identifiers`, replacing the corpus root and replay basenames in
-diagnostics with run-local labels such as `replay-0001`; use it whenever logs
-may leave the private analysis machine.
+The last command includes a separate checkpoint pass. Both tools scan the
+top level unless given `--recursive`. `--redact-identifiers` replaces the
+corpus root and replay basenames with run-local labels in diagnostics.
+Keep raw exports and other tools' logs private.
 
-There is one `build_*.json` per registered build (11.06-13.06 and 13.08-13.11
-plus `china-13.11`, i.e. `build_china_1311.json`; not 13.03 or 13.07, which no
-build registers). Each names its corpus as
-`%LOCALAPPDATA%\vrfkit\baseline-corpora\build_<build>`; only 12.10, 12.11 and
-13.00 are public fixtures CI fetches, the rest are private copies.
+**Pinned baselines.** These commands require the exact recorded inputs.
+The per-build files cover the registered branches, including
+`build_china_1311.json`. CI supplies only the public 12.10, 12.11 and 13.00
+fixtures. Supply a local `--corpus` or `--replay` override when the stored
+path differs. See [environment variables](../CONTRIBUTING.md#environment).
 
-These read `VRFKIT_CORPUS_DIR` and `VRFKIT_VALPLAY_DIR` (see
-[Environment](../CONTRIBUTING.md#environment)). **With the variable unset,
-input-dependent checks can print `SKIP` and exit 0**, so read the output rather
-than the exit code; `check_export_baseline.py` with an obsolete movement-counter
-baseline fails before looking for the replay. A link cycle or access error also fails
-even for optional inputs. An export baseline can retain a relative subdirectory
-when an explicit replay override resolves to that same path. The committed
-export/checkpoint baselines pin the [native component contract](NATIVE_MOVEMENT_COMPONENTS.md#counter-and-source-api-migration)'s
-counters, measured with the 0.6.0 decoder.
-
-`compare_combat_report.py` exits 2 when either input is missing. Its C# side is a
-CliReader export of the same replay, kept machine-local because it carries
-per-player values (`compare_rpc_params.py` reads the same export):
+A [build audit](BUILD_VERIFICATION.md#public-recheck) checks validation,
+checkpoint coverage and raw evidence. A baseline comparison also requires
+the **recorded counters** for each file and the corpus. Historical baselines
+can report `DRIFT` after a decoder starts recognizing additional RPCs.
+Review the changed fields and parser revisions before updating any pin.
 
 ```bash
-REF="$LOCALAPPDATA/vrfkit/csharp-reference/02d4d478-1dfb-4412-9a77-29ca29105a9d"
-<cli> export <corpus>/02d4d478-1dfb-4412-9a77-29ca29105a9d.vrf --output "$REF"
-grep CombatReportComponent "$REF/events.ndjson" > "$REF/combat_report.ndjson"
-grep rpc_received "$REF/events.ndjson" | grep -E \
-  'MulticastNotifyKilledEnemy|MulticastNotifyDamage_Point|MulticastEndRound' > "$REF/rpc_params.ndjson"
-rm "$REF/events.ndjson" "$REF/movement.ndjson"   # 3.2 GB; only the lines above are read
+python tools/check_export_baseline.py --exe "$exe" --baseline tools/baselines/export_02d4d478.json --require-input
+python tools/check_export_baseline.py --exe "$exe" --baseline tools/baselines/checkpoint_02d4d478.json --checkpoints --require-input
+(
+  for b in tools/baselines/build_*.json; do
+    python tools/check_corpus_baseline.py --exe "$exe" --baseline "$b" --require-input || exit "$?"
+  done
+)
 ```
 
-Keep `$REF/manifest.json`: `compare_rpc_params.py` reads the replay's SHA-256
-from it, and without it no expected difference can apply, so the run exits 2
-(or 1 if anything differs). The export must decode CombatReport `Rounds` and the
-RPCs on Gekko's character. On this replay `compare_combat_report.py` matches all
-ten shapes and `compare_rpc_params.py` matches every parameter and record but
-one: a damage record only vrfkit emits, because the reference skips its block
-([FOLLOWUP.md](FOLLOWUP.md#the-damage-record-only-vrfkit-emits)). It is listed as
-an expected difference (exit 0), and any other difference, or that one ceasing
-to occur exactly as listed (`STALE`), exits 1.
+Omitting `--require-input` allows a missing corpus or replay to produce
+`SKIP` and exit 0 unless `VRFKIT_REQUIRE_CORPUS` is nonempty. A link cycle,
+access error or obsolete movement-counter baseline still fails. Checkpoint
+baselines need `--checkpoints`. To check metrics, set `VRFKIT_VALPLAY_DIR`
+to the external valplay checkout and run
+`python tools/check_metrics_baseline.py --exe "$exe"` with the pinned inputs.
+
+**Optional C# comparison.** Set `CSHARP_CLI` to the local CliReader executable,
+`REFERENCE_REPLAY` to the same input for both readers and `REF` to a new
+private directory for its export. Use the original NDJSON with its sibling
+`manifest.json`. Neither comparator needs a filtered copy.
+
+```bash
+"$CSHARP_CLI" export "$REFERENCE_REPLAY" --output "$REF"
+"$exe" export "$REFERENCE_REPLAY" --out out/nested
+python tools/compare_combat_report.py --reference "$REF/events.ndjson" --ours out/nested/fields.parquet
+python tools/compare_rpc_params.py --reference "$REF/events.ndjson" --ours out/nested/fields.parquet
+```
+
+Use a reference build that expands CombatReport `Rounds` and the RPCs
+under comparison. An absent input gives exit 2. The RPC comparator also
+needs the source SHA-256 from the C# manifest to check listed differences.
+Missing provenance leaves the check incomplete. On the pinned 13.01
+reference, all ten combat-report shapes matched. One
+[damage record](FOLLOWUP.md#the-damage-record-only-vrfkit-emits)
+occurred only in vrfkit. The RPC comparator accepts that exact listed
+difference on that input. Other differences and stale exceptions exit 1.
 
 Both comparators check the selected value columns and reject ambiguous
 projections. Combat report array indices must be canonical decimal integers
@@ -1732,45 +1812,32 @@ below 4,096. RPC packet, actor and channel coordinates must be unsigned
 side leaves an unmatched record. Conflicting spellings of the damage flag
 in one reference payload are an input error.
 
-### What each check catches -- this is the point
+### What each check covers
 
-| Check | Watches | Misses | Cost |
-|---|---|---|---|
-| `validate_corpus.py` | Framing (top level of the corpus dir; `--recursive` for subdirectories) | Type errors, broken semantics | ~30 s |
-| `check_export_baseline.py` | Every counter marked `P` in `summary_counters.py` + per-file rows/bytes/SHA-256 | Other builds | 1 s |
-| `check_decode_errors_corpus.py` | Overlay type errors, struct blob failures, array errors, leaf refusals and decode errors, truncated RPCs, movement failures, unwalked CNC brute-force payloads, native component failures and counter consistency, every network loss counter, and a decoder whose work counter never moves (top level; `--recursive` for subdirectories) | Broken semantics; a decoder stopped on one build or route while the rest keep its corpus total up; a CNC brute force that never runs (`attempted` can legitimately be 0); Checkpoint chunks, unless `--checkpoints` | ~50 s in the historical audit; native contract requires remeasurement |
-| `check_decode_errors_corpus.py --checkpoints` | The same failure and network loss counters and component consistency for every Checkpoint chunk, dropped RPC suffix bits, plus checkpoint work counters (decoded fields, blobs, array elements and fields, framed blocks, bunches, RPCs and opens) | Broken semantics; checkpoint movement, CNC brute-force and truncated-RPC failures remain unbacked when no checkpoint RPC reaches those decoders (the historical 1,018-replay audit's case; its old movement counters are not current validation) | slower: `vrfkit export` also decodes every Checkpoint chunk per replay |
-| `check_metrics_baseline.py` | **Semantics** -- rounds, score, K/D/A (8 builds) | Errors in the metrics pipeline itself | ~46 s |
-| `compare_combat_report.py` | Metrics-input multiset | Framing | seconds |
+| Check | Evidence | Remaining limits |
+|---|---|---|
+| `validate_corpus.py` | ReplayData block framing | Checkpoints, types, gameplay meaning |
+| `check_export_baseline.py` | Pinned counters and table rows, bytes and SHA-256 | Other inputs and unpinned counters |
+| `check_decode_errors_corpus.py` | Network, overlay, struct, array, movement and RPC failures plus work and consistency checks | A route can disappear on one build while other builds still exercise the decoder |
+| `check_decode_errors_corpus.py --checkpoints` | Adds checkpoint failures, lost RPC suffix bits and work counters | Some snapshots have no movement or applicable RPCs |
+| `check_metrics_baseline.py` | Round, score and player metrics on 8 builds | Shared mistakes in the metrics pipeline |
+| `compare_combat_report.py` | Value multisets for ten combat-report path shapes used as metrics inputs | Framing and per-record identity |
 
-**The layers differ.** The first three read framing counters or diff bytes, and
-**a decoder that cannot produce a value moves neither.** When 13.02 shifted the
-`RoundResults` handle, they stayed entirely green while the match score
-disappeared. `check_metrics_baseline.py` watches that layer: it runs
-`export -> to_valplay_bundle -> compute_metrics` on the preserved replays per
-build and asserts five invariants that need no baseline:
-
-```
-R1  objective.round_count > 0
-R2  rounds.round_count == objective.round_count      (two independent sources)
-R3  sum(team_score) == objective.round_count
-R4  players > 0
-R5  if kills > 0 then damage > 0
-```
+A clean framing verdict can coexist with missing scores. For example,
+a moved `RoundResults` handle on 13.02 once stopped producing a score.
+`check_metrics_baseline.py` runs the export, bundle and metrics pipeline.
+It checks for positive objective round and player counts, agreement between
+round and objective counts, a team score sum equal to the objective round
+count, and positive damage whenever there are kills.
 
 ### Baseline updates
 
-Every baseline check takes `--update`. **When DRIFT appears, explain each line
-before** you use it: the point is not that the numbers are sacred but that
-silent change must be impossible. The native component migration removed eight
-incorrectly interpreted movement tail/trailer counters and added nine structural
-ones, with no arithmetic conversion between the contracts: preserve the archived
-reports, export the original input with the new executable, inspect every
-changed counter and Parquet hash, and only then update a baseline. A missing
-private replay cannot validate this migration, and the historical build table
-remains historical evidence.
-
----
+Explain every difference before passing `--update` to a baseline writer.
+Check the counters and Parquet hashes from a fresh export of the original
+input. The [native component migration](NATIVE_MOVEMENT_COMPONENTS.md#counter-and-source-api-migration)
+replaced eight tail and trailer counters with nine structural counters.
+There is no arithmetic conversion between them. Keep the original reports
+as historical evidence until the new executable has been measured.
 
 ## 7. Supported builds
 
@@ -1782,9 +1849,8 @@ replays through 13.06 were all strictly clean; in separate runs, 2 of 3 13.08,
 clean. Every replay passes block validation and checkpoint export, all observed
 evidence values match the independent Python decoder, and `Clean/checked` also
 requires zero array and array-leaf errors; the report defines each denominator.
-Adding a new build takes one `transforms!` line: its branch, `SEED_ADDEND`,
-signed `INIT_A_OFFSET` and step list
-([README](../README.md#supported-builds-and-the-cost-of-a-new-build)).
+The [build checklist](../README.md#supported-builds-and-the-cost-of-a-new-build)
+covers registration, layout selection and replay evidence.
 
 ### Checking a new build still matches every entry
 
@@ -1794,17 +1860,18 @@ that between 13.00 and 13.01, `.../Ability_E/` -> `.../Ability_4/`; the tool
 reports such a move `covered` once the new path is typed). After the new build
 exports, compare its declarations with the builds before it:
 
+Choose a fresh directory `NEW_EXPORTS` for the new sample. Set `NEW_REPLAYS`
+to the input directory and `PRIOR_EXPORTS` to the root of the older exports.
+Use the CLI built above. Keep the directories and reports private.
+
 ```bash
-# Export the new build's replays beside the earlier builds' exports.
-for f in <new-build-replays>/*.vrf; do
-  ./target/release/vrfkit export "$f" --checkpoints --out "<exports>/$(basename "$f" .vrf)"
-done
-python tools/check_entry_survival.py --root <exports>
-python tools/check_entry_survival.py --root <exports> --show 'Gumshoe'   # one entry's history
+python tools/export_replays.py --exe "$exe" --corpus "$NEW_REPLAYS" --out "$NEW_EXPORTS" --checkpoints
+python tools/check_entry_survival.py --root "$PRIOR_EXPORTS" --root "$NEW_EXPORTS"
+python tools/check_entry_survival.py --root "$PRIOR_EXPORTS" --root "$NEW_EXPORTS" --show 'Gumshoe'
 ```
 
-The previous build must be in the same root: each build is judged against the
-builds before it, gathered back to at least 30 replays. A structural finding is
+Include the previous build in the input roots. Each build is judged against
+the preceding samples, gathered back to at least 30 replays. A structural finding is
 a field its group stopped declaring; a move names the group that took over and
 says, entry by entry, whether the successor's field still resolves to the same
 type (`covered`) or not (`lost`); a vanished group had no successor and is only
@@ -1817,11 +1884,7 @@ it; list a finding in `tools/fixtures/entry_survival_expected.json` only when
 the loss is correct, with reason and evidence (a listed item that stops matching
 fails as `STALE` when its build could be judged).
 
-**When pinning a replay as a baseline, do not point at
-`%LOCALAPPDATA%\VALORANT\Saved\Demos`**: the game owns and rotates it. Preserved
-copies live in `%LOCALAPPDATA%\vrfkit\baseline-corpora`.
-
----
+Use stable copies for baselines. The game rotates its own replay directory.
 
 ## 8. Known limits
 
@@ -1831,9 +1894,9 @@ historical corpus audits, current public checks, raw-window availability and
 the gameplay layer's deliberately unresolved identities.
 
 - **Untyped residual** -- the [`export`](#export) `Typed` is 85.3% on the reference export (denominator
-  including RPC parameters). **Untyped != lost** (`raw_bits` preserved); each
-  remaining field is typed only on its own evidence (CONTRIBUTING.md, "Type
-  corrections are conservative").
+  including RPC parameters). Check [raw storage](#fieldsparquet) and the
+  [type evidence policy](../CONTRIBUTING.md#type-corrections-are-conservative)
+  before interpreting a missing value.
 - **`AbilitiesAndBuffsComponent`** has no native ClassNetCache declaration
   on the bare instance route. Use the [gameplay effects reader](GAS_AND_PATCHVOLUME_INVESTIGATION.md)
   on a checkpoint export. It checks the preserved parent and its body
@@ -1866,7 +1929,7 @@ replay exports are never committed. The 13.10 boundary vectors also match all
 eleven values upstream published as native captures from its arbitrary-length
 reader: additional source evidence, not a capture vrfkit reran (the local
 five-case integer-reader check and the upstream capture are distinguished in the
-[November 16 audit](archive/UPSTREAM_AUDIT_2026_11_16.md#transform-evidence)).
+[reference comparison](REFERENCE_COMPARISON.md#upstream-revisions)).
 
 ### Windows release packaging
 
@@ -1881,10 +1944,15 @@ the `[workspace.package] version` in `Cargo.toml` (after dropping the leading
 `verify` refuse a mismatch. `package_release.py version` prints the workspace
 version, and CI packages an untagged run as `v<version>+ci.<commit-sha>`.
 
+Build the Windows target from a clean checkout. Use a new package directory.
+
 ```powershell
+cargo +1.86.0 build --release --target x86_64-pc-windows-msvc -p vrfkit --locked
 $version = python tools/package_release.py version
-python tools/package_release.py create --exe target/x86_64-pc-windows-msvc/release/vrfkit.exe --directory '<new-package-directory>' --tag "v$version" --commit '<full-40-character-commit-sha>'
-python tools/package_release.py verify --directory '<package-directory>' --tag "v$version" --commit '<full-40-character-commit-sha>' --smoke
+$commit = git rev-parse HEAD
+$dist = "out/package-$commit"
+python tools/package_release.py create --exe target/x86_64-pc-windows-msvc/release/vrfkit.exe --directory $dist --tag "v$version" --commit $commit
+python tools/package_release.py verify --directory $dist --tag "v$version" --commit $commit --smoke
 ```
 
 The ZIP holds the executable, license, third-party notice and `build-info.json`,
@@ -1894,36 +1962,28 @@ maintenance](../CONTRIBUTING.md#tagged-windows-releases)).
 
 ### Uniform build verification
 
-`verify_build_corpus.py` runs the same checks on every unique replay (deduplicated
-by SHA-256) across one or more recursive corpus roots: `validate`,
-`export --checkpoints`, required-counter and Parquet row-count checks, and
-independent Python comparisons of the observed fields in
-`public_fixture_type_evidence.json`. Missing counters, nonzero
-framing/transform/array/type failures, changed inputs, obsolete movement
-counters, failed native components and inconsistent envelope/header counts fail
-the strict audit; the main pass must show positive native component work, and
-every build positive checkpoint block and decoded-value counts, or
-`build_errors` fails the command. Unknown RPCs preserved whole are counted
-apart from loss, and unobserved evidence fields are reported absent, never
-verified. Each export's checkpoint GUID paths are rebuilt from the raw
-declaration record and compared with the main stream's independent registry; a
-path or outer difference, or an export where no indexed entry joined, fails that
-replay, and every `guid_crosscheck_*` count reaches the report per build, zeros
-included ([the cross-check](CHECKPOINT_PATH_RESOLUTION.md#cross-check-against-the-main-stream)).
+`verify_build_corpus.py` deduplicates replays across recursive corpus
+roots by SHA-256. Each input needs successful `validate` and
+`export --checkpoints` runs, required summary counters, consistent
+row counts and at least one independent raw/typed comparison. Each
+replay needs main movement work and each build needs checkpoint blocks
+and decoded overlay values. Preserved unknown RPCs and unobserved
+evidence fields are reported separately.
+
+The [GUID cross-check](CHECKPOINT_PATH_RESOLUTION.md#cross-check-against-the-main-stream)
+rebuilds paths from checkpoint declarations. It counts unjoined GUIDs and
+requires at least one indexed join. Uncorroborated path differences and
+outer mismatches fail the replay. Add `--strict-guid-case` to fail even
+corroborated indexed case aliases.
 
 ```powershell
-python tools/verify_build_corpus.py --exe target/release/vrfkit.exe --corpus '<replay-root>' --corpus '<preserved-fixture-root>' --work-dir '<new-private-work-dir>' --output '<new-report.json>' --jobs 4
+python tools/verify_build_corpus.py --exe target/release/vrfkit.exe --corpus $env:VRFKIT_CORPUS_DIR --work-dir out/private-audit --output out/private-report.json --jobs 4
 ```
 
-Work and report paths must be new; logs, manifests and exports stay under the
-private work directory, and the JSON report holds build counts and input hashes
-without filenames or player identifiers. An unsuccessful strict audit still
-writes its results and exits nonzero ([BUILD_VERIFICATION.md](BUILD_VERIFICATION.md)
-has the latest results). `check_docs.py` checks README's supported-build table
-against that committed report and the Rust registry (verification wording and
-clean/checked denominators), this document's `Payload transform (N builds)`
-count against the registry, and BUILD_VERIFICATION.md's arithmetic-evidence
-paragraph (registered-build total, each vector group's builds and cases per
-build) against the registry and `crates/vrf-transform/tests/data`. The native and
-golden vector counts remain separate arithmetic evidence and substitute for no
-replay check.
+Choose new work and report paths. Keep the work directory private.
+The report contains hashes and counts. The [method and results](BUILD_VERIFICATION.md#method)
+cover the checks, failure handling and historical inputs. `check_docs.py`
+compares README's build labels and counts with the committed report and
+Rust registry. It also checks the transform count here and the separate
+[arithmetic evidence](BUILD_VERIFICATION.md#arithmetic-evidence) against
+the registry and vector fixtures.

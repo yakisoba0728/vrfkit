@@ -3,24 +3,27 @@
 Use `vrfkit gameplay` for a main-stream match summary or
 `vrfkit::gameplay::read_path` for the corresponding Rust values. Both read
 the replay directly. Neither requires an export directory, Python, Arrow or
-Parquet. The low-level [Event helpers](#contract),
-[input and inventory tracker](#controller-inputs-and-inventory),
-[connection history](#connection-history),
-[credit histories and purchases](#credit-histories-and-purchases),
-[gameplay effect histories](#gameplay-effect-histories),
-[damage and health histories](#damage-and-health-histories),
-[cast statistics and healing](#cast-statistics-and-healing),
-[cast locations and effect contexts](#cast-locations-and-effect-contexts),
-[target registrations](#target-registrations),
-[packet-scoped identity timeline](#packet-scoped-body-identity-and-movement)
-and [typed record projections](#typed-record-projections) remain available
-independently. Ordinary Reader and export calls skip gameplay analysis.
+Parquet. Ordinary Reader and export calls skip gameplay analysis.
+
+| To inspect | Start here |
+|---|---|
+| The match JSON format and coverage | [CLI output](#cli-output) and [public examples](#public-example-results) |
+| Individual declarations and replicated fields | [Event helpers](#contract), [phases](#phase-observations-and-existing-python-tools) and [typed records](#typed-record-projections) |
+| Bodies, reconnects and movement | [Whole-match roster](#roster-and-reconnects) or [packet-scoped timeline](#packet-scoped-body-identity-and-movement) |
+| Spike ownership, deaths or rewards | [Custody](#spike-custody), [death ledger](#native-deaths-and-killdata) and [reward lifetimes](#reward-lifetimes) |
+| Player state and purchases | [Connections](#connection-history), [inputs and inventory](#controller-inputs-and-inventory) and [credits](#credit-histories-and-purchases) |
+| Effects and health changes | [Effect histories](#gameplay-effect-histories), [damage and health](#damage-and-health-histories), [casts and healing](#cast-statistics-and-healing) and [effect contexts](#cast-locations-and-effect-contexts) |
+| Reused aim-tooling IDs | [Target registrations](#target-registrations) |
 
 ## Read a match
 
+Use a [source build](ADOPTION.md) in the repository root. The `v0.9.0`
+release binary predates this subcommand. Use a local replay and keep the
+report private.
+
 ```bash
-vrfkit gameplay match.vrf
-vrfkit gameplay --json match.vrf > match.json
+./target/release/vrfkit gameplay match.vrf
+./target/release/vrfkit gameplay --json match.vrf > match.json
 ```
 
 ```rust
@@ -135,7 +138,8 @@ with file order breaking ties. A unique declaration in an interval supplies
 the round number. The measured reset-free opening also accepts a declaration
 exactly 1 ms before its start phase. Missing or repeated declarations leave
 the number unset. `RoundWin` uses the latest complete `RoundResults` entry
-at that number. Team names and roles must agree with the winner. Unjoined
+at that number. In a nested team entry, the winning name must have the winning role
+and a different name must have a different role. Unjoined
 surrender awards appear separately in `awarded`. Other unjoined results
 are an error. Round ordinals never provide a missing wire number.
 
@@ -156,11 +160,15 @@ Replicated site, location, planter and defuser evidence is independent.
   with exactly one start and no such write. A nonzero defuse section
   records reaching the half. The defuser is the last nonzero
   `CurrentDefuser` in the interval through 100 ms after the declaration.
-- A missing count means the needed source was unavailable. Zero reports
-  an observed source with no qualifying occurrence. `RoundCounts` separates
-  unknown phases, repetitions, unplaced evidence, truncated calls and
-  recovered taps. Strict ultimate-use and side-switch Events contribute
-  timestamps only.
+- `plant_attempts` needs a start observation somewhere in the replay.
+  `defuse_taps` and `defuse_reached_half` require a plant time or site
+  in this interval plus the corresponding source in the replay. Zero
+  means that source was available but no qualifying occurrence was
+  found. `RoundCounts` records unknown phases, repetitions, unplaced
+  evidence, truncated calls and recovered taps.
+- Strict ultimate-use and side-switch Events contribute timestamps only.
+  `ultimates_used` is absent if the recording contains no ultimate-use
+  Event. `switch_events` counts observed switches, including zero.
 
 ### Spike custody
 
@@ -275,9 +283,11 @@ JSON report uses `schema_version` 1 and the following top-level values.
 | `rewards` | One row per life with info and player references, slot, first and last times, physical parent rows, end reason, reward name, instances, codes and nine optional `word_bits` rendered as unsigned little-endian bit patterns |
 
 A missing optional value is JSON `null`. References are local to the replay.
-The report is staged until the read and joins finish. A successful command
-means the report was produced. Check `coverage.block_verdict` separately.
-Treat replay-controlled text and local identifiers as sensitive when sharing.
+The CLI prepares the report after the read and joins finish. A successful
+command means the report was produced. Check `coverage.block_verdict`
+separately for `passed`, `failed` or `no_content_blocks`. Review the loss
+and support counters before interpreting an empty array. Treat
+replay-controlled text and local identifiers as sensitive when sharing.
 
 ## Credit histories and purchases
 
@@ -287,7 +297,7 @@ the match summary. For a combined read, feed `economy::Builder` the same
 callbacks as `MatchBuilder` and finish both with the same successful
 `ReplaySummary`. Economy needs no wire routes or movement capture.
 
-```rust,no_run
+```rust
 use vrfkit::gameplay::economy;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -330,7 +340,7 @@ packet, missing evidence or a change of player can leave the element
 unlinked. Its array values and independent before-rewards evidence remain
 available. Owner links use all writes through that packet and timestamp.
 
-The two array start fields were all zero from 12.04 in the measured
+Both array start fields were zero from 12.04 in the measured
 replays. Check `coverage.nonzero_start_money` and
 `coverage.nonzero_start_loadout_values` separately before interpreting
 them. Rust keeps the transmitted zeroes. The reported `start_money` comes
@@ -349,7 +359,8 @@ side switch. Excluded writes remain in the history and can supply the
 following window, except that a reset zero cannot supply starting credit.
 
 `last_money` is the final in-round balance write, even if it was a reset.
-It can differ from `info.end_of_round_money`. Keep both, and keep
+Of 9,330 [public snapshots](#public-example-results) with this write and
+`info.end_of_round_money`, 174 had different values. Keep both, and keep
 `end_money_before_rewards` and `total_money_granted` separate. The
 [reward ledger](#reward-lifetimes) tracks another source. None of these
 observations alone establishes how much was spent.
@@ -391,7 +402,7 @@ instant of the recorded input. This example prints aggregate coverage and
 keeps player IDs, item references and raw windows private.
 
 ```bash
-cargo run --release -p vrfkit --no-default-features --example gameplay_inputs -- match.vrf
+cargo +1.86.0 run --locked --release -p vrfkit --no-default-features --example gameplay_inputs -- match.vrf
 ```
 
 The tracker consumes each Reader notification once in file order. Use
@@ -423,8 +434,11 @@ boundary, use [MainIdentityTimeline](#packet-scoped-body-identity-and-movement).
 
 `timeline.inventory()?` gives the bindings after the most recent callback.
 `InputSummary::inventory` retains the final bindings, including on older
-measured branches with no controller layout (`supported == false`). Iterate
-`slots()` in actor and slot order or call `lookup(actor, slot, item_index)`.
+measured branches with no controller layout (`supported == false`). Compare
+`slot_writes + single_writes + multi_writes` with the [Python action
+receipt](INPUT_EVENTS.md) only on supported builds.
+
+Iterate `slots()` in actor and slot order or call `lookup(actor, slot, item_index)`.
 An unknown binding returns `None`. Each contents lookup uses the slot object
 on that same actor. A sparse update preserves untouched indices and their
 write ordinals. Shrinking a list drops the removed entries. Neither a slot
@@ -500,8 +514,8 @@ preserves the source of each first and last change and explicit deletion.
 ```rust
 use vrfkit::gameplay::effects::{self, End};
 
-fn deleted(path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
-    let (history, replay) = effects::read_path(path)?;
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let (history, replay) = effects::read_path("match.vrf")?;
     println!("{} refused windows, blocks {:?}", history.refusals().len(),
              replay.block_verdict());
     for item in history.lifetimes() {
@@ -737,6 +751,11 @@ use vrfkit::gameplay::abilities::contexts::{self, Reason, View};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (h, _) = contexts::read_path("match.vrf")?;
+    let single_position = h.groups().iter().filter(|g| {
+        g.direct.result(View::Final).is_ok_and(|link| link.active_by_packet)
+            && g.direct.candidates(View::Final).count() == 1
+    }).count();
+    println!("{single_position} final links with one position and an active causer");
     for g in h.groups() {
         if let Ok(link) = g.direct.result(View::All) {
             let cast = &h.abilities().casts()[link.cast];
@@ -766,7 +785,7 @@ first cast observation can precede or follow the opening by up to 20 seconds.
 
 | View | Positions compared |
 |---|---|
-| `View::Final` | Last frame of each cast. A single matching position supplies the location check used by `extract_cast_effects.py`. |
+| `View::Final` | Last frame of each cast, including locations carried forward from earlier writes. |
 | `View::All` | Every frame. An overwritten position can explain a previously unmatched opening or supply a competing cast. |
 
 Inspect `g.direct.candidates(view)` even when a comparison fails. Every position
@@ -774,6 +793,13 @@ keeps the frame and field ordinal of each matching write, including
 explicit rewrites. Several matching positions can agree on a single cast.
 The reader checks them all and leaves the position ambiguous. The coverage
 counters separate these groups from single-position matches.
+
+To compare with [Python's cast report](GAS_AND_PATCHVOLUME_INVESTIGATION.md#compare-the-word-with-independent-cast-evidence),
+start with the `single_position` filter above. Python requires one location
+and a causer active in both packet and time order. A Rust direct link can
+retain several locations from one cast, and reports packet order separately
+in `active_by_packet`. Use `observed_before()` for the additional question
+of whether the cast and a matching location had already appeared.
 
 The actor interval must cover every change by time. The opening, cast and
 changes must agree on the round. For `g.direct` the last preceding item
@@ -879,7 +905,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 Run the complete aggregate-only example, including phase observations:
 
 ```bash
-cargo +1.86.0 run --release -p vrfkit --no-default-features \
+cargo +1.86.0 run --locked --release -p vrfkit --no-default-features \
   --example gameplay_events -- match.vrf
 ```
 
@@ -900,15 +926,13 @@ instead record the projection error and retain the raw observation.
 | Time | Milliseconds come from the source. Zero remains a valid wire time. Native inner seconds must be finite and agree with `time1` within the shared measured 1.001 ms quantization bound. `time2` stays explicit and is not assumed equal to `time1`. |
 | Publication | All callback observations are provisional until Reader completion. A later read error cannot roll back data saved by a consumer. Stage external output when all-or-nothing publication is required. |
 
-The native projection runs `vrf_container::validate_known_event` in `Strict`
-mode: the payload parse and its time validator, plus agreement of the declared
-payload length, no unexplained trailing chunk bytes and a NUL-terminated UTF-8
-or UTF-16 enum name. The export writer runs the same function in `Layout` mode
-(the parse, the group lookup and the time relation only), so the two paths
-cannot drift apart; the stricter rules do not change the raw parser's tolerance
-or preservation behavior. The individual helper returns
-`Ok(None)` for ultimate-use and side-switch Events. The match builder
-validates these and uses their timestamps.
+The native projection calls `vrf_container::validate_known_event` in
+`Strict` mode. It checks the payload layout, known group, time relation,
+declared payload length, absence of unexplained trailing bytes and NUL
+termination of UTF-8 or UTF-16 enum names. Export uses `Layout` mode,
+which checks the group, layout and time relation. The individual helper
+returns `Ok(None)` for ultimate-use and side-switch Events. The match
+builder validates these and uses their timestamps.
 
 ## Phase observations and existing Python tools
 
@@ -954,32 +978,35 @@ Other field names return `None`. The exact borrowed row is available as `source`
 
 The body criterion comes from `tools/player_identity.py` and the existing
 typed overlay. A pawn's `PlayerState`, `Owner` or `PossessedCharacter` is not
-accepted as independent proof that it is a player's body. The timeline records what was observed before an explicit packet boundary. No final `net_guids`
+accepted as independent proof that it is a player's body. The timeline records observations before
+an explicit packet boundary. No final `net_guids`
 snapshot, manifest account, coordinate proximity or future write is used.
 
 ```rust
 use vrfkit::{ReplayEvent, ReplayReader};
 use vrfkit::gameplay::{IdentityError, IdentityResolution, MainIdentityTimeline};
 
-let mut identities = MainIdentityTimeline::new();
-let mut resolved_moves = 0_u64;
-let summary = ReplayReader::new().read_path("match.vrf", |event| {
-    if let ReplayEvent::Records(batch) = event {
-        identities.observe_records(&batch)?;
-        for index in 0..batch.movement.len() {
-            let association = identities.movement_identity(&batch, index)?;
-            if let IdentityResolution::Resolved(body) = association.identity {
-                resolved_moves += 1;
-                // This is the observed PlayerState/body relation, not an account.
-                let _ = (body.player_state_net_guid, body.declaration.packet_id);
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut identities = MainIdentityTimeline::new();
+    let mut resolved_moves = 0_u64;
+    let summary = ReplayReader::new().read_path("match.vrf", |event| {
+        if let ReplayEvent::Records(batch) = event {
+            identities.observe_records(&batch)?;
+            for index in 0..batch.movement.len() {
+                let association = identities.movement_identity(&batch, index)?;
+                if let IdentityResolution::Resolved(body) = association.identity {
+                    resolved_moves += 1;
+                    // This link identifies a PlayerState and body within this replay.
+                    let _ = (body.player_state_net_guid, body.declaration.packet_id);
+                }
             }
         }
-    }
-    Ok::<(), IdentityError>(())
-})?;
-// Publish only after Reader success; all prior observations were provisional.
-println!("{resolved_moves} associated moves; {:?}", summary.block_verdict());
-# Ok::<(), Box<dyn std::error::Error>>(())
+        Ok::<(), IdentityError>(())
+    })?;
+    // Publish only after the read succeeds.
+    println!("{resolved_moves} associated moves; {:?}", summary.block_verdict());
+    Ok(())
+}
 ```
 
 Use a fresh timeline per replay and feed every main `Records` callback once,
@@ -1039,16 +1066,15 @@ its own reason, such as `NoReference`. This deliberate loss of coverage prevents
 unproven association. Native death chunks have no main packet identity;
 this layer provides no timestamp-based death/player join.
 
-The timeline retains only identity declarations and actor lifecycle evidence,
-not all field and movement rows; its memory grows with that retained history.
-It is opt-in, can be dropped by the caller, and adds no work to ordinary Reader
-or CLI export. No performance improvement is claimed.
+The timeline retains identity declarations and actor lifecycle evidence.
+Memory grows with that history. The caller can drop it at any time.
+Ordinary Reader calls and CLI exports skip this projection.
 
 An aggregate-only example prints all four identity counts, including zeros,
 without player identifiers:
 
 ```bash
-cargo +1.86.0 run --release -p vrfkit --no-default-features \
+cargo +1.86.0 run --locked --release -p vrfkit --no-default-features \
   --example gameplay_identity -- match.vrf
 ```
 
@@ -1118,20 +1144,22 @@ Some values need care:
 use vrfkit::{ReplayEvent, ReplayReader};
 use vrfkit::gameplay::{damage_events, kill_events};
 
-let (mut damage, mut kills, mut refused) = (0_u64, 0_u64, 0_u64);
-ReplayReader::new().read_path("match.vrf", |event| {
-    if let ReplayEvent::Records(batch) = event {
-        let d = damage_events(batch.fields);
-        let k = kill_events(batch.fields);
-        damage += d.items.len() as u64;
-        // An element resent without its victim updates a kill already counted.
-        kills += k.items.iter().filter(|kill| kill.victim.is_some()).count() as u64;
-        refused += d.refused + k.refused;
-    }
-    Ok::<(), std::convert::Infallible>(())
-})?;
-println!("{damage} damage, {kills} kills, {refused} refused");
-# Ok::<(), Box<dyn std::error::Error>>(())
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let (mut damage, mut kills, mut refused) = (0_u64, 0_u64, 0_u64);
+    ReplayReader::new().read_path("match.vrf", |event| {
+        if let ReplayEvent::Records(batch) = event {
+            let d = damage_events(batch.fields);
+            let k = kill_events(batch.fields);
+            damage += d.items.len() as u64;
+            // An element resent without its victim updates a kill already counted.
+            kills += k.items.iter().filter(|kill| kill.victim.is_some()).count() as u64;
+            refused += d.refused + k.refused;
+        }
+        Ok::<(), std::convert::Infallible>(())
+    })?;
+    println!("{damage} damage, {kills} kills, {refused} refused");
+    Ok(())
+}
 ```
 
 The `gameplay_events` example prints the five counts, refusal total and
@@ -1139,40 +1167,65 @@ parent frames without elements, zeros included. See also
 `extract_damage_events.py`, `extract_rounds.py` and `extract_economy.py`
 for the corresponding Python analysis of an export.
 
-## Reference comparison
+## Public example results
 
-The read-only comparison source is `ValorantReplayParser` commit
-`fbf24b62c5a8b8b7a64df71b4cbaaf0a651ce5b8`.
-Its [ValorantEventEnricher](https://github.com/michel-giehl/ValorantReplayParser/blob/fbf24b62c5a8b8b7a64df71b4cbaaf0a651ce5b8/src/Replay.Valorant.Events/ValorantEventEnricher.cs)
-is an optional per-replay sink that forwards native and derived events and
-flushes deferred enrichers after successful completion. It supports movement,
-shots, flashes, nearsights, walls, footsteps, crosshair and ownership features
-beyond this Rust module's scope. Its
-[round phase projection](https://github.com/michel-giehl/ValorantReplayParser/blob/fbf24b62c5a8b8b7a64df71b4cbaaf0a651ce5b8/src/Replay.Valorant.Events/Rounds/ValorantRoundPhaseChanged.cs)
-uses named RPCs. vrfkit exposes both the observed phase values and a match
-builder that corroborates them against the named RPCs.
+The [public 12.09 full match](MOVEMENT_COMPARISON.md#executed-public-input-verification)
+and the three [CI inputs](../.github/workflows/ci.yml) exercise different
+parts of the API. These counts come from `gameplay --json` and the
+`gameplay_identity`, `gameplay_events` and `gameplay_inputs` examples at
+`cb96bd5b`. All four ReplayData block verdicts passed.
 
-## Identity timeline validation
+| Build | Players | Resolved moves | Unresolved moves | Phase observations | Input calls | Played rounds |
+|---|---:|---:|---:|---:|---:|---:|
+| 12.09 | 10 | 2,126,838 | 507,191 | 85 | 66,542 | 21 |
+| 12.10 | 1 | 8,907 | 0 | 26 | 217 | 7 |
+| 12.11 | 1 | 3,001 | 0 | 23 | 169 | 6 |
+| 13.00 | 1 | 4,991 | 0 | 22 | 423 | 6 |
 
-The author check recorded 15 new
-identity/lifecycle/movement tests, the 12 prior gameplay tests, four detected
-implementation mutations, strict core Clippy/rustdoc and a fresh public 12.10
-aggregate example. The example observed one declaration and 8,907 resolved
-movement associations. Independent value/order parity and final platform CI
-are separate required acceptance gates, not claims made by that example.
-Its lifecycle follow-up preserves three independently authored
-public-API regressions: two exposed retired claims incorrectly retaining
-ambiguity. All three pass after the correction, and an inclusive-cutoff
-mutation fails the same-packet uncertainty test as intended.
+All 2,634,029 movement rows in the full match were decoded. Only the
+resolved subset had sufficient evidence for a packet-scoped player body.
+There were no null or ambiguous movement references on these four inputs.
 
-## Native projection validation (historical)
+Across these exports, the shared values agreed with `extract_rounds.py`,
+`extract_spike_carrier.py` and `extract_round_rewards.py` for 40 played
+rounds, 121 custody intervals and 763 reward lives. For rewards, normalize
+the end labels and compare the nine integers as unsigned 32-bit patterns,
+preserving nulls. The three smaller fixtures contain no native deaths,
+plants, defuses or explosions. See the
+[12.09 death ledger](KILL_OBSERVATIONS.md#public-example) for a case
+where a death has no matching KillData.
 
-A reproduction ran six
-fresh Reader executions and an independent Python/raw-byte comparison:
-560 native projections and 302 phase observations, with zero differences in
-values, multiplicity or order within each source stream. The native set
-includes 424 death declarations, 76 round starts and 60 spike events. The
-oracle exports are explicitly attributed to their historical source revision.
-Twelve focused tests also exercise malformed inputs, raw preservation and
-cancellation. This evidence does not resolve actors to players, validate
-checkpoint gameplay or establish performance superiority.
+Across the [48 public full matches](LEGACY_BUILD_SUPPORT.md#reproducing-1106--1209),
+shared Rust and Python values agreed for 985 played rounds, 4,888 custody
+intervals and 33,351 reward lives. The Rust report also separated four
+awarded rounds. The [KillData comparison](KILL_OBSERVATIONS.md#measured-builds)
+includes unmatched deaths and finisher revisions.
+
+The [51-input recheck](BUILD_VERIFICATION.md#public-recheck) combines those
+48 matches with the three CI inputs. On these exports, the following Rust
+records agreed with the corresponding Python fields.
+
+| Records | Count | Comparison |
+|---|---:|---|
+| Credit snapshots | 9,386 | Key by info actor and array index. Apply Python's all-zero display rule independently to each array start field. Forty snapshots had no unique player. |
+| Purchases | 33,333 | Key by equippable actor. Compare write time, round, class, item, buyer state, purchase-for-other flag, transaction source and current-session flag. |
+| Connection changes | 2,589 | Key by time and PlayerState. Compare missing, conflict and consensus states, including any AFK and status values. |
+| Votes on those changes | 12,903 | Compare view actor, controller, owner and array row ordinals and times, slot, AFK and status in order. |
+
+These comparisons use replay-local references. They exclude names and
+account strings. A purchase record can still lack a buyer or item.
+
+### Comparing cast links
+
+On the same 51 inputs, Rust and Python found the same 12,415 context
+groups. The three short inputs contributed none. With `View::Final`,
+4,083 groups had a direct Rust link. Of these, 196 had multiple matching
+positions on the same cast and 63 fell outside the causer's packet
+interval. Those sets were disjoint on this sample.
+
+The [single-position and packet checks](#cast-locations-and-effect-contexts)
+left 3,824 groups, exactly the groups linked by `extract_cast_effects.py`
+across 3,791 casts and 102,032 updates. Compare groups by the three
+references and the optional word. Cast indices belong to each reader's
+own result. This check concerns retrospective matches. Only 908 of the
+4,083 direct links also satisfied `observed_before()`.

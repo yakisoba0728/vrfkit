@@ -1,13 +1,18 @@
 # KillData observations and the kill ledger
 
-Two commands read the measured `KillData` array rows of one export made with
-`--checkpoints` (both read main and checkpoint field, declaration and
-reference tables):
+Use a [checkpoint-enabled export](USAGE.md#export) from a
+[measured build](#measured-builds). Both commands check the main and
+checkpoint fields, declarations and reference tables. The ledger also
+reads `events.parquet`. Choose output paths outside the export. Keep
+the files private because they include source identifiers and raw data.
 
-```powershell
-python tools/extract_kill_observations.py --export out/replay --out out/kill-observations.json
-python tools/extract_kill_ledger.py --export out/replay --out out/kill-ledger.json
+```bash
+python tools/extract_kill_observations.py --export match-export --out kill-observations.json
+python tools/extract_kill_ledger.py --export match-export --out kill-ledger.json
 ```
+
+For a main-stream summary without an export, use
+[`vrfkit gameplay --json`](GAMEPLAY_API.md#native-deaths-and-killdata).
 
 ## Observations
 
@@ -93,10 +98,13 @@ hashed before and after; a changed input fails the run.
 
 ## Measured builds
 
-Both tools accept 11.06--12.09, 13.01--13.06 and 13.08--13.11 plus china-13.11 (`MEASURED_BUILDS`) and refuse
-12.10, 12.11, 13.00 and any future build before reading a row, even one whose
-declarations happen to match: parser support is not enough, and those three
-builds emit no KillData children.
+`MEASURED_BUILDS` uses the 26 exact release strings in
+[`SAMPLED_26`](../tools/export_scan.py). These cover 11.06–11.11,
+12.00–12.09, 13.01, 13.02, 13.04–13.06, 13.08–13.11 and china-13.11.
+Both readers hash the inputs, then check the build before decoding
+observations. Even matching declarations cannot admit another build.
+The 12.10, 12.11 and 13.00 CI fixtures have no KillData children and
+both commands reject them.
 
 The join table below stops at 13.10; 13.11 and china-13.11 are admitted by the
 same build gate without a row of their own here.
@@ -104,7 +112,7 @@ same build gate without a row of their own here.
 | Exports | Validated deaths | Complete main entities | Joins | Unmatched deaths / observations | Finisher revisions | Checkpoint snapshots matched | Lag (ms) |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | 48 legacy (11.06--12.09) | 7,381 | 7,335 | 7,332 | 49 / 3 | 12 | 73,518 | 8-35 |
-| 714 (13.01--13.05) | 101,966 | 101,212 | 101,179 | 787 / 33 | 197 | 1,010,872 | 5-41 |
+| 714 (13.01, 13.02, 13.04, 13.05) | 101,966 | 101,212 | 101,179 | 787 / 33 | 197 | 1,010,872 | 5-41 |
 | 38 (13.06) | 5,408 | 5,373 | 5,370 | 38 / 3 | 8 | 53,563 | 7-30 |
 | 1 (13.08) | 171 | 169 | 169 | 2 / 0 | 0 | 1,881 | 8-20 |
 | 2 (13.09) | 308 | 307 | 307 | 1 / 0 | 0 | 3,079 | 8-11 |
@@ -117,3 +125,24 @@ killer. A 100 ms lag cap changed no match. The 714-export run was also checked
 by an independent identity reconstruction and join comparison; on 13.06 the
 event row counts read straight from `events.parquet` and the standalone
 observation document both matched.
+
+At `cb96bd5b` a fresh check of the [48 public legacy matches](LEGACY_BUILD_SUPPORT.md#reproducing-1106--1209)
+reproduced the first row, including all 12 revisions and the 8–35 ms
+lag range. The Rust main-stream report and Python ledger agreed on
+the death and update links, including the 49 deaths and three complete
+updates without a match. Only the Python ledger in this comparison
+reads checkpoint observations.
+
+## Public example
+
+On the [public 12.09 full match](MOVEMENT_COMPARISON.md#executed-public-input-verification)
+at `cb96bd5b`, both the ledger and `gameplay --json` reported 166 native
+deaths, 165 unique matches and one death without a candidate. All 165
+complete main updates matched, with no finisher revisions. The Python
+ledger also matched all 1,651 checkpoint observations. Counting those
+snapshots as additional kills would count the same state many times.
+
+To check a single join, use `killdata_join.observation_source_index` on a
+`death_events` entry to index `source_observations.observations`. Check
+the physical parent ordinal and element index there. A missing index
+calls for inspecting the join status and the candidate list.

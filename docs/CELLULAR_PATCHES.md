@@ -51,6 +51,11 @@ error invalidates the call. Keep the original rows for inspection.
 | `Route::Thorne` | `Patch_Thorne_4_SlowField_Production_C` | 3 | 23 measured builds |
 | `Route::Pandemic` | `Patch_Pandemic_X_Circular_C` | 1 | 11.09 and 12.00 |
 
+The [Rust](../crates/vrf-decode/src/cellular_patch.rs) and
+[Python](../tools/cellular_grid.py) readers admit Thorne on 11.06,
+11.08–11.11, 12.00–12.09, 13.01, 13.02, 13.04, 13.05, 13.09–13.11 and
+china-13.11. Check the route separately for each call.
+
 Both actor caches declare function checksum 29324730. The parameter group is
 `/Script/ShooterGame.CellularPatch:NetMulticastUpdateNodeGrid`. Every exported
 parameter row carries the **function** handle. Use the following declarations
@@ -102,12 +107,14 @@ by eight bits. Including both array overheads, the measured length is
 16 + 260*n + 8*max(0, n-127) + 8*(n >= 128)
 ```
 
-The box includes both endpoints. `LineSize = Max.X - Min.X + 1` and
+The box includes both endpoints and the origin. Both readers cap it at
+169 nodes. `LineSize = Max.X - Min.X + 1` and
 `n = LineSize * (Max.Y - Min.Y + 1)`. From zero-based array index `i`,
 `X = Min.X + i % LineSize` and `Y = Min.Y + i // LineSize`.
 The unique state-3 node with distance zero is at (0, 0).
 
-The invalid form omits `NodeArray` entirely. It sends a false
+Only Thorne on 11.09, 13.01 and 13.05 admits the observed invalid form.
+It omits `NodeArray` entirely and sends a false
 `bPatchIsValid` bit, both endpoints at the origin, stride 1, positive
 and negative maximum finite f32 for the two height fields respectively,
 and zero distance. The wire distinction between an absent parameter
@@ -115,7 +122,8 @@ and an explicitly encoded empty array matters here.
 
 ## Interpreting the nodes
 
-The status-3 nodes reproduce both height limits. `MaxDistance` is a
+Both readers accept only statuses 0, 2, 3 and 4. An edge bit requires
+Pandemic and status 3. The status-3 nodes reproduce both height limits. `MaxDistance` is a
 transmitted distance on a state-3 node. On four of the six early Pandemic
 grids a different node has a **greater** distance. Preserve the transmitted
 value. The six grids have 947 nodes, including 194 with the edge bit set.

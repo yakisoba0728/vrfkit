@@ -23,9 +23,9 @@ path, all aliases and its leaf even when another group shares a key. Replacing
 a mapping refunds the prior string length. Releasing group lookup tables
 keeps the charge reserved for rebuilding them. Releasing the GUID table
 refunds its path bytes. The separate per-checkpoint expansion budget still
-applies to cumulative path input. The existing per-group wire checks remain separate. One million slots
-represent 32 MiB of logical field-slot storage on the measured x86_64 target;
-the string budget measures logical UTF-8 lengths. Hash maps, temporary
+applies to cumulative path input. Wire checks also apply within each group.
+The default slot budget represents 32 MiB of logical field-slot storage on
+the measured x86_64 target. The text budget measures UTF-8 lengths. Hash maps, temporary
 incoming groups, allocator overhead and spare vector capacity need additional
 memory. The limits are independent of total resident memory.
 
@@ -108,7 +108,8 @@ raw data preservation behavior.
 
 ## Library configuration
 
-Applications with trusted inputs can choose explicit budgets:
+Add `vrf-schema` as a direct dependency from the same checkout to configure a
+low-level cache. Raise limits only for inputs you trust.
 
 ```rust
 use vrf_schema::{NetGuidCache, SchemaLimits};
@@ -143,9 +144,10 @@ converting it to a `String`. Existing displayed messages are unchanged, and
 `ReadError::Replay` exposes the cause through the standard error source chain.
 Downstream code constructing or destructuring `FrameError::Schema(String)`
 must handle the typed payload; use `to_string()` for logging. Checkpoint error
-types already retain the schema source. The high-level Reader skips
-checkpoints by default; `ReadOptions` opts into separate snapshot callbacks.
-Its path methods buffer container chunks rather than the complete input file.
+types also retain the schema source. By default the Reader skips checkpoints.
+`ReadOptions::default().with_schema_limits(limits).with_checkpoints(true)`
+applies those budgets to a fresh cache for each snapshot as well as the main
+stream. File methods buffer individual container chunks.
 
 ## Checkpoint GUID path expansion
 

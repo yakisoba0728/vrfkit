@@ -20,20 +20,21 @@ features and release profile. Use **separate, initially absent Cargo target
 directories** too: a shared `CARGO_TARGET_DIR` can retain another worktree's
 artifacts. Select each executable from a successful Cargo `compiler-artifact`
 record and retain source/lockfile/compiler/binary hashes.
-Keep both executables unchanged for the entire
-comparison. Use absolute executable paths and new work/report paths:
+Set `BASELINE_EXE` and `CANDIDATE_EXE` to their absolute paths and keep both
+executables unchanged. Run from a source checkout with a local `match.vrf`
+and new paths for the work directory and report.
 
 ```bash
 python tools/benchmark_resources.py \
-  --baseline-exe /path/to/baseline/vrfkit \
-  --candidate-exe /path/to/candidate/vrfkit \
-  --replay /private/corpus/example.vrf \
-  --work-dir /private/benchmarks/run-001 \
-  --output /private/benchmarks/run-001-report.json \
+  --baseline-exe "$BASELINE_EXE" \
+  --candidate-exe "$CANDIDATE_EXE" \
+  --replay match.vrf \
+  --work-dir run-work \
+  --output run-report.json \
   --warmups 1 --repeats 5 --checkpoints
 ```
 
-The example paths are placeholders. Windows accepts native executable and
+Windows accepts native executable and
 directory paths, including an `.exe` suffix. Omit `--checkpoints` to compare
 main-pass exports; both executables always receive the same mode. Both modes
 should be measured when the changed code affects checkpoint work. Add
@@ -50,7 +51,7 @@ run directories use equal-length names such as `sample-000-base` and
 `sample-000-test`. Different output path lengths can change allocation sizes
 enough to skew peak RSS even when both slots run the same executable.
 
-For example, running `b851b1aa` in both slots on `02d4d478` with
+For example, running `b851b1aa` in both slots on the reference replay with
 `--low-resource --checkpoints` on Linux gave a 6.1% paired RSS gap
 when the directory names differed by one byte. With equal-length names
 the gap fell below 0.1%. Each control used one warmup and three measured
@@ -64,13 +65,18 @@ noise or make runs on different hosts comparable.
 
 ## Recorded comparisons
 
-| Release | Reference replay, paired medians | Where |
+These historical medians use the 13.01 reference replay. This harness runs
+`export` only. The linked experiments measured `validate` and Python
+conversion separately.
+
+| Comparison | Reference replay | Where |
 |---|---|---|
 | 0.8.2 vs `v0.8.1` | `validate` -15.0%, `export` -12.6%, `export --checkpoints` -13.4% wall | [0.8.2 pass](PERFORMANCE_NOTES.md#tier-1-hot-path-pass-and-rejected-experiments-082) |
 | 0.9.0 vs `v0.8.2` | `validate` -3.4%, `export` -3.9% (RSS -6.6%), `export --checkpoints` -4.0% (RSS -8.4%), `export --checkpoints --low-resource` RSS -24.8% | [0.9.0 pass](PERFORMANCE_NOTES.md#090-performance-and-peak-rss-pass) |
 | After PR 104, shared Linux host | Against `b851b1aa`, `validate` CPU -22.9%, `export` CPU -3.0% and RSS -10.6%, `export --checkpoints` CPU -7.9% and RSS -8.4%, serial checkpoint CPU -5.6% and RSS -7.3% | [Same-overlay measurements](PERFORMANCE_NOTES.md#shared-linux-measurements-after-pr-104) |
-| Checkpoint export, bundle and two JSONL tables on the shared Linux host | Against `b851b1aa`, total CPU -51.5% and peak RSS -54.5% on `02d4d478` | [Sequential measurements](PERFORMANCE_NOTES.md#sequential-export-and-conversion) |
-| Quiet Linux Xeon (`v0.8.1`..`0c9bc6c`) | `02d4d478` `v0.8.1->v0.9.0`: `validate` -13.5% (RSS +9.9%), `export` -14.8%, `export --checkpoints` -21.1% wall, `--low-resource --checkpoints` RSS -17.9%; post-0.9.0 additive work (`0c9bc6c` vs `v0.9.0`): `validate` -0.6%, `export` -3.8%, `export --checkpoints` +8.8% wall (CPU +1.8%, RSS -0.6 MiB), `--low-resource --checkpoints` RSS +1.9 MiB (+3.6%) | [Linux Xeon pass](PERFORMANCE_NOTES.md#quiet-linux-measurements-64-core-xeon) |
+| Checkpoint export, bundle and two JSONL tables on the shared Linux host | Against `b851b1aa`, total CPU -51.5% and peak RSS -54.5% | [Sequential measurements](PERFORMANCE_NOTES.md#sequential-export-and-conversion) |
+| Quiet Linux Xeon, `v0.8.1` to `v0.9.0` | Wall time for `validate` -13.5%, `export` -14.8%, checkpoint export -21.1%. RSS for `validate` +9.9%, serial checkpoint export -17.9% | [Release trajectory](PERFORMANCE_NOTES.md#release-trajectory-v081---v082---v090) |
+| Quiet Linux Xeon, `v0.9.0` to `0c9bc6c` | Wall time for `validate` -0.6%, `export` -3.8%, checkpoint export +8.8%. Checkpoint CPU +1.8%, RSS -0.6 MiB. Serial checkpoint RSS +1.9 MiB (+3.6%) | [Additive routes and typing](PERFORMANCE_NOTES.md#post-090-additive-routes-and-typing-v090-vs-0c9bc6c) |
 
 The exact-output gate below compares two executables that must write the same
 bytes, so it cannot span a release that adds typed values, array routes or
@@ -139,7 +145,7 @@ Before accepting a sample, the harness requires all of the following:
    have observed checkpoint chunks and decoded content.
 5. Exactly one complete line for each required CLI summary counter. The printed
    parser and sink counts must agree, movement counts must reconcile and the
-   five overlay buckets must add up. Checkpoint trailing bytes and discarded
+   five main overlay buckets must add up. Checkpoint trailing bytes and discarded
    checkpoint RPC suffix bits must both be zero.
 6. Identical Parquet SHA-256 hashes, identical summary counters, and identical
    normalized manifests across **every warmup and measured run**.

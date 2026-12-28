@@ -47,7 +47,7 @@ A table entry can spell a boolean `bDeathMontageEffectOverrideIsQueued` while
 the replay declares `DeathMontageEffectOverrideIsQueued`; the table is keyed
 on the name, so without this step the field stays raw. It fires only after
 the direct lookup missed and only hits an entry spelled with the Unreal
-boolean prefix. On 02d4d478 it resolves 632 rows, one property name on two RPC
+boolean prefix. On the 13.01 reference replay it resolves 632 rows, one property name on two RPC
 groups: `MulticastNotifyDamage_Point` (581) and `_Base` (51).
 
 ## Fail-closed on a handle conflict

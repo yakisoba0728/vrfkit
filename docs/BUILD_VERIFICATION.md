@@ -1,38 +1,22 @@
 # Common build verification
 
-This document and its committed report retain measurements at the source
-revisions named in each section. The 0.6.0 decoder and counter contract were
-measured separately on the archived private corpus; see
-[0.6.0 revalidation](#060-revalidation). The 13.01 export and checkpoint
-baselines under `tools/baselines` (`*_02d4d478.json`) were remeasured with the
-0.6.0 decoder and refreshed for the [integration branch](#1311-integration-run).
-The `build_*.json` corpus baselines were rechecked with the
-0.7.0 decoder: 12.10, 12.11, 13.00, 13.04, 13.05 and 13.06 match unchanged,
-and 11.06-12.09, 13.01 and 13.08-13.10 were pinned new. `build_1302.json` was
-not rechecked: its replay is not in the archived private corpus. 13.11 and
-china-13.11 were pinned new with the 0.8.1 decoder: `build_1311.json` holds 49
-13.11 replays and `build_china_1311.json` 5 china-13.11 replays, all at oracle
-pass rate 100.000000 with zero malformed framing (`check_corpus_baseline.py
---update`, then the same script without it to confirm the match).
-`metrics_builds.json` was not remeasured with either decoder.
+The [committed report](../tools/fixtures/build_verification.json) covers
+**1,063 distinct replays across 29 builds**. The table combines the original
+run and six supplements. **1,062 passed** the checks in use at the time.
+One [13.08 replay](#1308) failed a case-sensitive checkpoint path comparison.
+These results span multiple source revisions. The [49-replay 13.11
+comparison](#1311-integration-run) and the [0.6.0 revalidation](#060-revalidation)
+are separate studies.
 
-All **1,018 unique available replays**, spanning **24 supported builds**, were
-checked with parser commit `259ed10c7e0c9d87c852f80fab7535d38d2e187f`. The two
-supplied roots held 1,074 paths; SHA-256 deduplication removed 56 copies.
-
-All 1,018 pass ReplayData validation and checkpoint-enabled export. The oracle
-passes **657,565,897/657,565,897** scored main blocks;
-**24,015,541** checkpoint blocks were walked. Independent
-Python comparisons match **13,387,751** observed values, with no
-width failures or typed mismatches. All 24 builds contain positive main and
-checkpoint decoding work. No run is counted as passing because it was skipped.
-
-The all-counter acceptance rule gives **1,018/1,018 clean**. The audit command
-exits **0**; its failure and `build_errors` lists are empty, and the executable
-was unchanged at completion.
-
-The [machine-readable report](../tools/fixtures/build_verification.json)
-contains build aggregates, input hashes and the complete finding list.
+For the **original 24 builds through 13.06**, the runner deduplicated 1,074
+paths by SHA-256 and checked 1,018 replays at `259ed10c`. All passed
+validation and checkpoint export. The oracle accepted **657,565,897** scored
+main blocks. The reader walked **24,015,541** checkpoint blocks and Python
+matched **13,387,751** observed typed values to their raw bits. The executable
+was unchanged at completion. Top-level `provenance`, `build_errors`,
+`executable_changed` and `failures` describe this original run. Each entry in
+`supplements` has its own verdict and provenance. The `builds` map combines
+their nonoverlapping inputs.
 
 | Build | Checked | Strictly clean | Scored main blocks | Checkpoint blocks | Values compared |
 |---|---:|---:|---:|---:|---:|
@@ -63,6 +47,8 @@ contains build aggregates, input hashes and the complete finding list.
 | 13.08 | 3 | 2 | 2,113,274 | 80,615 | 38,141 |
 | 13.09 | 5 | 5 | 2,046,446 | 69,917 | 56,720 |
 | 13.10 | 28 | 28 | 13,908,176 | 513,867 | 421,297 |
+| 13.11 | 4 | 4 | 3,191,222 | 118,604 | 106,629 |
+| china-13.11 | 5 | 5 | 2,400,620 | 91,944 | 87,228 |
 
 In the historical 1,018-replay audit, preserved unresolved RPC payloads total
 **5,589,152 main / 1,666 checkpoint**.
@@ -72,17 +58,30 @@ The separately reported RPC suffix counters are
 **24,926,105 main / 0 checkpoint bits**.
 These nonzero populations remain outside a claim of complete semantic decoding.
 
+## Public recheck
+
+A release build at `cb96bd5b` passed `verify_build_corpus.py` with
+`--strict-guid-case` on the [48 public full matches](LEGACY_BUILD_SUPPORT.md#reproducing-1106--1209)
+and the [three short CI inputs](../.github/workflows/ci.yml). The input
+hashes match 51 entries already counted above. This is a fresh check of
+those entries. It does not increase the historical sample size.
+
+| Inputs | Scored main blocks | Checkpoints | Checkpoint blocks | Typed values compared |
+|---|---:|---:|---:|---:|
+| 48 on 11.06–12.09 | 32,088,311 | 985 | 1,190,654 | 1,146,201 |
+| 3 on 12.10, 12.11 and 13.00 | 29,046 | 19 | 4,207 | 582 |
+
+All scored blocks passed. There were no typed mismatches, width failures
+or lost RPCs. Both populations still contain whole unresolved RPC
+payloads. See the [current array counts](LEGACY_BUILD_SUPPORT.md#public-row-counts)
+and [movement checks](NATIVE_MOVEMENT_COMPONENTS.md#post-fix-public-validation).
+The typed comparison covers only fields in the evidence specification
+and can change when a new parser offers more values for comparison.
+
 ## 13.08
 
-The first 13.08 supplement comes from a separate run on 2 replays, with
-parser commit `f609c3a52fecd918f83951c467a3517eef2f3f39`. Its numbers are not
-part of the 1,018-replay totals above. In the
-[machine-readable report](../tools/fixtures/build_verification.json), the
-top-level `provenance`, `executable_changed`, `build_errors` and `failures`
-describe the 1,018-replay run. Each entry of `supplements` is a later run's
-complete result for the builds it names. The top-level `builds` rows aggregate
-the runs after confirming their input hashes do not overlap; the November 16
-follow-up below contributes one additional 13.08 replay.
+The first supplement checked two replays at `f609c3a`. The
+[November 16 follow-up](#november-16-follow-up) added the third.
 
 Both replays pass validation (oracle **1,539,679/1,539,679**) and
 checkpoint-enabled export, with no transform, framing, field-stream, array or
@@ -101,15 +100,13 @@ to the literal `sphere`, first written for `/Game/VFX/Radianite/Meshes/sphere`
 (net GUID 6787) earlier in the same checkpoint. So the checkpoint shares one
 literal between names that differ only in case, which fits Unreal's
 case-insensitive `FName` comparison; the writer itself was not inspected. The
-reader follows the index rule; the cross-check compares case-sensitively. No
+reader follows the index rule. The historical check required exact case. No
 case-only mismatch was observed in the 1,018 exports above.
 
 ## 13.09
 
-The first 13.09 supplement comes from a separate run on 4 replays, with
-parser commit `7213fc296167bbe79f8502d63a2c2c0c94ba0d87`, recorded as the second
-entry of `supplements`. Its numbers are not part of the 1,018-replay totals
-above. The November 16 follow-up adds one independently checked replay.
+The second supplement checked four replays at `7213fc2`. The
+[November 16 follow-up](#november-16-follow-up) added the fifth.
 
 All four replays pass validation (oracle **1,883,501/1,883,501**) and
 checkpoint-enabled export, with no transform, framing, field-stream, array,
@@ -124,21 +121,9 @@ was a struct-blob failure (6--21 per replay, main and checkpoint).
 
 ## 13.10
 
-The first 13.10 supplement comes from a run on one replay (SHA-256
-`6cb43f11c74c483b84fc64d70ec6bc0642af3ed5ec877a90d1e3353defd4ba97`).
-Its branch is `++Ares-Core+release-13.10`; the matching game executable has
-SHA-256 `8e6f270fd509b3996685ef986423866796b7b4db12f41eb51c769e50a99a1372`.
-The native reader at RVA `0x432e600` supplies seed addend `0x2c249eb3`,
-positive initial offset `0x33`, and the word/byte operation sequence in the
-transform registry. It is an integer reader, not the arbitrary-length reader
-used by `capture_native_transforms.py`. For the native cross-check, emulate it
-with the source pointer at reader offset `0x98`, available bit length at
-`0xa8`, position zero at `0xb0`, and seed `bit_count ^ 2` at `0xb8`; pass the
-destination in `RDX` and the maximum integer in `R8`. Maxima `2`, `127`,
-`255`, `0x7fffffff`, and `0xffffffff` make it consume respectively 1, 7, 8,
-31 and 32 bits. Mask the destination's unused high bits before comparing it
-with the five corresponding fixed boundary vectors. The longer fixed vectors
-regress the disassembled step list, but have no independent native capture.
+The third supplement checked one replay. Five short boundary cases had
+independent native checks. The [arithmetic evidence](#arithmetic-evidence)
+distinguishes those from the longer regression cases.
 
 ReplayData validation passes all **1,065,451/1,065,451** scored blocks, with
 zero transform, framing and field-stream failures. Export walks all 30
@@ -160,24 +145,23 @@ and destroyed armor members.
 
 ## November 16 follow-up
 
-A new run on 29 unique local replays checks 27 of 13.10, one of 13.09 and
+The fourth supplement checked 29 replays, 27 of 13.10, one of 13.09 and
 one of 13.08. None of their SHA-256 identities overlaps an earlier supplement.
 All **29/29** pass the same strict gate: **13,579,265/13,579,265** scored main
 blocks, **502,931** checkpoint blocks across **396** checkpoint chunks, and
 **417,193** observed values compared independently. Main and checkpoint array
 errors, truncations and leaf decode errors are zero. The executable is
-unchanged at completion. The fourth supplement records the complete run;
-the table above aggregates it with the earlier supplements.
+unchanged at completion. The table above includes all 29.
 
-This run uses the Rust sources of `6194bde`; the follow-up code changes only
-Python bundle naming and comparison. Three pinned public replays (12.10,
+This run used the Rust sources of `6194bde` and a Python correction to
+bundle naming and comparison. Three pinned public replays (12.10,
 12.11 and 13.00) also pass the strict gate. On the additional 13.09 replay,
 the bundle's events, movement and manifest are byte-identical before and
 after the Python correction. Regression tests additionally cover shifted
 regional fields, shifted nonregional fields, unknown declarations, legacy
 output and the comparison tool's use of the replay's declarations.
 
-The strict gate's default evidence list does not contain the new regional
+The default evidence list does not contain the new regional
 damage or life-change fields. An additional Python checker independently
 walks their raw parent arrays using the replay's declarations, then compares
 the emitted child paths, bit lengths and raw bytes: **3,372,841 leaves**
@@ -199,15 +183,21 @@ semantics: among 40,863 `ChangedComponent` observations, one is the zero
 sentinel and three nonzero references lack a final GUID path. No reference
 or player attribution is invented for them.
 
+A [separate comparison after the icon and temporary-death changes](../tools/fixtures/upstream_audit_2026_11_16.json)
+on those 29 replays checked 3,372,901 raw leaves and 889,409 typed values,
+including 84,867 CombatReport `DamageIcon` references and 60 temporary-death
+Point leaves. Keep this later count separate from the earlier 804,482.
+The icon observations establish texture references, without identifying a
+weapon or assigning damage credit.
+
 ## 0.6.0 revalidation
 
 The 0.6.0 source (`8118350f0d632c1169e0f90c4da8887389e4828a`, release build,
 Rust 1.86) was run against the archived private corpus: **1,011 unique
 replays** of **24 builds** (11.06-12.09, 13.01, 13.02, 13.04-13.06, 13.08-13.10;
 every file matched its catalogued size and SHA-256 before the run). This is a
-new measurement of the native movement component decoder and the 0.6.0
-counter contract; the tables above remain measurements of their own
-revisions.
+separate measurement of the native movement component decoder and the
+0.6.0 counter contract.
 
 | Build | Checked | Strictly clean |
 |---|---:|---:|
@@ -251,86 +241,80 @@ exposed by the executable.
 
 ## Method
 
-`tools/verify_build_corpus.py` recursively discovers each supplied corpus root,
-deduplicates by SHA-256, and applies the following checks to every unique file:
+`tools/verify_build_corpus.py` searches each `--corpus` root recursively
+and deduplicates by SHA-256. For each distinct replay it checks the following.
 
-1. `vrfkit validate`: a successful exit, an identified branch, positive scored
-   block count, and an exact passed/scored match. The rounded percentage alone
-   is insufficient.
-2. `vrfkit export --checkpoints`: a successful exit and all thirteen Parquet
-   tables. Required CLI counter lines must occur exactly once. Printed parser
-   and sink counts must agree, loss counters must be zero, overlay categories
-   must reconcile, and exported row counts and checkpoint GUID-path counts must
-   agree with their independent table/manifest measurements.
-3. Main and checkpoint quality: no malformed packets, rejected partials,
-   unfinished partials, framing/transform/field-stream loss, lost RPCs,
-   resource-limit failures, typed-overlay failures, struct failures, movement
-   failures, array errors, array truncations or array-leaf errors. Missing or
-   invalid counters fail. Positive checkpoint work is checked per build.
-4. Independent value comparison: Python decodes the observed fields specified
-   by `public_fixture_type_evidence.json` directly from raw payload bits and
-   compares them with the Rust-exported typed values. Each replay must contain
-   observed evidence. Absent field identities are recorded separately; they
-   are not treated as successful comparisons.
+1. `vrfkit validate` must exit successfully, name a build, score at least
+   one block and pass every scored block. The printed rate must agree to
+   six decimal places. A rounded 100% alone cannot pass.
+2. `vrfkit export --checkpoints` must succeed and produce all 13 Parquet
+   tables. The branch must match validation. Required CLI counters must
+   occur exactly once. The runner compares parser and sink counts, the
+   printed main overlay partition, table row counts, selected manifest
+   counters and checkpoint GUID paths.
+3. Both passes must meet the loss and error checks for packets, partials,
+   framing, transforms, field streams, RPCs, typed values, structs, movement,
+   arrays and resource limits. A missing or malformed required count fails.
+4. Python reads the specified fields directly from raw bits and compares
+   observed values with their Rust types. Each replay needs at least one
+   comparison and zero width or value failures. Missing fields are reported
+   separately. The default list is
+   [public_fixture_type_evidence.json](../tools/fixtures/public_fixture_type_evidence.json).
+   Supply `--evidence FILE` for another specification.
 
-**Clean/checked** means the number of replays meeting all four conditions,
-divided by every unique replay checked. A successful export alone is not a
-strict clean result. Registered build support and a completely clean field
-audit are separate measurements.
+The report counts clean replays over all unique inputs. Each build must
+also have positive checkpoint block and decoded overlay counts, or it
+appears in `build_errors`. The runner accepts [corroborated indexed case
+aliases](CHECKPOINT_PATH_RESOLUTION.md) by default. `--strict-guid-case`
+flags those inputs as failures while retaining their typed evidence.
 
-Unknown whole RPCs preserved as raw payloads are counted separately from RPC
-loss. Skipped bits, RPC suffix bits, refused handle conflicts and untyped
-properties remain explicit in the report; RPC suffix bits fail the audit only
-in the checkpoint pass, where none has been observed. A clean audit does not
-imply full semantic coverage, complete understanding of every field, or
-verification against what the game displayed.
-
-The audit command also reports `build_errors` and exits unsuccessfully if any
-build has no observed checkpoint decoding. Documentation checks require
-positive checkpoint block and decoded-value counts, not just an evidence
-label. The recorded report carries an empty `build_errors` list, and all 24
-builds meet these conditions.
+Unresolved whole RPCs preserved as raw bytes remain visible. Skipped bits,
+suffix bits, refused handle conflicts and untyped properties are counted.
+RPC suffix bits fail this audit in the checkpoint pass only. A clean audit
+establishes these checks on the observed data. It cannot establish the
+meaning of every field or what the game displayed.
 
 ## Reproduce
 
-Build the parser from the revision recorded in the report. Use fresh output
-paths and supply all desired replay roots; filenames and folder names do not
-determine the build, which is read from validation output and cross-checked
-against the export manifest.
+Build in a clean checkout of the revision to measure. Set
+`VRFKIT_CORPUS_DIR` to the input root and choose new work and report paths.
+Repeat `--corpus` for additional roots. Private paths and exports stay in the
+work directory. The example runs in PowerShell on Windows.
 
 ```powershell
+$commit = git rev-parse HEAD
+if ($LASTEXITCODE -ne 0) { throw "Cannot identify checkout" }
 cargo +1.86.0 build --release -p vrfkit --locked
-python tools/verify_build_corpus.py --exe target/release/vrfkit.exe --corpus '<archive-root>' --corpus '<preserved-fixture-root>' --work-dir '<new-private-work-dir>' --output '<new-report.json>' --jobs 4
+if ($LASTEXITCODE -ne 0) { throw "Build failed" }
+python tools/verify_build_corpus.py --exe target/release/vrfkit.exe --parser-commit $commit --corpus "$env:VRFKIT_CORPUS_DIR" --work-dir audit-work --output audit-report.json --jobs 4
 ```
 
-The recorded run used these two roots and `--jobs 12`; the worker count does
-not affect aggregation. The report pins the parser commit, Rust source digest,
-executable digest, runner digest, evidence specification and input content
-hashes; inputs are hashed again after processing. It contains no source paths
-or player identities, and is written even when the strict gate exits nonzero.
-The source, runner and evidence digests hash working-tree bytes, so they depend
-on line endings: compare sources with Git, not by digest alone.
+`--parser-commit` is optional. Use the full commit from the executable's
+build record. The runner records the checkout commit and source digest
+separately. It hashes working-tree bytes, so line endings matter. It also
+records executable, runner, evidence and input digests and rechecks the
+inputs and executable. Keep the work directory private. Review report
+hashes before sharing them.
 
-For new runs, `--executor process` lets multiple Python interpreters compare
-typed evidence and checkpoint GUIDs concurrently. The default
-`--executor thread` shares an interpreter. Both modes use `--jobs` for the number of
-concurrent replays and run the same checks. Each replay uses one parsed
-manifest for the branch, quality counters and reconciliation with the export
-summary. Replacing that file during verification fails the replay. A scored
-oracle line has to give a positive denominator and match the rate derived
-from its block counts at six decimal places. The strict gate still requires
-every scored block to pass, even if a lower rate would round to 100 percent.
+The default is four concurrent replays using `--executor thread`.
+`--executor process` uses separate interpreters and more memory. On
+Windows process mode supports up to 61 workers. Per-replay failures, a
+changed executable or missing checkpoint evidence give exit 1 and appear
+in the final report. Setup or I/O failures can prevent report creation.
+
+The historical corpus and export baselines under `tools/baselines`
+have separate provenance. In particular the 49 global and five China
+13.11 corpus pins came from the 0.8.1 decoder. The earlier archive
+recheck excluded the input for `build_1302.json`. The metrics baseline
+requires an external checkout. See [usage](USAGE.md) for those commands.
 
 ## 13.11
-
-See the [upstream comparison](archive/UPSTREAM_AUDIT_2026_12.md) for the transform
-and published test cases.
 
 The 13.11 supplement checked four unique private replays with ReplayData
 validation, checkpoint-enabled export, and independent typed/raw evidence.
 The original decoder reused the measured 13.10 CombatReport and damage
-life-change layouts for 13.11. The integration branch also expands the nine
-measured arrays. The game files are not distributed with this repository.
+life-change layouts for 13.11. The current reader enables all 18 measured routes for global and China
+13.11. See the [build matrix](LEGACY_BUILD_SUPPORT.md).
 
 ## 13.11 integration run
 
@@ -353,10 +337,10 @@ Its source digest matches the 13.11 implementation in `f9f64f5`.
 | B | A plus #86, field name and overlay caching | 47/49 |
 | C | B plus #88, seven InteractableUserComponent types | 47/49 |
 
-The combined source snapshot matches `5934822`. To reproduce the strict
-audit, use the [commands above](#reproduce) with the 49 inputs as the only
-corpus and a fresh output directory for each variant. The corpus SHA-256 is
-`acc1af55e910b19a4e47fcefcf1e44e7bf1c91beff1705ba79bb59ce1ef56f48`.
+The combined source snapshot matches `5934822`. To repeat the historical
+comparison with the current runner, add `--strict-guid-case` to the
+[command above](#reproduce). Use the 49 inputs alone and fresh work and
+report paths for each variant.
 
 Each variant validated 33,223,253/33,223,253 scored main blocks, walked
 1,237,776 checkpoint blocks and exported all 49 replays. Content blocks
@@ -437,32 +421,20 @@ created during a live export preserved all 14 previously published files.
   rows, 526 had no simultaneous component clear. Two Wingman starts had
   timestamp offsets of 44.751 and 63.043 seconds relative to the inventory
   clock. Treating that clock as universal would shift those events.
-- In variant C all nine optional array routes were disabled on 13.11. The kill observation
-  tool refused all 49 inputs. The player effects tool returned zero blind
+- In variant C all nine then-available routes were disabled on 13.11.
+  The kill observation tool refused all 49 inputs. The player effects tool returned zero blind
   updates despite 3,099 main `ActiveBlinds` parents across 43 inputs. One
   independent check found 80 elements in a sample with zero reported updates.
-  The follow-up player effects report distinguishes `parents_without_children`,
-  `children_observed` and `no_rows` in `totals.blind_coverage`.
-- The 13.01 reference export and checkpoint baselines already differ on
-  main. The main overlay decoded 824,391 rows versus 822,251 pinned, a
-  difference matching the 2,140 zoom level values. C added 741 more main
-  values and 792 checkpoint values. The follow-up baselines pin 825,132
-  decoded main rows and refresh the two affected Parquet files.
+  The current `totals.blind_coverage` distinguishes `parents_without_children`,
+  `children_observed`, `unsupported_build` and `no_rows`.
 
 ### Follow-up changes
 
-The nine measured routes retain the raw parents and emit child rows on the
-exact global 13.11 branch. The kill observation reader accepts that branch.
-`verify_build_corpus.py` reports all nine child counts for both passes.
+The current reader keeps raw array parents and emits children for admitted
+layouts. The kill observation tool accepts global and China 13.11.
 The ability evidence reader treats the high bit of `EffectID` as signed and
-keeps `BlindId` unsigned.
-
-The checksum table gained the seven InteractableUserComponent entries from
-#88. To regenerate them, use `tools/extract_checksum_types.py`'s `learn`
-on the 49 manifests and five controls, retain the checksums declared by
-`/Script/ShooterGame.InteractableUserComponent`, then `merge` and `render`.
-Each checksum appeared under just one group and wire name. The remaining
-110 candidate checksums from unrelated groups were outside this change.
+keeps `BlindId` unsigned. The seven interaction checksum entries each had
+one declaring group and wire name in the samples.
 
 The paths of Closer, Clutch, Default, Flawless, TeamAce and Thrifty moved
 from `/Game/` to `/Game/Ceremonies/`. The [scoped evidence](../tools/fixtures/scoped_type_evidence.json)
@@ -488,15 +460,6 @@ from A to B. CPU includes child user and kernel time.
 Checkpoint export used less CPU in only four pairs. Repeat across builds
 before claiming a general CPU improvement.
 
-### Local checks
-
-Variant C passed 914 Rust tests, 27 feature combinations, formatting, Clippy,
-strict rustdoc, core-only CLI and container tests, and PyArrow interoperability.
-Python 3.12 ran 1,236 tests with no failures and five symlink-related skips.
-Those skips prevent a full documentation check from passing. The fast
-documentation check passed. Linux and the whole private archive were outside
-this run.
-
 ## China 13.11
 
 The China 13.11 transform (`++Ares-Core+release-china-13.11`) and six published
@@ -508,8 +471,7 @@ on bit count, seed, input and expected output, alongside eleven staging boundary
 vectors derived from a separate translation of the reference algorithm.
 
 The China 13.11 supplement checked five unique private China 13.11 replays
-(changelist `2153565009`, corpus SHA-256
-`b75084a887ac400584fc11d6ee8cef8242b2749fd85030b89b9bcd3666a24dbb`) with
+(changelist `2153565009`) with
 `verify_build_corpus.py --strict-guid-case` using a Windows x64 release build
 (Rust 1.86.0). All **5/5** replays meet every strict criterion (exit 0):
 
@@ -524,7 +486,7 @@ The China 13.11 supplement checked five unique private China 13.11 replays
   and **280,186** checkpoint overlay values decoded with zero decode errors;
   `validate_type_evidence.py --compare-typed` matched **87,228** observed
   values with zero width failures or typed mismatches.
-- Measured structured-array routes: all nine routes were observed across the
+- Measured structured arrays. All nine routes then enabled appeared across the
   five replays (`PlayerInfo`, `TrackedRewards`, `SelectedV2`, `KillData`,
   `ServerActiveEffects`, `RequestedIgnoreActors`, `ActiveBlinds`,
   `ProjectilePath`, and `FocusProjectiles`), with zero array errors,
