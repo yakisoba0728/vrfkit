@@ -34,13 +34,7 @@ fn checkpoint_schema_losses_reach_the_manifest() {
     std::fs::write(&replay, data).unwrap();
     let out = dir.join("out");
 
-    let run = vrfkit(&[
-        "export",
-        path_arg(&replay),
-        "--out",
-        path_arg(&out),
-        "--checkpoints",
-    ]);
+    let run = export(&replay, &out, &["--checkpoints"]);
     assert_eq!(run.code, Some(0), "{}", run.stderr);
     let manifest = std::fs::read_to_string(out.join("manifest.json")).unwrap();
     for key in [

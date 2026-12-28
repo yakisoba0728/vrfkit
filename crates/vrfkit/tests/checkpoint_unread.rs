@@ -49,16 +49,7 @@ fn replay(dir: &Path) -> PathBuf {
 #[test]
 fn diag_counts_checkpoint_bytes_the_codec_never_read() {
     let dir = scratch("checkpoint_unread", "diag");
-    let json_path = dir.join("diag.json");
-    let run = vrfkit(&[
-        "diag",
-        path_arg(&replay(&dir)),
-        "--json",
-        path_arg(&json_path),
-    ]);
-    assert_eq!(run.code, Some(0), "{}\n{}", run.stdout, run.stderr);
-
-    let json = std::fs::read_to_string(&json_path).expect("diag wrote its JSON");
+    let json = diagnostic_json(&replay(&dir), &dir.join("diag.json"));
     assert_eq!(json_u64(&json, "trailing_bytes"), CHECKPOINT_TOTAL);
     assert_eq!(
         json_u64(&json, "replay_data_trailing_bytes"),
@@ -71,14 +62,7 @@ fn diag_counts_checkpoint_bytes_the_codec_never_read() {
 fn export_counts_checkpoint_bytes_the_codec_never_read() {
     let dir = scratch("checkpoint_unread", "export");
     let out = dir.join("out");
-    let run = vrfkit(&[
-        "export",
-        path_arg(&replay(&dir)),
-        "--out",
-        path_arg(&out),
-        "--checkpoints",
-    ]);
-    assert_eq!(run.code, Some(0), "{}\n{}", run.stdout, run.stderr);
+    let run = export(&replay(&dir), &out, &["--checkpoints"]).expect_code(0);
 
     assert_eq!(
         line_value(&run.stderr, "Trailing bytes:"),

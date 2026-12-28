@@ -2439,6 +2439,19 @@ mod tests {
         assert_eq!(sink.stream_failures[0].record_offset, Some(17));
     }
 
+    #[track_caller]
+    fn assert_layout_eof(sink: &TestSink, bits: u64) {
+        let failure = &sink.stream_failures[0];
+        assert_eq!(failure.cause, StreamFailureCause::ReadError);
+        assert_eq!(failure.consumed_bits, bits);
+        assert_eq!(failure.remaining_bits, 0);
+        assert_eq!(
+            (failure.record_handle, failure.record_offset),
+            (None, Some(bits))
+        );
+        assert!(sink.rep_layout_tails.is_empty());
+    }
+
     #[test]
     fn rep_layout_checksum_only_is_a_stream_failure() {
         let decoded_bits = [false];
@@ -2449,16 +2462,8 @@ mod tests {
         assert_eq!(stats.skipped_bits, 1);
         assert_eq!(stats.fields, 0);
         assert_eq!(sink.stream_failures.len(), 1);
-        let failure = &sink.stream_failures[0];
-        assert_eq!(failure.kind, StreamKind::RepLayout);
-        assert_eq!(failure.cause, StreamFailureCause::ReadError);
-        assert_eq!(failure.consumed_bits, 1);
-        assert_eq!(failure.remaining_bits, 0);
-        assert_eq!(
-            (failure.record_handle, failure.record_offset),
-            (None, Some(1))
-        );
-        assert!(sink.rep_layout_tails.is_empty());
+        assert_eq!(sink.stream_failures[0].kind, StreamKind::RepLayout);
+        assert_layout_eof(&sink, 1);
     }
 
     #[test]
@@ -2487,15 +2492,7 @@ mod tests {
         assert_eq!(stats.field_stream_failures, 1);
         assert_eq!(stats.skipped_bits, 25);
         assert_eq!(sink.stream_failures.len(), 1);
-        let failure = &sink.stream_failures[0];
-        assert_eq!(failure.cause, StreamFailureCause::ReadError);
-        assert_eq!(failure.consumed_bits, 25);
-        assert_eq!(failure.remaining_bits, 0);
-        assert_eq!(
-            (failure.record_handle, failure.record_offset),
-            (None, Some(25))
-        );
-        assert!(sink.rep_layout_tails.is_empty());
+        assert_layout_eof(&sink, 25);
     }
 
     #[test]
@@ -2632,15 +2629,28 @@ mod tests {
         assert_eq!(stats.diagnostics[0].block_index_in_bunch, 1);
     }
 
-    #[test]
-    fn content_bits_overrun_emits_diagnostic() {
-        use crate::stats::SkipReason;
-
+    fn overrun_block() -> Vec<bool> {
         // hasRepLayout 0, isActor 1, content_bits IntPacked(999) in 16 bits,
         // then 8 bits: 999 overruns what is left.
         let mut bits = vec![false, true];
         bits.int_packed(999).repeat(false, 8);
-        let (stats, _) = frame_bits(&bits);
+        bits
+    }
+
+    #[track_caller]
+    fn assert_overrun(ev: &crate::stats::DiagnosticEvent) {
+        assert!(matches!(
+            ev.reason,
+            crate::stats::SkipReason::ContentBitsOverrun {
+                declared_content_bits: 999,
+                available_bits: 8
+            }
+        ));
+    }
+
+    #[test]
+    fn content_bits_overrun_emits_diagnostic() {
+        let (stats, _) = frame_bits(&overrun_block());
 
         assert_eq!(stats.malformed_content_blocks, 1);
         assert_eq!(stats.skipped_bits, 26);
@@ -2660,29 +2670,19 @@ mod tests {
             ev.bunch_flags.b_open && ev.bunch_flags.b_reliable && !ev.bunch_flags.b_partial,
             "flags are snapshotted from the bunch header on the failure path"
         );
-        assert!(matches!(
-            ev.reason,
-            SkipReason::ContentBitsOverrun {
-                declared_content_bits: 999,
-                available_bits: 8
-            }
-        ));
+        assert_overrun(ev);
     }
 
     #[test]
     fn a_diagnostic_event_carries_the_channel_archetype() {
-        use crate::stats::SkipReason;
-
         let mut open = guid(2); // dynamic actor GUID
         write_minimal_spawn_data(&mut open, 9); // archetype 9, not a controller
-        let mut overrun = vec![false, true]; // ClassNetCache, isActor
-        overrun.int_packed(999).repeat(false, 8); // declares far more than follows
         // One packet, so the overrun is its second bunch.
         let mut spec = opening(2);
         let mut both = Vec::new();
         write_bunch(&mut both, &spec, &open);
         spec.b_open = false;
-        write_bunch(&mut both, &spec, &overrun);
+        write_bunch(&mut both, &spec, &overrun_block());
 
         let (mut reader, mut sink) = (reader(), TestSink::default());
         sink.guid_paths.insert(2, "/Game/Actor".into());
@@ -2706,13 +2706,7 @@ mod tests {
         assert_eq!(stats.malformed_content_blocks, 1);
         assert_eq!(stats.diagnostics.len(), 1);
         let ev = &stats.diagnostics[0];
-        assert!(matches!(
-            ev.reason,
-            SkipReason::ContentBitsOverrun {
-                declared_content_bits: 999,
-                available_bits: 8
-            }
-        ));
+        assert_overrun(ev);
         assert_eq!(
             (ev.packet_id, ev.channel_index, ev.actor_net_guid),
             (0, 2, 2)

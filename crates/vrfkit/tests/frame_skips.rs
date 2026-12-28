@@ -104,16 +104,7 @@ fn validate_reports_the_replay_data_frame_skips() {
 #[test]
 fn diag_reports_each_pass_frame_skips() {
     let dir = scratch("frame_skips", "diag");
-    let json_path = dir.join("diag.json");
-    let run = vrfkit(&[
-        "diag",
-        path_arg(&replay(&dir)),
-        "--json",
-        path_arg(&json_path),
-    ]);
-    assert_eq!(run.code, Some(0), "{}\n{}", run.stdout, run.stderr);
-
-    let json = std::fs::read_to_string(&json_path).expect("diag wrote its JSON");
+    let json = diagnostic_json(&replay(&dir), &dir.join("diag.json"));
     assert_eq!(json_u64(&json, "replay_data_frames"), MAIN_FRAMES);
     assert_eq!(json_skips(&json, "replay_data_"), MAIN);
     assert_eq!(json_u64(&json, "frames"), CHECKPOINT_FRAMES);
@@ -136,14 +127,7 @@ fn diag_reports_each_pass_frame_skips() {
 fn export_reports_each_pass_frame_skips_in_summary_and_manifest() {
     let dir = scratch("frame_skips", "export");
     let out = dir.join("out");
-    let run = vrfkit(&[
-        "export",
-        path_arg(&replay(&dir)),
-        "--out",
-        path_arg(&out),
-        "--checkpoints",
-    ]);
-    assert_eq!(run.code, Some(0), "{}\n{}", run.stdout, run.stderr);
+    let run = export(&replay(&dir), &out, &["--checkpoints"]).expect_code(0);
 
     let summary = |label| line_value(&run.stderr, label);
     assert_eq!(summary("ReplayData frames:"), MAIN_FRAMES.to_string());

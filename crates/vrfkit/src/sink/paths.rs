@@ -989,8 +989,8 @@ mod tests {
         assert!(missed);
     }
 
-    #[test]
-    fn a_reused_channel_does_not_inherit_the_previous_actors_archetype() {
+    #[track_caller]
+    fn assert_static_channel_reuse(dormant: bool, reason: &str) {
         let mut rig = smoke_rig();
         // GUID 77 is a static actor that opens later on the same channel and
         // brings no archetype with it.
@@ -1009,36 +1009,25 @@ mod tests {
             "the dynamic actor must reach its own class",
         );
 
-        // It closes, and the channel number is handed to a static actor.
-        sink.on_actor_close(5, NetworkGuid(42), false);
+        // Only dormancy saves the archetype. Neither close gives it to the new actor.
+        sink.on_actor_close(5, NetworkGuid(42), dormant);
         sink.on_actor_open(&channel_open(5, 77, 0));
         sink.on_content_block(5, NetworkGuid(77), &header);
-        assert_eq!(
-            &*sink.current_group_path, "SomeStaticProp",
+        assert_eq!(&*sink.current_group_path, "SomeStaticProp", "{reason}");
+    }
+
+    #[test]
+    fn a_reused_channel_does_not_inherit_the_previous_actors_archetype() {
+        assert_static_channel_reuse(
+            false,
             "the static actor must not be decoded under the previous actor's class",
         );
     }
 
     #[test]
     fn a_different_actor_after_a_dormant_close_does_not_inherit_the_archetype() {
-        let mut rig = smoke_rig();
-        rig.cache
-            .set_net_guid_path(77, "SomeStaticProp", None)
-            .unwrap();
-
-        let mut sink = rig.sink();
-        let header = actor_block(true);
-
-        sink.on_actor_open(&channel_open(5, 42, 8));
-        sink.on_content_block(5, NetworkGuid(42), &header);
-        assert_eq!(&*sink.current_group_path, "/Game/Effects/Smoke.Smoke_C");
-
-        // Dormant, not destroyed: the saved archetype survives the close.
-        sink.on_actor_close(5, NetworkGuid(42), true);
-        sink.on_actor_open(&channel_open(5, 77, 0));
-        sink.on_content_block(5, NetworkGuid(77), &header);
-        assert_eq!(
-            &*sink.current_group_path, "SomeStaticProp",
+        assert_static_channel_reuse(
+            true,
             "a dormant channel's archetype must not decode a different actor",
         );
     }
