@@ -32,6 +32,8 @@ AFK = "/Script/ShooterGame.RoundBasedAFKDetectionComponent"
 AFK_PERCENTAGE = ("/Game/GameModes/Components/Comp_AFKDetection_RoundPercentage"
                   ".Comp_AFKDetection_RoundPercentage_C")
 PENALTY = "bIsPenalizedForBeingAway"
+INFINITE = "bIsInfiniteAbilitiesEnabled"
+INFINITE_BUILD = "++Ares-Core+release-13.01"
 CLOVE = "/Game/Characters/Smonk/Smonk_PC.Smonk_PC_C"
 POST_DEATH = "/Game/Characters/Smonk/Smonk_PostDeath_PC.Smonk_PostDeath_PC_C"
 GEKKO = ("/Game/Characters/AggroBot/S0/Ability_X/Ability_Aggrobot_X_RollyExplosion"
@@ -54,6 +56,17 @@ class Action:
     first_row: int
     last_row: int
     indirect: bool = False
+    victim_pawn: int | None = None
+
+
+class AbilityRule(NamedTuple):
+    """A literal game-state flag, independent of any point grant."""
+    at: Position
+    enabled: bool
+
+    def before(self, step):
+        o = step.observation
+        return self.at.before(Position(o.first_row, o.time_ms, o.packet_id, o.player))
 
 
 class Marker(NamedTuple):
@@ -102,7 +115,8 @@ def combat_actions(combat):
                 or not 0 <= hit.time_ms - hit.event_ms <= 50):
             continue
         # A blast still has a native death marker even when it grants no scoreboard death.
-        yield Action(hit.victim, "D", hit.event_ms, hit.event_row, hit.time_ms, hit.hit_row, hit.hit_row)
+        yield Action(hit.victim, "D", hit.event_ms, hit.event_row, hit.time_ms, hit.hit_row, hit.hit_row,
+                     victim_pawn=hit.pawn)
         if hit.verified_owner is not None and hit.kill_parent is not None and hit.kill_ms is not None:
             yield Action(hit.verified_owner, "K", hit.event_ms, hit.event_row, hit.kill_ms,
                          hit.kill_parent, hit.kill_parent)
@@ -130,7 +144,8 @@ def _selection(roster, lives):
     game = group_slots(life_stream.CACHES, (*lives.handles, 9))
     stats = group_slots([combat_actors.SCORES], [2, 3])
     objective = group_slots([spike.CACHE], [2, 10])
-    names = "^(?:TrackedRewards|PlayerInfo$|CurrentLossStreak$|LossStreakTeam$|RespawnNumber$|"
+    rule = group_slots([orbs.GAME[0]], [77])
+    names = "^(?:bIsInfiniteAbilitiesEnabled$|TrackedRewards|PlayerInfo$|CurrentLossStreak$|LossStreakTeam$|RespawnNumber$|"
     names += "bIsPenalizedForBeingAway$|AggregateKills$|AggregateDeaths$|OrbPickedUpRPC|"
     names += "BombPlantedRPC|BombDefusedRPC|" + "|".join(life_stream.ROUTES) + ")"
 
@@ -142,6 +157,8 @@ def _selection(roster, lives):
         links = pc.and_(text_mask(batch, "group_path", pc.is_in, references),
                         text_mask(batch, "field_name", pc.match_substring_regex,
                                   "^(?:Owner|Instigator|PlayerState|Controller|UniqueId)$"))
+        if roster.build == INFINITE_BUILD:
+            keep = pc.or_kleene(keep, rule(batch))
         for selection in (target, links, game(batch), stats(batch), objective(batch),
                           text_mask(batch, "field_name", pc.match_substring_regex, names)):
             keep = pc.or_kleene(keep, selection)
@@ -159,6 +176,7 @@ class Reader:
         self.lives = life_stream.Stream(roster)
         self.skills = ability_stream.Stream(roster)
         self.markers, self.returns, self.refused = [], [], []
+        self.ability_rules = []
         self._forms, self._controllers, self._last = {}, {}, {}
         self._links = defaultdict(list)
         self._calls = []
@@ -200,7 +218,13 @@ class Reader:
 
     def _signal(self, at, row, group, key):
         r, a, obj = self.roster, at.actor, row["object_net_guid"]
-        if group == combat_actors.SCORES or key in STATS:
+        if key == INFINITE or (r.build == INFINITE_BUILD and group == orbs.GAME[0] and row["handle"] == 77):
+            _value(r, row, 77, 3590220532, INFINITE, "value_bool")
+            if (r.build != INFINITE_BUILD or group != orbs.GAME[0] or obj is not None
+                    or r.actors.on_channel(row)["class_path"] != group):
+                raise WireError("ability_rule")
+            self.ability_rules.append(AbilityRule(at, bool(values.small(row, 1, "value_bool"))))
+        elif group == combat_actors.SCORES or key in STATS:
             if key not in STATS or not combat_actors.relevant(row):
                 raise WireError("statistic_route")
             n = r._value(row)

@@ -4,7 +4,7 @@ from dataclasses import replace
 import unittest
 
 import support  # noqa: F401
-from ultimate_evidence import (Change, Observation, Pulse, _debit, _grant, _reset, compare, gate, modeled_cost)
+from ultimate_evidence import (History, Change, Observation, Pulse, _debit, _grant, _reset, compare, gate, modeled_cost)
 import ultimate_orbs as orbs
 import ultimate_signals as signals
 from ultimate_rewards import Binding, Fold, Position, Reader, STREAK, TEAM
@@ -146,6 +146,63 @@ class Orbs(unittest.TestCase):
 
 
 class Accounting(unittest.TestCase):
+    def test_game_rule_needs_the_exact_branch_channel_and_boolean(self):
+        path = orbs.GAME[0]
+        row = dict(actor_net_guid=2, time_ms=200, packet_id=30, channel_index=4, object_net_guid=None,
+                   handle=77, group_path=path, field_name=signals.INFINITE, compatible_checksum=3590220532,
+                   raw_bits=bytes([1]), bit_count=1, value_bool=None, value_str=None, value_i64=None,
+                   value_f64=None)
+        actors = SimpleNamespace(on_channel=lambda v: {"class_path": path} if v["channel_index"] == 4 else None)
+        roster = SimpleNamespace(build=signals.INFINITE_BUILD, actors=actors,
+                                 declared={path: {77: (signals.INFINITE, 3590220532)}})
+        reader = SimpleNamespace(roster=roster, ability_rules=[])
+
+        def send(r):
+            signals.Reader._signal(reader, Position.at(38, r), r, path, signals.INFINITE)
+
+        send(row)
+        send(dict(row, raw_bits=bytes([0]), value_bool=False))
+        self.assertEqual([r.enabled for r in reader.ability_rules], [True, False])
+        for bad in (dict(row, channel_index=8), dict(row, value_bool=False), dict(row, bit_count=2),
+                    dict(row, object_net_guid=8), dict(row, compatible_checksum=0)):
+            with self.assertRaises(WireError):
+                send(bad)
+        roster.build = "++Ares-Core+release-13.02"
+        with self.assertRaises(WireError):
+            send(row)
+
+    def test_game_rule_uses_all_three_prior_coordinates(self):
+        step = SimpleNamespace(observation=observation())
+        for ms, packet, i, expected in ((199, 29, 39, True), (200, 30, 39, True), (200, 30, 40, False),
+                                         (201, 29, 39, False), (200, 31, 39, False)):
+            rule = signals.AbilityRule(Position(i, ms, packet, 12), True)
+            self.assertEqual(rule.before(step), expected)
+
+    def test_respawn_and_reward_keep_their_own_proof(self):
+        point = observation()
+        life = Life(6, Position(34, 200, 28, 12), 35, 10, None)
+        change = Marker(6, "respawn", Position(36, 200, 29, 10), 2, 1)
+        step = SimpleNamespace(observation=point, conditional=point.conditional,
+                               markers=[change], life=[life], pulses=[], possession=None)
+        death = Action(6, "D", 75, 0, 80, 18, 18, victim_pawn=10)
+        h = SimpleNamespace(steps=[step], life=[life], actions=[death])
+        ev = History.respawn_evidence(h, 0)
+        self.assertIs(ev.prior_death, death)
+        self.assertIsNone(ev.death_reward)
+        self.assertIsNone(ev.possession)
+        edit = reward(Fold(), 44, {6: 1, 10: "Death", 12: 0, 13: 0, 14: 2})
+        step.pulses.append(Pulse(edit, compare([point], 200, 1, 8)))
+        self.assertIsNotNone(History.respawn_evidence(h, 0).death_reward)
+        for entries in ([death, death], [replace(death, victim_pawn=12)]):
+            h.actions = entries
+            self.assertIsNone(History.respawn_evidence(h, 0).prior_death)
+        h.actions = [death]
+        h.life.append(Life(6, Position(20, 120, 21, 10), 21, 10, 8))
+        self.assertIsNone(History.respawn_evidence(h, 0).prior_death)
+        step.markers = [change._replace(previous=None)]
+        self.assertIsNone(History.respawn_evidence(h, 0))
+        self.assertIsNone(History.respawn_evidence(h, -1))
+
     def test_penalty_on_dynamic_percentage_component(self):
         for path in (signals.AFK, signals.AFK_PERCENTAGE):
             player, obj = 2, 6

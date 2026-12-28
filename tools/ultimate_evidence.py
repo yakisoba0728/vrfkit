@@ -148,6 +148,15 @@ class Step:
         return self.action_gate if self.measured else None
 
 
+class RespawnEvidence(NamedTuple):
+    """One rise with a reset and a respawn increment. A prior death alone is not a grant."""
+    reset: signals.Life
+    change: signals.Marker
+    prior_death: signals.Action | None
+    death_reward: Pulse | None
+    possession: signals.Return | None
+
+
 @dataclass(frozen=True, slots=True)
 class History:
     steps: tuple[Step, ...]
@@ -169,6 +178,38 @@ class History:
     transmitted_words: int
     zero_words: int
     combat_checked: bool
+    ability_rules: tuple[signals.AbilityRule, ...] = ()
+
+    def respawn_evidence(self, index: int) -> RespawnEvidence | None:
+        """Check the same body at the prior life boundary without changing the action gate."""
+        if type(index) is not int or not 0 <= index < len(self.steps):
+            return None
+        e = self.steps[index]
+        if e.conditional != Change(1, 1, 0):
+            return None
+        o = e.observation
+        reset = _one(l for l in e.life if l.caster is None)
+        if not reset:
+            return None
+        change = _one(m for m in e.markers if m.kind == "respawn" and m.at.actor == reset.body)
+        if not change or change.previous is None or change.value != change.previous + 1:
+            return None
+        first = min(o.first_row, reset.at.row, change.at.row)
+        prior = max((l.last_row for l in self.life if l.player == o.player and l.at.time_ms < o.time_ms
+                     and l.last_row < first), default=-1)
+        death = _one(a for a in self.actions if a.player == o.player and a.role == "D" and a.event is not None
+                     and a.witness_ms < o.time_ms and a.last_row < first and a.first_row > prior)
+        if death and death.victim_pawn != reset.body:
+            death = None
+        reward = _one(p for p in e.pulses if p.edit.binding.player == o.player and p.edit.role == "D"
+                      and p.edit.at.time_ms == o.time_ms and p.edit.amount == 1)
+        possession = e.possession if e.possession and e.possession.body.actor == reset.body else None
+        return RespawnEvidence(reset, change, death, reward, possession)
+
+    def respawns(self):
+        for i, step in enumerate(self.steps):
+            if evidence := self.respawn_evidence(i):
+                yield step, evidence
 
     def for_player(self, player):
         return (s for s in self.steps if s.observation.player == player)
@@ -510,4 +551,5 @@ def build(directory: Path | str, *, with_combat=True) -> History:
     refused = reader.refused + rd.refused + [i for i, _ in rd.children] + list(orb.refused)
     return History(tuple(rows), tuple(rd.fold.edits), tuple(rd.fold.retirements), tuple(pulses), orb,
                    tuple(pickups), tuple(rd.streaks), tuple(actions), tuple(reader.markers), tuple(reader.returns),
-                   life, casts, tuple(uses), spans, tuple(sorted(refused)), rd.windows, rd.words, rd.zeros, with_combat)
+                   life, casts, tuple(uses), spans, tuple(sorted(refused)), rd.windows, rd.words, rd.zeros,
+                   with_combat, tuple(reader.ability_rules))

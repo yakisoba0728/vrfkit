@@ -20,6 +20,7 @@ const GEKKO: &str = "/Game/Characters/AggroBot/S0/Ability_X/Ability_Aggrobot_X_R
 const TEMP: &str =
     "/Game/Characters/AggroBot/S0/Ability_X/Comp_Aggrobot_X_Cooldown.Comp_Aggrobot_X_Cooldown_C";
 const FORM: &str = "/Game/Characters/Smonk/Smonk_PostDeath_PC.Smonk_PostDeath_PC_C";
+const INFINITE: &str = "bIsInfiniteAbilitiesEnabled";
 const SCORES: &str = "/Script/ShooterGame.BasicCombatStatsComponent";
 const INVENTORY: &str = "/Script/ShooterGame.AresInventory";
 const AFK_PERCENTAGE: &str = "/Game/GameModes/Components/Comp_AFKDetection_RoundPercentage.Comp_AFKDetection_RoundPercentage_C";
@@ -48,9 +49,25 @@ pub(super) struct Reader {
     calls: Vec<Objective>,
     modes: Vec<Mode>,
     markers: Vec<Marker>,
+    rules: Vec<AbilityRule>,
     controllers: Vec<(Position, Option<u32>, bool)>,
     last: BTreeMap<(u32, u32), i32>,
     refused: Vec<u64>,
+}
+
+fn rule(
+    actors: &Actors,
+    batch: ReplayRecords<'_>,
+    row: &FieldRecord,
+    version: &str,
+) -> Option<bool> {
+    (version == "13.01"
+        && row.group_path.as_ref() == BOMB_GAME_STATE
+        && actors.class_at(row) == Some(BOMB_GAME_STATE)
+        && row.object_net_guid.is_none()
+        && counters::declared(batch.schema, row, 77, INFINITE, 3590220532))
+    .then(|| health::field_bool(row).ok())
+    .flatten()
 }
 
 fn objective(
@@ -171,7 +188,15 @@ impl Reader {
                     let name = row.field_name.as_deref().unwrap_or_default();
                     let at = Position::new(row, first + i as u64);
                     let actors = context.actors();
-                    if group == BOMB
+                    if name == INFINITE
+                        || (group == BOMB_GAME_STATE && version == "13.01" && row.handle == 77)
+                    {
+                        if let Some(enabled) = rule(actors, *batch, row, version) {
+                            self.rules.push(AbilityRule { at, enabled });
+                        } else {
+                            self.refused.push(at.field_row_ordinal);
+                        }
+                    } else if group == BOMB
                         && (row.handle == 2
                             || row.handle == 10
                                 && name != "BombPlantedRPC.BombPlanter"
@@ -316,6 +341,14 @@ impl Reader {
         orbs: &orbs::History,
     ) -> Vec<Switch> {
         h.refused = self.refused;
+        for row in self.rules {
+            if context.actors().consistent(row.at.source) {
+                h.ability_rules.push(row);
+            } else {
+                h.refused.push(row.at.field_row_ordinal);
+            }
+        }
+        h.refused.sort_unstable();
         h.uses(self.payloads);
         h.bind(context, self.markers, self.controllers);
         h.objectives(context, &self.native, &self.calls);
@@ -624,6 +657,45 @@ mod tests {
         groups::BOMB_PLAYER_STATE,
     };
     use vrf_schema::NetGuidCache;
+
+    #[test]
+    fn infinite_abilities_requires_the_measured_actor_and_one_bit() {
+        let op = open(2, BOMB_GAME_STATE);
+        let mut actors = Actors::default();
+        actors.observe(&op, |_| true);
+        let mut cache = NetGuidCache::default();
+        group(
+            &mut cache,
+            1,
+            BOMB_GAME_STATE,
+            &[(77, INFINITE, 3590220532)],
+        );
+        let mut f = FieldRecord {
+            group_path: BOMB_GAME_STATE.into(),
+            handle: 77,
+            field_name: Some(INFINITE.into()),
+            compatible_checksum: Some(3590220532),
+            raw_bits: Some(vec![1].into()),
+            bit_count: 1,
+            value: FieldValue::None,
+            ..declaration(1, 2, 4)
+        };
+        let read = |f: &FieldRecord, v: &str| rule(&actors, packet(&cache, &[], &[]), f, v);
+        assert_eq!(read(&f, "13.01"), Some(true));
+        assert_eq!(read(&f, "13.02"), None);
+        f.value = FieldValue::Bool(false);
+        assert!(read(&f, "13.01").is_none());
+        f.raw_bits = Some(vec![0].into());
+        assert_eq!(read(&f, "13.01"), Some(false));
+        f.bit_count = 2;
+        assert!(read(&f, "13.01").is_none());
+        f.bit_count = 1;
+        f.channel_index = 8;
+        assert!(read(&f, "13.01").is_none());
+        f.channel_index = 2;
+        f.object_net_guid = Some(8);
+        assert!(read(&f, "13.01").is_none());
+    }
 
     #[test]
     fn away_flag_can_be_raw_on_the_percentage_component() {

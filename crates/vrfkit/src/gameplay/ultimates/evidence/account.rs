@@ -7,7 +7,7 @@ use crate::gameplay::{
 };
 use std::collections::BTreeSet;
 
-fn one<T>(mut values: impl Iterator<Item = T>) -> Option<T> {
+pub(super) fn one<T>(mut values: impl Iterator<Item = T>) -> Option<T> {
     let item = values.next()?;
     values.next().is_none().then_some(item)
 }
@@ -809,6 +809,94 @@ mod tests {
             &rewards::History::default(),
             &orbs::History::default(),
         )
+    }
+
+    #[test]
+    fn a_later_game_flag_does_not_explain_an_earlier_fill() {
+        let s = entry(200, 1);
+        for (t, row, expected) in [
+            (199, 39, true),
+            (200, 39, true),
+            (200, 40, false),
+            (200, 41, false),
+            (201, 39, false),
+        ] {
+            let rule = AbilityRule {
+                at: at(t, row),
+                enabled: true,
+            };
+            assert_eq!(rule.before(&s), expected);
+        }
+    }
+
+    #[test]
+    fn same_body_death_and_its_reward_and_control_remain_independent() {
+        let mut h = fixture();
+        let mut e = entry(200, 1);
+        let player = e.player;
+        let change = Marker {
+            player: Some(player),
+            position: at(200, 36),
+            signal: Signal::Respawn {
+                previous: Some(1),
+                value: 2,
+            },
+        };
+        let body = change.position.source.actor_net_guid;
+        h.markers.push(change);
+        h.life.push(Life {
+            player,
+            body,
+            position: at(200, 34),
+            last_row: 35,
+            caster: None,
+        });
+        h.actions.push(Action {
+            player,
+            role: Role::Death,
+            time_ms: 75,
+            native_event: Some(0),
+            witness: at(80, 18),
+            last_row: 18,
+            indirect: false,
+        });
+        e.markers.push(0);
+        e.life.push(0);
+        h.steps.push(e);
+        let v = h.respawn_evidence(0).unwrap();
+        assert_eq!(v.prior_death, Some(&h.actions[0]));
+        assert!(v.possession.is_none() && v.death_reward.is_none());
+        h.pulses.push(Pulse {
+            edit: 0,
+            player: Some(player),
+            amount: 1,
+            role: Some(Role::Death),
+            position: at(200, 42),
+            comparison: Comparison::default(),
+        });
+        h.steps[0].pulses.push(0);
+        assert!(h.respawn_evidence(0).unwrap().death_reward.is_some());
+        h.actions.push(h.actions[0]);
+        assert!(h.respawn_evidence(0).unwrap().prior_death.is_none());
+        h.actions.pop();
+        h.actions[0].witness.source.actor_net_guid += 2;
+        assert!(h.respawn_evidence(0).unwrap().prior_death.is_none());
+        h.actions[0].witness.source.actor_net_guid = body;
+        h.life.push(Life {
+            player,
+            body,
+            position: at(120, 20),
+            last_row: 21,
+            caster: Some(8),
+        });
+        assert!(h.respawn_evidence(0).unwrap().prior_death.is_none());
+        h.markers[0].signal = Signal::Respawn {
+            previous: None,
+            value: 2,
+        };
+        assert!(h.respawn_evidence(0).is_none());
+        assert_eq!(h.respawns().count(), 0);
+        assert!(h.respawn_evidence(1).is_none());
     }
 
     #[test]

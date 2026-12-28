@@ -3,10 +3,13 @@
 //! Reward and orb histories remain available even if a point counter fails.
 //!
 //! Use [`crate::gameplay::review::read_path`] with `ultimates` and optionally
-//! `combat` selected. The additional combat pass enables K and D associations.
+//! `combat` selected. The combat projection enables K and D associations.
 
 mod account;
 mod signals;
+mod witnesses;
+
+pub use witnesses::{AbilityRule, RespawnEvidence};
 
 use super::{
     Builder as BalanceBuilder, Change, Origin, Position, Step, orbs,
@@ -281,6 +284,8 @@ pub struct History {
     pub actions: Vec<Action>,
     pub markers: Vec<Marker>,
     pub returns: Vec<Return>,
+    /// Game-wide writes on the measured Bomb layout, on their own clock.
+    pub ability_rules: Vec<AbilityRule>,
     pub life: Vec<Life>,
     pub casts: Vec<Cast>,
     pub use_groups: Vec<UseGroup>,
@@ -387,6 +392,7 @@ impl Builder {
             actions: Vec::new(),
             markers: Vec::new(),
             returns: Vec::new(),
+            ability_rules: Vec::new(),
             life: Vec::new(),
             casts: Vec::new(),
             use_groups: Vec::new(),
