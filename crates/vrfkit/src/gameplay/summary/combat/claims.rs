@@ -582,6 +582,7 @@ pub(super) fn build(
         victim_matches,
         claims,
         deaths: Vec::new(),
+        falls: Vec::new(),
         spotting: signals.alarms,
         notifications: signals.calls,
         reports: reports.updates,
@@ -597,6 +598,7 @@ pub(super) fn build(
         index: &index,
     }
     .deaths(volumes);
+    history.falls = super::falls::collect(&history, &game.rounds.starts);
     history
 }
 

@@ -17,6 +17,7 @@ import pyarrow.compute as pc
 
 from ability_lineage import Position
 from combat_history import History as ReportHistory
+import combat_falls
 import combat_stream
 from combat_scores import _bomb
 import controlled_pawns
@@ -242,6 +243,11 @@ class Evidence:
     interactions: tuple[Interaction, ...] = ()
     notifications: tuple[Notification, ...] = ()
     assist_markers: Markers | None = None
+    falls: tuple[combat_falls.FallEvidence, ...] = ()
+
+    def fall_evidence(self, death: int) -> combat_falls.FallEvidence | None:
+        """Victim self-reports and earlier incoming damage for one lethal index."""
+        return next((x for x in self.falls if x.death == death), None)
 
     def assist_evidence(self, death, index):
         """Original assist at a death and wire-list index with its prior victim-life hits."""
@@ -815,7 +821,9 @@ def build(directory: Path | str, *, with_effects=False) -> Evidence:
     events = list(event_rows(directory, all_columns=True))
     reader.scan(directory, events)
     starts, native = _native(reader, directory, events)
-    deaths = tuple(_Claims(reader, starts).records(native))
+    claims = _Claims(reader, starts)
+    deaths = tuple(claims.records(native))
+    falls = tuple(combat_falls.collect(deaths, claims.hits, reader.pairs.interactions, starts))
     counters = reader.counts.copy()
     counters.update({"invalid_" + name: n for name, n in reader.failures.items()})
     counters.update({"alarms": len(reader.alarms), "invalid_reports": len(reader.pairs.broken),
@@ -830,4 +838,4 @@ def build(directory: Path | str, *, with_effects=False) -> Evidence:
         effects = effect_changes(directory, roster=reader.roster)
         markers = Markers(tuple(_markers(deaths, effects, reader.roster)))
     return Evidence(scope, deaths, tuple(reader.alarms), dict(counters), tuple(reader.pairs.interactions),
-                    tuple(reader.notifications), markers)
+                    tuple(reader.notifications), markers, falls)

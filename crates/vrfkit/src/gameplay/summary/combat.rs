@@ -4,10 +4,12 @@
 //!
 //! See [`crate::gameplay::review::read_path`] and [`History::for_player`].
 mod claims;
+mod falls;
 mod markers;
 mod reports;
 mod signals;
 
+pub use falls::{EarlierHit, FallEvidence, FallReport, RegionalAmounts};
 pub use markers::{AssistEvidence, Associated, Marker, MarkerKind, Markers};
 pub(in crate::gameplay) use reports::Reports;
 pub use reports::{Direction, Flag, Interaction, Region, Report};
@@ -148,6 +150,8 @@ pub struct History {
     /// Exact damage-time claims to complete elements, independent of native events.
     pub claims: Associations,
     pub deaths: Vec<Fatal>,
+    /// Independent self-report and damage history for measured lethal falls.
+    pub falls: Vec<FallEvidence>,
     pub spotting: Vec<Spotting>,
     pub notifications: Vec<Notification>,
     pub reports: Vec<Report>,
