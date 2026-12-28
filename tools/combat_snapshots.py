@@ -27,7 +27,6 @@ from combat_actors import COUNTERS, SCORES, Roster
 import combat_evidence
 import combat_reports
 import combat_stream
-import continuous_values
 import extract_effect_phases as phases
 import extract_item_custody as items
 import extract_rounds as spike
@@ -479,7 +478,7 @@ def _spike(roster, rows):
                 raise WireError("snapshot_bomb")
             at = i, row["time_ms"], row["packet_id"], row["actor_net_guid"], actor["physical_row_ordinal"]
             if row["handle"] == 15:
-                value = continuous_values.scalar(row, "<d", "value_f64")
+                value = spike._remaining_seconds(row)
                 beeps.clock(i, dict(row, value=value))
                 clocks.append(spike.SpikeClock(*at, value))
             else:

@@ -35,7 +35,7 @@ impl Population {
             identity: identity.clone(),
             context,
             reports: selected.reports.then(combat::Reports::snapshot),
-            spike: selected.spike.then(spike::Builder::default),
+            spike: selected.spike.then(spike::Builder::snapshot),
             rewards: selected.rewards.then(rewards::Builder::default),
             streaks: selected.streaks.then(streaks::Builder::default),
             items: selected.items.then(items::TargetCollector::default),

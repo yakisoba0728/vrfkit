@@ -26,10 +26,11 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from atomic_io import parquet_cli
+from continuous_values import scalar
 from export_scan import bomb_destinations, is_i64, is_u32, named_guids as _named, plant_site_evidence
 from spike_calls import BOMB, call_key, scoped_call
-from wire_bits import (InputError, column_rows, event_table, finite_vector_text, indexed_member, iter_selected,
-                       require_u32_keys, text_mask)
+from wire_bits import (InputError, check_typed_column, column_rows, event_table, finite_vector_text,
+                       indexed_member, iter_selected, require_u32_keys, text_mask)
 
 SET_PHASE = "MulticastSetPhase.NewPhase"
 PHASE_COLUMNS = {2: "reset_ms", 3: "start_ms", 4: "buy_end_ms", 5: "post_round_ms",
@@ -754,6 +755,12 @@ def _defuse_windows(writes, calls):
         yield w
 
 
+def _remaining_seconds(row):
+    """The complete raw double is required. A projection must agree exactly."""
+    check_typed_column(row, "value_f64", "spike_timer_projection")
+    return scalar(row, "<d", "value_f64")
+
+
 def spike_evidence(export: Path | str) -> SpikeEvidence:
     """Read validated bomb properties, defuse calls and independent beep clocks.
 
@@ -762,7 +769,6 @@ def spike_evidence(export: Path | str) -> SpikeEvidence:
     omitted tick arguments. Defuse windows use only explicit bomb state writes.
     """
     import combat_stream
-    import continuous_values
     import spike_calls as spike
     import spike_clock as clock
     from wire_bits import FIELDS, WireError, group_slots
@@ -789,7 +795,7 @@ def spike_evidence(export: Path | str) -> SpikeEvidence:
                 continue
             if row["group_path"] == spike.BOMB and row["handle"] == 15:
                 try:
-                    row["value"] = continuous_values.scalar(row, "<d", "value_f64")
+                    row["value"] = _remaining_seconds(row)
                     beeps.clock(i, row)
                     actor = roster.actors.on_channel(row)
                     clocks[i] = SpikeClock(i, row["time_ms"], row["packet_id"], row["actor_net_guid"],

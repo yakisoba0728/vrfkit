@@ -207,12 +207,17 @@ impl History {
 fn double(row: &FieldRecord) -> Option<f64> {
     let raw = row.raw_bits.as_deref()?;
     let value = f64::from_le_bytes(raw.try_into().ok()?);
-    (row.bit_count == 64 && value.is_finite() && row.value_f64()?.to_bits() == value.to_bits())
-        .then_some(value)
+    (row.bit_count == 64
+        && value.is_finite()
+        && (row.value.is_none()
+            || row
+                .value_f64()
+                .is_some_and(|v| v.to_bits() == value.to_bits())))
+    .then_some(value)
 }
 
 fn pawn(actors: &Actors, row: &FieldRecord, nullable: bool) -> Option<u32> {
-    let id = rpc::reference(row)?;
+    let id = health::field_guid(row).ok()?;
     if id == 0 && nullable {
         return Some(0);
     }
@@ -235,11 +240,8 @@ fn property(actors: &Actors, batch: ReplayRecords<'_>, row: &FieldRecord) -> Opt
         return None;
     }
     Some(match row.handle {
-        17 => {
-            row.value_bool()?;
-            Value::CompletionFlag(health::field_bool(row).ok()?)
-        }
-        18 => Value::State(match rpc::byte(row, 2)? {
+        17 => Value::CompletionFlag(health::field_bool(row).ok()?),
+        18 => Value::State(match rpc::raw_byte(row, 2)? {
             0 => State::Idle,
             1 => State::Defusing,
             2 => State::Completed,
@@ -247,14 +249,11 @@ fn property(actors: &Actors, batch: ReplayRecords<'_>, row: &FieldRecord) -> Opt
         }),
         19 => Value::Defuser(pawn(actors, row, true)?),
         20 => Value::Progress(double(row)?),
-        22 => {
-            row.value_i64()?;
-            Value::Section(match health::field_int(row).ok()? {
-                1 => 1,
-                2 => 2,
-                _ => return None,
-            })
-        }
+        22 => Value::Section(match health::field_int(row).ok()? {
+            1 => 1,
+            2 => 2,
+            _ => return None,
+        }),
         _ => return None,
     })
 }
@@ -314,7 +313,6 @@ pub(in crate::gameplay) fn call(
                 || !rpc::same(row, progress)
                 || !rpc::argument(batch.schema, n, &path, 1, "CheckpointNumber", 4019761052)
                 || !rpc::argument(batch.schema, progress, &path, 2, "Progress", 1974666688)
-                || n.value_i64() != Some(1)
                 || health::field_int(n).ok()? != 1
             {
                 return None;
@@ -347,15 +345,24 @@ struct Bracket {
 
 #[derive(Default)]
 pub(in crate::gameplay) struct Builder {
+    properties_only: bool,
     brackets: BTreeMap<Bomb, Bracket>,
     history: History,
 }
 
 impl Builder {
+    /// Checkpoint properties have no RPC sequence or beep cadence.
+    pub(in crate::gameplay) fn snapshot() -> Self {
+        Self {
+            properties_only: true,
+            ..Self::default()
+        }
+    }
+
     pub fn observe(&mut self, actors: &Actors, batch: ReplayRecords<'_>, first: u64) {
         let mut next = 0;
         for (i, row) in batch.fields.iter().enumerate() {
-            if i < next {
+            if i < next || self.properties_only && row.group_path.as_ref() != BOMB {
                 continue;
             }
             let ordinal = first + i as u64;

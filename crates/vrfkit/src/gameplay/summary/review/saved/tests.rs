@@ -1,5 +1,7 @@
 //! Snapshot identity, offset and independent population controls.
 
+mod bomb;
+
 use super::*;
 use crate::{
     CheckpointEvent, CheckpointIdentity, CheckpointSummary, FieldRecord, ReplayEvent,
@@ -35,15 +37,26 @@ fn submit(
     end: &CheckpointSummary,
     rows: &[FieldRecord],
 ) -> Result<(), Error> {
+    submit_fields(b, replay, end, rows, PASSIVE, &[(61, KEY, CRC)])
+}
+
+fn submit_fields(
+    b: &mut Builder,
+    replay: &mut ReplaySummary,
+    end: &CheckpointSummary,
+    rows: &[FieldRecord],
+    class: &str,
+    fields: &[(u32, &str, u32)],
+) -> Result<(), Error> {
     let mut cache = NetGuidCache::default();
-    group(&mut cache, 1, PASSIVE, &[(61, KEY, CRC)]);
+    group(&mut cache, 1, class, fields);
     b.observe(&ReplayEvent::Checkpoint(CheckpointEvent::Metadata(
         &end.metadata,
     )))?;
     if !rows.is_empty() {
         b.observe(&ReplayEvent::Checkpoint(CheckpointEvent::Records {
             checkpoint: &end.metadata,
-            records: packet(&cache, &[open(8, PASSIVE)], rows),
+            records: packet(&cache, &[open(8, class)], rows),
             blocks: &[],
         }))?;
     }

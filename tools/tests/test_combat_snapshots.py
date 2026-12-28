@@ -308,3 +308,52 @@ class SnapshotPairs(unittest.TestCase):
         for change in (dict(participant=200), dict(reporter=200), dict(round_number=2),
                        dict(slot=(40, 44, 0, 0, 0, 24)), dict(slot=(40, 42, 1, 0, 0, 24))):
             self.assertFalse(list(history.pairs_for(replace(main, **change))))
+
+
+class SavedBombEvidence(unittest.TestCase):
+    @staticmethod
+    def records():
+        import struct
+        import test_spike_calls as sample
+
+        path = sample.BOMB
+        handles = {15: ("TimeRemainingToExplode", 513457490), **sample.DECL[path]}
+        r = roster(path, handles)
+        clock = entry(path, handles, 15, 64, struct.pack("<d", 5.5), value_f64=5.5)
+        rows = [clock]
+        for raw, value in sample.properties():
+            if raw["group_path"] != path or raw["handle"] == 16:
+                continue
+            if (raw["handle"] == 19 and value) or (raw["handle"] == 18 and not value):
+                continue
+            column = {int: "value_i64", bool: "value_bool", float: "value_f64"}[type(value)]
+            rows.append(entry(path, handles, raw["handle"], raw["bit_count"], raw["raw_bits"], **{column: value}))
+        return r, rows
+
+    def test_clock_and_defuse_properties_do_not_create_an_attempt_or_use_commands(self):
+        r, rows = self.records()
+        result = saved._spike(r, enumerate(rows, 30))
+        self.assertEqual(result.refused, ())
+        self.assertEqual([w.value for w in result.writes], [True, 2, 0, 3.46875, 2])
+        self.assertEqual([w.row for w in result.writes], [31, 32, 33, 34, 35])
+        self.assertEqual(result.clocks[0].remaining_s, 5.5)
+        self.assertEqual(result.clocks[0].row, 30)
+        self.assertFalse(hasattr(result, "windows"))
+        raw = [dict(w, value_f64=None, value_bool=None, value_i64=None) for w in rows]
+        raw.append(dict(rows[0], group_path=saved.spike_clock.CACHE, handle=1))
+        self.assertEqual(saved._spike(r, enumerate(raw, 30)), result)
+
+    def test_refuse_bad_payload_width_declaration_and_overlay_without_losing_next_clock(self):
+        import struct
+        r, rows = self.records()
+        bad = []
+        for w in rows:
+            bad.extend((dict(w, bit_count=w["bit_count"] - 1), dict(w, compatible_checksum=None),
+                        dict(w, value_f64=None, value_bool=None, value_i64=None, value_str="unrelated")))
+        bad.append(dict(rows[0], raw_bits=struct.pack("<d", 0.), value_f64=-0.))
+        bad.append(dict(rows[2], raw_bits=bytes([3]), value_i64=None))
+        bad.append(dict(rows[4], raw_bits=struct.pack("<d", float("inf")), value_f64=None))
+        result = saved._spike(r, enumerate(bad + rows[:1]))
+        self.assertFalse(result.writes)
+        self.assertEqual(result.refused, tuple(range(len(bad))))
+        self.assertEqual(result.clocks[0].row, len(bad))
