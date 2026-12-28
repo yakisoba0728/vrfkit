@@ -1,16 +1,5 @@
-//! Content-block framing: the per-block hot loop.
-//!
-//! Everything here runs per block (rates:
-//! docs/PERFORMANCE_NOTES.md#measured-rates-reference-replay-02d4d478), so
-//! work that can be hoisted out or made conditional on a failure path
-//! belongs elsewhere.
-//!
-//! # Failure policy
-//!
-//! - the block header or its bit count does not read, or the bit count
-//!   overruns the bunch: the rest of the bunch is abandoned ([`abort`]);
-//! - the payload decoded but its inner stream did not walk: only that block's
-//!   bits are lost ([`decode_and_walk`]), and the sink is told which class.
+//! An unreadable header or a payload beyond the bunch aborts the bunch.
+//! Failure inside a bounded payload leaves later blocks readable.
 
 use vrf_bitio::BitReader;
 use vrf_transform::TransformVersion;

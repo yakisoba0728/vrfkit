@@ -1,5 +1,4 @@
-"""`extract_round_rewards.py`: Rewards read from the parent array window and
-checked against the player's Money at each round end."""
+"""Compare each decoded rewards window with the player's end-of-round balance."""
 from __future__ import annotations
 
 import json
@@ -7,8 +6,8 @@ import json
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import DEEP_JSON, TempDirTestCase, read_parquet, run_cli
-from wire_fixtures import BitWriter, pack_bits
+from support import DEEP_JSON, TempDirTestCase, edit_rows, read_parquet, retained_parquet_readers, run_cli, write_rows
+from wire_fixtures import BitWriter, field_schema, pack_bits
 import extract_round_rewards as rr
 
 OEPI, MONEY, STATE = rr.OEPI, rr.MONEY_GROUP, rr.PLAYER_STATE_GROUPS[0]
@@ -92,6 +91,10 @@ def won_round(t0=1000, *, money_after=3800, before=800, values=None):
 
 
 class ExtractRoundRewardsTests(TempDirTestCase):
+    COLUMNS = ("time_ms", "packet_id", "actor_net_guid", "group_path", "field_name", "handle",
+               "bit_count", "raw_bits", "value_i64", "value_bool")
+    SCHEMA = field_schema(COLUMNS)
+
     def setUp(self):
         self.export = self.tmp()
 
@@ -102,40 +105,50 @@ class ExtractRoundRewardsTests(TempDirTestCase):
         (self.export / "manifest.json").write_text(json.dumps({
             "players": [{"actor_net_guid": STATE_GUID, "subject": SUBJECT}] if players is None else players,
             "net_field_export_groups": [{"path": OEPI, "fields": fields}]}), encoding="utf-8")
-        schema = pa.schema([("time_ms", pa.uint32()), ("packet_id", pa.uint32()), ("actor_net_guid", pa.uint32()),
-                            ("group_path", pa.string()), ("field_name", pa.string()), ("handle", pa.uint32()),
-                            ("bit_count", pa.uint32()), ("raw_bits", pa.binary()), ("value_i64", pa.int64()),
-                            ("value_bool", pa.bool_())])
         base = owners() if joined else owners()[:1]
-        pq.write_table(pa.Table.from_pylist([*base, *rows], schema=schema), self.export / "fields.parquet")
+        write_rows(self.export / "fields.parquet", [*base, *rows], self.SCHEMA)
         return self.export
 
     def build(self, rows, **kw):
         return rr.build(self.write(rows, **kw))
 
-    def test_money_rows_from_a_reassigned_component_cannot_certify_a_reward(self):
-        rows = [*won_round(), dict(money(1200, 1), actor_net_guid=STATE_GUID + 20)]
+    def with_money_component(self, rows, component):
         path = self.write(rows) / "fields.parquet"
         table = read_parquet(path)
-        values = [78 if name == MONEY else None for name in table["group_path"].to_pylist()]
+        values = [component if name == MONEY else None for name in table["group_path"].to_pylist()]
         pq.write_table(table.append_column("object_net_guid", pa.array(values, pa.uint32())), path)
+
+    def test_missing_coordinates_agree_with_explicit_nulls_but_reject_invalid_present_values(self):
+        expected = self.build(won_round())
+        path = self.export / "fields.parquet"
+        table = read_parquet(path)
+        for key in ("object_net_guid", "channel_index"):
+            with self.subTest(key=key):
+                pq.write_table(table.append_column(key, pa.nulls(len(table), pa.uint32())), path)
+                with retained_parquet_readers() as readers:
+                    self.assertEqual(rr.build(self.export), expected)
+                    self.assertEqual([r.test_path for r in readers], [str(path)])
+                    self.assertTrue(readers[0].closed)
+                pq.write_table(table.append_column(key, pa.array([-1] * len(table))), path)
+                with self.assertRaisesRegex(ValueError, key):
+                    rr.build(self.export)
+
+    def test_money_rows_from_a_reassigned_component_cannot_certify_a_reward(self):
+        self.with_money_component([*won_round(), dict(money(1200, 1), actor_net_guid=STATE_GUID + 20)], 78)
         with self.assertRaisesRegex(ValueError, "component"):
             rr.build(self.export)
 
     def test_a_controller_cannot_be_the_info_actor(self):
         path = self.write(won_round()) / "fields.parquet"
-        table = read_parquet(path)
-        values = [INFO if r["field_name"] == "Owner" else r["value_i64"] for r in table.to_pylist()]
-        pq.write_table(table.set_column(table.schema.get_field_index("value_i64"), "value_i64",
-                                        pa.array(values, pa.int64())), path)
+        with edit_rows(path) as rows:
+            for row in rows:
+                if row["field_name"] == "Owner":
+                    row["value_i64"] = INFO
         with self.assertRaisesRegex(ValueError, "Owner"):
             rr.build(self.export)
 
     def test_a_reward_balance_cannot_come_from_a_self_owned_component(self):
-        path = self.write(won_round()) / "fields.parquet"
-        table = read_parquet(path)
-        components = [STATE_GUID if name == MONEY else None for name in table["group_path"].to_pylist()]
-        pq.write_table(table.append_column("object_net_guid", pa.array(components, pa.uint32())), path)
+        self.with_money_component(won_round(), STATE_GUID)
         with self.assertRaisesRegex(ValueError, "object_net_guid"):
             rr.build(self.export)
 

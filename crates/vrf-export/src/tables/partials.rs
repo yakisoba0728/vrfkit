@@ -1,45 +1,21 @@
-//! The `partials` table: one row per rejected partial fragment or abandoned
-//! partial accumulator, with its exact raw bits (`schema::partials_schema`).
+//! Rejected fragments and abandoned partial payloads.
 
-use super::batch;
-use crate::schema::partials_schema_ref;
-use crate::writer::{Table, TableWriter};
-use crate::{ExportError, PartialRecord};
-use arrow_array::RecordBatch;
-use arrow_schema::Schema;
-use std::sync::Arc;
-
-/// The `partials` table: marker for [`TableWriter`], rows are [`PartialRecord`].
-pub struct PartialsTable;
-/// Streaming Parquet writer for rejected or abandoned partial payloads.
-pub type PartialWriter<W> = TableWriter<PartialsTable, W>;
-
-impl Table for PartialsTable {
-    type Row = PartialRecord;
-    const DEFAULT_ROW_GROUP_SIZE: usize = 131_072;
-    // Unmeasured: no sample replay wrote a partial row. Strings by rule only.
-    const DICTIONARY_COLUMNS: &'static [&'static str] =
-        &["source", "checkpoint_id", "payload_kind", "reason"];
-    const MAX_BUFFERED_BYTES: usize = 8 * 1024 * 1024;
-    fn retained_bytes(row: &PartialRecord) -> usize {
-        row.raw_bits
-            .len()
-            .saturating_add(row.checkpoint_id.as_deref().map_or(0, str::len))
-    }
-    fn schema() -> Arc<Schema> {
-        partials_schema_ref()
-    }
-    fn initial_capacity(_: usize) -> usize {
-        256
-    }
-    fn build_batch(rows: &[PartialRecord]) -> Result<RecordBatch, ExportError> {
-        batch(Self::schema(), PartialRecord::columns(rows.iter())?)
-    }
+table! {
+    PartialsTable, PartialWriter, PartialRecord, partials_schema_ref,
+    group: 131_072,
+    // No measured rows. Only strings use a dictionary.
+    dictionary: ["source", "checkpoint_id", "payload_kind", "reason"],
+    budget_mib: 8,
+    bytes: |row| row.raw_bits
+        .len()
+        .saturating_add(row.checkpoint_id.as_deref().map_or(0, str::len)),
+    initial_capacity: 256,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::PartialRecord;
 
     fn row(bytes: usize) -> PartialRecord {
         PartialRecord {

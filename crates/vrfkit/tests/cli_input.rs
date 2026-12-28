@@ -31,6 +31,18 @@ fn main_chunk() -> Vec<u8> {
     chunk(1, &replay_data(&frames, frames.len()))
 }
 
+fn chunk_header(kind: u32, size: i32) -> Vec<u8> {
+    let mut header = Vec::new();
+    add_u32(&mut header, kind);
+    add_i32(&mut header, size);
+    header
+}
+
+fn sparse_chunk(file: &mut fs::File, kind: u32, size: i32) {
+    file.write_all(&chunk_header(kind, size)).unwrap();
+    file.seek(SeekFrom::Current(i64::from(size))).unwrap();
+}
+
 #[test]
 fn validate_seeks_over_sparse_checkpoints_and_unknown_payloads() {
     let dir = scratch("cli-input", "validate-sparse");
@@ -38,17 +50,13 @@ fn validate_seeks_over_sparse_checkpoints_and_unknown_payloads() {
     let mut file = fs::File::create(&path).unwrap();
     file.write_all(&replay_preamble()).unwrap();
     file.write_all(&main_chunk()).unwrap();
-    for kind in [2_u32, 99] {
-        file.write_all(&kind.to_le_bytes()).unwrap();
-        file.write_all(&(64_i32 * 1024 * 1024).to_le_bytes())
-            .unwrap();
-        file.seek(SeekFrom::Current(64 * 1024 * 1024)).unwrap();
+    for kind in [2, 99] {
+        sparse_chunk(&mut file, kind, 64 * 1024 * 1024);
     }
     file.write_all(&main_chunk()).unwrap();
     drop(file);
 
-    let run = vrfkit(&["validate", path_arg(&path)]);
-    assert_eq!(run.code, Some(2), "{}\n{}", run.stdout, run.stderr);
+    let run = vrfkit(&["validate", path_arg(&path)]).expect_code(2);
     assert_eq!(line_value(&run.stdout, "ReplayData frames:"), "2");
     assert_eq!(line_value(&run.stdout, "Unknown chunks:"), "1");
     assert!(run.stdout.contains("1 Checkpoint"), "{}", run.stdout);
@@ -62,11 +70,9 @@ fn validate_rejects_a_late_invalid_skipped_payload() {
         for size in [-1, 64] {
             let mut data = replay_preamble();
             data.extend(main_chunk());
-            add_u32(&mut data, kind);
-            add_i32(&mut data, size);
+            data.extend(chunk_header(kind, size));
             fs::write(&path, data).unwrap();
-            let run = vrfkit(&["validate", path_arg(&path)]);
-            assert_eq!(run.code, Some(1), "{}\n{}", run.stdout, run.stderr);
+            let run = vrfkit(&["validate", path_arg(&path)]).expect_code(1);
             assert!(!run.stdout.contains("=== Validation Oracle ==="));
             assert!(
                 run.stderr.contains("chunk"),
@@ -95,14 +101,7 @@ fn sparse_unknown_chunks_do_not_change_main_or_checkpoint_tables() {
     let mut outputs = Vec::new();
     for (index, path) in [&compact, &padded].into_iter().enumerate() {
         let out = dir.join(format!("out{index}"));
-        let run = vrfkit(&[
-            "export",
-            path_arg(path),
-            "--out",
-            path_arg(&out),
-            "--checkpoints",
-        ]);
-        assert_eq!(run.code, Some(0), "{}\n{}", run.stdout, run.stderr);
+        export(path, &out, &["--checkpoints"]).expect_code(0);
         let manifest = fs::read_to_string(out.join("manifest.json")).unwrap();
         assert_eq!(
             json_u64(&manifest, "source_size_bytes"),
@@ -119,8 +118,7 @@ fn sparse_unknown_chunks_do_not_change_main_or_checkpoint_tables() {
     );
 }
 
-/// The input can be larger than a process address space. Linux supports
-/// sparse files here, so the two holes consume only a few metadata blocks.
+// Two sparse chunks span more than a 32-bit address space.
 #[cfg(all(feature = "export", target_os = "linux"))]
 #[test]
 fn export_keeps_a_64_bit_source_length_even_on_32_bit_hosts() {
@@ -130,30 +128,20 @@ fn export_keeps_a_64_bit_source_length_even_on_32_bit_hosts() {
     let mut file = fs::File::create(&path).unwrap();
     file.write_all(&replay_preamble()).unwrap();
     for _ in 0..2 {
-        file.write_all(&99u32.to_le_bytes()).unwrap();
-        file.write_all(&i32::MAX.to_le_bytes()).unwrap();
-        file.seek(SeekFrom::Current(i64::from(i32::MAX))).unwrap();
+        sparse_chunk(&mut file, 99, i32::MAX);
     }
     file.write_all(&main_chunk()).unwrap();
     let len = file.stream_position().unwrap();
     drop(file);
     assert!(len > u64::from(u32::MAX));
-    let run = vrfkit(&[
-        "export",
-        path_arg(&path),
-        "--out",
-        path_arg(&out),
-        "--checkpoints",
-    ]);
-    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    export(&path, &out, &["--checkpoints"]).expect_code(0);
     let manifest = fs::read_to_string(out.join("manifest.json")).unwrap();
     assert_eq!(json_u64(&manifest, "source_size_bytes"), len);
     assert_eq!(json_u64(&manifest, "unknown_chunks"), 2);
     assert_eq!(json_u64(&manifest, "chunks_processed"), 1);
 }
 
-/// Force pthread_create to fail in the child without changing this test
-/// process's limits. The requested stack exceeds Linux user address space.
+// A child stack larger than the Linux address space forces pthread_create to fail.
 #[cfg(all(feature = "export", target_os = "linux", target_pointer_width = "64"))]
 #[test]
 fn export_reports_thread_start_failure_and_removes_staging() {
@@ -191,8 +179,7 @@ fn late_input_and_checkpoint_errors_leave_prior_export_unchanged() {
     let path = dir.join("replay.vrf");
     let out = dir.join("out");
     fs::write(&path, replay_preamble()).unwrap();
-    let first = vrfkit(&["export", path_arg(&path), "--out", path_arg(&out)]);
-    assert_eq!(first.code, Some(0), "{}", first.stderr);
+    export(&path, &out, &[]).expect_code(0);
     let before: Vec<_> = fs::read_dir(&out)
         .unwrap()
         .map(|entry| {
@@ -205,21 +192,11 @@ fn late_input_and_checkpoint_errors_leave_prior_export_unchanged() {
     let mut prefix = replay_preamble();
     prefix.extend(main_chunk());
     prefix.extend(chunk(2, &checkpoint(0, &snapshot, 0)));
-    let mut bad_header = Vec::new();
-    add_u32(&mut bad_header, 99);
-    add_i32(&mut bad_header, 1024);
-    for suffix in [bad_header, chunk(2, &[0xde, 0xad])] {
+    for suffix in [chunk_header(99, 1024), chunk(2, &[0xde, 0xad])] {
         let mut data = prefix.clone();
         data.extend(suffix);
         fs::write(&path, &data).unwrap();
-        let run = vrfkit(&[
-            "export",
-            path_arg(&path),
-            "--out",
-            path_arg(&out),
-            "--checkpoints",
-        ]);
-        assert_eq!(run.code, Some(1), "{}\n{}", run.stdout, run.stderr);
+        export(&path, &out, &["--checkpoints"]).expect_code(1);
         for (path, bytes) in &before {
             assert_eq!(&fs::read(path).unwrap(), bytes);
         }
@@ -237,8 +214,7 @@ fn late_input_and_checkpoint_errors_leave_prior_export_unchanged() {
 #[test]
 fn export_refuses_to_replace_a_directory_containing_its_input() {
     let dir = scratch("cli-input", "source-in-output");
-    // Replay content, not the extension, determines what the CLI can read.
-    // These names would otherwise pass the destination's owned-file check.
+    // All three names pass the destination file-name check.
     for name in [
         "fields.parquet",
         "manifest.json",
@@ -249,8 +225,7 @@ fn export_refuses_to_replace_a_directory_containing_its_input() {
         let source = out.join(name);
         let data = replay_preamble();
         fs::write(&source, &data).unwrap();
-        let run = vrfkit(&["export", path_arg(&source), "--out", path_arg(&out)]);
-        assert_eq!(run.code, Some(1), "{}\n{}", run.stdout, run.stderr);
+        let run = export(&source, &out, &[]).expect_code(1);
         assert!(run.stderr.contains("input replay"), "{}", run.stderr);
         assert_eq!(fs::read(&source).unwrap(), data);
         assert_eq!(fs::read_dir(&out).unwrap().count(), 1);
@@ -265,8 +240,7 @@ fn export_refuses_to_replace_a_directory_containing_its_input() {
         symlink(&source, &input_alias).unwrap();
         symlink(&out, &output_alias).unwrap();
         for (input, destination) in [(&input_alias, &out), (&source, &output_alias)] {
-            let run = vrfkit(&["export", path_arg(input), "--out", path_arg(destination)]);
-            assert_eq!(run.code, Some(1), "{}\n{}", run.stdout, run.stderr);
+            let run = export(input, destination, &[]).expect_code(1);
             assert!(run.stderr.contains("input replay"), "{}", run.stderr);
             assert_eq!(fs::read(&source).unwrap(), replay_preamble());
             assert_eq!(fs::read_dir(&out).unwrap().count(), 1);
@@ -288,13 +262,10 @@ fn export_can_replace_an_output_hardlink_to_an_external_input() {
     let source = source_dir.join("fields.parquet");
     let data = replay_preamble();
     fs::write(&source, &data).unwrap();
-    // Start with an actual export. A lone table no longer establishes ownership.
-    let initial = vrfkit(&["export", path_arg(&source), "--out", path_arg(&out)]);
-    assert_eq!(initial.code, Some(0), "{}", initial.stderr);
+    export(&source, &out, &[]).expect_code(0);
     fs::remove_file(out.join("fields.parquet")).unwrap();
     fs::hard_link(&source, out.join("fields.parquet")).unwrap();
-    let run = vrfkit(&["export", path_arg(&source), "--out", path_arg(&out)]);
-    assert_eq!(run.code, Some(0), "{}\n{}", run.stdout, run.stderr);
+    export(&source, &out, &[]).expect_code(0);
     assert_eq!(fs::read(&source).unwrap(), data);
     assert!(
         fs::read(out.join("fields.parquet"))
@@ -305,8 +276,6 @@ fn export_can_replace_an_output_hardlink_to_an_external_input() {
     assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
 }
 
-/// A replay with one ReplayData chunk and one snapshot, and nothing a streaming
-/// reader would skip.
 fn compact_replay() -> Vec<u8> {
     let mut data = replay_preamble();
     data.extend(main_chunk());
@@ -317,21 +286,14 @@ fn compact_replay() -> Vec<u8> {
     data
 }
 
-/// The supplied replay, then an unknown chunk declaring 128 MiB that is never
-/// written (a sparse hole), an empty unknown chunk, then a repeated Header.
-/// Whole-file input would hold all of it in memory.
 fn write_padded_replay(path: &std::path::Path, data: &[u8]) {
     let mut file = fs::File::create(path).unwrap();
     file.write_all(data).unwrap();
-    file.write_all(&99_u32.to_le_bytes()).unwrap();
-    file.write_all(&(128_i32 * 1024 * 1024).to_le_bytes())
-        .unwrap();
-    file.seek(SeekFrom::Current(128 * 1024 * 1024)).unwrap();
+    sparse_chunk(&mut file, 99, 128 * 1024 * 1024);
     file.write_all(&chunk(99, &[])).unwrap();
     file.write_all(&chunk(0, &header_payload())).unwrap();
 }
 
-/// `text` without the lines that start (after indent) with one of `labels`.
 fn without_lines(text: &str, labels: &[&str]) -> String {
     text.lines()
         .filter(|line| {
@@ -342,8 +304,6 @@ fn without_lines(text: &str, labels: &[&str]) -> String {
         .join("\n")
 }
 
-/// Both commands skip sparse and empty unknown chunks. Only the counts
-/// describing them and the reported file size change.
 #[test]
 fn inspect_and_diag_seek_over_sparse_unknown_payloads() {
     let dir = scratch("cli-input", "inspect-diag-sparse");
@@ -383,8 +343,7 @@ fn inspect_and_diag_seek_over_sparse_unknown_payloads() {
     let mut reports = Vec::new();
     for (path, len, unknown) in [(&compact, compact_len, 0), (&padded, padded_len, 2)] {
         let json_path = dir.join("diag.json");
-        let run = vrfkit(&["diag", path_arg(path), "--json", path_arg(&json_path)]);
-        assert_eq!(run.code, Some(0), "{}\n{}", run.stdout, run.stderr);
+        vrfkit(&["diag", path_arg(path), "--json", path_arg(&json_path)]).expect_code(0);
         let json = fs::read_to_string(&json_path).unwrap();
         assert_eq!(json_u64(&json, "file_size"), len);
         assert_eq!(json_u64(&json, "unknown"), unknown);
@@ -401,27 +360,21 @@ fn inspect_and_diag_seek_over_sparse_unknown_payloads() {
     );
 }
 
-/// A malformed chunk header after the preamble ends `inspect` and `diag` with
-/// the container error, as `validate` reports it. `inspect` has printed the
-/// sections it read before the chunk walk, and `diag` has printed no report.
 #[test]
 fn inspect_and_diag_report_malformed_chunk_streams_as_container_errors() {
     let dir = scratch("cli-input", "inspect-diag-malformed");
     let path = dir.join("replay.vrf");
-    let mut bad_size = Vec::new();
-    add_u32(&mut bad_size, 99);
-    add_i32(&mut bad_size, -1);
-    let mut past_end = Vec::new();
-    add_u32(&mut past_end, 99);
-    add_i32(&mut past_end, 64);
     for (suffix, message) in [
         (
             vec![0xAB; 4],
             "container error: chunk header: needed 8 bytes, only 4 available",
         ),
-        (bad_size, "container error: invalid chunk size: -1"),
         (
-            past_end,
+            chunk_header(99, -1),
+            "container error: invalid chunk size: -1",
+        ),
+        (
+            chunk_header(99, 64),
             "container error: chunk payload: needed 64 bytes, only 0 available",
         ),
     ] {
@@ -455,9 +408,7 @@ fn inspect_and_diag_report_malformed_chunk_streams_as_container_errors() {
     }
 }
 
-/// A snapshot failure in `diag` carries the snapshot's zero-based position
-/// (and its wire id once read), as `export --checkpoints` reports it. The bad
-/// snapshot is the second, so the position is the number completed before it.
+// The bad snapshot follows a good one, so errors before the wire id use #1.
 #[test]
 fn diag_reports_snapshot_failures_with_their_checkpoint_identity() {
     let dir = scratch("cli-input", "diag-checkpoint-context");
@@ -475,9 +426,7 @@ fn diag_reports_snapshot_failures_with_their_checkpoint_identity() {
     let mut short_archive = checkpoint(1, &[1, 2, 3], 0);
     short_archive.pop();
     for (second, prefix) in [
-        // The chunk ends before its own id was read: the position stands in.
         (chunk(2, &[1, 0]), "checkpoint #1: container error: "),
-        // Once read, the id survives every later failure, even in the header.
         (
             chunk(2, &id_only),
             "checkpoint id-on-wire: container error: checkpoint group:",
@@ -486,7 +435,6 @@ fn diag_reports_snapshot_failures_with_their_checkpoint_identity() {
             chunk(2, &short_archive),
             "checkpoint checkpoint1: container error: checkpoint archive:",
         ),
-        // A frame error inside the snapshot, not the main stream.
         (
             chunk(
                 2,
@@ -494,7 +442,6 @@ fn diag_reports_snapshot_failures_with_their_checkpoint_identity() {
             ),
             "checkpoint checkpoint1: frame error: ",
         ),
-        // A table error names the wire id.
         (
             chunk(2, &checkpoint(1, &bad_tables, 0)),
             "checkpoint checkpoint1: checkpoint tables ended at ",
@@ -506,14 +453,7 @@ fn diag_reports_snapshot_failures_with_their_checkpoint_identity() {
         data.extend(second);
         fs::write(&path, &data).unwrap();
 
-        let run = vrfkit(&["diag", path_arg(&path)]);
-        assert_eq!(
-            run.code,
-            Some(1),
-            "{prefix}: {}\n{}",
-            run.stdout,
-            run.stderr
-        );
+        let run = vrfkit(&["diag", path_arg(&path)]).expect_code(1);
         let error = run
             .stderr
             .lines()
@@ -525,18 +465,9 @@ fn diag_reports_snapshot_failures_with_their_checkpoint_identity() {
         );
         assert!(run.stdout.is_empty(), "{prefix}: no report: {}", run.stdout);
 
-        // The same snapshot fails the same way through the export adapter.
         #[cfg(feature = "export")]
         {
-            let out = dir.join("out");
-            let export = vrfkit(&[
-                "export",
-                path_arg(&path),
-                "--out",
-                path_arg(&out),
-                "--checkpoints",
-            ]);
-            assert_eq!(export.code, Some(1), "{prefix}: {}", export.stderr);
+            let export = export(&path, &dir.join("out"), &["--checkpoints"]).expect_code(1);
             assert!(
                 export.stderr.lines().any(|line| line == error),
                 "{prefix}: diag said {error:?}, export said {}",
@@ -546,9 +477,6 @@ fn diag_reports_snapshot_failures_with_their_checkpoint_identity() {
     }
 }
 
-/// The same command line spelled with the file first, last, behind `--`, and
-/// with `--out=<dir>` must produce the same tables, on the replay's own path
-/// (a name starting with `-` is only reachable behind `--`).
 #[cfg(feature = "export")]
 #[test]
 fn export_accepts_the_file_and_options_in_any_order() {
@@ -560,90 +488,73 @@ fn export_accepts_the_file_and_options_in_any_order() {
     let file = path_arg(&path).to_owned();
 
     let reference = dir.join("reference");
-    let run = vrfkit(&[
-        "export",
-        &file,
-        "--out",
-        path_arg(&reference),
-        "--checkpoints",
-    ]);
-    assert_eq!(run.code, Some(0), "{}\n{}", run.stdout, run.stderr);
+    export(&path, &reference, &["--checkpoints"]).expect_code(0);
     let expected = parquet_tables(&reference);
     assert_eq!(expected.len(), 13);
 
-    let spelled = |name: &str| dir.join(name);
-    let out_a = spelled("a");
-    let out_b = spelled("b");
-    let out_c = spelled("c");
-    let equals = format!("--out={}", path_arg(&spelled("d")));
-    let runs: [(&std::path::Path, Vec<&str>); 4] = [
+    let [a, b, c, d] = ["a", "b", "c", "d"].map(|name| dir.join(name));
+    let equals = format!("--out={}", path_arg(&d));
+    let runs: [(_, &[&str], _); 4] = [
         (
-            &out_a,
-            vec!["export", "--checkpoints", "--out", path_arg(&out_a), &file],
+            &a,
+            &["export", "--checkpoints", "--out", path_arg(&a), &file],
+            0,
         ),
+        // "--checkpoints" becomes a second positional argument after "--".
         (
-            &out_b,
-            vec![
+            &b,
+            &[
                 "export",
                 "--out",
-                path_arg(&out_b),
+                path_arg(&b),
                 "--",
                 &file,
                 "--checkpoints",
             ],
+            1,
         ),
         (
-            &out_c,
-            vec![
+            &c,
+            &[
                 "export",
                 "--checkpoints",
                 "--out",
-                path_arg(&out_c),
+                path_arg(&c),
                 "--",
                 &file,
             ],
+            0,
         ),
-        (
-            &spelled("d"),
-            vec!["export", &equals, &file, "--checkpoints"],
-        ),
+        (&d, &["export", &equals, &file, "--checkpoints"], 0),
     ];
-    for (out, args) in runs {
-        let run = vrfkit(&args);
-        if args.contains(&"--") && args.last() == Some(&"--checkpoints") {
-            // `--checkpoints` after `--` is a second positional, not a flag.
-            assert_eq!(
-                run.code,
-                Some(1),
-                "{args:?}: {}\n{}",
-                run.stdout,
-                run.stderr
-            );
+    for (out, args, code) in runs {
+        vrfkit(args).expect_code(code);
+        if code == 0 {
+            assert_eq!(parquet_tables(out), expected, "{args:?}");
+        } else {
             assert!(!out.exists(), "{args:?} wrote output");
-            continue;
         }
-        assert_eq!(
-            run.code,
-            Some(0),
-            "{args:?}: {}\n{}",
-            run.stdout,
-            run.stderr
-        );
-        assert_eq!(parquet_tables(out), expected, "{args:?}");
     }
 
-    // A name that starts with `-` is a file only behind `--`; before it, an
-    // unknown option, refused before anything is decoded or written.
-    let out_e = spelled("e");
-    let dashed = path_arg(&dashed).to_owned();
-    let run = vrfkit(&["export", "-replay.vrf", "--out", path_arg(&out_e)]);
-    assert_eq!(run.code, Some(1), "{}\n{}", run.stdout, run.stderr);
+    let out_e = dir.join("e");
+    let run = vrfkit(&["export", "-replay.vrf", "--out", path_arg(&out_e)]).expect_code(1);
     assert!(!out_e.exists());
     assert!(
         run.stderr.contains("unknown export option"),
         "{}",
         run.stderr
     );
-    let run = vrfkit(&["export", "--out", path_arg(&out_e), "--", &dashed]);
-    assert_eq!(run.code, Some(0), "{}\n{}", run.stdout, run.stderr);
+    vrfkit(&["export", "--out", path_arg(&out_e), "--", path_arg(&dashed)]).expect_code(0);
+
+    let relative = std::process::Command::new(env!("CARGO_BIN_EXE_vrfkit"))
+        .current_dir(&dir)
+        .args(["export", "--out", "f", "--checkpoints", "--", "-replay.vrf"])
+        .output()
+        .unwrap();
+    assert!(
+        relative.status.success(),
+        "{}",
+        String::from_utf8_lossy(&relative.stderr)
+    );
+    assert_eq!(parquet_tables(&dir.join("f")), expected);
 }

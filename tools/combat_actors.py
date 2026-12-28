@@ -16,6 +16,8 @@ from effect_links import actor_ref, witness
 from hold_interactions import SPAWN, state_value
 from inventory_slots import BUILDS, row_reference
 from player_identity import PLAYER_STATE_GROUPS
+import team_history
+import team_state
 from wire_bits import WireError, check_typed_column, same_coordinates
 
 SCORES = "/Script/ShooterGame.BasicCombatStatsComponent"
@@ -41,6 +43,7 @@ class Roster:
         self.states = {a for a, record in actors.opens.items() if record["class_path"] in PLAYER_STATE_GROUPS}
         self.history = defaultdict(list)
         self.counters = defaultdict(list)
+        self.teams = team_history.History(team_state.Decoder(build, declared, registry, actors))
 
     def _value(self, row):
         actor, obj = row["actor_net_guid"], row["object_net_guid"]
@@ -74,6 +77,8 @@ class Roster:
 
     def observe(self, i, row):
         actor, key = row["actor_net_guid"], row["field_name"]
+        if row["group_path"] == team_state.TEAM:
+            return self.teams.observe(i, row)
         if (key != "UniqueId" and row["group_path"] in PLAYER_STATE_GROUPS
                 and row["handle"] == FIELDS["UniqueId"][0]):
             # This slot is still an invalidation of the last account,
@@ -105,8 +110,8 @@ class Roster:
         n = bisect_left(seq, (i,))
         if n:
             ordinal, time, packet, value = seq[n - 1]
-            if (time <= row["time_ms"] and packet <= row["packet_id"]
-                    and value is not None and (target is None or value == target)
+            if (value is not None and time <= row["time_ms"] and packet <= row["packet_id"]
+                    and (target is None or value == target)
                     and self.actors.at(actor, row)):
                 return value, ordinal
         return None, None
@@ -137,6 +142,19 @@ class Roster:
             return {"character_net_guid": pawn, "player_state_net_guid": state,
                     "player_state_row_ordinal": prior, "spawned_row_ordinal": spawn}
         return None
+
+    def current_body(self, state, row, i):
+        """Require earlier reciprocal player and pawn references for this state."""
+        pawn, _ = self._prior(state, SPAWN, row, i)
+        body = self.body(pawn, row, i) if pawn else None
+        return body if body and body["player_state_net_guid"] == state else None
+
+    def pawn_state(self, pawn, hit):
+        """An instigator can have a PlayerState without being its current body."""
+        state, ordinal = self._prior(pawn, "PlayerState", hit, hit["first_row_ordinal"])
+        if state in self.states and self.actors.at(state, hit):
+            return state, ordinal
+        return None, None
 
     def reporter(self, actor, row, i):
         controller, owner = self._prior(actor, "Owner", row, i)

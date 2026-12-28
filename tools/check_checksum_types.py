@@ -1,38 +1,17 @@
 #!/usr/bin/env python3
-"""Check vrfkit's overlay types against the replay's own `compatible_checksum`.
+"""Compare overlay types with Unreal property declarations.
 
-Unreal hashes each replicated property's NAME and C++ TYPE into its
-declaration (UE 5.3 `GetRepLayoutCmdCompatibleChecksum`); `StrCrc32` and
-`MemCrc32` are zlib's CRC-32, each TCHAR fed as four little-endian bytes:
+Recompute compatible_checksum for each C++ spelling of a resolved type.
+Check known parent chains and independent seeds from sibling properties.
+A matching alternative under the same seeds flags a mismatch. Entries
+without a matching spelling remain untestable. Check each declared name
+for checksum-based entries and report expected chance matches.
 
-    crc = StrCrc32(lower(name), parent)       # 0, or the containing struct's
-    crc = StrCrc32(lower(cpp_type), crc)      # e.g. "int32", "fvector", "aactor*"
-    crc = MemCrc32(<u32 LE static index>, crc)
+Exit 1 for an unlisted mismatch, a stale expected difference, a contradicted
+parent seed or an empty check. Exit 2 for incomplete inputs. See
+docs/CHECKSUM_TYPES.md for the model and its limits.
 
-Every declared identity vrfkit types (resolved as `overlay::resolve_entry`
-does, through overlay_mirror) is recomputed from the C++ spellings its
-`FieldType` stands for (`CPP_TYPES`): tier 1 under seed 0 and `PARENT_CHAINS`,
-tier 2 under the parent seeds a group's own members agree on (`SiblingSeeds`),
-which never sees the chains and so cross-checks them. Each lands in one bucket:
-
-    match       vrfkit's type reproduces the declared checksum
-    mismatch    it does not, but another spelling (`ALTERNATIVE_TYPES` or an
-                object pointer) does under the same seeds
-    untestable  nothing reproduces it; never counted as a match
-
-`checksum_table.rs` entries are checked under every name that declares their
-checksum. Every counter prints with its zeros, beside the chance
-reproductions to expect (trials / 2^32). A mismatch kept on purpose is listed
-by its exact shape in `tools/fixtures/checksum_types_expected.json`; an item
-whose checksum the input declares but that covers no mismatch is STALE.
-
-Exit status: 0 when every mismatch is listed and no item is STALE; 1 on an
-unlisted mismatch, a STALE item, nothing checked, or a chain seed the sibling
-tier contradicts; 2 when an input, an overlay table or the expected list
-cannot be read whole. Design, limits and corpus figures: docs/CHECKSUM_TYPES.md.
-
-Usage:
-    python tools/check_checksum_types.py --export out/probe [--export ...]
+    python tools/check_checksum_types.py --export DIR [--export DIR ...]
     python tools/check_checksum_types.py --corpus DIR [--json report.json] [--expected other.json]
 """
 from __future__ import annotations
@@ -56,7 +35,8 @@ from checksum_model import (ALTERNATIVE_TYPES as ALTERNATIVE_TYPES, CLASS_NET_CA
                             PARENT_CHAINS as PARENT_CHAINS, QUANTIZE_SPELLINGS as QUANTIZE_SPELLINGS,
                             SERIALIZED_INT_SPELLINGS as SERIALIZED_INT_SPELLINGS, Seeds, SiblingSeeds,
                             UNTYPED_VARIANTS, VERDICTS, canonical_type, chain_checksum as chain_checksum,
-                            class_candidates, compatible_checksum as compatible_checksum, deviation as deviation,
+                            class_candidates, compatible_checksum as compatible_checksum,
+                            compatible_enum_checksum as compatible_enum_checksum, deviation as deviation,
                             hashable_name, implied_parent as implied_parent, object_spellings, parse_field_type,
                             spec_for, spelling_universe)
 from overlay_mirror import CHECKSUM_RS, DECODE_SRC, OVERLAY_RS, REPO, SCOPED_RS, TABLE_RS
@@ -156,13 +136,10 @@ def load_declarations(dirs) -> tuple[dict, collections.Counter]:
         counts["main declarations"] += len(main_declared)
         for group, name, handle, checksum in main_declared:
             add(build, group, name, handle, checksum)
-        groups_pq, fields_pq = d / "checkpoint_export_groups.parquet", d / "checkpoint_export_fields.parquet"
-        has_groups = is_file(groups_pq)
-        if has_groups != is_file(fields_pq):
-            raise TableError(f"{d}: incomplete checkpoint declaration table pair")
-        if has_groups:
+        error = TableError(f"{d}: incomplete checkpoint declaration table pair")
+        if pair := export_scan.checkpoint_pair(d, error):
             counts["exports with checkpoint declarations"] += 1
-            declared, orphans, unique = checkpoint_declarations(groups_pq, fields_pq)
+            declared, orphans, unique = checkpoint_declarations(*pair)
             counts["checkpoint declarations"] += declared
             counts["checkpoint declarations without a group"] += orphans
             for group, name, handle, checksum in unique:
@@ -606,6 +583,11 @@ def declared_checksums(ids: dict) -> set:
     return {ident.checksum for ident in ids.values() if not ident.group.endswith(CLASS_NET_CACHE)}
 
 
+def _print_counts(counts, labels):
+    for label in labels:
+        console(f"  {counts[label]:>7}  {label}")
+
+
 def print_report(report: Report, table_counts, table_bad, checker: Checker, declared_counts,
                  skipped, n_ids, siblings=None, outcome=None, expected_path=EXPECTED_JSON) -> None:
     """Every counter, zeros included. Without an `outcome` (no list applied)
@@ -623,8 +605,7 @@ def print_report(report: Report, table_counts, table_bad, checker: Checker, decl
     _print_seeds(report, checker, siblings)
     partition = ("match", "mismatch", "untestable", "no carrier in the input")
     p(f"\nchecksum_table.rs: {sum(table_counts[k] for k in partition)} checksums")
-    for key in partition + ("of which carried by more than one name",):
-        p(f"  {table_counts[key]:>7}  {key}")
+    _print_counts(table_counts, partition + ("of which carried by more than one name",))
     p(f"\nchecksum trials: {checker.trials}; expected chance reproductions "
       f"{checker.trials / 2 ** 32:.4f} (trials / 2^32)")
     _print_mismatches(report, table_bad, outcome, expected_path)
@@ -633,12 +614,10 @@ def print_report(report: Report, table_counts, table_bad, checker: Checker, decl
 def _print_verdicts(report):
     p = console
     p("not checked:")
-    for reason in ("function slots (ClassNetCache groups)", "not typed by vrfkit (no resolution)",
-                   "not typed by vrfkit (Raw)", "not typed by vrfkit (Skip)"):
-        p(f"  {report.not_checked[reason]:>7}  {reason}")
+    _print_counts(report.not_checked, ("function slots (ClassNetCache groups)", "not typed by vrfkit (no resolution)",
+                                       "not typed by vrfkit (Raw)", "not typed by vrfkit (Skip)"))
     p(f"\ntyped identities (group, name, checksum, FieldType): {report.identities}")
-    for verdict in VERDICTS:
-        p(f"  {report.by_verdict[verdict]:>7}  {verdict}")
+    _print_counts(report.by_verdict, VERDICTS)
     p(f"  {report.handle_dependent:>7}  (group, name, checksum) typed differently at different "
       f"handles, each counted once per type")
     p("match / mismatch, by the seed that decided it:")
@@ -646,15 +625,13 @@ def _print_verdicts(report):
         p(f"  {report.by_seed_source[(source, 'match')]:>7} / "
           f"{report.by_seed_source[(source, 'mismatch')]:<5} {source}")
     p("match, by rule:")
-    for rule in ("exact spelling", "Bool as uint8 (bitfield bool or byte; the width decides)",
-                 "ObjectNetGuid with its class", "ObjectNetGuid as UClass*",
-                 "static-array element (index > 0)"):
-        p(f"  {report.match_rules[rule]:>7}  {rule}")
+    _print_counts(report.match_rules, (
+        "exact spelling", "Bool as uint8 (bitfield bool or byte; the width decides)",
+        "ObjectNetGuid with its class", "ObjectNetGuid as UClass*", "static-array element (index > 0)"))
     p("untestable, by reason:")
     reasons = sorted(set(report.by_reason) | {spec.unreproduced for spec in CPP_TYPES.values()},
                      key=lambda r: (-report.by_reason[r], r))
-    for reason in reasons:
-        p(f"  {report.by_reason[reason]:>7}  {reason}")
+    _print_counts(report.by_reason, reasons)
     p("by resolution source (match / mismatch / untestable):")
     for source in sorted({s for s, _ in report.by_source} | set(overlay_mirror.RESOLUTION_STEPS)):
         cells = " / ".join(str(report.by_source[(source, v)]) for v in VERDICTS)
@@ -668,23 +645,20 @@ def _print_verdicts(report):
 def _print_seeds(report, checker, siblings):
     p = console
     p("parent chains (typed identities whose verdict came from that seed):")
-    for label, _ in checker.seeds.named[1:]:
-        p(f"  {report.chain_hits[label]:>7}  {label}")
+    _print_counts(report.chain_hits, (label for label, _ in checker.seeds.named[1:]))
     if siblings is not None:
         stats = siblings.stats
         p("sibling seeds (a parent checksum two differently named members imply):")
         p(f"  {report.sibling_groups:>7}  groups with two or more hashable members")
-        for key in ("candidate agreements", "established", "refused",
-                    "refused: same name length, same spelling",
-                    "refused: an alternative pair deviates identically"):
-            p(f"  {stats[key]:>7}  {key}")
+        _print_counts(stats, ("candidate agreements", "established", "refused",
+                              "refused: same name length, same spelling",
+                              "refused: an alternative pair deviates identically"))
         p(f"  {siblings.comparisons / 2 ** 32:>7.4f}  expected chance agreements "
           f"({siblings.comparisons} implied-parent comparisons / 2^32)")
         p("parent-chain seeds in use, one per group, against the sibling tier's (which never "
           "sees the chains):")
         p(f"  {sum(report.chain_rederived.values()):>7}  in use")
-        for key in CHAIN_CROSS_CHECK:
-            p(f"  {report.chain_rederived[key]:>7}  {key}")
+        _print_counts(report.chain_rederived, CHAIN_CROSS_CHECK)
 
 
 def _print_mismatches(report, table_bad, outcome, expected_path):
@@ -694,10 +668,7 @@ def _print_mismatches(report, table_bad, outcome, expected_path):
       f"(identities / carriers): no item lists the shape, so each fails the run")
     p(f"  {len(outcome.expected_rows):>7} / {len(outcome.expected_carriers):<5} expected "
       f"(identities / carriers): an item of {expected_path.name} lists the exact shape")
-    for row in outcome.unexpected_rows:
-        p(f"  MISMATCH {_row_line(row)}")
-    for carrier in outcome.unexpected_carriers:
-        p(f"  MISMATCH {_carrier_line(carrier)}")
+    _print_details("  MISMATCH", outcome.unexpected_rows, outcome.unexpected_carriers)
     p(f"\nexpected mismatches ({_display(expected_path)}): {len(outcome.results)} item(s)")
     for state, meaning in EXPECTED_STATES.items():
         p(f"  {outcome.count(state):>7}  {state}: {meaning}")
@@ -708,10 +679,14 @@ def _print_mismatches(report, table_bad, outcome, expected_path):
         if result.state == "STALE":
             p(f"  {'':<14} the input declares {item.checksum}; {result.why}")
         p(f"  {'':<14} reason: {item.reason}")
-        for row in result.identities:
-            p(f"    EXPECTED {_row_line(row)}")
-        for carrier in result.carriers:
-            p(f"    EXPECTED {_carrier_line(carrier)}")
+        _print_details("    EXPECTED", result.identities, result.carriers)
+
+
+def _print_details(label, rows, carriers):
+    for row in rows:
+        console(f"{label} {_row_line(row)}")
+    for carrier in carriers:
+        console(f"{label} {_carrier_line(carrier)}")
 
 
 def _display(path: Path) -> str:

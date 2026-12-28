@@ -6,6 +6,7 @@ import unittest
 import support  # noqa: F401  (puts tools/ on sys.path)
 from ability_history import History, changes
 from ability_updates import Array
+from ability_views import Checks
 from combat_reports import Write
 from wire_bits import WireError
 
@@ -53,6 +54,31 @@ def step(history, items, *, at=50, t=100, a=40, obj=46, size=None):
 
 
 class HistoryTests(unittest.TestCase):
+    def test_rewritten_values_are_equal_even_when_their_sources_change(self):
+        history = History()
+        first, = step(history, {0: signal()})
+        same, = step(history, {0: signal(80)}, at=100)
+        retained, = step(history, {}, at=101, size=1)
+        changed, = step(history, {0: {12: Write(110, 2)}}, at=111)
+        self.assertEqual([first.changed, same.changed, retained.changed, changed.changed], [True, False, False, True])
+        self.assertNotEqual(first.values["source_rows"], same.values["source_rows"])
+
+    def test_effect_identity_changes_do_not_follow_target_only_updates(self):
+        history, checks = History(), Checks()
+
+        def observe(at, patch):
+            frame, = step(history, {0: patch}, at=at)
+            return checks.frame({"cast_index": frame.index, "parent_row_ordinal": at, "values": frame.values})
+
+        self.assertEqual(observe(50, signal()), [])
+        self.assertEqual(observe(60, {13: array({0: {18: array({0: {20: Write(59, 7.)}})}})}), [])
+        changed = observe(70, {13: array({0: {17: Write(69, 0.)}})})
+        self.assertEqual(changed, [dict(effect_index=0, first_parent_row_ordinal=50,
+                                        first_statistic=9, first_time=4.5)])
+        self.assertEqual(observe(80, {13: array({0: {14: Write(78, 3), 17: Write(79, 4.5)}})}), changed)
+        self.assertEqual([checks.counts[k] for k in ("first_effect", "repeated_effect", "statistic_change",
+                                                    "effect_time_change")], [1, 3, 1, 1])
+
     def test_only_changed_values_gain_new_sources(self):
         h = History()
         first, = step(h, {0: signal()})
@@ -157,6 +183,24 @@ class HistoryTests(unittest.TestCase):
         new, = step(h, {0: new_cast}, at=90, t=200)
         self.assertEqual(new.values["effects"][0]["affected_targets"], [])
         self.assertEqual(old.values["effects"][0]["affected_targets"][0]["player_state_net_guid"], 82)
+
+    def test_target_presence_changes_even_if_time_amount_and_target_values_are_equal(self):
+        history = History()
+        step(history, {0: cast(10, effects={0: effect(20)})})
+        patch = {13: array({0: {18: array({})}})}
+        second, = step(history, {0: patch}, at=60)
+        repeated, = step(history, {0: patch}, at=70)
+        reset, = step(history, {0: cast(80, effects={0: effect(90)})}, at=100)
+        self.assertEqual(list(changes(repeated)), [])
+        for frame, before in [(second, False), (reset, True)]:
+            change, = changes(frame)
+            self.assertEqual((change["previous_targets_present"], change["targets_present"]), (before, not before))
+            self.assertEqual((change["targets"], change["difference"]), ([], 0.))
+        replacement = cast(110, rnd=3)
+        del replacement[9]
+        fresh, = step(history, {0: replacement}, at=130)
+        self.assertFalse(set(fresh.current) & {9, 13, 18})
+        self.assertIsNone(fresh.previous)
 
     def test_partial_initializer_uses_prior_effects_at_each_position(self):
         for omit in (3, 4, 5, 6, 7, 8, 12):

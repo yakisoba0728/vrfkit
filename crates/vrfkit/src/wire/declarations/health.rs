@@ -15,7 +15,10 @@ use super::{
     source_component,
 };
 use cursor::Cursor;
-pub(crate) use cursor::{float as field_float, reference as field_guid};
+pub(in crate::wire) use cursor::vector as field_vector;
+pub(crate) use cursor::{
+    boolean as field_bool, float as field_float, int32 as field_int, reference as field_guid,
+};
 
 use std::sync::Arc;
 use vrf_bitio::BitReader;
@@ -63,6 +66,19 @@ pub enum Update {
     Heal(Heal),
     OverhealDecay(OverhealDecay),
     SectionLifeChange(SectionLifeChange),
+}
+
+impl Update {
+    /// Observed sections in wire order. An omitted damage array gives an empty slice.
+    #[must_use]
+    pub fn changes(&self) -> &[Change] {
+        match self {
+            Self::Damage(d) => d.life_changes.as_deref().unwrap_or_default(),
+            Self::Heal(h) => std::slice::from_ref(&h.change),
+            Self::OverhealDecay(d) => std::slice::from_ref(&d.change),
+            Self::SectionLifeChange(s) => &s.changes,
+        }
+    }
 }
 
 /// A Point or Base notification. A present reference with value zero

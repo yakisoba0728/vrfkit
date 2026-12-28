@@ -9,7 +9,7 @@ import unittest
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, run_cli
+from support import TempDirTestCase, declaration_groups, run_cli, write_manifest, write_rows
 from wire_bits import WireError
 from wire_fixtures import BitWriter, FIELD_SCHEMA, array, field_row, malformed_windows, packed, rpc_key_aliases
 import continuous_effects as wire
@@ -527,18 +527,14 @@ def fixture(root, fields, *, declared=None, registry=None, events=None, deaths=(
     src.mkdir()
     if declared is None:
         declared = declarations() | EQUIPMENT
-    groups = [dict(path=k, fields=[dict(handle=i, name=name, compatible_checksum=crc)
-                                  for i, (name, crc) in v.items()]) for k, v in declared.items()]
-    (src / "manifest.json").write_text(json.dumps(dict(replay_build=BUILD, net_field_export_groups=groups)),
-                                      encoding="utf-8")
-    pq.write_table(pa.Table.from_pylist(fields, schema=FIELD_SCHEMA), src / "fields.parquet")
-    pq.write_table(pa.Table.from_pylist(events or actors()), src / "actors.parquet")
+    write_manifest(src, {"replay_build": BUILD, "net_field_export_groups": declaration_groups(declared)})
+    write_rows(src / "fields.parquet", fields, FIELD_SCHEMA)
+    write_rows(src / "actors.parquet", events or actors())
     event_schema = pa.schema([("group", pa.string()), ("time1", pa.uint32()),
                               ("word0", pa.uint32()), ("word1", pa.uint32())])
-    pq.write_table(pa.Table.from_pylist(list(deaths), schema=event_schema), src / "events.parquet")
+    write_rows(src / "events.parquet", list(deaths), event_schema)
     ids = REG | MORE if registry is None else registry
-    pq.write_table(pa.Table.from_pylist([dict(net_guid=i, path=s, outer_net_guid=o) for i, (s, o) in ids.items()]),
-                   src / "net_guids.parquet")
+    write_rows(src / "net_guids.parquet", [dict(net_guid=i, path=s, outer_net_guid=o) for i, (s, o) in ids.items()])
     return src
 
 
@@ -563,34 +559,25 @@ class ReportTests(TempDirTestCase):
         play = rows()
         fields = [*begin(), *play, enter(), *move_rounds(), *stop(code=False), finish()]
         report, calls, (link,), writes, (reload,) = self.report(fields)
-        self.assertEqual(report["counts"]["calls"], 2)
-        self.assertEqual(report["counts"]["single_stop"], 1)
-        self.assertEqual(report["counts"]["state_matches"], 1)
-        self.assertEqual(report["counts"]["reload_transfers"], 1)
-        self.assertEqual(report["counts"]["rejected"], 0)
+        self.assert_fields(report["counts"], calls=2, single_stop=1, state_matches=1,
+                           reload_transfers=1, rejected=0)
         self.assertEqual(link["play_row_ordinal"], 4)
         self.assertEqual(link["stop_row_ordinals"], [7 + len(play)])
-        self.assertEqual(link["observed_ms"], 750)
-        self.assertEqual(link["movement_seconds"], .75)
+        self.assert_fields(link, observed_ms=750, movement_seconds=.75)
         self.assertIsNotNone(link["state"])
         self.assertEqual(link["state"]["current_row_ordinal"], 4 + len(play))
         self.assertEqual(link["state"]["next_row_ordinal"], len(fields) - 1)
         self.assertEqual(link["state"]["next_path"], "IdleState")
         self.assertEqual(calls[0]["identity"]["actor_net_guid"], 20)
         self.assertEqual(calls[0]["event"]["effect_id"], 9)
-        self.assertEqual(calls[0]["parameters"][1]["physical_row_ordinal"], 5)
-        self.assertEqual(calls[0]["parameters"][1]["raw_bits_hex"], "00")
+        self.assert_fields(calls[0]["parameters"][1], physical_row_ordinal=5, raw_bits_hex="00")
         self.assertEqual(len(writes), 8)
         self.assertEqual(writes[-1]["raw_bits_hex"], packed(68).hex())
-        self.assertEqual(reload["item_net_guid"], 60)
-        self.assertEqual(reload["actor_net_guid"], 20)
-        self.assertEqual(reload["play_row_ordinal"], 4)
+        self.assert_fields(reload, item_net_guid=60, actor_net_guid=20, play_row_ordinal=4)
         self.assertIsNone(reload["stop_effect_type"])
-        self.assertEqual(reload["end_basis"], "state_and_stop")
-        self.assertEqual(reload["next_path"], "IdleState")
-        self.assertEqual(reload["owner_row_ordinal"], 0)
-        self.assertEqual(reload["equipment_row_ordinal"], 1)
-        self.assertEqual(reload["equipment_change_row_ordinals"], [])
+        self.assert_fields(reload, end_basis="state_and_stop", next_path="IdleState",
+                           owner_row_ordinal=0, equipment_row_ordinal=1,
+                           equipment_change_row_ordinals=[])
         self.assertEqual(reload["transfers"], [{"time_ms": 500, "rounds": 10,
                                                "magazine_rows": [2, 5 + len(play)],
                                                "reserve_rows": [3, 6 + len(play)]}])
@@ -617,9 +604,7 @@ class ReportTests(TempDirTestCase):
             _, _, (link,), _, _ = self.report(fields, declared=decl, registry=registry)
             self.assertIsNone(link["state"])
             ammo = link["magazine"]
-            self.assertEqual(ammo["item_net_guid"], 60)
-            self.assertEqual(ammo["prior_row_ordinal"], 2)
-            self.assertEqual(ammo["prior_amount"], 2)
+            self.assert_fields(ammo, item_net_guid=60, prior_row_ordinal=2, prior_amount=2)
             self.assertTrue(ammo["matches_reported"])
             self.assertEqual(ammo["same_tick_row_ordinal"], len(fields) - 1)
             self.assertEqual(ammo["same_tick_amount"], amount)
@@ -657,12 +642,8 @@ class ReportTests(TempDirTestCase):
         self.assertIsNone(first["change"])
         self.assertEqual(gain["change"], 1)
         self.assertEqual(spent["change"], -19)
-        self.assertEqual(jump["change"], 19)
-        self.assertEqual(jump["prior_row_ordinal"], 7)
-        self.assertEqual(jump["current_row_ordinal"], 8)
-        self.assertEqual(jump["state_row_ordinal"], 6)
-        self.assertEqual(jump["state_path"], "FiringState")
-        self.assertEqual(jump["owner_net_guid"], 20)
+        self.assert_fields(jump, change=19, prior_row_ordinal=7, current_row_ordinal=8,
+                           state_row_ordinal=6, state_path="FiringState", owner_net_guid=20)
         self.assertTrue(jump["equipped"])
         self.assertEqual(jump["kill_events"], [{"event_row_ordinal": 3, "victim_net_guid": 24,
                                                 "time_ms": 992, "elapsed_ms": 8}])
@@ -703,8 +684,7 @@ class ReportTests(TempDirTestCase):
         self.assertIsNone(link["observed_ms"])
         self.assertIsNone(link["movement_seconds"])
         result, calls, links, _, _ = self.report(rows() + rows() + stop())
-        self.assertEqual(result["counts"]["ambiguous_plays"], 2)
-        self.assertEqual(result["counts"]["unmatched_stops"], 1)
+        self.assert_fields(result["counts"], ambiguous_plays=2, unmatched_stops=1)
         self.assertEqual(len(calls), 3)
         self.assertEqual(len(links), 3)
         self.assertTrue(all(r["observed_ms"] is None for r in links))
@@ -774,18 +754,21 @@ class ReportTests(TempDirTestCase):
                     witness = Equipment(decoder).observe(8, record | {"object_net_guid": actor})
                     self.assertIsNone(witness["value"])
 
+    def assert_rejected_write(self, index, bad):
+        data = [*begin(), bad, *rows(), enter(), *move_rounds(), *stop(), finish()]
+        summary, _, _, writes, (event,) = self.report(data)
+        self.assertIsNone(writes[4]["value"])
+        if index < 2:
+            self.assertIsNone(event["play_row_ordinal"])
+        else:
+            self.assertEqual(event["transfers"], [])
+        return summary["counts"]["rejected_writes"], writes[4]
+
     def test_conflicting_equipment_projections_invalidate_the_preceding_observation(self):
         for i, write in enumerate(begin()):
             with self.subTest(i=i):
-                bad = dict(write, value_bool=False)
-                data = [*begin(), bad, *rows(), enter(), *move_rounds(), *stop(), finish()]
-                summary, _, _, writes, (event,) = self.report(data)
-                self.assertEqual(summary["counts"]["rejected_writes"], 1)
-                self.assertIsNone(writes[4]["value"])
-                if i < 2:
-                    self.assertIsNone(event["play_row_ordinal"])
-                else:
-                    self.assertEqual(event["transfers"], [])
+                count, _ = self.assert_rejected_write(i, dict(write, value_bool=False))
+                self.assertEqual(count, 1)
 
     def test_invalid_death_group_labels_cannot_hide_beam_evidence(self):
         for values in ([b"characterDeath"], []):
@@ -805,23 +788,17 @@ class ReportTests(TempDirTestCase):
             source = fixture(root, begin())
             data = dict(group="characterDeath", time1=100, word0=20, word1=24)
             data[key] = float(data[key])
-            pq.write_table(pa.Table.from_pylist([data]), source / "events.parquet")
+            write_rows(source / "events.parquet", [data])
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
                 tool.extract(source, root / "out")
             self.assertFalse((root / "out").exists())
 
     def test_bad_equipment_or_ammo_invalidates_evidence_and_keeps_raw(self):
-        for i in range(4):
-            bad = dict(begin()[i], bit_count=3, raw_bits=b"\x05")
-            src = [*begin(), bad, *rows(), enter(), *move_rounds(), *stop(), finish()]
-            summary, _, _, writes, (event,) = self.report(src)
-            self.assertGreater(summary["counts"]["rejected_writes"], 0)
-            self.assertEqual(writes[4]["raw_bits_hex"], "05")
-            self.assertIsNone(writes[4]["value"])
-            if i < 2:
-                self.assertIsNone(event["play_row_ordinal"])
-            else:
-                self.assertEqual(event["transfers"], [])
+        for i, write in enumerate(begin()):
+            with self.subTest(i=i):
+                count, bad = self.assert_rejected_write(i, dict(write, bit_count=3, raw_bits=b"\x05"))
+                self.assertGreater(count, 0)
+                self.assertEqual(bad["raw_bits_hex"], "05")
 
     def test_failed_command_write_closes_the_reader(self):
         src = fixture(self.tmp(), rows() + stop())

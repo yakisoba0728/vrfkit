@@ -201,9 +201,6 @@ fn a_later_direct_read_recovers_after_a_bad_compressed_archive() {
     }
 }
 
-/// The binary reports the corrupt archive as an error line with exit 1 (not
-/// the 101 of an escaped panic), and its panic hook keeps the codec's own
-/// `panicked at` report off stderr if the codec panicked.
 #[test]
 fn the_cli_reports_a_corrupt_archive_as_an_error() {
     let dir = scratch("corrupt-archive", "cli");
@@ -221,12 +218,20 @@ fn the_cli_reports_a_corrupt_archive_as_an_error() {
     let out = dir.join("out");
     if cfg!(feature = "export") {
         runs.push(vec!["export", path_arg(&main), "--out", path_arg(&out)]);
+        runs.push(vec!["vrfview", path_arg(&main)]);
+        runs.push(vec!["vrfview", path_arg(&main), "--gzip"]);
     }
     for args in runs {
         let run = vrfkit(&args);
         assert_eq!(run.code, Some(1), "{args:?}: {}", run.stderr);
-        if args[0] == "gameplay" {
+        if matches!(args[0], "gameplay" | "vrfview") {
             assert!(run.stdout.is_empty(), "{args:?}: {}", run.stdout);
+        }
+        if args[0] == "vrfview" || args.contains(&"--json") {
+            assert_eq!(
+                run.stderr.trim_end(),
+                "error: Oodle decompression error: invalid compressed replay data"
+            );
         }
         assert!(
             run.stderr

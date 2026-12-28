@@ -21,6 +21,7 @@ RUN_KEYS = (
     "same_item0_prior_at_first", "same_item0_prior_at_follow", "same_item0_changed_between",
     "different_item0_prior_matches", "different_item0_prior_at_follow",
     "different_item0_changed_between", "item0_new_after_follow", "item0_without_write",
+    "body_between", "body_same_ms", "body_unchanged", "alternate_between", "alternate_same_ms", "unconfirmed",
 )
 SHIFT_MS = 2000
 
@@ -63,8 +64,9 @@ def _next_matches(write, record):
 class Evidence:
     """Count all calls, keeping both trailer values as comparison groups."""
 
-    def __init__(self, equipment, events):
+    def __init__(self, equipment, events, *, alternate=None):
         self.gear = equipment
+        self.alternate = alternate
         self.rounds = []
         self.deaths = defaultdict(list)
         for event in Events(events).records:
@@ -133,6 +135,22 @@ class Evidence:
             counts[label + "_500"] += _near(times, time) is not None
             counts[label + "_shifted"] += _near(times, time + SHIFT_MS) is not None
 
+    def _confirmation(self, body, record, first, item, before, after):
+        if _equals(before, item) and before["physical_row_ordinal"] > first:
+            mode, write = "body_between", before
+        elif _equals(after, item) and after["time_ms"] == _time(record):
+            mode, write = "body_same_ms", after
+        elif _equals(before, item) and before["physical_row_ordinal"] < first:
+            mode, write = "body_unchanged", before
+        else:
+            if self.alternate:
+                proof = self.alternate.match(self.gear, record["identity"], _ordinal(record), first,
+                                             record["association"]["state_net_guid"], body, item)
+                if proof:
+                    return proof
+            return dict(mode="unconfirmed", equipment_row_ordinal=None)
+        return dict(mode=mode, equipment_row_ordinal=write["physical_row_ordinal"])
+
     def _following(self, following, body, last, prior, counts, item, first_ordinal):
         if following is None:
             return None
@@ -140,6 +158,7 @@ class Evidence:
         event = following["input"]
         gap = _time(following) - _time(last)
         before, after = self._bracket(body, following)
+        confirmation = None
         if _item0(event):
             target = event["item_net_guid"]
             same = item == target
@@ -158,8 +177,12 @@ class Evidence:
             counts[prefix + "_changed_between"] += present and before["physical_row_ordinal"] > first_ordinal
             counts["item0_new_after_follow"] += written
             counts["item0_without_write"] += not (present or written)
+            if same:
+                confirmation = self._confirmation(body, following, first_ordinal, target, before, after)
+                counts[confirmation["mode"]] += 1
         return {**_point(following), "gap_ms": gap, "tag": event["tag"], "trailer": event.get("trailer"),
-                "item_net_guid": event.get("item_net_guid"), "prior": before, "next": after}
+                "item_net_guid": event.get("item_net_guid"), "prior": before, "next": after,
+                "confirmation": confirmation}
 
     def sequences(self, records):
         for run in runs(records, observe=self._observe):

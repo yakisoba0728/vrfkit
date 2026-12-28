@@ -19,13 +19,13 @@ use vrf_bitio::{BitReader, MAX_ARCHIVE_FSTRING_BYTES};
 use crate::error::ContainerError;
 use crate::io::{declared_range, read_fstring, read_i32, read_u32};
 
-/// A parsed Event chunk: the six header fields plus its raw payload, borrowed
-/// from the chunk bytes. The payload is
+/// Six Event header fields and their borrowed payload. The groups in
+/// [`KNOWN_EVENT_GROUPS`] use
 /// `[u32 group tag][N x u32 words][FString "EReplayEventGroup::<Name>"][f32 seconds]`
 /// with no word count: `N` per group ([`KNOWN_EVENT_GROUPS`]) is measured, not a
 /// format guarantee. So [`parse_event_payload`] takes `N` from the caller and
-/// requires exact consumption, and [`parse_known_event_payload`] also requires
-/// the measured tag and name.
+/// requires exact consumption. [`parse_known_event_payload`] also checks
+/// the tag and name. For the separate bookmark layout see [`Self::bookmark_seconds`].
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct EventChunk<'a> {
@@ -49,6 +49,47 @@ pub struct EventChunk<'a> {
     pub trailing_bytes: usize,
 }
 
+impl EventChunk<'_> {
+    /// Return the clock of a complete bookmark on the measured global 13.11 branch.
+    ///
+    /// Bookmarks carry a private string before the enum name. Its meaning is
+    /// unknown. Validate its framing in place and leave it out of the result.
+    /// Other branches, groups and malformed events return `None`.
+    #[must_use]
+    pub fn bookmark_seconds(&self, branch: &str) -> Option<f32> {
+        const NAME: &[u8] = b"EReplayEventGroup::Bookmark\0";
+        if branch != "++Ares-Core+release-13.11"
+            || self.group != "bookmark"
+            || !self.metadata.is_empty()
+            || self.time1 != self.time2
+            || self.trailing_bytes != 0
+            || usize::try_from(self.size_in_bytes).ok()? != self.payload.len()
+        {
+            return None;
+        }
+        let (opaque, rest) = self
+            .payload
+            .strip_prefix(&12_u32.to_le_bytes())?
+            .strip_prefix(&37_i32.to_le_bytes())?
+            .split_first_chunk::<37>()?;
+        for (index, &byte) in opaque.iter().enumerate() {
+            let valid = match index {
+                8 | 13 | 18 | 23 => byte == b'-',
+                36 => byte == 0,
+                _ => byte.is_ascii_hexdigit(),
+            };
+            if !valid {
+                return None;
+            }
+        }
+        let clock = rest
+            .strip_prefix(&(NAME.len() as i32).to_le_bytes())?
+            .strip_prefix(NAME)?;
+        let seconds = f32::from_le_bytes(clock.try_into().ok()?);
+        event_payload_seconds_matches_time(self.time1, seconds).then_some(seconds)
+    }
+}
+
 /// An Event payload's values (shape on [`EventChunk`]), named by wire type: only
 /// some groups have evidence for what each word means.
 #[derive(Debug, Clone, PartialEq)]
@@ -60,9 +101,8 @@ pub struct EventPayload {
     pub seconds: f32,
 }
 
-/// One Event group whose payload layout the corpus established. The only list
-/// is [`KNOWN_EVENT_GROUPS`], which `crates/vrfkit/tests/adapter_contract.rs`
-/// compares with `tools/to_valplay_bundle.py`'s allowlists.
+/// A fixed-word layout in [`KNOWN_EVENT_GROUPS`]. Adapter tests compare
+/// this list with the Python allowlists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KnownEventGroup {
     /// The Event chunk's `group` string, exactly as the wire spells it.
@@ -75,7 +115,7 @@ pub struct KnownEventGroup {
     pub payload_tag: u32,
 }
 
-/// Every Event group with a corpus-established payload layout.
+/// Measured fixed-word groups shared with the exporter and Python adapter.
 pub const KNOWN_EVENT_GROUPS: [KnownEventGroup; 7] = [
     KnownEventGroup {
         group: "characterDeath",
@@ -150,8 +190,8 @@ const fn bytes_equal(left: &[u8], right: &[u8]) -> bool {
     true
 }
 
-/// The corpus-established word count for an Event group. `None` (an unknown
-/// group) means no claim; `Some(0)` is the measured layout of the spike groups.
+/// Measured word count for a fixed-word group, including `Some(0)` for spikes.
+/// Other layouts, including bookmarks, return `None`.
 #[must_use]
 pub const fn known_event_word_count(group: &str) -> Option<usize> {
     match known_event_group(group) {
@@ -233,8 +273,7 @@ fn parse_payload(payload: &[u8], word_count: usize, mode: EventValidation) -> Op
     })
 }
 
-/// Parse the payload of a measured Event group: arity, tag and enum-name
-/// FString must all match, else `None`.
+/// Parse a fixed-word payload if its arity, tag and enum name all match.
 #[must_use]
 pub fn parse_known_event_payload(group: &str, payload: &[u8]) -> Option<EventPayload> {
     parse_known_payload(known_event_group(group)?, payload, EventValidation::Layout)
@@ -269,7 +308,7 @@ pub enum EventValidationError {
     PayloadSize,
     /// [`EventValidation::Strict`]: bytes follow the declared payload.
     TrailingBytes,
-    /// The group has no corpus-established layout ([`KNOWN_EVENT_GROUPS`]).
+    /// The group is outside the fixed-word layouts in [`KNOWN_EVENT_GROUPS`].
     UnknownGroup,
     /// The payload does not consume exactly under the group's word count, tag
     /// and enum name (or, in strict mode, its name is not NUL-terminated).
@@ -278,7 +317,7 @@ pub enum EventValidationError {
     Time,
 }
 
-/// The one validation of a known Event group's payload, shared by the export
+/// Validate one fixed-word payload. This check is shared by the export
 /// (`Layout`, which counts a refusal and keeps the chunk) and the gameplay
 /// projection (`Strict`, which refuses it). `Strict` is `Layout` plus the
 /// framing checks, which run first: a chunk failing both reports its framing,

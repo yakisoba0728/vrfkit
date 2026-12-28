@@ -20,6 +20,7 @@
 //! `Rounds[3].Reports[1].DamageDealt`, or `Rounds[0]._h18` where no name is known.
 
 mod schema;
+pub(crate) use schema::TEMPORARY;
 
 use smallvec::SmallVec;
 use vrf_bitio::BitReader;
@@ -579,11 +580,8 @@ fn walk_fields<S: Sink>(
     false
 }
 
-/// Consume the optional one-IntPacked trailer after an index terminator -- a
-/// ZERO one only, and only when exactly eight bits remain. Another value is
-/// left for the caller's residual tally; a failed read is `errors`. All 240
-/// trailers in the 1,018-replay audit corpus are zero, in
-/// `AbilityCastsThisRound`'s depth-2 `AffectedTargetsArray`.
+/// Only a single zero octet is a trailer. Leave other complete values
+/// for the residual count and record a truncated IntPacked as an error.
 fn consume_optional_trailing_int_packed(reader: &mut BitReader<'_>, stats: &mut ArrayDecodeStats) {
     if reader.bits_remaining() == 8 && take_zero_int_packed(reader, false).is_err() {
         stats.errors += 1;
@@ -801,11 +799,8 @@ impl<const UNIQUE: bool> Sink for ObjectSink<UNIQUE> {
     }
 }
 
-/// Append a handle's label: the replay's declared name, then the schema's,
-/// then `_h{handle}`. Containers pass `&[]`: their path spelling is an output
-/// contract, and the replay declares both 44 and 79 `RegionalDamageInteractions`.
-/// `declared` applies at every depth: Unreal flattens a `TArray` of structs
-/// onto the ENCLOSING group's handles, so one handle space spans the tree.
+/// Nested handles share the enclosing group's declarations. Only container
+/// path segments use schema labels even when a live declaration differs.
 fn push_label(
     path: &mut String,
     declared: &[Option<&str>],
@@ -827,46 +822,80 @@ mod tests {
     use super::*;
     use vrf_testkit::{BitWrite, BitWriter};
 
+    const ARRAY_ERROR: [u64; 5] = [1, 0, 0, 0, 0];
+    const TRUNCATED: [u64; 5] = [0, 1, 0, 0, 0];
+    const IMPLICIT_END: [u64; 5] = [0, 0, 1, 0, 0];
+
     static INNER: ArrayFieldSchema = ArrayFieldSchema {
         sub_arrays: &[],
         field_names: &[],
     };
-    /// Handle 4 is a sub-array, `Reports`, with no further nesting; handle 3 is
-    /// a leaf the schema names `RoundNumber`.
     static OUTER: ArrayFieldSchema = ArrayFieldSchema {
         sub_arrays: &[(4, &INNER)],
         field_names: &[(3, "RoundNumber"), (4, "Reports")],
     };
 
-    /// One element carrying one field per `(handle, payload width)`, each
-    /// payload all ones, then the element and array terminators.
     fn one_element_with_handles(handles: &[(u32, u32)]) -> BitWriter {
         let mut bits = BitWriter::new();
-        bits.int_packed(1); // elementCount
-        bits.int_packed(1); // encodedIndex=1 -> index 0
-        for &(handle, payload) in handles {
-            bits.int_packed(handle + 1);
-            bits.int_packed(payload);
-            bits.repeat(true, payload as usize);
+        bits.int_packed(1).int_packed(1);
+        for &(handle, width) in handles {
+            bits.int_packed(handle + 1)
+                .int_packed(width)
+                .repeat(true, width as usize);
         }
-        bits.int_packed(0); // end of element
-        bits.int_packed(0); // array terminator
+        bits.int_packed(0).int_packed(0);
         bits
     }
 
-    /// One outer element whose handle 4 (`Reports` under [`OUTER`]) is a
-    /// nested window: `inner`, then `tail` one-bits the inner array never
-    /// reads, inside the window's declared width.
+    // The tail counts toward the declared width of Reports at handle 4.
     fn nested(inner: &BitWriter, tail: usize) -> (Vec<u8>, u32) {
         let mut bits = BitWriter::new();
-        bits.int_packed(1); // outer elementCount
-        bits.int_packed(1); // encodedIndex=1
-        bits.int_packed(5); // encodedHandle=5 -> handle 4
-        bits.int_packed(inner.bit_len() + tail as u32);
-        bits.extend_bits(inner).repeat(true, tail);
-        bits.int_packed(0); // end outer element
-        bits.int_packed(0); // outer array terminator
-        bits.finish()
+        bits.int_packed(1).int_packed(1).int_packed(5);
+        bits.int_packed(inner.bit_len() + tail as u32)
+            .extend_bits(inner)
+            .repeat(true, tail);
+        bits.int_packed(0).int_packed(0).finish()
+    }
+
+    #[track_caller]
+    fn flatten(
+        (data, width): (impl AsRef<[u8]>, u32),
+        schema: Option<&ArrayFieldSchema>,
+        declared: &[Option<&str>],
+        elements: u64,
+        expected: [u64; 5],
+    ) -> Vec<FlattenedField> {
+        let mut stats = ArrayDecodeStats::default();
+        let fields = decode_struct_array(data.as_ref(), width, schema, declared, &mut stats);
+        assert_eq!(stats.elements_decoded, elements);
+        assert_eq!(stats.fields_emitted, fields.len() as u64);
+        assert_eq!(anomalies(&stats), expected);
+        fields
+    }
+
+    #[track_caller]
+    fn check_items(
+        (data, width): (impl AsRef<[u8]>, u32),
+        elements: u64,
+        expected: &[(u32, u32)],
+        counters: [u64; 5],
+    ) {
+        let mut stats = ArrayDecodeStats::default();
+        let guids = decode_object_ref_array_with_stats(data.as_ref(), width, &mut stats);
+        assert_eq!(guids, expected);
+        assert_eq!(stats.elements_decoded, elements);
+        assert_eq!(stats.fields_emitted, expected.len() as u64);
+        assert_eq!(anomalies(&stats), counters);
+    }
+
+    #[track_caller]
+    fn check_paths(handles: &[(u32, u32)], declared: &[Option<&str>], expected: &[&str]) {
+        let bits = one_element_with_handles(handles);
+        let fields = flatten(bits.finish(), Some(&OUTER), declared, 1, [0; 5]);
+        assert_eq!(
+            fields.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(),
+            expected
+        );
     }
 
     #[test]
@@ -1177,15 +1206,9 @@ mod tests {
 
     #[test]
     fn a_zero_width_leaf_preserves_presence_and_decodes_as_enum_zero() {
-        // Given: capacity one, element zero, handle zero, an empty payload,
-        // then both terminators.
         let data = [2, 2, 2, 0, 0, 0];
         let mut stats = ArrayDecodeStats::default();
-
-        // When: walking exactly the recorded 48-bit array window.
         let fields = decode_struct_array_exact(&data, 48, &[], &mut stats);
-
-        // Then: presence survives without borrowing any terminator bits.
         assert_eq!(fields.len(), 1, "{stats:?}: {fields:?}");
         let leaf = &fields[0];
         assert_eq!((leaf.path.as_str(), leaf.handle), ("[0]._h0", 0));
@@ -1208,311 +1231,152 @@ mod tests {
 
     #[test]
     fn a_nested_zero_width_leaf_preserves_its_declared_path() {
-        // Given: a schema container with a present, empty member.
-        let (data, bit_count) = nested(&one_element_with_handles(&[(7, 0)]), 0);
+        let data = nested(&one_element_with_handles(&[(7, 0)]), 0);
         let names = [None, None, None, None, None, None, None, Some("State")];
-        let mut stats = ArrayDecodeStats::default();
-
-        // When: flattening the nested array.
-        let fields = decode_struct_array(&data, bit_count, Some(&OUTER), &names, &mut stats);
-
-        // Then: only the leaf's own empty window is emitted at its full path.
-        assert_eq!(fields.len(), 1);
-        assert_eq!(fields[0].path, "[0].Reports[0].State");
-        assert_eq!(fields[0].handle, 7);
-        assert_eq!(fields[0].bit_count, 0);
-        assert!(fields[0].raw_bits.is_empty());
-        assert_eq!(stats.fields_emitted, 1);
-        assert!(stats.is_clean(), "{stats:?}");
+        let fields = flatten(data, Some(&OUTER), &names, 2, [0; 5]);
+        let [f] = fields.as_slice() else { panic!() };
+        assert_eq!(f.path, "[0].Reports[0].State");
+        assert_eq!((f.handle, f.bit_count), (7, 0));
+        assert!(f.raw_bits.is_empty());
     }
 
     #[test]
     fn a_zero_width_container_still_has_no_array_to_walk() {
-        // Given: an empty payload at a schema's container handle.
-        let (data, bit_count) = one_element_with_handles(&[(4, 0)]).finish();
-        let mut stats = ArrayDecodeStats::default();
-
-        // When: walking the schema-guided array.
-        let fields = decode_struct_array(&data, bit_count, Some(&OUTER), &[], &mut stats);
-
-        // Then: no nested array or leaf is invented.
-        assert!(fields.is_empty());
-        assert_eq!(stats.elements_decoded, 1);
-        assert_eq!(stats.fields_emitted, 0);
-        assert!(stats.is_clean(), "{stats:?}");
+        let empty = one_element_with_handles(&[(4, 0)]);
+        assert!(flatten(empty.finish(), Some(&OUTER), &[], 1, [0; 5]).is_empty());
     }
 
     #[test]
     fn a_zero_width_object_field_still_leaves_the_guid_slot_available() {
-        // Given: an empty field before the first populated NetGUID field.
         let mut bits = BitWriter::new();
         bits.int_packed(1).int_packed(1);
         bits.int_packed(1).int_packed(0);
         bits.int_packed(3).int_packed(8).int_packed(5);
         bits.int_packed(0).int_packed(0);
-        let (data, bit_count) = bits.finish();
-        let mut stats = ArrayDecodeStats::default();
-
-        // When: walking the same framing as an object-reference array.
-        let items = decode_object_ref_array_with_stats(&data, bit_count, &mut stats);
-
-        // Then: the empty field has not displaced the real GUID or moved errors.
-        assert_eq!(items, [(0, 5)]);
-        assert_eq!(stats.fields_emitted, 1);
-        assert!(stats.is_clean(), "{stats:?}");
+        check_items(bits.finish(), 1, &[(0, 5)], [0; 5]);
     }
 
     #[test]
     fn decode_simple_struct_array() {
-        // elementCount=2, element[0] has handle=3 with 32 bits, element[1]
-        // has handle=5 with 8 bits, then terminators.
         let mut bits = BitWriter::new();
-        bits.int_packed(2); // elementCount
-        // Element 0 (encodedIndex=1): encodedHandle=4 (handle=3), payloadBits=32
-        bits.int_packed(1);
-        bits.int_packed(4);
-        bits.int_packed(32);
-        bits.repeat(true, 32); // payload
-        bits.int_packed(0); // end of element 0
-        // Element 1 (encodedIndex=2): encodedHandle=6 (handle=5), payloadBits=8
         bits.int_packed(2);
-        bits.int_packed(6);
-        bits.int_packed(8);
-        bits.repeat(false, 8); // payload
-        bits.int_packed(0); // end of element 1
-        // Array terminator
-        bits.int_packed(0);
-
-        let (data, bit_count) = bits.finish();
-        let mut stats = ArrayDecodeStats::default();
-        let fields = decode_struct_array(&data, bit_count, None, &[], &mut stats);
-
-        assert_eq!(stats.elements_decoded, 2);
-        assert_eq!(stats.fields_emitted, 2);
-        assert_eq!(stats.truncations, 0);
-        assert_eq!(fields.len(), 2);
-        assert_eq!(fields[0].path, "[0]._h3");
-        assert_eq!(fields[0].handle, 3);
-        assert_eq!(fields[0].bit_count, 32);
-        assert_eq!(fields[1].path, "[1]._h5");
-        assert_eq!(fields[1].handle, 5);
-        assert_eq!(fields[1].bit_count, 8);
+        for (index, handle, width, bit) in [(0, 3, 32, true), (1, 5, 8, false)] {
+            bits.int_packed(index + 1)
+                .int_packed(handle + 1)
+                .int_packed(width);
+            bits.repeat(bit, width as usize).int_packed(0);
+        }
+        let fields = flatten(bits.int_packed(0).finish(), None, &[], 2, [0; 5]);
+        let [a, b] = fields.as_slice() else { panic!() };
+        assert_eq!((a.path.as_str(), a.handle, a.bit_count), ("[0]._h3", 3, 32));
+        assert_eq!((b.path.as_str(), b.handle, b.bit_count), ("[1]._h5", 5, 8));
+        assert_eq!(a.raw_bits.as_slice(), [255; 4]);
+        assert_eq!(b.raw_bits.as_slice(), [0]);
     }
 
     #[test]
     fn decode_nested_struct_array() {
-        // One outer element whose handle 4 is a nested array of one element
-        // carrying handle 7 with 16 bits.
-        let (data, bit_count) = nested(&one_element_with_handles(&[(7, 16)]), 0);
-        let mut stats = ArrayDecodeStats::default();
-        let fields = decode_struct_array(&data, bit_count, Some(&OUTER), &[], &mut stats);
-
-        assert_eq!(stats.elements_decoded, 2); // 1 outer + 1 inner
-        assert_eq!(fields.len(), 1);
-        assert_eq!(fields[0].path, "[0].Reports[0]._h7");
-        assert_eq!(fields[0].handle, 7);
-        assert_eq!(fields[0].bit_count, 16);
+        let data = nested(&one_element_with_handles(&[(7, 16)]), 0);
+        let fields = flatten(data, Some(&OUTER), &[], 2, [0; 5]);
+        let [leaf] = fields.as_slice() else { panic!() };
+        assert_eq!(leaf.path, "[0].Reports[0]._h7");
+        assert_eq!((leaf.handle, leaf.bit_count), (7, 16));
     }
 
-    /// The replay's declaration outranks the schema on a leaf.
     #[test]
     fn a_declared_leaf_name_beats_the_schema_name() {
-        let (data, bit_count) = one_element_with_handles(&[(3, 32)]).finish();
-        let mut declared: Vec<Option<&str>> = vec![None; 8];
-        declared[3] = Some("RoundNum");
-
-        let mut stats = ArrayDecodeStats::default();
-        let fields = decode_struct_array(&data, bit_count, Some(&OUTER), &declared, &mut stats);
-
-        assert_eq!(fields.len(), 1);
-        assert_eq!(fields[0].path, "[0].RoundNum");
+        let mut names = [None; 8];
+        names[3] = Some("RoundNum");
+        check_paths(&[(3, 32)], &names, &["[0].RoundNum"]);
     }
 
-    /// A handle the schema cannot name is labelled by the replay, not `_hN`.
     #[test]
     fn a_declared_leaf_name_replaces_the_handle_placeholder() {
-        let (data, bit_count) = one_element_with_handles(&[(7, 32)]).finish();
-        let mut declared: Vec<Option<&str>> = vec![None; 8];
-        declared[7] = Some("StateRemainingTime");
-
-        let mut stats = ArrayDecodeStats::default();
-        let fields = decode_struct_array(&data, bit_count, Some(&OUTER), &declared, &mut stats);
-
-        assert_eq!(fields.len(), 1);
-        assert_eq!(fields[0].path, "[0].StateRemainingTime");
+        let mut names = [None; 8];
+        names[7] = Some("StateRemainingTime");
+        check_paths(&[(7, 32)], &names, &["[0].StateRemainingTime"]);
     }
 
-    /// With no declaration the schema still names what it can, and an
-    /// undeclared, unschematised handle still falls through to `_hN`.
     #[test]
     fn an_undeclared_leaf_falls_back_to_schema_then_placeholder() {
-        let (data, bit_count) = one_element_with_handles(&[(3, 32), (7, 32)]).finish();
-
-        let mut stats = ArrayDecodeStats::default();
-        let fields = decode_struct_array(&data, bit_count, Some(&OUTER), &[], &mut stats);
-
-        assert_eq!(fields.len(), 2);
-        // Schema names handle 3; nothing names handle 7.
-        assert_eq!(fields[0].path, "[0].RoundNumber");
-        assert_eq!(fields[1].path, "[0]._h7");
+        check_paths(&[(3, 32), (7, 32)], &[], &["[0].RoundNumber", "[0]._h7"]);
     }
 
-    /// A declaration shorter than the handle it is asked about must not panic
-    /// and must fall through, not silently mislabel.
     #[test]
     fn a_handle_past_the_end_of_the_declaration_falls_back() {
-        let (data, bit_count) = one_element_with_handles(&[(7, 32)]).finish();
-        // Only handles 0..=3 declared; handle 7 is past the end.
-        let declared: Vec<Option<&str>> = vec![None, None, None, Some("RoundNum")];
-
-        let mut stats = ArrayDecodeStats::default();
-        let fields = decode_struct_array(&data, bit_count, Some(&OUTER), &declared, &mut stats);
-
-        assert_eq!(fields.len(), 1);
-        assert_eq!(fields[0].path, "[0]._h7");
+        let names = [None, None, None, Some("RoundNum")];
+        check_paths(&[(7, 32)], &names, &["[0]._h7"]);
     }
 
-    /// A container segment keeps the production schema's name over a declared one.
     #[test]
     fn a_container_segment_keeps_its_schema_name() {
-        // Outer element 0 carries handle 4 (Reports, a sub-array) whose single
-        // element carries handle 5.
-        let (data, bit_count) = nested(&one_element_with_handles(&[(5, 32)]), 0);
-
-        // Declare a DIFFERENT name for the container handle 4, and the real
-        // declared name for the leaf handle 5.
-        let mut declared: Vec<Option<&str>> = vec![None; 8];
-        declared[4] = Some("NotReports");
-        declared[5] = Some("RoundNumber");
-
-        let mut stats = ArrayDecodeStats::default();
-        let schema = Some(&COMBAT_ROUNDS_SCHEMA);
-        let fields = decode_struct_array(&data, bit_count, schema, &declared, &mut stats);
-
+        let data = nested(&one_element_with_handles(&[(5, 32)]), 0);
+        let mut names = [None; 8];
+        names[4] = Some("NotReports");
+        names[5] = Some("RoundNumber");
+        let fields = flatten(data, Some(&COMBAT_ROUNDS_SCHEMA), &names, 2, [0; 5]);
         assert_eq!(fields.len(), 1);
         assert_eq!(fields[0].path, "[0].Reports[0].RoundNumber");
     }
 
     #[test]
     fn empty_array_emits_nothing() {
-        let mut bits = BitWriter::new();
-        bits.int_packed(0); // elementCount = 0
-        bits.int_packed(0); // immediate terminator
-
-        let (data, bit_count) = bits.finish();
         let mut stats = ArrayDecodeStats::default();
-        let fields = decode_struct_array(&data, bit_count, None, &[], &mut stats);
-
-        assert!(fields.is_empty());
+        let (data, width) = BitWriter::new().int_packed(0).int_packed(0).finish();
+        assert!(decode_struct_array(&data, width, None, &[], &mut stats).is_empty());
         assert_eq!(stats.elements_decoded, 0);
-        // A legitimately empty array must read as zero errors so a malformed
-        // run cannot hide behind the same number.
         assert_eq!(stats.errors, 0);
-        // Nor is an empty window an anomaly: there is no array to walk.
         assert!(decode_struct_array(&[], 0, None, &[], &mut stats).is_empty());
-        assert_eq!(anomalies(&stats), [0; 5], "{stats:?}");
+        assert_eq!(anomalies(&stats), [0; 5]);
     }
 
-    /// A payload that declares an element but EOFs mid-field is an error, not
-    /// an empty `Vec` that reads like a clean empty array.
     #[test]
     fn truncated_payload_mid_element_counts_error() {
-        // elementCount=2, element 0 starts, its first field declares 32 bits
-        // of payload but only 8 remain -> overrun.
         let mut bits = BitWriter::new();
-        bits.int_packed(2); // elementCount = 2
-        bits.int_packed(1); // encodedIndex = 1 -> element 0
-        bits.int_packed(4); // encodedHandle = 4 -> handle 3
-        bits.int_packed(32); // payloadBits = 32 (overruns)
-        bits.repeat(true, 8); // only 8 bits of payload
-
-        let (data, bit_count) = bits.finish();
-        let mut stats = ArrayDecodeStats::default();
-        let fields = decode_struct_array(&data, bit_count, None, &[], &mut stats);
-
-        // One overrun, one counter: not also an implicit termination from the
-        // array loop meeting the EOF the element already reported.
-        assert_eq!(anomalies(&stats), [1, 0, 0, 0, 0], "{stats:?}");
-        // No complete leaf was emitted; the caller still emits the parent row
-        // from its own raw_bits, independent of this Vec.
-        assert!(fields.is_empty());
+        bits.int_packed(2).int_packed(1).int_packed(4);
+        bits.int_packed(32).repeat(true, 8);
+        assert!(flatten(bits.finish(), None, &[], 1, ARRAY_ERROR).is_empty());
     }
 
-    /// Build the wire shape of `MultiItemSlot.MultiContents` and check the
-    /// decoded NetGUIDs. The payload of every element is a single object
-    /// reference at handle 2; IntPacked 812 occupies a 16-bit window, 25492 a
-    /// 24-bit one, mirroring the two payload widths seen on real replays.
+    // Explicit payload widths keep the expected encodings independent.
+    fn push_item(bits: &mut BitWriter, index: u32, width: u32, guid: u32) {
+        bits.int_packed(index + 1).int_packed(3).int_packed(width);
+        bits.int_packed(guid).int_packed(0);
+    }
+
+    fn items(capacity: u32, entries: &[(u32, u32, u32)]) -> (Vec<u8>, u32) {
+        let mut bits = BitWriter::new();
+        bits.int_packed(capacity);
+        for &(index, width, guid) in entries {
+            push_item(&mut bits, index, width, guid);
+        }
+        bits.int_packed(0).finish()
+    }
+
     #[test]
     fn decode_object_ref_array_extracts_item_netguids() {
-        let mut bits = BitWriter::new();
-        bits.int_packed(2); // elementCount
-        // Element 0: NetGUID 812 in a 16-bit payload window.
-        bits.int_packed(1); // encodedIndex -> index 0
-        bits.int_packed(3); // encodedHandle -> handle 2
-        bits.int_packed(16); // payloadBits
-        bits.int_packed(812); // ObjectNetGuid payload
-        bits.int_packed(0); // element terminator
-        // Element 1: NetGUID 25492 in a 24-bit payload window.
-        bits.int_packed(2); // encodedIndex -> index 1
-        bits.int_packed(3); // handle 2
-        bits.int_packed(24); // payloadBits
-        bits.int_packed(25492); // ObjectNetGuid payload
-        bits.int_packed(0); // element terminator
-        bits.int_packed(0); // array terminator
-
-        let (data, bit_count) = bits.finish();
-        let guids = decode_object_ref_array(&data, bit_count);
-
-        assert_eq!(guids, vec![(0, 812), (1, 25492)]);
+        let (raw, n) = items(2, &[(0, 16, 812), (1, 24, 25492)]);
+        assert_eq!(decode_object_ref_array(&raw, n), [(0, 812), (1, 25492)]);
     }
 
-    /// A sparse re-send -- only wire index 1 of a 3-slot array present -- must
-    /// keep that index, not relabel the lone GUID onto slot 0.
     #[test]
     fn decode_object_ref_array_preserves_a_sparse_wire_index() {
-        let mut bits = BitWriter::new();
-        bits.int_packed(3); // elementCount (3-slot array)
-        bits.int_packed(2); // encodedIndex -> index 1 (only element sent)
-        bits.int_packed(3); // encodedHandle -> handle 2
-        bits.int_packed(16); // payloadBits
-        bits.int_packed(5150); // ObjectNetGuid payload
-        bits.int_packed(0); // element terminator
-        bits.int_packed(0); // array terminator
-
-        let (data, bit_count) = bits.finish();
-        let guids = decode_object_ref_array(&data, bit_count);
-
-        assert_eq!(guids, vec![(1, 5150)]);
+        let (raw, n) = items(3, &[(1, 16, 5150)]);
+        assert_eq!(decode_object_ref_array(&raw, n), [(1, 5150)]);
     }
 
-    /// An empty array (elementCount = 0, immediate terminator) decodes to nothing.
     #[test]
     fn decode_object_ref_array_empty() {
-        let mut bits = BitWriter::new();
-        bits.int_packed(0);
-        bits.int_packed(0);
-
-        let (data, bit_count) = bits.finish();
-        let guids = decode_object_ref_array(&data, bit_count);
-
-        assert!(guids.is_empty());
+        let (raw, n) = items(0, &[]);
+        assert!(decode_object_ref_array(&raw, n).is_empty());
     }
 
     #[test]
     fn malformed_object_ref_array_exposes_its_failure_stats() {
         let mut bits = BitWriter::new();
-        bits.int_packed(1);
-        bits.int_packed(1);
-        bits.int_packed(3);
-        bits.int_packed(32); // only eight payload bits follow
-        bits.repeat(false, 8);
-        let (data, bit_count) = bits.finish();
-        let mut stats = ArrayDecodeStats::default();
-
-        let guids = decode_object_ref_array_with_stats(&data, bit_count, &mut stats);
-
-        assert!(guids.is_empty());
-        assert_eq!(stats.errors, 1, "{stats:?}");
+        bits.int_packed(1).int_packed(1).int_packed(3);
+        bits.int_packed(32).repeat(false, 8);
+        check_items(bits.finish(), 1, &[], ARRAY_ERROR);
     }
 
     /// Every counter a clean walk must leave at zero.
@@ -1526,300 +1390,127 @@ mod tests {
         ]
     }
 
-    /// One `MultiContents` element at wire index 0 carrying NetGUID 5 in an
-    /// 8-bit window, closed by its zero handle.
-    fn push_one_closed_item(bits: &mut BitWriter) {
-        bits.int_packed(1); // encodedIndex -> index 0
-        bits.int_packed(3); // encodedHandle -> handle 2
-        bits.int_packed(8); // payloadBits
-        bits.int_packed(5); // ObjectNetGuid payload
-        bits.int_packed(0); // element terminator
-    }
-
-    /// A payload cut short after a complete element, before the index
-    /// terminator, must not read as the whole array: in a delta array the
-    /// missing elements would pass for ones not re-sent.
     #[test]
     fn an_object_ref_array_ending_at_eof_is_not_a_clean_terminator() {
         let mut bits = BitWriter::new();
-        bits.int_packed(2); // elementCount: two slots
-        push_one_closed_item(&mut bits);
-        // No second element and no array terminator: the payload just ends.
-        let (data, bit_count) = bits.finish();
-        let mut stats = ArrayDecodeStats::default();
-
-        let guids = decode_object_ref_array_with_stats(&data, bit_count, &mut stats);
-
-        assert_eq!(guids, vec![(0, 5)], "the complete element is still decoded");
-        assert_eq!(stats.implicit_terminations, 1, "{stats:?}");
-        assert_eq!(stats.errors, 0, "{stats:?}");
-        assert_eq!(stats.unconsumed_root_bits, 0, "{stats:?}");
+        bits.int_packed(2);
+        push_item(&mut bits, 0, 8, 5);
+        check_items(bits.finish(), 1, &[(0, 5)], IMPLICIT_END);
     }
 
-    /// A window holding only the element count ends the same way.
     #[test]
     fn a_count_only_object_ref_window_is_an_implicit_termination() {
-        let mut stats = ArrayDecodeStats::default();
-        let guids = decode_object_ref_array_with_stats(&[0x02], 8, &mut stats);
-
-        assert!(guids.is_empty());
-        assert_eq!(stats.implicit_terminations, 1, "{stats:?}");
-        assert_eq!(stats.errors, 0, "{stats:?}");
+        check_items(([0x02], 8), 0, &[], IMPLICIT_END);
     }
 
-    /// An element that runs out of bits is ONE implicit termination: the
-    /// element's own tally already fires, and the array loop must not add a
-    /// second for the same missing bits.
     #[test]
     fn an_object_ref_element_ending_at_eof_counts_once() {
         let mut bits = BitWriter::new();
-        bits.int_packed(1); // elementCount
-        bits.int_packed(1); // encodedIndex -> index 0
-        bits.int_packed(3); // handle 2
-        bits.int_packed(8); // payloadBits
-        bits.int_packed(5); // NetGUID -- then EOF, no terminators
-        let (data, bit_count) = bits.finish();
-        let mut stats = ArrayDecodeStats::default();
-
-        let guids = decode_object_ref_array_with_stats(&data, bit_count, &mut stats);
-
-        assert_eq!(guids, vec![(0, 5)]);
-        assert_eq!(stats.implicit_terminations, 1, "{stats:?}");
+        bits.int_packed(1).int_packed(1);
+        bits.int_packed(3).int_packed(8).int_packed(5);
+        check_items(bits.finish(), 1, &[(0, 5)], IMPLICIT_END);
     }
 
-    /// A second populated field (`TArray<AAresItem*>` elements have one) is
-    /// stepped over and its payload bits tallied; the 16-bit window shows the
-    /// tally counts bits, not fields.
     #[test]
     fn an_extra_field_in_an_object_ref_element_is_tallied() {
         let mut bits = BitWriter::new();
-        bits.int_packed(1); // elementCount
-        bits.int_packed(1); // encodedIndex -> index 0
-        bits.int_packed(3); // handle 2
-        bits.int_packed(8); // payloadBits
-        bits.int_packed(5); // NetGUID 5
-        bits.int_packed(4); // handle 3: a field the type does not have
-        bits.int_packed(16); // payloadBits
-        bits.int_packed(300); // two IntPacked bytes
-        bits.int_packed(0); // element terminator
-        bits.int_packed(0); // array terminator
-        let (data, bit_count) = bits.finish();
-        let mut stats = ArrayDecodeStats::default();
-
-        let guids = decode_object_ref_array_with_stats(&data, bit_count, &mut stats);
-
-        assert_eq!(guids, vec![(0, 5)], "the first field is still the item");
-        assert_eq!(stats.unconsumed_nested_bits, 16, "{stats:?}");
-        assert_eq!(stats.errors, 0, "{stats:?}");
-        assert_eq!(stats.implicit_terminations, 0, "{stats:?}");
+        bits.int_packed(1).int_packed(1);
+        bits.int_packed(3).int_packed(8).int_packed(5);
+        bits.int_packed(4).int_packed(16).int_packed(300);
+        bits.int_packed(0).int_packed(0);
+        check_items(bits.finish(), 1, &[(0, 5)], [0, 0, 0, 0, 16]);
     }
 
-    /// The first populated field is the item whether or not it decodes, so a
-    /// first field that fails yields no item: the field after it is one the
-    /// walker calls foreign, and must not be promoted into the item's place.
+    // A malformed first reference still owns the slot.
     #[test]
     fn an_object_ref_element_whose_first_field_fails_yields_no_item() {
         let mut bits = BitWriter::new();
-        bits.int_packed(1); // elementCount
-        bits.int_packed(1); // encodedIndex -> index 0
-        bits.int_packed(3); // handle 2
-        bits.int_packed(16); // payloadBits
-        bits.int_packed(5); // NetGUID 5, leaving eight bits unread
-        bits.repeat(false, 8);
-        bits.int_packed(4); // handle 3: a field the type does not have
-        bits.int_packed(16); // payloadBits
-        bits.int_packed(777); // two IntPacked bytes
-        bits.int_packed(0); // element terminator
-        bits.int_packed(0); // array terminator
-        let (data, bit_count) = bits.finish();
-        let mut stats = ArrayDecodeStats::default();
-
-        let guids = decode_object_ref_array_with_stats(&data, bit_count, &mut stats);
-
-        assert!(guids.is_empty(), "second field promoted: {guids:?}");
-        assert_eq!(anomalies(&stats), [1, 0, 0, 0, 16], "{stats:?}");
+        bits.int_packed(1).int_packed(1);
+        bits.int_packed(3)
+            .int_packed(16)
+            .int_packed(5)
+            .repeat(false, 8);
+        bits.int_packed(4).int_packed(16).int_packed(777);
+        bits.int_packed(0).int_packed(0);
+        check_items(bits.finish(), 1, &[], [1, 0, 0, 0, 16]);
     }
 
-    /// The counters above must stay silent on well-formed arrays, or they
-    /// would flag every `MultiContents` blob in the corpus.
     #[test]
     fn terminated_object_ref_arrays_report_no_anomaly() {
-        // Two populated slots.
-        let mut two = BitWriter::new();
-        two.int_packed(2);
-        push_one_closed_item(&mut two);
-        two.int_packed(2); // encodedIndex -> index 1
-        two.int_packed(3);
-        two.int_packed(24);
-        two.int_packed(25492); // three IntPacked bytes
-        two.int_packed(0);
-        two.int_packed(0); // array terminator
-        // An empty array: count, then the terminator.
-        let mut empty = BitWriter::new();
-        empty.int_packed(0);
-        empty.int_packed(0);
-
-        for (bits, want) in [(two, vec![(0, 5), (1, 25492)]), (empty, vec![])] {
-            let (data, bit_count) = bits.finish();
-            let mut stats = ArrayDecodeStats::default();
-            let guids = decode_object_ref_array_with_stats(&data, bit_count, &mut stats);
-            assert_eq!(guids, want);
-            assert_eq!(anomalies(&stats), [0; 5], "{stats:?}");
-        }
+        let two = items(2, &[(0, 8, 5), (1, 24, 25492)]);
+        check_items(two, 2, &[(0, 5), (1, 25492)], [0; 5]);
+        check_items(items(0, &[]), 0, &[], [0; 5]);
     }
 
-    /// A BitIo read failure (fewer than 8 bits left for an IntPacked read) must
-    /// also count as an error rather than returning silently.
     #[test]
     fn read_failure_mid_stream_counts_error() {
-        // elementCount=1, element 0 starts, its field header declares a handle,
-        // then the stream ends with too few bits for the payloadBits IntPacked.
         let mut bits = BitWriter::new();
-        bits.int_packed(1); // elementCount = 1
-        bits.int_packed(1); // encodedIndex = 1 -> element 0
-        bits.int_packed(4); // encodedHandle = 4 -> handle 3
-        // Three stray bits: not enough for an IntPacked payloadBits read.
-        bits.repeat(false, 3);
-
-        let (data, bit_count) = bits.finish();
-        let mut stats = ArrayDecodeStats::default();
-        let _fields = decode_struct_array(&data, bit_count, None, &[], &mut stats);
-
-        // One failed read, one counter: the array loop must not read the same
-        // three bits as an index and fail again, nor leave them as residual.
-        assert_eq!(anomalies(&stats), [1, 0, 0, 0, 0], "{stats:?}");
+        bits.int_packed(1).int_packed(1).int_packed(4);
+        bits.repeat(false, 3); // incomplete width
+        assert!(flatten(bits.finish(), None, &[], 1, ARRAY_ERROR).is_empty());
     }
 
-    /// A nested array that leaves bits inside its own window must say so: the
-    /// parent's `sub_reader` keeps the walk aligned either way.
     #[test]
     fn a_nested_array_that_leaves_bits_reports_them() {
-        // Sixteen bits the inner array will never look at. Not 8: exactly
-        // eight bits after a terminator are read as the optional trailer,
-        // which is a different path with its own tests.
-        let (data, bit_count) = nested(&one_element_with_handles(&[(7, 16)]), 16);
-        let mut stats = ArrayDecodeStats::default();
-        let fields = decode_struct_array(&data, bit_count, Some(&OUTER), &[], &mut stats);
-
-        // The walk still succeeds and stays aligned -- that is the point.
-        assert_eq!(fields.len(), 1, "{fields:?}");
+        let data = nested(&one_element_with_handles(&[(7, 16)]), 16);
+        let fields = flatten(data, Some(&OUTER), &[], 2, [0, 0, 0, 0, 16]);
+        assert_eq!(fields.len(), 1);
         assert_eq!(fields[0].path, "[0].Reports[0]._h7");
-        assert_eq!(stats.errors, 0, "alignment held, so this is not an error");
-        assert_eq!(
-            stats.unconsumed_nested_bits, 16,
-            "the 16 abandoned bits must be tallied"
-        );
     }
 
-    /// An element that runs out of bits instead of reading its zero handle is
-    /// a truncated element, and must be distinguishable from a complete one.
     #[test]
     fn an_element_ending_at_eof_is_not_a_clean_terminator() {
-        // elementCount=1, element 0, one complete 32-bit field, then nothing:
-        // no element terminator and no array terminator.
         let mut bits = BitWriter::new();
-        bits.int_packed(1);
-        bits.int_packed(1);
-        bits.int_packed(4); // handle 3
-        bits.int_packed(32);
-        bits.repeat(true, 32);
-
-        let (data, bit_count) = bits.finish();
-        let mut stats = ArrayDecodeStats::default();
-        let fields = decode_struct_array(&data, bit_count, None, &[], &mut stats);
-
-        // The field itself is complete and is still emitted.
+        bits.int_packed(1).int_packed(1);
+        bits.int_packed(4).int_packed(32).repeat(true, 32);
+        let fields = flatten(bits.finish(), None, &[], 1, IMPLICIT_END);
         assert_eq!(fields.len(), 1);
-        // One EOF, counted once: by the element, not again by the array loop.
-        assert_eq!(anomalies(&stats), [0, 0, 1, 0, 0], "{stats:?}");
+        assert_eq!(fields[0].raw_bits.as_slice(), [255; 4]);
     }
 
-    /// The counter must NOT fire on a well-formed array that closes with both
-    /// its terminators, or it would flag every clean blob in the corpus.
     #[test]
     fn a_cleanly_terminated_array_reports_no_implicit_termination() {
-        let (data, bit_count) = one_element_with_handles(&[(3, 32)]).finish();
-        let mut stats = ArrayDecodeStats::default();
-        let _ = decode_struct_array(&data, bit_count, None, &[], &mut stats);
-
-        assert_eq!(stats.implicit_terminations, 0, "{stats:?}");
-        assert_eq!(stats.unconsumed_nested_bits, 0, "{stats:?}");
-        assert_eq!(stats.errors, 0, "{stats:?}");
+        let bits = one_element_with_handles(&[(3, 32)]);
+        assert_eq!(flatten(bits.finish(), None, &[], 1, [0; 5]).len(), 1);
     }
 
     #[test]
     fn bits_after_the_root_array_terminator_are_tallied() {
         let mut bits = BitWriter::new();
-        bits.int_packed(0);
-        bits.int_packed(0);
-        bits.repeat(true, 16);
-        let (data, bit_count) = bits.finish();
-        let mut stats = ArrayDecodeStats::default();
-
-        let _ = decode_struct_array(&data, bit_count, None, &[], &mut stats);
-
-        assert_eq!(stats.unconsumed_root_bits, 16, "{stats:?}");
+        bits.int_packed(0).int_packed(0).repeat(true, 16);
+        assert!(flatten(bits.finish(), None, &[], 0, [0, 0, 0, 16, 0]).is_empty());
     }
 
     #[test]
     fn an_out_of_range_element_index_is_malformed_not_a_clean_empty_array() {
         let mut bits = BitWriter::new();
-        bits.int_packed(1); // one declared element
-        bits.int_packed(2); // index 1 is outside [0, 1)
-        bits.repeat(true, 16);
-        let (data, bit_count) = bits.finish();
-        let mut stats = ArrayDecodeStats::default();
-
-        let fields = decode_struct_array(&data, bit_count, None, &[], &mut stats);
-
-        assert!(fields.is_empty());
-        assert_eq!(stats.errors, 1, "{stats:?}");
+        bits.int_packed(1).int_packed(2).repeat(true, 16);
+        assert!(flatten(bits.finish(), None, &[], 0, ARRAY_ERROR).is_empty());
     }
 
     #[test]
     fn a_truncated_trailing_int_packed_is_not_accepted() {
         let mut bits = BitWriter::new();
-        bits.int_packed(0); // zero elements
-        bits.int_packed(0); // array terminator
-        // Exactly eight trailing bits activates the optional IntPacked read,
-        // but the continuation flag asks for a byte that is not present.
-        bits.bits(0x01, 8);
-        let (data, bit_count) = bits.finish();
-        let mut stats = ArrayDecodeStats::default();
-
-        let _ = decode_struct_array(&data, bit_count, None, &[], &mut stats);
-
-        assert_eq!(stats.errors, 1, "{stats:?}");
+        bits.int_packed(0).int_packed(0).bits(1, 8);
+        assert!(flatten(bits.finish(), None, &[], 0, ARRAY_ERROR).is_empty());
     }
 
-    /// Every byte that can follow the root terminator as the optional trailer
-    /// moves exactly one counter, or none for the one byte that IS a
-    /// terminator (discarding any of them unread would hide an appended byte).
     #[test]
     fn every_root_trailer_byte_is_accounted_for() {
         for byte in 0..=u8::MAX {
-            // Zero elements, the index terminator, then the one trailer byte.
-            let data = [0x00, 0x00, byte];
-            let mut stats = ArrayDecodeStats::default();
-
-            let fields = decode_struct_array(&data, 24, None, &[], &mut stats);
-
-            assert!(fields.is_empty(), "byte {byte:#04x}");
-            let (root_bits, errors) = match byte {
-                // The terminator: consumed, nothing to report.
+            let (residual, errors) = match byte {
                 0 => (0, 0),
-                // A continuation bit asking for a byte past the window.
-                b if b & 1 == 1 => (0, 1),
-                // A complete, nonzero IntPacked: not a terminator.
+                b if b & 1 == 1 => (0, 1), // continuation beyond the window
                 _ => (8, 0),
             };
+            let mut stats = ArrayDecodeStats::default();
+            let fields = decode_struct_array(&[0, 0, byte], 24, None, &[], &mut stats);
+            assert!(fields.is_empty(), "byte {byte:#04x}");
             assert_eq!(
-                (stats.unconsumed_root_bits, stats.errors),
-                (root_bits, errors),
-                "byte {byte:#04x}: {stats:?}"
+                anomalies(&stats),
+                [errors, 0, 0, residual, 0],
+                "byte {byte:#04x}"
             );
-            assert_eq!(stats.unconsumed_nested_bits, 0, "byte {byte:#04x}");
-            assert_eq!(stats.implicit_terminations, 0, "byte {byte:#04x}");
         }
     }
 
@@ -1829,38 +1520,17 @@ mod tests {
         nested(one_element_with_handles(&[(7, 16)]).int_packed(trailer), 0)
     }
 
-    /// A nonzero trailer inside a nested array's window is the same anomaly as
-    /// at the root, and the nested residual tally is what must report it: the
-    /// parent's window advanced past it, so nothing else would.
     #[test]
     fn a_nonzero_trailer_inside_a_nested_window_is_tallied() {
-        let (data, bit_count) = nested_window_with_trailer(1);
-        let mut stats = ArrayDecodeStats::default();
-        let fields = decode_struct_array(&data, bit_count, Some(&OUTER), &[], &mut stats);
-
-        // The leaf before the trailer is still emitted -- only a counter moves.
-        assert_eq!(fields.len(), 1, "{fields:?}");
-        assert_eq!(fields[0].path, "[0].Reports[0]._h7");
-        assert_eq!(stats.unconsumed_nested_bits, 8, "{stats:?}");
-        assert_eq!(stats.errors, 0, "{stats:?}");
-        assert_eq!(stats.unconsumed_root_bits, 0, "{stats:?}");
-
-        // The same window closed by a ZERO trailer is the shape real data
-        // carries (`AffectedTargetsArray`, depth 2) and must stay silent.
-        let (data, bit_count) = nested_window_with_trailer(0);
-        let mut stats = ArrayDecodeStats::default();
-        let fields = decode_struct_array(&data, bit_count, Some(&OUTER), &[], &mut stats);
-        assert_eq!(fields.len(), 1, "{fields:?}");
-        assert_eq!(stats.unconsumed_nested_bits, 0, "{stats:?}");
-        assert_eq!(stats.errors, 0, "{stats:?}");
+        for (trailer, residual) in [(1, 8), (0, 0)] {
+            let data = nested_window_with_trailer(trailer);
+            let fields = flatten(data, Some(&OUTER), &[], 2, [0, 0, 0, 0, residual]);
+            assert_eq!(fields.len(), 1);
+            assert_eq!(fields[0].path, "[0].Reports[0]._h7");
+        }
     }
 
-    /// The zero trailer is real: an `Effects[]` window off the wire, pinned so a
-    /// tighter trailer rule has to face it. Carved from an
-    /// `AbilityCastsThisRound` parent of 13.01 replay `b9d2fac4`: 168 bits, one
-    /// effect element (`Value`, `Time`, then an `AffectedTargetsArray` whose
-    /// 24-bit window is `02 00 00` -- capacity one, no changed element, the zero
-    /// trailer). All 240 trailers in the 1,018-replay audit corpus are this.
+    // Positive capacity with no changed AffectedTargetsArray elements.
     #[test]
     fn a_real_zero_trailer_is_consumed_and_a_flipped_one_is_not() {
         let mut raw = [
@@ -1880,10 +1550,7 @@ mod tests {
                 .unwrap(),
             crate::DecodedValue::F64(1.0)
         );
-        assert_eq!(stats.errors, 0, "{stats:?}");
-        assert_eq!(stats.unconsumed_nested_bits, 0, "{stats:?}");
-        assert_eq!(stats.unconsumed_root_bits, 0, "{stats:?}");
-        assert_eq!(stats.implicit_terminations, 0, "{stats:?}");
+        assert_eq!(anomalies(&stats), [0; 5]);
 
         // Byte 18 is that trailer. As IntPacked 1 it is no terminator, and
         // the eight bits must surface in the nested window they sit in.
@@ -1895,20 +1562,11 @@ mod tests {
         assert_eq!(stats.errors, 0, "{stats:?}");
     }
 
-    /// `MultiContents` goes through the same trailer helper, unconditionally.
     #[test]
     fn a_nonzero_trailer_after_an_object_ref_array_is_tallied() {
-        let mut stats = ArrayDecodeStats::default();
-        let guids = decode_object_ref_array_with_stats(&[0x00, 0x00, 0x02], 24, &mut stats);
-        assert!(guids.is_empty());
-        assert_eq!(stats.unconsumed_root_bits, 8, "{stats:?}");
-        assert_eq!(stats.errors, 0, "{stats:?}");
-
-        let mut stats = ArrayDecodeStats::default();
-        let guids = decode_object_ref_array_with_stats(&[0x00, 0x00, 0x00], 24, &mut stats);
-        assert!(guids.is_empty());
-        assert_eq!(stats.unconsumed_root_bits, 0, "{stats:?}");
-        assert_eq!(stats.errors, 0, "{stats:?}");
+        for (trailer, residual) in [(2, 8), (0, 0)] {
+            check_items(([0, 0, trailer], 24), 0, &[], [0, 0, 0, residual, 0]);
+        }
     }
 
     /// `n` fields at handle 0 with an empty payload: headers, no payload bits.
@@ -1918,9 +1576,6 @@ mod tests {
         }
     }
 
-    /// The zero handle arriving exactly at the field limit closes the element,
-    /// so the next element is still read: reported as unclosed, it would be
-    /// dropped with every counter still at zero.
     #[test]
     fn exactly_max_fields_followed_by_a_terminator_is_not_truncated() {
         let mut bits = BitWriter::new();
@@ -1946,8 +1601,6 @@ mod tests {
         assert_eq!(anomalies(&stats), [0; 5], "{stats:?}");
     }
 
-    /// A 129th field is one truncation: the rest of the window, from that
-    /// field's handle on, is kept as one raw leaf, and the array stops there.
     #[test]
     fn a_field_past_the_field_limit_is_one_truncation() {
         let mut bits = BitWriter::new();
@@ -1961,7 +1614,7 @@ mod tests {
 
         let fields = decode_struct_array(&data, bit_count, None, &[], &mut stats);
 
-        assert_eq!(anomalies(&stats), [0, 1, 0, 0, 0], "{stats:?}");
+        assert_eq!(anomalies(&stats), TRUNCATED, "{stats:?}");
         // The 129th field's 16-bit header and both terminators: the limit
         // check read that header without consuming it.
         let raw: Vec<(&str, u32)> = fields
@@ -1973,8 +1626,6 @@ mod tests {
         assert_eq!(raw, expected);
     }
 
-    /// A read that fails at the field limit is one error: the array loop must
-    /// not read the same bits again as an index, nor leave them as residual.
     #[test]
     fn a_failed_read_at_the_field_limit_is_one_error() {
         let mut bits = BitWriter::new();
@@ -1994,12 +1645,9 @@ mod tests {
         assert!(fields.iter().all(|field| field.path == "[0]._h0"
             && field.bit_count == 0
             && field.raw_bits.is_empty()));
-        assert_eq!(anomalies(&stats), [1, 0, 0, 0, 0], "{stats:?}");
+        assert_eq!(anomalies(&stats), ARRAY_ERROR, "{stats:?}");
     }
 
-    /// The object-reference walker at the same limit: a zero handle closes the
-    /// element and the next one is still read; a 129th field is one
-    /// truncation and a failed read one error, and either stops the array.
     #[test]
     fn the_object_ref_walker_reads_the_next_int_packed_at_the_field_limit() {
         let element_at_the_limit = || {
@@ -2022,8 +1670,8 @@ mod tests {
 
         for (name, bits, want, counters) in [
             ("closed", closed, vec![(1, 5)], [0; 5]),
-            ("129th field", over, vec![], [0, 1, 0, 0, 0]),
-            ("failed read", failed, vec![], [1, 0, 0, 0, 0]),
+            ("129th field", over, vec![], TRUNCATED),
+            ("failed read", failed, vec![], ARRAY_ERROR),
         ] {
             let (data, bit_count) = bits.finish();
             let mut stats = ArrayDecodeStats::default();
@@ -2046,8 +1694,6 @@ mod tests {
         bits.finish()
     }
 
-    /// Per-level limits multiply: 4096 elements of 20 fields is 81,920 leaves
-    /// from a payload no per-level limit rejects.
     #[test]
     fn the_total_leaf_count_is_capped_and_counted_once() {
         let (data, bit_count) = many_leaves(4096, 20);
@@ -2109,25 +1755,17 @@ mod tests {
         assert_eq!(stats.truncations, 1, "{stats:?}");
     }
 
-    /// After `MAX_ELEMENTS` elements both walkers read the next IntPacked in
-    /// the limit check: the index terminator, then the optional trailer as
-    /// after any terminator; another index, one truncation; or a failed read,
-    /// one error. Only bits after the terminator are root residual: the other
-    /// two are one anomaly each, the struct walker keeping a truncated tail as
-    /// a `._raw` leaf.
     #[test]
     fn both_walkers_read_the_next_int_packed_at_the_element_limit() {
-        // (the tail after the last element as `bits(value, width)`, the struct
-        // walker's counters and `._raw` leaf width, the object-ref walker's
-        // counters)
+        // Tail bits, width, shared counters, and optional struct raw leaf.
         let cases = [
-            (0x0000, 16, [0; 5], None, [0; 5]), // terminator, zero trailer
-            (0x0200, 16, [0, 0, 0, 8, 0], None, [0, 0, 0, 8, 0]), // terminator, trailer 1
-            (0x0100, 16, [1, 0, 0, 0, 0], None, [1, 0, 0, 0, 0]), // terminator, cut trailer
-            (0x0002, 16, [0, 1, 0, 0, 0], Some(16), [0, 1, 0, 0, 0]), // one element too many
-            (0b111, 3, [1, 0, 0, 0, 0], None, [1, 0, 0, 0, 0]), // too few bits to read
+            (0x0000, 16, [0; 5], None),          // terminator, zero trailer
+            (0x0200, 16, [0, 0, 0, 8, 0], None), // terminator, trailer 1
+            (0x0100, 16, ARRAY_ERROR, None),     // terminator, cut trailer
+            (0x0002, 16, TRUNCATED, Some(16)),   // one element too many
+            (0b111, 3, ARRAY_ERROR, None),       // too few bits to read
         ];
-        for (tail, width, struct_counters, raw_width, object_ref_counters) in cases {
+        for (tail, width, counters, raw_width) in cases {
             let case = format!("tail {tail:#06x}/{width}");
             let mut bits = BitWriter::new();
             bits.int_packed(1); // one declared slot
@@ -2146,22 +1784,17 @@ mod tests {
             let want: Vec<(&str, u32)> = raw_width.map(|n| ("._raw", n)).into_iter().collect();
             assert_eq!(raw, want, "{case}");
             assert_eq!(stats.elements_decoded, u64::from(MAX_ELEMENTS), "{case}");
-            assert_eq!(anomalies(&stats), struct_counters, "{case}: {stats:?}");
+            assert_eq!(anomalies(&stats), counters, "{case}: {stats:?}");
 
             let mut stats = ArrayDecodeStats::default();
             let guids = decode_object_ref_array_with_stats(&data, bit_count, &mut stats);
             assert!(guids.is_empty(), "{case}: {guids:?}");
             assert_eq!(stats.elements_decoded, u64::from(MAX_ELEMENTS), "{case}");
-            assert_eq!(anomalies(&stats), object_ref_counters, "{case}: {stats:?}");
+            assert_eq!(anomalies(&stats), counters, "{case}: {stats:?}");
         }
     }
 
-    /// The other array-level stops that move `errors` or `truncations` are one
-    /// anomaly each in both walkers as well: a failed element-count read, a
-    /// declared count over `MAX_ELEMENTS` (the struct walker keeps the rest as
-    /// a `._raw` leaf), a failed index read and an index out of range. The
-    /// tail is neither root residual nor, in a nested window, nested residual,
-    /// and what was decoded before the stop is kept.
+    // An abandoned tail must not also count as a residual.
     #[test]
     fn an_array_level_stop_counts_once_in_both_walkers() {
         let mut count_cut = BitWriter::new();
@@ -2170,7 +1803,7 @@ mod tests {
         over_limit.int_packed(MAX_ELEMENTS + 1).repeat(true, 16);
         let mut index_cut = BitWriter::new();
         index_cut.int_packed(2); // elementCount
-        push_one_closed_item(&mut index_cut);
+        push_item(&mut index_cut, 0, 8, 5);
         index_cut.repeat(true, 3); // too few bits for the next index
         let mut out_of_range = BitWriter::new();
         out_of_range.int_packed(1).int_packed(2).repeat(true, 16); // index 1 of 1
@@ -2178,25 +1811,25 @@ mod tests {
         // (case, bits, both walkers' counters, the struct walker's leaves, the
         // object-ref walker's items)
         let cases = [
-            ("count read", count_cut, [1, 0, 0, 0, 0], vec![], vec![]),
+            ("count read", count_cut, ARRAY_ERROR, vec![], vec![]),
             (
                 "count over the limit",
                 over_limit,
-                [0, 1, 0, 0, 0],
+                TRUNCATED,
                 vec![("._raw", 16)],
                 vec![],
             ),
             (
                 "index read",
                 index_cut,
-                [1, 0, 0, 0, 0],
+                ARRAY_ERROR,
                 vec![("[0]._h2", 8)],
                 vec![(0, 5)],
             ),
             (
                 "index out of range",
                 out_of_range,
-                [1, 0, 0, 0, 0],
+                ARRAY_ERROR,
                 vec![],
                 vec![],
             ),
@@ -2224,14 +1857,9 @@ mod tests {
         let mut stats = ArrayDecodeStats::default();
         let fields = decode_struct_array(&data, bit_count, Some(&OUTER), &[], &mut stats);
         assert!(fields.is_empty(), "{fields:?}");
-        assert_eq!(anomalies(&stats), [1, 0, 0, 0, 0], "{stats:?}");
+        assert_eq!(anomalies(&stats), ARRAY_ERROR, "{stats:?}");
     }
 
-    /// `AbilityCastsThisRound[].Effects[]` is a nested array only its schema
-    /// reveals. The payload is real, the smallest carrying an
-    /// `AffectedTargetsArray`: 128 bits, one effect element whose only field is
-    /// handle 18, itself an 80-bit array. It also pins the residual tallies at
-    /// zero on REAL data, not only on hand-built fixtures.
     #[test]
     fn the_ability_effects_array_descends_into_its_targets() {
         let raw = [
@@ -2244,16 +1872,11 @@ mod tests {
         assert_eq!(stats.unconsumed_nested_bits, 0, "{stats:?}");
         assert_eq!(stats.implicit_terminations, 0, "{stats:?}");
 
-        // Only `Value` appears, not `AffectedPlayer`: replication is per
-        // property, so an element re-sent because one member changed carries
-        // only that member (carry the last value forward per element index).
+        // The sparse update has no AffectedPlayer write.
         let paths: Vec<&str> = out.iter().map(|f| f.path.as_str()).collect();
         assert_eq!(paths, ["[0].AffectedTargetsArray[1].Value"], "{paths:?}");
     }
 
-    /// The nesting the schema declares, checked against the replay's own
-    /// declaration rather than against itself: `Effects` is handle 13 on a cast,
-    /// its members are 14..18, and `AffectedTargetsArray` (18) holds 19 and 20.
     #[test]
     fn the_ability_effects_schema_matches_the_declared_handles() {
         assert!(ABILITY_CASTS_SCHEMA.sub_array(13).is_some(), "Effects");
@@ -2287,7 +1910,6 @@ mod tests {
         }
     }
 
-    /// `merge_from` sums each counter into its own total.
     #[test]
     fn merge_from_sums_every_field_into_its_own_target() {
         let mut total = distinct_stats(0);
@@ -2301,9 +1923,6 @@ mod tests {
         assert_eq!(total.implicit_terminations, 7 + 107);
     }
 
-    /// `is_clean` gates whether a measured route may emit typed children from
-    /// a walk. Each of the five failure counters must refuse on its own; the
-    /// two work counters must not.
     #[test]
     fn is_clean_refuses_each_failure_counter_alone_and_ignores_work_counters() {
         let work_only = ArrayDecodeStats {
@@ -2314,52 +1933,20 @@ mod tests {
         assert!(work_only.is_clean(), "work counters are not failures");
         assert!(ArrayDecodeStats::default().is_clean());
 
-        let one_failure_each = [
-            (
-                "truncations",
-                ArrayDecodeStats {
-                    truncations: 1,
-                    ..work_only.clone()
-                },
-            ),
-            (
-                "errors",
-                ArrayDecodeStats {
-                    errors: 1,
-                    ..work_only.clone()
-                },
-            ),
-            (
-                "unconsumed_nested_bits",
-                ArrayDecodeStats {
-                    unconsumed_nested_bits: 1,
-                    ..work_only.clone()
-                },
-            ),
-            (
-                "unconsumed_root_bits",
-                ArrayDecodeStats {
-                    unconsumed_root_bits: 1,
-                    ..work_only.clone()
-                },
-            ),
-            (
-                "implicit_terminations",
-                ArrayDecodeStats {
-                    implicit_terminations: 1,
-                    ..work_only.clone()
-                },
-            ),
-        ];
-        for (name, stats) in one_failure_each {
-            assert!(!stats.is_clean(), "{name} alone must make a walk unclean");
+        for field in [
+            |s: &mut ArrayDecodeStats| s.truncations = 1,
+            |s: &mut ArrayDecodeStats| s.errors = 1,
+            |s: &mut ArrayDecodeStats| s.unconsumed_nested_bits = 1,
+            |s: &mut ArrayDecodeStats| s.unconsumed_root_bits = 1,
+            |s: &mut ArrayDecodeStats| s.implicit_terminations = 1,
+        ] {
+            let mut stats = work_only.clone();
+            field(&mut stats);
+            assert!(!stats.is_clean(), "{stats:?}");
         }
     }
 
-    /// The life-change array walks into its four members, on actual payloads
-    /// from a 13.02 replay. The local handles differ per RPC (three schemas),
-    /// and `MulticastNotifyHeal` names its parameter `LifeChangeBySection`, so a
-    /// dispatch on the array's name alone would miss two of the five functions.
+    // Each RPC numbers the same four members from a different parent handle.
     #[test]
     fn the_life_change_array_walks_into_its_members() {
         // MulticastNotifyDamage_Point.LifeChangeEvents, one element.
@@ -2373,42 +1960,21 @@ mod tests {
             0x00, 0x00, 0x80, 0x3F, 0x0C, 0x02, 0x01, 0x00, 0x00,
         ];
 
-        for (label, raw, bits, schema, want) in [
-            (
-                "damage",
-                &damage,
-                177u32,
-                &LIFE_CHANGE_DAMAGE_SCHEMA,
-                [
-                    "ChangedComponent",
-                    "LifeResult",
-                    "DeltaLife",
-                    "bAliveAfterChange",
-                ],
-            ),
-            (
-                "heal",
-                &heal,
-                177,
-                &LIFE_CHANGE_BY_SECTION_SCHEMA,
-                [
-                    "ChangedComponent",
-                    "LifeResult",
-                    "DeltaLife",
-                    "bAliveAfterChange",
-                ],
-            ),
+        let names = [
+            "ChangedComponent",
+            "LifeResult",
+            "DeltaLife",
+            "bAliveAfterChange",
+        ];
+        for (label, raw, schema) in [
+            ("damage", &damage, &LIFE_CHANGE_DAMAGE_SCHEMA),
+            ("heal", &heal, &LIFE_CHANGE_BY_SECTION_SCHEMA),
         ] {
-            let mut stats = ArrayDecodeStats::default();
-            let fields = decode_struct_array(raw, bits, Some(schema), &[], &mut stats);
-            assert_eq!(stats.errors, 0, "{label} decoded with errors");
-            assert_eq!(fields.len(), 4, "{label}: {fields:?}");
-            for (field, name) in fields.iter().zip(want) {
-                assert!(
-                    field.path.ends_with(name),
-                    "{label}: {} vs {name}",
-                    field.path
-                );
+            let fields = flatten((raw, 177), Some(schema), &[], 1, [0; 5]);
+            assert_eq!(fields.len(), 4, "{label}");
+            for ((field, name), width) in fields.iter().zip(names).zip([16, 32, 32, 1]) {
+                assert_eq!(field.path, format!("[0].{name}"), "{label}");
+                assert_eq!(field.bit_count, width, "{label} {name}");
             }
         }
 

@@ -6,12 +6,11 @@ import struct
 import os
 import subprocess
 import sys
-import tempfile
 import unittest
 
 import pyarrow as pa
 import pyarrow.parquet as pq
-from support import TempDirTestCase, read_parquet, run_cli
+from support import TempDirTestCase, edit_rows, read_parquet, run_cli
 import extract_kill_ledger as tool
 from test_extract_kill_observations import SCHEMA, array, row as field_row
 from wire_fixtures import write_empty_tables
@@ -161,6 +160,17 @@ class JoinTests(unittest.TestCase):
         k['members']['victim_ref']=22
         self.assertEqual(match_deaths([d],[k])[0],[])
 
+    def test_victim_time_view_does_not_use_instigator_to_resolve_ties(self):
+        missing, known = self.death(), self.death(105)
+        missing["killer_identity"] = {"status": "null_reference", "player_state_ref": None}
+        call = self.observation()
+        self.assertEqual(match_deaths([missing], [call])[0], [])
+        self.assertEqual(match_deaths([missing], [call], require_instigator=False)[0], [(0, 0)])
+        self.assertEqual(match_deaths([missing, known], [call])[0], [(0, 1)])
+        self.assertEqual(match_deaths([missing, known], [call], require_instigator=False)[0], [])
+        missing["victim_identity"]["status"] = "ambiguous"
+        self.assertEqual(match_deaths([missing], [call], require_instigator=False)[0], [])
+
     def test_both_sides_must_be_unique_without_greedy_consumption(self):
         self.assertEqual(match_deaths([self.death()],[self.observation(),self.observation()])[0],[])
         self.assertEqual(match_deaths([self.death(),self.death(105)],[self.observation()])[0],[])
@@ -225,6 +235,12 @@ class PayloadTests(unittest.TestCase):
         self.assertIsNone(validate_death_payload(self.event()))
         self.assertIsNone(validate_death_payload(self.event(True)))
 
+    def test_instant_event_clocks_agree_when_the_end_column_is_present(self):
+        self.assertIsNone(validate_death_payload(dict(self.event(), time2=500)))
+        for end in (499, 501, 500., False, None):
+            with self.subTest(end=end):
+                self.assertEqual(validate_death_payload(dict(self.event(), time2=end)), "payload_time")
+
     def test_size_and_time_are_exact_export_integers(self):
         row = self.event()
         # A matching float clock can still fall outside the event's u32 range.
@@ -285,11 +301,23 @@ def make_export(root, build='++Ares-Core+release-13.05'):
 
 
 class IntegrationTests(TempDirTestCase):
+    @staticmethod
+    def run_script(export, out):
+        command = [sys.executable, "-W", "error", str(Path(tool.__file__)),
+                   "--export", str(export), "--out", str(out)]
+        return subprocess.run(command, capture_output=True, text=True, encoding="utf-8",
+                              errors="strict", env=dict(os.environ, PYTHONIOENCODING="utf-8"), timeout=60)
+
+    def write_ledger(self, export):
+        out = export.parent / "ledger.json"
+        code, stdout, stderr = run_cli(tool.main, "--export", export, "--out", out)
+        self.assertEqual(code, 0, stderr)
+        return json.loads(out.read_text(encoding="utf-8")), stdout
+
     def test_real_cli_retains_physical_sources(self):
-        root=self.tmp(); export=make_export(root/'export'); out=root/'ledger.json'
-        command=[sys.executable,'-W','error',str(Path(tool.__file__)),
-                 '--export',str(export),'--out',str(out)]
-        run=subprocess.run(command,capture_output=True,text=True,encoding='utf-8',errors='strict',env=dict(os.environ,PYTHONIOENCODING='utf-8'))
+        root = self.tmp()
+        out = root / "ledger.json"
+        run = self.run_script(make_export(root / "export"), out)
         self.assertEqual(run.returncode,0,run.stderr)
         result=json.loads(out.read_text(encoding='utf-8'))
         self.assertEqual(result['counts']['matched_pairs'],1)
@@ -350,11 +378,10 @@ class IntegrationTests(TempDirTestCase):
         self.assertEqual(got['counts']['state']['entities'],1)
 
     def test_unmeasured_build_fails_through_the_cli_without_writing(self):
-        root=self.tmp(); export=make_export(root/'export',build='++Ares-Core+release-13.07')
-        out=root/'ledger.json'
-        run=subprocess.run([sys.executable,'-W','error',str(Path(tool.__file__)),
-                            '--export',str(export),'--out',str(out)],
-                           capture_output=True,text=True,encoding='utf-8',errors='strict',env=dict(os.environ,PYTHONIOENCODING='utf-8'))
+        root = self.tmp()
+        export = make_export(root / "export", build="++Ares-Core+release-13.07")
+        out = root / "ledger.json"
+        run = self.run_script(export, out)
         self.assertEqual(run.returncode,1,run.stderr)
         self.assertIn('outside the measured KillData set',run.stderr)
         self.assertFalse(out.exists())
@@ -362,11 +389,8 @@ class IntegrationTests(TempDirTestCase):
     def test_payload_labels_preserve_damaged_event_group_rows(self):
         for i, stream in enumerate(("round_start_events", "death_events")):
             export = make_export(self.tmp() / "replay")
-            path = export / "events.parquet"
-            table = read_parquet(path)
-            rows = table.to_pylist()
-            rows[i]["group"] = "unrelated"
-            pq.write_table(pa.Table.from_pylist(rows, schema=table.schema), path)
+            with edit_rows(export / "events.parquet") as rows:
+                rows[i]["group"] = "unrelated"
             result = tool.extract(export)
             with self.subTest(stream=stream):
                 self.assertEqual(result["counts"]["matched_pairs"], 0)
@@ -377,10 +401,9 @@ class IntegrationTests(TempDirTestCase):
 
     def test_tag_only_witnesses_cannot_disappear_from_the_ledger(self):
         export = make_export(self.tmp() / "export")
-        path = export / "events.parquet"
-        table = read_parquet(path)
-        rows = [dict(row, group="other", payload_name=None) for row in table.to_pylist()]
-        pq.write_table(pa.Table.from_pylist(rows, schema=table.schema), path)
+        with edit_rows(export / "events.parquet") as rows:
+            for row in rows:
+                row.update(group="other", payload_name=None)
         result = tool.extract(export)
         self.assertEqual(result["counts"]["matched_pairs"], 0)
         for ordinal, key in enumerate(("round_start_events", "death_events")):
@@ -389,15 +412,13 @@ class IntegrationTests(TempDirTestCase):
                                  [(ordinal, "payload_group")])
 
     def test_missing_raw_event_is_retained_unjoined(self):
-        t = self.tmp()
-        export=make_export(t/'export'); path=export/'events.parquet'
-        table=read_parquet(path); rows=table.to_pylist(); rows[1]['raw_payload']=None
-        pq.write_table(pa.Table.from_pylist(rows,schema=table.schema),path)
-        got=tool.extract(export)
-        self.assertEqual(got['counts']['matched_pairs'],0)
-        self.assertEqual(got['death_events'][0]['payload_issue'],'payload_size')
-        self.assertIsNone(got['death_events'][0]['raw_payload_hex'])
-        self.assertEqual(len(got['unmatched_main_observations']),1)
+        export = make_export(self.tmp() / "export")
+        with edit_rows(export / "events.parquet") as rows:
+            rows[1]["raw_payload"] = None
+        got = tool.extract(export)
+        self.assertEqual(got["counts"]["matched_pairs"], 0)
+        self.assert_fields(got["death_events"][0], payload_issue="payload_size", raw_payload_hex=None)
+        self.assertEqual(len(got["unmatched_main_observations"]), 1)
 
     def test_nonbinary_event_payload_is_controlled(self):
         for index, group in ((0, 'roundStarted'), (1, 'characterDeath')):
@@ -415,76 +436,68 @@ class IntegrationTests(TempDirTestCase):
                     self.assert_export_refused(tool.main, export, root / 'ledger.json')
 
     def test_nullable_event_and_round_times_are_retained_unresolved(self):
-        for event_index,issue,round_status in ((1,'payload_time','invalid_event_time'),
-                                                (0,None,'unorderable_round')):
-            with self.subTest(event_index=event_index), tempfile.TemporaryDirectory() as t:
-                export=make_export(Path(t)/'export'); path=export/'events.parquet'
-                table=read_parquet(path); rows=table.to_pylist(); rows[event_index]['time1']=None
-                pq.write_table(pa.Table.from_pylist(rows,schema=table.schema),path)
-                got=tool.extract(export)
-                self.assertEqual(got['counts']['matched_pairs'],0)
-                self.assertEqual(got['death_events'][0]['payload_issue'],issue)
-                self.assertEqual(got['death_events'][0]['round_identity']['status'],round_status)
-                self.assertEqual(got['death_events'][0]['raw_payload_hex'],rows[1]['raw_payload'].hex())
+        for event_index, issue, status in ((1, "payload_time", "invalid_event_time"),
+                                           (0, None, "unorderable_round")):
+            with self.subTest(event_index=event_index):
+                export = make_export(self.tmp() / "export")
+                with edit_rows(export / "events.parquet") as rows:
+                    rows[event_index]["time1"] = None
+                got = tool.extract(export)
+                self.assertEqual(got["counts"]["matched_pairs"], 0)
+                death = got["death_events"][0]
+                self.assert_fields(death, payload_issue=issue, raw_payload_hex=rows[1]["raw_payload"].hex())
+                self.assertEqual(death["round_identity"]["status"], status)
 
     def test_different_killer_context_remains_unjoined(self):
-        t = self.tmp()
-        export=make_export(t/'export'); path=export/'fields.parquet'
-        table=read_parquet(path); rows=table.to_pylist()
-        rows[0].update(value_i64=21,raw_bits=b'\x2a')
-        pq.write_table(pa.Table.from_pylist(rows,schema=table.schema),path)
-        got=tool.extract(export)
-        self.assertEqual(got['counts']['matched_pairs'],0)
-        self.assertEqual(got['counts']['unmatched_with_different_killer_context'],1)
+        export = make_export(self.tmp() / "export")
+        with edit_rows(export / "fields.parquet") as rows:
+            rows[0].update(value_i64=21, raw_bits=b'\x2a')
+        got = tool.extract(export)
+        self.assert_fields(got["counts"], matched_pairs=0, unmatched_with_different_killer_context=1,
+                           victim_time_pairs=1, victim_time_instigator_disagreements=1)
+        self.assertEqual(got["death_events"][0]["killdata_join"]["status"], "no_candidate")
+        witness = got["death_events"][0]["victim_time_join"]
+        self.assertEqual((witness["status"], witness["replication_lag_ms"]), ("matched", 9))
+        self.assertFalse(witness["instigator_matches_owner"])
         context=got['unmatched_main_observations'][0]['different_killer_same_victim_context']
         self.assertEqual(context,[{'event_row_ordinal':1,'event_killer_player_state_ref':21,'replication_lag_ms':9}])
 
     def test_an_observation_without_a_time_is_retained_unmatched(self):
-        root = self.tmp(); export = make_export(root / 'export'); path = export / 'fields.parquet'
-        table = read_parquet(path); rows = table.to_pylist()
-        for row in rows:
-            if (row['field_name'] or '').startswith('KillData'):
-                row['time_ms'] = None
-        pq.write_table(pa.Table.from_pylist(rows, schema=table.schema), path)
+        export = make_export(self.tmp() / "export")
+        with edit_rows(export / "fields.parquet") as rows:
+            for row in rows:
+                if (row["field_name"] or "").startswith("KillData"):
+                    row["time_ms"] = None
         got = tool.extract(export)
         self.assertEqual(got['counts']['matched_pairs'], 0)
         self.assertEqual(got['unmatched_main_observations'][0]['status'], 'no_candidate')
         self.assertEqual(got['unmatched_main_observations'][0]['different_killer_same_victim_context'], [])
 
     def test_non_finite_payload_seconds_is_retained_as_absence_and_json_writes(self):
-        root = self.tmp(); export = make_export(root / 'export'); path = export / 'events.parquet'
-        table = read_parquet(path); rows = table.to_pylist()
-        for row in rows:
-            row['payload_seconds'] = float('nan')
-        pq.write_table(pa.Table.from_pylist(rows, schema=table.schema), path)
-        out = root / 'ledger.json'
-        code, stdout, stderr = run_cli(tool.main, '--export', export, '--out', out)
-        self.assertEqual(code, 0, stderr)
-        result = json.loads(out.read_text(encoding='utf-8'))
-        self.assertIsNone(result['death_events'][0]['payload_seconds'])
-        self.assertEqual(result['death_events'][0]['payload_issue'], 'payload_seconds_column')
-        self.assertIsNone(result['round_start_events'][0]['payload_seconds'])
-        self.assertEqual(result['round_start_events'][0]['payload_issue'], 'payload_seconds_column')
+        export = make_export(self.tmp() / "export")
+        with edit_rows(export / "events.parquet") as rows:
+            for row in rows:
+                row["payload_seconds"] = float("nan")
+        result, _ = self.write_ledger(export)
+        for key in ("death_events", "round_start_events"):
+            self.assert_fields(result[key][0], payload_seconds=None, payload_issue="payload_seconds_column")
 
     def test_cli_prints_every_counter_with_its_zero(self):
-        root = self.tmp(); export = make_export(root / 'export'); out = root / 'ledger.json'
-        code, stdout, stderr = run_cli(tool.main, '--export', export, '--out', out)
-        self.assertEqual(code, 0, stderr)
-        result = json.loads(out.read_text(encoding='utf-8'))
-        for key, value in result['counts'].items():
+        result, stdout = self.write_ledger(make_export(self.tmp() / "export"))
+        expected = []
+        for key, value in result["counts"].items():
             if isinstance(value, dict):
-                for subkey in value:
-                    self.assertIn(f"  {key}.{subkey}: ", stdout)
+                expected.extend(f"  {key}.{name}: {n}" for name, n in value.items())
             else:
-                self.assertIn(f"  {key}: ", stdout)
+                expected.append(f"  {key}: {value}")
+        self.assertTrue(any(line.endswith(": 0") for line in expected))
+        self.assertCountEqual(stdout.splitlines()[1:], expected)
 
     def test_cli_refuses_source_aliases_without_writing(self):
-        root=self.tmp(); export=make_export(root/'export')
-        for output in (export/'events.parquet',Path(tool.__file__),Path(tool.__file__).with_name('kill_state.py')):
-            before=output.read_bytes()
-            run=subprocess.run([sys.executable,'-W','error',str(Path(tool.__file__)),
-                                '--export',str(export),'--out',str(output)],
-                               capture_output=True,text=True,encoding='utf-8',errors='strict',env=dict(os.environ,PYTHONIOENCODING='utf-8'))
+        export = make_export(self.tmp() / "export")
+        for output in (export / "events.parquet", Path(tool.__file__), Path(tool.__file__).with_name("kill_state.py")):
+            before = output.read_bytes()
+            run = self.run_script(export, output)
             self.assertEqual(run.returncode,1,run.stderr)
             self.assertIn('FAILED:',run.stderr)
             self.assertEqual(output.read_bytes(),before)

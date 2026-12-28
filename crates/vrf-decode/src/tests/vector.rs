@@ -54,6 +54,32 @@ fn vector_double_reads_three_doubles() {
 }
 
 #[test]
+fn finite_vector_checks_exact_width_storage_and_each_axis() {
+    use crate::FVector;
+    let values = [-0.0, 1.0_f64 + f64::EPSILON, -9.125];
+    let mut data = values.map(f64::to_le_bytes).concat();
+    let v = FVector::from_finite_doubles(&data, 192).unwrap();
+    assert_eq!(v.to_array().map(f64::to_bits), values.map(f64::to_bits));
+    assert_eq!(
+        DecodedValue::from(v),
+        decode_field(FieldType::VectorDouble, &data, 192).unwrap()
+    );
+    assert_eq!(FVector::from_finite_doubles(&data, 191), None);
+    assert_eq!(FVector::from_finite_doubles(&data[..23], 192), None);
+    data.push(0);
+    assert_eq!(FVector::from_finite_doubles(&data, 192), None);
+    for axis in 0..3 {
+        for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut values = values;
+            values[axis] = invalid;
+            let data = values.map(f64::to_le_bytes).concat();
+            assert_eq!(FVector::from_finite_doubles(&data, 192), None);
+            assert!(decode_field(FieldType::VectorDouble, &data, 192).is_ok());
+        }
+    }
+}
+
+#[test]
 fn transform_keeps_quaternion_translation_scale_and_signed_zeros() {
     let data: Vec<u8> = [0.25f32, -0.5, 0.0, -0.0, -0.0, 1.5, 2.0, 1.0, -0.0, 0.75]
         .iter()

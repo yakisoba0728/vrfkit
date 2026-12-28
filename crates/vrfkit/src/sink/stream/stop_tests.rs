@@ -38,7 +38,7 @@ fn emit(sink: &mut ExportSink<'_>, bits: &BitWriter) {
     sink.set_current_group_path(CNC.into());
     sink.current_actor_guid = 22;
     sink.current_object_guid = Some(42);
-    sink.on_rpc(2, n, BitReader::with_bit_len(&raw, n.into()).unwrap());
+    sink.test_rpc(2, &raw, n);
 }
 
 #[test]
@@ -176,7 +176,7 @@ fn a_static_manager_and_an_unrelated_signature_do_not_mask_the_exact_owner() {
     sink.current_object_guid = Some(43);
     let bits = effect_stop(false, true, None, None);
     let (raw, n) = bits.finish();
-    sink.on_rpc(2, n, BitReader::with_bit_len(&raw, n.into()).unwrap());
+    sink.test_rpc(2, &raw, n);
     let wire = sink.records.wire.as_ref().unwrap();
     assert_eq!(wire.rows.len(), 1);
     assert!(matches!(wire.rows[0].value, Ok(Value::EffectStop(_))));
@@ -225,7 +225,7 @@ fn a_self_referential_manager_is_not_an_actor_component() {
     sink.current_actor_guid = 42;
     sink.current_object_guid = Some(42);
     let (raw, n) = effect_stop(false, false, None, None).finish();
-    sink.on_rpc(2, n, BitReader::with_bit_len(&raw, n.into()).unwrap());
+    sink.test_rpc(2, &raw, n);
     let wire = sink.records.wire.as_ref().unwrap();
     assert_eq!(wire.rows[0].value, Err(Error::Declaration));
     assert_eq!(wire.counts.get(Route::EffectStop).declaration_refusals, 1);

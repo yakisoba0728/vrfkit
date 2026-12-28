@@ -1,5 +1,11 @@
 //! The snapshot decoder shared by the optional Reader and CLI adapters.
 
+mod compare;
+mod lists;
+mod sequence;
+pub use compare::{CheckpointComparator, CheckpointComparison, ComparisonError};
+pub use lists::{ActorListComparator, ActorListComparison, ActorListHistory, ActorListState};
+
 use std::collections::BTreeMap;
 
 use vrf_container::{decompress_checkpoint_into, parse_checkpoint_chunk_with_id};
@@ -72,6 +78,8 @@ pub struct CheckpointSummary {
     pub tables: CheckpointTables,
     pub packets: u32,
     pub frames: u32,
+    /// Bounds of the actual finite frame times, independent of the chunk header.
+    pub frame_times: Option<crate::FrameTimeRange>,
     pub field_rows: u64,
     /// Decoded moves, including prefixes and rows intentionally omitted by the caller.
     pub movement_rows: u64,
@@ -91,6 +99,17 @@ pub struct CheckpointSummary {
     pub first_struct_error: Option<String>,
     /// Sorted final GUID paths for this snapshot only; not an earlier-time map.
     pub net_guids: Vec<NetGuidRecord>,
+}
+
+impl CheckpointSummary {
+    /// The common millisecond of all decoded frames, if present and finite.
+    /// For a snapshot spanning multiple times, use each row's `time_ms`.
+    #[must_use]
+    pub fn frame_time_ms(&self) -> Option<u32> {
+        self.frame_times
+            .filter(|_| self.non_finite_frame_times == 0)?
+            .single_ms()
+    }
 }
 
 /// Counts of completed optional snapshots. Main-stream summary fields exclude
@@ -159,6 +178,7 @@ impl DecodedCheckpoint<'_> {
             tables: self.tables,
             packets: self.pass.packets,
             frames: self.pass.frames,
+            frame_times: self.pass.frame_times,
             field_rows: self.rows.fields,
             movement_rows: self.rows.movement,
             actor_rows: self.rows.actors,

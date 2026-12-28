@@ -1,8 +1,10 @@
 # Paprika's levitation zones
 
+From a [source build](ADOPTION.md) in the repository root, use a local replay.
+
 ```bash
-vrfkit export match.vrf --out export --low-resource --checkpoints
-python tools/extract_levitation.py --export-dir export --out-dir lift --with-effects
+./target/release/vrfkit export match.vrf --out match-export --low-resource --checkpoints
+python tools/extract_levitation.py --export-dir match-export --out-dir lift --with-effects
 ```
 
 Use a fresh directory outside the export. `windows.ndjson` preserves raw

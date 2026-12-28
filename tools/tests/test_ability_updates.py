@@ -1,14 +1,12 @@
 """One synthetic cast, a location, one outcome and a target update."""
 from __future__ import annotations
 
-import json
 import struct
 import unittest
+from collections import Counter
 from types import SimpleNamespace
 
-import support  # Puts tools/ on sys.path.
-import pyarrow as pa
-import pyarrow.parquet as pq
+import support
 import ability_updates as casts
 import extract_ability_stats as stats
 from movement_evidence import Actors
@@ -127,6 +125,27 @@ def parent(rows, raw, width=None):
 
 
 class CastArrayTests(unittest.TestCase):
+    def test_1302_short_prefix_is_checkpoint_only_and_members_still_need_a_declaration(self):
+        build = "++Ares-Core+release-13.02"
+        env = roster(build, declaration(build, 12))
+        rows = [dict(r, checkpoint_index=3, checkpoint_id="same") for r in fixture(effects=False)]
+        decoder = casts.Decoder(env, checkpoint_index=3, slots=25)
+        self.assertEqual(decoder.decode(list(enumerate(rows))).size, 1)
+        with self.assertRaisesRegex(WireError, "cast_layout"):
+            decode(fixture(effects=False), env)
+        for scope, slots in ((2, 25), (3, 24), (None, 25), (3, None)):
+            with self.subTest(scope=scope, slots=slots), self.assertRaises(WireError):
+                casts.Decoder(env, checkpoint_index=scope, slots=slots).decode(list(enumerate(rows)))
+        full = [dict(r, checkpoint_index=3, checkpoint_id="same") for r in fixture()]
+        with self.assertRaisesRegex(WireError, "cast_member"):
+            decoder.decode(list(enumerate(full)))
+        rows[0]["checkpoint_id"] = "changed"
+        with self.assertRaisesRegex(WireError, "cast_position"):
+            decoder.decode(list(enumerate(rows)))
+        del env.declared[GROUP][7]
+        self.assertFalse(casts.Decoder(env, checkpoint_index=3, slots=25).valid)
+        self.assertFalse(casts.Decoder(roster(build, declaration(build, 17)), checkpoint_index=3, slots=25).valid)
+
     def test_four_levels_and_child_ordinals(self):
         rows = fixture(where=2)
         root = decode(rows)
@@ -294,10 +313,10 @@ class CastReplacementTests(support.TempDirTestCase):
                   for h, (name, crc) in declaration()[GROUP].items()]
         manifest = {"replay_build": BUILD, "net_field_export_groups": [{"path": GROUP, "fields": fields}],
                     "players": [{"actor_net_guid": 82, "subject": SUBJECT}]}
-        (root / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        support.write_manifest(root, manifest)
         rows = list(first or fixture())
         rows.extend(dict(row, time_ms=40000, packet_id=80) for row in following)
-        pq.write_table(pa.Table.from_pylist(rows, schema=FIELD_SCHEMA), root / "fields.parquet")
+        support.write_rows(root / "fields.parquet", rows, FIELD_SCHEMA)
         return stats.build(root)["casts"]
 
     def test_full_write_in_a_reused_index_starts_with_no_effects(self):
@@ -318,6 +337,41 @@ class CastReplacementTests(support.TempDirTestCase):
         self.assertEqual(old["effects"][0]["affected_targets"][0]["player_state_net_guid"], 82)
         self.assertEqual(new["effects"][0]["affected_targets"], [])
 
+    def test_a_reused_location_capacity_keeps_points_only_on_sparse_cast_writes(self):
+        new = fixture(round_number=3, slot=9, loc_empty=True)
+        old, fresh = self.utility(new)
+        self.assertEqual(old["effect_locations"], [{"x": 2., "y": 3., "z": 4.}])
+        self.assertEqual(fresh["effect_locations"], [None])
+        (continuation,) = self.utility(subset(new, {9}))
+        self.assertEqual(continuation["effect_locations"], old["effect_locations"])
+
+    def test_a_location_child_cannot_override_the_parent_with_an_older_point(self):
+        new = fixture(round_number=3, slot=9, loc_empty=True)
+        forged = [r for r in fixture(effects=False) if r["handle"] == 9]
+        children = [r for r in new[:-1] if r["handle"] != 9]
+        (old,) = self.utility([*children, *forged, new[-1]])
+        self.assertEqual(old["round"], 2)
+
+    def test_a_moved_cast_first_sees_the_destination_write_when_it_changes_slots(self):
+        state, seen = stats.ActorState(), {}
+        for index in (0, 1):
+            state.cast(index).update(player=SUBJECT, round=2, slot=3, cast_time=2.5,
+                                     locations=[(2., 3., 4.)], location_writers=[(10, index)])
+        first = {"time_ms": 100, "packet_id": 2, "physical_row_ordinal": 10}
+        moved = {"time_ms": 300, "packet_id": 5, "physical_row_ordinal": 18}
+        state.last_ms = 100
+        stats._snapshot(40, state, seen, Counter(), first)
+        key = (40, SUBJECT, 2, 3, 2.5, None, 1)
+        self.assertEqual(seen[key]["location_sources"], [first])
+        state.cast(2).update(state.cast(0), location_writers=[(18, 2)])
+        state.cast(0)["slot"] = 5
+        state.last_ms = 300
+        stats._snapshot(40, state, seen, Counter(), moved)
+        self.assertEqual(seen[key]["location_sources"], [moved])
+        (observation,) = seen[key]["location_history"].values()
+        self.assertEqual(observation["first_source"], first)
+        self.assertEqual(observation["last_source"], moved)
+
     def test_complete_initializer_without_a_location_window_clears_only_that_position(self):
         fields = {3, 4, 5, 6, 7, 8, 12}
         data = fixture(round_number=3, slot=5, amount=5.5)
@@ -333,16 +387,19 @@ class CastReplacementTests(support.TempDirTestCase):
             self.assertEqual(new["effect_locations"], old["effect_locations"], omit)
 
     def test_sibling_location_does_not_prevent_a_reset(self):
-        top = fixture(effects=False)[-1]
+        rows = fixture(effects=False)
+        top = rows[-1]
         _, _, leaves = parse_array(top["raw_bits"], top["bit_count"])
         full = [(h, n, raw) for _, h, n, raw in leaves]
         for keep in (0, 1):
             state = stats.ActorState()
             for j in range(2):
                 state.cast(j)["locations"].append((1., 2., 3.))
+            point = next(r for r in rows if r["handle"] == 9)
+            stats._apply_location_row(state, keep, point, {"location": 10}, Counter())
             raw = array([(j, [z for z in full if j == keep or z[0] != 9]) for j in range(2)])
             stats._apply_counts(state, *raw, {"initial": True, "effects": 13, "targets": 18, "locations": 9})
-            self.assertEqual(state.casts[keep]["locations"], [(1., 2., 3.)])
+            self.assertEqual(state.casts[keep]["locations"], [(2., 3., 4.)])
             self.assertEqual(state.casts[1 - keep]["locations"], [])
 
     def test_sparse_replacements_still_rely_on_the_unwritten_fields(self):

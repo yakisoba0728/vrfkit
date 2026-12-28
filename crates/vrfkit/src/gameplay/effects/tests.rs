@@ -1,17 +1,14 @@
 use super::*;
-use crate::ReplayReader;
-use crate::gameplay::tests::{batch, declaration};
-use crate::wire::{GameplayEffectDelta, GameplayEffectSource::*, Observation, Routes};
-use crate::{
-    CheckpointEvent, CheckpointIdentity, CheckpointMetadata, FieldValue, NetGuidRecord,
-    PacketSchema,
+use crate::gameplay::tests::{
+    batch, checkpoint, count_wire, declaration, observed_replay, packet, refused,
 };
+use crate::wire::{GameplayEffectDelta, GameplayEffectSource::*, Observation, Routes};
+use crate::{CheckpointEvent, FieldValue, NetGuidRecord};
 use vrf_decode::gameplay_effects::{Window, decode};
 use vrf_schema::NetGuidCache;
 use vrf_testkit::{
     BitWrite,
     gameplay_effects::{body, fields},
-    replay_preamble,
 };
 
 fn delta(base: i32, key: i32, changes: &[(i32, u32, f32)], deletes: &[i32]) -> GameplayEffectDelta {
@@ -45,13 +42,7 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let mut builder = Builder::default();
-        let mut replay = ReplayReader
-            .read_with_options(
-                &replay_preamble(),
-                ReadOptions::default().with_wire_routes(Builder::WIRE_ROUTES),
-                |event| builder.observe(&event),
-            )
-            .unwrap();
+        let mut replay = observed_replay(Builder::WIRE_ROUTES, |event| builder.observe(&event));
         let mut cache = NetGuidCache::new();
         for (net_guid, name) in [(301, "A"), (303, "B")] {
             cache.set_net_guid_path(net_guid, name, None).unwrap();
@@ -108,20 +99,13 @@ impl Fixture {
             route: Route::GameplayEffects,
             value,
         };
-        let mut records = batch(&[], &[]);
-        records.fields = &fields;
+        let mut records = packet(&self.cache, &[], &fields);
         records.wire_values = Some(std::slice::from_ref(&obs));
         records.wire_routes = Routes::ALL;
-        records.schema = PacketSchema(&self.cache);
         self.builder
             .observe(&ReplayEvent::Records(records))
             .unwrap();
-        self.replay
-            .wire_counts
-            .as_mut()
-            .unwrap()
-            .get_mut(obs.route)
-            .observe(&fields[obs.fields], &obs.value);
+        count_wire(&mut self.replay, &fields, &obs);
         self.replay.field_rows += fields.len() as u64;
         self.replay.packets += 1;
     }
@@ -277,15 +261,7 @@ fn refusal_only_invalidates_the_affected_component_and_resets_its_base() {
 #[test]
 fn checkpoint_batches_do_not_vote_and_empty_streams_have_explicit_zeroes() {
     let mut f = Fixture::new();
-    let checkpoint = CheckpointMetadata {
-        identity: CheckpointIdentity::new(0, "test"),
-        group: String::new(),
-        metadata: String::new(),
-        time1: 0,
-        time2: 0,
-        archive_size_bytes: 0,
-        trailing_bytes: 0,
-    };
+    let checkpoint = checkpoint();
     let mut records = batch(&[], &[]);
     let rows = [declaration(0, 2, 4)];
     records.fields = &rows;
@@ -300,8 +276,18 @@ fn checkpoint_batches_do_not_vote_and_empty_streams_have_explicit_zeroes() {
 }
 
 #[test]
+fn a_conflicting_definition_cannot_hide_behind_a_matching_registry_entry() {
+    let mut f = Fixture::new();
+    f.write((2, 4), Chained, Ok(delta(0, 3, &[(8, 301, 1.0)], &[])));
+    let mut conflict = f.replay.net_guids[0].clone();
+    conflict.path = "Other".into();
+    f.replay.net_guids.insert(0, conflict);
+    assert_eq!(f.finish(), Err(Error::Definition));
+}
+
+#[test]
 fn missing_observations_incomplete_summaries_and_definition_rebindings_are_refused() {
-    for mutation in 0..6 {
+    for mutation in 0..8 {
         let mut f = Fixture::new();
         f.write((2, 4), Chained, Ok(delta(0, 3, &[(8, 301, 1.0)], &[])));
         let expected = match mutation {
@@ -328,6 +314,14 @@ fn missing_observations_incomplete_summaries_and_definition_rebindings_are_refus
                     .unwrap()
                     .get_mut(Route::GameplayEffects)
                     .leaves += 1;
+                Error::Incomplete
+            }
+            5 => {
+                f.replay.actor_rows += 1;
+                Error::Incomplete
+            }
+            6 => {
+                f.replay.packets = 0;
                 Error::Incomplete
             }
             _ => {
@@ -384,15 +378,28 @@ fn callback_errors_are_sticky_including_missing_routes_and_malformed_ranges() {
             }
         };
         records.wire_values = supplied.then_some(&windows);
-        assert_eq!(
-            f.builder.observe(&ReplayEvent::Records(records)),
-            Err(expected)
-        );
-        assert_eq!(
-            f.builder
-                .observe(&ReplayEvent::Metadata(&f.replay.metadata)),
-            Err(expected)
+        refused(
+            |event| f.builder.observe(event),
+            records,
+            &f.replay,
+            expected,
         );
         assert_eq!(f.finish(), Err(expected));
     }
+}
+
+#[test]
+fn a_mixed_packet_batch_is_refused_even_without_wire_matches() {
+    let mut f = Fixture::new();
+    let records = ReplayRecords {
+        fields: &[declaration(0, 2, 4), declaration(1, 2, 6)],
+        wire_routes: Routes::ALL,
+        wire_values: Some(&[]),
+        ..batch(&[], &[])
+    };
+    assert_eq!(
+        f.builder.observe(&ReplayEvent::Records(records)),
+        Err(Error::Incomplete)
+    );
+    assert_eq!(f.finish(), Err(Error::Incomplete));
 }

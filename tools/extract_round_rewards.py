@@ -1,29 +1,16 @@
 #!/usr/bin/env python3
-"""Derive round_rewards.parquet from an export: one row per TrackedRewards element.
+"""Reconstruct per-player TrackedRewards lifetimes from sparse array updates.
 
-`OwnerExclusivePlayerInfo.TrackedRewards` is the per-player list of economy
-rewards of the current round. Its `Rewards` member is nine 32-bit windows the
-overlay leaves raw; this view reads them from the parent array window
-(`wire_bits.array_window`), so it does not depend on the child rows the export
-splits out (11.06 emits none). Each window is read as a little-endian int32.
-Index 1 is credits; what the other indices mean is in docs/DATA.md.
+Read nine little-endian int32 windows per element from the raw parent.
+Verify any emitted children against it. Slot 1 holds credits. See docs/DATA.md
+for the other slots. A RewardName change or array truncation ends a lifetime.
+first_ms and last_ms bound the observed writes to that element.
 
-A row is one element's life: it starts when a slot appears or its RewardName
-changes, and ends when the array is truncated below it, the name changes, or
-the export ends. `first_ms` is the time of the window the life starts in and
-`last_ms` of the last window that carries a leaf of it; no end time is
-published. Slots are kept per index, and each window updates only the
-leaves it carries, as Unreal sends only changed properties.
-
-The credits are checked, not assumed: at each `EndOfRoundBeforeRewardsMoney`
-write E, compare the player's Money with min(9000, E + the element credits
-paid at round end), allowing the explicit reset and grant cases below.
-Money can precede E at the same timestamp. Every round end is
-counted into exactly one category below, zeros included (an E or a next Money
-without a value is its own category, never skipped over). The player is joined
-through the `Owner` value the two actors share; a run whose round ends could not
-join a player and checked none fails. A child `Rewards` row that
-differs from its parent window's leaf fails the run.
+At EndOfRoundBeforeRewardsMoney compare Money with the pre-grant balance plus
+round-end credits capped at 9000, accounting for resets and explicit grants.
+Money can arrive first at the same time. Join players by shared Owner and
+classify each round end once, including missing amounts. Fail on a child
+mismatch or when round ends lack a player join and none can be checked.
 """
 
 from __future__ import annotations
@@ -37,16 +24,15 @@ from typing import NamedTuple
 
 import pyarrow as pa
 import pyarrow.compute as pc
-import pyarrow.parquet as pq
 
 from atomic_io import load_manifest, parquet_cli
 from check_unique_ids import decode as subject_unique_id
-from export_scan import declaration_groups, is_u32
+from export_scan import is_u32, property_groups
 from player_identity import PLAYER_STATE_GROUPS, manifest_subjects
 from validate_type_evidence import Bits, fname
 from wire_bits import (PROPERTY_SUFFIX, InputError, array_window, check_typed_column, indexed_member,
-                       iter_selected, optional_scalar, owner_reference, remember_component, require_projection,
-                       require_selected_keys, require_text_columns, string_codes)
+                       iter_selected, optional_scalar, owner_reference, remember_component,
+                       require_selected_keys, string_codes)
 
 OEPI = "/Script/ShooterGame.OwnerExclusivePlayerInfo"
 MONEY_GROUP = "/Script/ShooterGame.MoneyManagementComponent"
@@ -161,19 +147,13 @@ def _label(raw):
 
 
 def _declarations(manifest: dict, problems: list[str]) -> dict[int, str]:
-    if "net_field_export_groups" not in manifest:
-        return {}
     declared = None
-    for path, fields in declaration_groups(manifest):
-        if path != OEPI:
-            continue
+    for fields in property_groups(manifest, OEPI):
         if declared is not None:
             raise ValueError("repeated OwnerExclusivePlayerInfo declaration")
         declared = {}
-        for field in fields:
-            handle, name = field.get("handle"), field.get("name")
-            if (not is_u32(handle)
-                    or not isinstance(name, str) or not name):
+        for handle, name, _ in fields:
+            if not is_u32(handle) or not isinstance(name, str) or not name:
                 raise ValueError("invalid OwnerExclusivePlayerInfo field")
             if handle in declared:
                 problems.append(f"repeated OwnerExclusivePlayerInfo handle {handle}")
@@ -248,21 +228,15 @@ def _read(export: Path, declared: dict, counts: Counter) -> _Rows:
                "bit_count", "raw_bits", "value_i64", "value_bool"]
     path = export / "fields.parquet"
     optional = ("channel_index", "object_net_guid", "value_f64", "value_str")
-    with pq.ParquetFile(path, pre_buffer=False) as source:
-        require_projection(source, columns)
-        require_text_columns(source.schema_arrow, "group_path", "field_name")
-        missing = dict.fromkeys(k for k in optional if k not in source.schema_arrow.names)
-    nullable = [k for k in optional[:2] if k not in missing]
 
     def mask(batch):
         keep = _mask(batch)
-        require_selected_keys(batch, keep, ("time_ms", "packet_id", "actor_net_guid", "handle"), nullable)
+        require_selected_keys(batch, keep, ("time_ms", "packet_id", "actor_net_guid", "handle"), optional[:2])
         return keep
 
-    with closing(iter_selected(path, [*columns, *optional], mask)) as selected:
+    with closing(iter_selected(path, [*columns, *optional], mask, require_columns=columns,
+                               text_columns=("group_path", "field_name"), fill_missing=optional)) as selected:
         for ordinal, row in selected:
-            if missing:
-                row.update(missing)
             group, actor = row["group_path"], row["actor_net_guid"]
             name = _label(row["field_name"])[0]
             position = row["time_ms"], row["packet_id"], ordinal

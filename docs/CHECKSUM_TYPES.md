@@ -1,11 +1,26 @@
 # The replay's checksum as type evidence
 
-`tools/check_checksum_types.py` checks the overlay's types against something no
-descriptor, table or decoder in this repo contributed: the `compatible_checksum`
-the replay declares for every field. Unreal computes it from the property's name
-and its C++ type, so recomputing it from the type vrfkit decodes either
-reproduces the declared value or it does not. Figures are from the
-1,018-replay declaration corpus.
+`tools/check_checksum_types.py` compares vrfkit's overlay types with
+the `compatible_checksum` values declared by the replay. A match supports
+a property name and C++ spelling. It cannot verify a value decoder.
+
+```bash
+python tools/check_checksum_types.py --export match-export --require-complete
+```
+
+Repeat `--export` or use `--corpus` for a directory containing exports.
+A manifest is enough for the main declarations. Include both checkpoint
+declaration tables to check snapshots. `--require-complete` rejects
+orphan checkpoint fields and inputs without a testable identity. It still
+reports individual untestable types separately. `--json` writes the
+classified identities. Keep that output private.
+
+On the [three public CI inputs](../.github/workflows/ci.yml) at `cb96bd5b`,
+the tool checked 2,503 main and 13,681 checkpoint declarations. Of 740
+typed identities, 512 matched, three had [expected mismatches](#expected-mismatches)
+and 225 were untestable. Both expected list items applied. The
+[larger historical audit](#corpus-result-1018-replays-24-builds) measured
+an earlier table.
 
 ## The formula
 
@@ -64,7 +79,8 @@ property keeps its checksum across all of them -- `249` in the effect RPCs is
    is checked. Variants that decode the same C++ type share its spelling:
    `FText` and `FTextTree` both hash as `FText`, `RotationShort` and
    `RotationByte` as `FRotator`; the checksum does not say which reader vrfkit
-   uses.
+   uses. The checker tries static indices 0 through 15 for the expected
+   spellings and index 0 for class candidates and alternatives.
 4. **Tier 2.** Recovers further parent seeds from each group's own members
    (below) and re-tests what tier 1 left untestable under them.
 
@@ -74,14 +90,15 @@ property keeps its checksum across all of them -- `249` in the effect RPCs is
 | mismatch | vrfkit's type does not, but another spelling (`ALTERNATIVE_TYPES`, or an object pointer) does under the same seeds -- the checksum names a different type |
 | untestable | nothing reproduces it; the checksum says nothing here, and it is never counted as a match |
 
-Every recomputation is a 1-in-2^32 chance of an accidental reproduction, so the
-tool counts them and prints `trials / 2^32`, the number of chance reproductions
-to expect (0.0031 on the corpus run below).
+The tool prints `trials / 2^32` as a rough estimate of chance matches
+under a uniform model. It was 0.0031 on the historical run below.
+Related spelling hypotheses can agree systematically, as the
+[sibling check](#sibling-seeds-tier-2) illustrates.
 
 It checks `checksum_table.rs` too. The table maps a checksum to a type with no
 name, so each entry is recomputed under every name that declares its checksum.
 After the check across 1,073 manifests (29 builds) and the four
-[measured promotions](DATA.md#newly-typed-fields), the table holds 720
+[measured promotions](DATA.md#checksum-promotions), the table holds 720
 checksums. It excludes 99 scoped checksums and the `ReplicatedMovement`
 conflict. The corpus result below is the earlier 1,018-replay measurement.
 Last, it sorts every mismatch by the [expected-mismatch list](#expected-mismatches):
@@ -180,8 +197,8 @@ because one of the two tiers would then be wrong about that member.
 
 ## Corpus result (1,018 replays, 24 builds)
 
-`python tools/check_checksum_types.py --corpus <declaration corpus>`, where each
-child holds one export's `manifest.json` and checkpoint declaration tables:
+This earlier run used `--corpus` with one subdirectory per export. Each
+included its manifest and checkpoint declaration tables.
 
 | | identities |
 |---|---:|
@@ -218,18 +235,12 @@ section). So **the tool exits 0 on the corpus**: 0 identities and 0
 
 ## Expected mismatches
 
-`tools/fixtures/checksum_types_expected.json` lists the mismatches vrfkit keeps
-on purpose, each with its `reason` and `evidence`. It holds one property today:
-`249`, the `FQuat` of an `FTransform`, whose X, Y and Z travel as three doubles
--- `FVector`'s 192-bit layout -- and are decoded with `VectorDouble` rather
-than by a quaternion type that would read the same bits (the DATA.md section
-"RPC transforms: `249` is a rotation quaternion, not a rotator" documents the
-member; the items' `evidence` has the measurements). One item per parent:
-747197698 under `Transform: FTransform`, 1874998526 under `SpawnTransform:
-FTransform`.
-
-A list that let the run pass whatever it held would be a check that cannot
-fail, so it is keyed exactly and can go stale:
+The [expected list](../tools/fixtures/checksum_types_expected.json) covers
+two parent contexts for [rotation member `249`](DATA.md#rpc-transforms-249-is-a-rotation-quaternion-not-a-rotator).
+Its three doubles carry the X, Y and Z components of `FQuat`, which vrfkit
+reads with `VectorDouble`. The two entries distinguish `Transform`
+(747197698) from `SpawnTransform` (1874998526). Each includes a reason and
+the supporting observations.
 
 - An item names one mismatch **shape**: the declared checksum, the wire name,
   the parent it reproduces under (`top level` or a `PARENT_CHAINS` label), the
@@ -249,12 +260,14 @@ fail, so it is keyed exactly and can go stale:
   and the matched / STALE / not applicable item counts, zeros included, plus
   an `EXPECTED` line for each identity and carrier an item covers.
 
-A mismatch a sibling seed decided cannot be listed: its seed label embeds the
-pair of members that established it, which is no stable key, so name its chain
-in `PARENT_CHAINS` first. A mismatch that is simply not fixed yet does not
-belong in the list either: retype it. The tool needs a declaration corpus,
-which is private, so it is not in the CI sweep; run it by hand after changing
-a table or the list.
+For a mismatch decided by a sibling seed, name the chain in `PARENT_CHAINS`
+first. A sibling seed label contains the pair of members that established
+it, so it cannot serve as a stable key in the list. Fix incorrect types
+directly. Only the exceptions described above belong in the list.
+
+CI runs the checker on the three public exports on Linux and Windows.
+After changing a table or the list, rerun it on the broader declaration
+corpus if available.
 
 ## What it cannot tell
 
@@ -278,8 +291,9 @@ a table or the list.
   quantization the type does not name, or what a value means.
 - **Other typing paths.** Struct-blob decoders (`sink/blobs.rs`), array
   schemas and the effect-blob decoder are not overlay tables and are not
-  checked. Array leaves are typed by the walker without their checksum; the
-  tool resolves every declared identity with it, as the property and RPC
-  paths do.
+  checked. The flattened array walker omits checksum fallbacks from its
+  overlay lookup. Its [route-specific rules](../crates/vrfkit/src/sink/blobs/rules.rs)
+  can still require particular member checksums. The tool tests the
+  declared identities with checksums, as the property and RPC paths do.
 - **ClassNetCache checksums** are a different hash (functions, not
   properties) and are not recomputed.

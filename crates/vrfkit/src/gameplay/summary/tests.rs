@@ -29,7 +29,9 @@ fn phase(builder: &mut rounds::Builder, byte: u8, time: u32, calls: usize) {
     phase.bit_count = 8;
     phase.raw_bits = Some(vec![byte].into());
     phase.compatible_checksum = Some(3_954_716_686);
-    builder.field(&phase, PHASE_FIELD, None).unwrap();
+    builder
+        .field(&phase, PHASE_FIELD, None, u64::from(time))
+        .unwrap();
     for _ in 0..calls {
         let (name, handle) = match byte {
             2 => ("ClientResetRound", 13),
@@ -41,7 +43,9 @@ fn phase(builder: &mut rounds::Builder, byte: u8, time: u32, calls: usize) {
         let mut rpc = field(name, time, FieldValue::None);
         rpc.group_path = PHASE_GROUP.into();
         rpc.handle = handle;
-        builder.field(&rpc, name, None).unwrap();
+        builder
+            .field(&rpc, name, None, u64::from(time) + 1)
+            .unwrap();
     }
 }
 
@@ -63,8 +67,8 @@ fn result(number: u32, outcome: &str) -> Vec<FieldRecord> {
         ("RoundResult", outcome),
         ("WinningTeam", "Blue"),
         ("WinningTeamRole", "defender"),
-        ("TeamResults[1].TeamName", "Red"),
-        ("TeamResults[1].TeamRole", "attacker"),
+        ("TeamResults[1].TeamName", "Blue"),
+        ("TeamResults[1].TeamRole", "defender"),
     ] {
         member(name, FieldValue::Str(value.to_owned()));
     }
@@ -74,22 +78,33 @@ fn result(number: u32, outcome: &str) -> Vec<FieldRecord> {
     rows
 }
 
+fn apply_results(b: &mut rounds::Builder, items: &[FieldRecord]) -> Result<(), MatchError> {
+    b.results(
+        items.last().unwrap(),
+        crate::gameplay::round_result_events(items),
+    )
+}
+
 #[test]
 fn intervals_use_reset_and_first_phase_and_end_before_an_unstarted_reset() {
     let mut b = rounds::Builder::default();
-    phase(&mut b, 3, 101, 1);
-    phase(&mut b, 3, 102, 0);
-    phase(&mut b, 4, 115, 1);
-    phase(&mut b, 5, 120, 0);
-    phase(&mut b, 6, 121, 1);
-    phase(&mut b, 2, 122, 2);
-    phase(&mut b, 3, 130, 1);
-    phase(&mut b, 250, 135, 0);
-    phase(&mut b, 2, 140, 1);
+    for (byte, time, calls) in [
+        (3, 101, 1),
+        (3, 102, 0),
+        (4, 115, 1),
+        (5, 120, 0),
+        (6, 121, 1),
+        (2, 122, 2),
+        (3, 130, 1),
+        (250, 135, 0),
+        (2, 140, 1),
+    ] {
+        phase(&mut b, byte, time, calls);
+    }
     b.starts.extend([start(129, 9), start(100, 8)]);
-    b.results(&result(9, "surrendered")).unwrap();
-    b.results(&result(8, "elimination")).unwrap();
-    b.results(&result(10, "surrendered")).unwrap();
+    apply_results(&mut b, &result(9, "surrendered")).unwrap();
+    apply_results(&mut b, &result(8, "elimination")).unwrap();
+    apply_results(&mut b, &result(10, "surrendered")).unwrap();
     b.activity(119, false);
     b.activity(121, true);
     b.activity(140, false);
@@ -99,6 +114,14 @@ fn intervals_use_reset_and_first_phase_and_end_before_an_unstarted_reset() {
     assert_eq!(table.counts.unknown_phases, 1);
     assert_eq!(table.counts.repeated_phases, 1);
     assert_eq!(table.counts.repeated_named_rpcs, 1);
+    assert_eq!(table.transitions.len(), 9);
+    assert_eq!(table.phase_at(100), None);
+    assert_eq!(table.phase_before(101), None);
+    assert_eq!(table.phase_before(103).unwrap().time_ms, 102);
+    assert_eq!(table.phase_at(135).unwrap().phase.wire_value(), 250);
+    assert_eq!(table.phase_at(140).unwrap().phase.wire_value(), 2);
+    assert_eq!(table.by_number(8), table.played.first());
+    assert_eq!(table.by_number(10), None);
     assert!(table.at(100).is_none());
     let first = table.at(101).unwrap();
     assert_eq!(first.round_number(), Some(8));
@@ -115,6 +138,158 @@ fn intervals_use_reset_and_first_phase_and_end_before_an_unstarted_reset() {
     assert!(table.at(140).is_none());
     assert_eq!(table.awarded.len(), 1);
     assert_eq!(table.awarded[0].round_number, 10);
+    assert_eq!(
+        table
+            .completed()
+            .map(PlayedRound::round_number)
+            .collect::<Vec<_>>(),
+        [Some(8)]
+    );
+    assert_eq!(
+        table
+            .surrender_awards()
+            .map(|r| r.round_number)
+            .collect::<Vec<_>>(),
+        [9, 10]
+    );
+    assert_eq!(table.results().count(), 3);
+    assert_eq!(table.wins(Team::Blue), 3);
+    assert_eq!(table.wins(Team::Red), 0);
+}
+
+#[test]
+fn round_corroboration_checks_each_nonempty_list_without_filling_missing_teams() {
+    for (first, second, ok) in [
+        (None, None, true),
+        (None, Some(("Blue", "defender")), true),
+        (Some(("Red", "attacker")), Some(("Blue", "defender")), true),
+        (
+            Some(("Blue", "defender")),
+            Some(("Blue", "defender")),
+            false,
+        ),
+        (
+            Some(("Green", "attacker")),
+            Some(("Blue", "defender")),
+            false,
+        ),
+        (Some(("Red", "any")), Some(("Blue", "defender")), false),
+        (Some(("Red", "defender")), Some(("Blue", "defender")), false),
+        (Some(("Red", "attacker")), None, false),
+    ] {
+        let mut rows = result(0, "elimination");
+        rows.drain(4..6);
+        let parent = rows.pop().unwrap();
+        let mut count = 0;
+        for (i, team) in [first, second].into_iter().enumerate() {
+            if let Some((name, role)) = team {
+                count += 1;
+                for (key, value) in [("TeamName", name), ("TeamRole", role)] {
+                    rows.push(field(
+                        &format!("RoundResults[0].TeamResults[{i}].{key}"),
+                        110,
+                        FieldValue::Str(value.into()),
+                    ));
+                }
+            }
+        }
+        rows.push(parent);
+        let raw = crate::gameplay::round_result_events(&rows);
+        assert_eq!(raw.items[0].teams.len(), count);
+        let mut b = rounds::Builder::default();
+        apply_results(&mut b, &result(0, "elimination")).unwrap();
+        let outcome = apply_results(&mut b, &rows);
+        assert_eq!(outcome.is_ok(), ok, "{first:?} {second:?}");
+        if !ok {
+            assert_eq!(outcome, Err(MatchError::Result));
+        }
+    }
+}
+
+#[test]
+fn a_valid_two_sided_winner_requires_a_playing_role_and_a_measured_outcome() {
+    for label in ["invalid", "round_outcome_count", "cheat", "elimination"] {
+        let mut rows = result(0, label);
+        rows.drain(4..6);
+        let wire = crate::gameplay::round_result_events(&rows);
+        assert_eq!(wire.items[0].result.as_deref(), Some(label));
+        for role in ["defender", "none", "free_for_all", "any", "role_count"] {
+            rows[3].value = FieldValue::Str(role.to_owned());
+            let mut b = rounds::Builder::default();
+            phase(&mut b, 3, 100, 1);
+            b.starts.push(start(100, 0));
+            let res = apply_results(&mut b, &rows);
+            if label == "elimination" && role == "defender" {
+                res.unwrap();
+                let table = b.finish().unwrap();
+                assert_eq!(table.completed().count(), 1);
+                assert_eq!(table.wins(Team::Blue), 1);
+            } else {
+                assert_eq!(res, Err(MatchError::Result), "{label} {role}");
+            }
+        }
+    }
+}
+
+#[test]
+fn expanded_round_codes_must_agree_with_both_sides() {
+    let mut rows = result(0, "time_expired");
+    let parent = rows.pop().unwrap();
+    for (key, value) in [
+        ("WinningTeamMode", FieldValue::I64(1)),
+        ("TeamResults[0].TeamName", FieldValue::Str("Red".into())),
+        (
+            "TeamResults[0].TeamRole",
+            FieldValue::Str("attacker".into()),
+        ),
+        ("TeamResults[0].TeamNumber", FieldValue::I64(2)),
+        ("TeamResults[0].TeamOutcome", FieldValue::I64(2)),
+        ("TeamResults[1].TeamNumber", FieldValue::I64(1)),
+        ("TeamResults[1].TeamOutcome", FieldValue::I64(1)),
+    ] {
+        rows.push(field(&format!("RoundResults[0].{key}"), 110, value));
+    }
+    rows.push(parent);
+    apply_results(&mut rounds::Builder::default(), &rows).unwrap();
+    for (index, value) in [(6, 0), (6, 2), (9, 1), (10, 1), (11, 2), (12, 2), (12, 7)] {
+        let mut bad = rows.clone();
+        bad[index].value = FieldValue::I64(value);
+        assert_eq!(
+            apply_results(&mut rounds::Builder::default(), &bad),
+            Err(MatchError::Result),
+            "{index} {value}"
+        );
+    }
+}
+
+#[test]
+fn retransmitted_results_count_once_and_a_conflict_cannot_replace_them() {
+    let mut b = rounds::Builder::default();
+    phase(&mut b, 3, 100, 1);
+    b.starts.push(start(100, 0));
+    let mut rows = result(0, "elimination");
+    rows.drain(4..6);
+    for time in [110, 111, 113] {
+        for row in &mut rows {
+            row.time_ms = time;
+        }
+        apply_results(&mut b, &rows).unwrap();
+    }
+    for (i, value) in [(1, "time_expired"), (2, "Red"), (3, "attacker")] {
+        let mut changed = rows.clone();
+        changed[i].value = FieldValue::Str(value.into());
+        assert_eq!(apply_results(&mut b, &changed), Err(MatchError::Result));
+    }
+    let table = b.finish().unwrap();
+    assert_eq!(table.wins(Team::Blue), 1);
+    let win = table.results().next().unwrap();
+    assert_eq!(win.source.time_ms, 113);
+    assert!(
+        win.previous_sources
+            .iter()
+            .map(|s| s.time_ms)
+            .eq([110, 111])
+    );
 }
 
 #[test]
@@ -129,7 +304,7 @@ fn ambiguous_starts_and_ambiguous_ceremonies_stay_unset() {
         row.compatible_checksum = Some(821_289_304);
         row.bit_count = 8;
         row.raw_bits = Some(vec![36].into());
-        b.field(&row, "ChosenCeremonyForRound", None).unwrap();
+        b.field(&row, "ChosenCeremonyForRound", None, 3).unwrap();
     }
     let table = b.finish().unwrap();
     assert_eq!(table.counts.unplaced_starts, 1);
@@ -150,19 +325,20 @@ fn missing_confirmation_bad_open_order_and_unmatched_results_are_rejected() {
     phase(&mut b, 2, 12, 1);
     assert_eq!(b.finish(), Err(MatchError::OpeningOrder));
     let mut b = rounds::Builder::default();
-    b.results(&result(5, "defuse")).unwrap();
+    apply_results(&mut b, &result(5, "defuse")).unwrap();
     assert_eq!(b.finish(), Err(MatchError::Result));
     for i in [0, 1, 2, 3, 4, 5, 6] {
         let mut items = result(1, "elimination");
         items[i].value = FieldValue::Str("Blue".into());
         match i {
             2 => items[i].value = FieldValue::Str("other".into()),
-            5 => items[i].value = FieldValue::Str("defender".into()),
+            4 => items[i].value = FieldValue::Str("Red".into()),
+            5 => items[i].value = FieldValue::Str("attacker".into()),
             6 => items[i].compatible_checksum = None,
             _ => {}
         }
         assert_eq!(
-            rounds::Builder::default().results(&items),
+            apply_results(&mut rounds::Builder::default(), &items),
             Err(MatchError::Result),
             "index {i}"
         );
@@ -177,6 +353,7 @@ fn spike_row(name: &str, time: u32, value: u8) -> FieldRecord {
         "BombPlantedRPC.BombPlanter" => (CALL, 10, Some(2_737_763_130), 8),
         "BombPlantedRPC" => (CALL, 10, None, 0),
         "BombPlantStartRPC.Planter" => (CALL, 12, Some(3_204_108_415), 8),
+        "BombPlantStartRPC.PlantSite" => (CALL, 12, Some(2_721_616_182), 2),
         "BombDefuseStartRPC.Defuser" => (CALL, 4, Some(1_324_040_165), 8),
         "BombDefuseStopRPC" => (CALL, 5, None, 0),
         "PlantedAtSite" => (BOMB, 16, Some(1_767_712_565), 2),
@@ -315,7 +492,36 @@ fn scalar_width_raw_mismatch_and_wrong_scope_cannot_supply_a_site() {
 }
 
 #[test]
-fn defuse_taps_match_same_component_and_keep_latest_nonzero_through_slack() {
+fn defuser_uses_inclusive_plant_and_slack_clocks_and_the_last_physical_clear() {
+    let defuser = |plant: Option<u32>, end: u32, writes: &[(u32, u8)]| {
+        let mut b = spike::Builder::default();
+        if let Some(t) = plant {
+            b.planted(t);
+        }
+        b.defused(end);
+        for &(t, who) in writes {
+            apply(&mut b, spike_row("CurrentDefuser", t, who)).unwrap();
+        }
+        settle(b).unwrap().0.defuser_guid
+    };
+    for (writes, expected) in [
+        (&[(9, 20)][..], None),
+        (&[(10, 20)], Some(20)),
+        (&[(10, 20), (19, 0)], None),
+        (&[(18, 20), (18, 12)], Some(12)),
+        (&[(18, 20), (18, 0)], None),
+        (&[(18, 20), (120, 0), (121, 22)], None),
+        (&[(120, 20), (121, 12), (50, 0)], Some(20)),
+        (&[(121, 20)], None),
+    ] {
+        assert_eq!(defuser(Some(10), 20, writes), expected, "{writes:?}");
+    }
+    assert_eq!(defuser(None, 20, &[(9, 20)]), Some(20));
+    assert_eq!(defuser(None, u32::MAX, &[(u32::MAX, 12)]), Some(12));
+}
+
+#[test]
+fn defuse_taps_match_same_component_and_keep_latest_write_through_slack() {
     let mut b = spike::Builder::default();
     b.planted(10);
     b.defused(25);
@@ -340,10 +546,83 @@ fn defuse_taps_match_same_component_and_keep_latest_nonzero_through_slack() {
     }
     let (s, c) = settle(b).unwrap();
     assert_eq!(s.plant_attempts, Some(2));
+    assert_eq!(s.plant_start_calls, Some(3));
     assert_eq!(s.defuse_taps, Some(2));
     assert_eq!(c.recovered_defuse_taps, 1);
     assert_eq!(s.defuse_reached_half, Some(true));
     assert_eq!(s.defuser_guid, Some(16));
+}
+
+#[test]
+fn plant_starts_use_contiguous_parameters_and_preserve_the_packet_count() {
+    let planter = spike_row("BombPlantStartRPC.Planter", 12, 18);
+    let site = spike_row("BombPlantStartRPC.PlantSite", 12, 1);
+    for i in 0..4 {
+        let mut tail = site.clone();
+        match i {
+            0 => tail.object_net_guid = Some(12),
+            1 => tail.actor_net_guid += 2,
+            2 => tail.channel_index += 1,
+            _ => (),
+        }
+        let rows = [planter.clone(), site.clone(), planter.clone(), tail];
+        let mut b = spike::Builder::default();
+        for (index, row) in rows.iter().enumerate() {
+            b.field(
+                row,
+                row.field_name.as_deref().unwrap(),
+                rows[..index].last(),
+            )
+            .unwrap();
+        }
+        let (s, _) = settle(b).unwrap();
+        assert_eq!(s.plant_attempts, Some(1));
+        assert_eq!(s.plant_start_calls, Some(if i == 3 { 2 } else { 3 }));
+    }
+}
+
+#[test]
+fn defuse_pair_direction_and_ambiguity_remain_visible() {
+    let mut b = spike::Builder::default();
+    b.planted(1);
+    for (time, order) in [
+        (2, "AB"),
+        (3, "BA"),
+        (4, "BAB"),
+        (5, "BBA"),
+        (6, "AB"),
+        (7, "AB"),
+    ] {
+        for token in order.chars() {
+            let mut row = if token == 'A' {
+                spike_row(
+                    "BombDefuseStartRPC.Defuser",
+                    time,
+                    if time == 6 { 0 } else { 14 },
+                )
+            } else {
+                spike_row("BombDefuseStopRPC", time, 0)
+            };
+            if time == 7 && token == 'B' {
+                row.channel_index += 1;
+            }
+            apply(&mut b, row).unwrap();
+        }
+    }
+    apply(&mut b, spike_row("BombDefuseState", 8, 1)).unwrap();
+    let (s, c) = settle(b).unwrap();
+    let e = s.defuse_evidence.unwrap();
+    assert_eq!(
+        (e.defusing_writes, e.start_stop, e.stop_start, e.ambiguous),
+        (1, 1, 1, 2)
+    );
+    assert_eq!(c.recovered_defuse_taps, 4);
+    assert_eq!(s.defuse_taps, Some(5));
+    for id in [None, Some(0), Some(1), Some(22)] {
+        let mut row = spike_row("BombDefuseStopRPC", 1, 0);
+        row.object_net_guid = id;
+        assert!(apply(&mut spike::Builder::default(), row).is_err());
+    }
 }
 
 #[test]
@@ -377,14 +656,7 @@ const KILLER: ActorReference = ActorReference { net_guid: 20 };
 const VICTIM: ActorReference = ActorReference { net_guid: 22 };
 
 fn actor(pawn: ActorReference, event: &'static str, time_ms: u32) -> ActorRecord {
-    ActorRecord {
-        actor_net_guid: pawn.net_guid,
-        time_ms,
-        packet_id: time_ms,
-        class_path: Some(CHARACTER.into()),
-        event,
-        ..ActorRecord::default()
-    }
+    crate::gameplay::tests::lifecycle(pawn.net_guid, CHARACTER, event, time_ms)
 }
 
 fn mapping(pawn: ActorReference, time: u32, state: u8) -> FieldRecord {
@@ -498,6 +770,33 @@ fn matching_requires_mutual_uniqueness_without_greedy_consumption() {
             assert_eq!(o.candidate_deaths, deaths as usize);
         }
     }
+}
+
+#[test]
+fn a_player_cannot_own_itself_as_its_kill_data_component() {
+    let mut rows = kill(0, 7, false);
+    mapped().kills(&rows, 46).unwrap();
+    for row in &mut rows {
+        row.object_net_guid = Some(row.actor_net_guid);
+    }
+    assert_eq!(mapped().kills(&rows, 46), Err(MatchError::KillData));
+}
+
+#[test]
+fn a_character_cannot_supply_itself_as_its_player_state() {
+    let mut b = mapped();
+    b.mapping(&mapping(KILLER, 3, 0), 4).unwrap();
+    b.death(7, 4, KILLER, VICTIM);
+    let book = b.finish(&[], false).unwrap();
+    assert_eq!(
+        book.deaths[0].killer.status,
+        IdentityStatus::NullPlayerState
+    );
+    let bad = mapping(KILLER, 3, KILLER.net_guid as u8);
+    assert_eq!(
+        mapped().mapping(&bad, 4),
+        Err(MatchError::Field("character PlayerState"))
+    );
 }
 
 #[test]
@@ -621,15 +920,12 @@ fn malformed_lifetimes_and_mapping_mutations_do_not_misattribute_deaths() {
             }
             1 => open.time_ms = 1,
             2 => open.time_ms = 0,
-            3 => {
-                b.actor(&actor(KILLER, "close", 2), 3).unwrap();
-                open.class_path = None;
-            }
-            4 => {
-                b.actor(&actor(KILLER, "close", 2), 3).unwrap();
-            }
             _ => {
-                b.actor(&actor(KILLER, "close", 4), 3).unwrap();
+                let closed = if i == 5 { 4 } else { 2 };
+                b.actor(&actor(KILLER, "close", closed), 3).unwrap();
+                if i == 3 {
+                    open.class_path = None;
+                }
             }
         }
         b.actor(&open, 4).unwrap();
@@ -647,7 +943,10 @@ fn malformed_lifetimes_and_mapping_mutations_do_not_misattribute_deaths() {
             3 => r.raw_bits = None,
             _ => r.value = FieldValue::I64(2),
         }
-        assert!(mapped().mapping(&r, 3).is_err());
+        assert_eq!(
+            mapped().mapping(&r, 3),
+            Err(MatchError::Field("character PlayerState"))
+        );
     }
 }
 
@@ -799,8 +1098,7 @@ mod reward_ledger {
         later_packet.packet_id += 1;
         let mut earlier = info(2);
         earlier.time_ms -= 1;
-        // First input actor determines group order. Time, packet and row
-        // order then determine each actor's independent sequence.
+        // Actor groups follow input order even when their writes regress in time.
         for (ordinal, actor, update) in [
             (2, info(2), delta(3, vec![change])),
             (3, info(1), delta(1, vec![named(0, "Other")])),
@@ -846,6 +1144,7 @@ mod reward_ledger {
         for (pairs, expected) in [
             (vec![], None),
             (vec![(10, 0)], None),
+            (vec![(2, 8)], None),
             (vec![(10, 12)], None),
             (vec![(10, 8), (10, 8), (10, 9)], Some(10)),
             (vec![(10, 8), (12, 8), (10, 8), (14, 9)], None),
@@ -865,6 +1164,57 @@ mod reward_ledger {
                 .unwrap();
             let result = b.finish(&observed(1)).unwrap();
             assert_eq!(result.lives[0].player_state_net_guid, expected);
+        }
+    }
+
+    #[test]
+    fn neither_reward_actor_can_certify_itself() {
+        for group in [OWNER_EXCLUSIVE_PLAYER_INFO, BOMB_PLAYER_STATE] {
+            let mut b = rewards::Builder::default();
+            assert_eq!(
+                b.owner(&owner(group, 128, 128)),
+                Err(MatchError::Field("Owner"))
+            );
+            b.owner(&owner(group, 128, 0)).unwrap();
+            b.owner(&owner(group, 128, 144)).unwrap();
+        }
+    }
+
+    #[test]
+    fn strict_reward_links_require_all_controllers_and_unique_reverse_claims() {
+        for (owners, states, expected) in [
+            (vec![(2, 8), (2, 0)], vec![(10, 8)], Some(10)),
+            (vec![(2, 8), (2, 12)], vec![(10, 8), (10, 12)], Some(10)),
+            (vec![(2, 8), (2, 12)], vec![(10, 8)], None),
+            (vec![(2, 8), (4, 8)], vec![(10, 8)], None),
+            (
+                vec![(2, 8), (4, 12), (4, 14)],
+                vec![(10, 8), (10, 12)],
+                None,
+            ),
+            (
+                vec![(2, 8), (4, 12)],
+                vec![(10, 8), (10, 12), (16, 12)],
+                None,
+            ),
+        ] {
+            let mut b = rewards::Builder::default();
+            for (actor, controller) in owners {
+                b.owner(&owner(OWNER_EXCLUSIVE_PLAYER_INFO, actor, controller))
+                    .unwrap();
+            }
+            for (actor, controller) in states {
+                b.owner(&owner(BOMB_PLAYER_STATE, actor, controller))
+                    .unwrap();
+            }
+            b.observe(&[info(2)], &[delta(1, vec![named(0, "A")])], 1)
+                .unwrap();
+            let ledger = b.finish(&observed(1)).unwrap();
+            assert_eq!(ledger.linked_actors, 1);
+            assert_eq!(ledger.lives[0].player_state_net_guid, Some(10));
+            assert_eq!(ledger.verified_player_state(2), expected);
+            assert_eq!(ledger.verified_player_state(4), None);
+            assert!(ledger.verified_links().eq(expected.map(|state| (2, state))));
         }
     }
 
@@ -913,5 +1263,146 @@ fn match_builder_forwards_branch_coverage_to_the_embedded_roster() {
         builder.observe(&ReplayEvent::Metadata(&meta)).unwrap();
         let roster = builder.roster.finish().unwrap();
         assert_eq!(roster.team_coverage.supported, supported, "{branch}");
+    }
+}
+
+#[test]
+fn eliminated_team_may_be_the_winner_and_requires_both_declarations_and_the_game_outer() {
+    use crate::ReplayRecords;
+    use crate::gameplay::{
+        round_result_update,
+        tests::{batch, group},
+    };
+    use crate::wire::{Capture, Error, Routes, Value};
+    use vrf_schema::{NetGuidCache, NetworkGuid};
+    use vrf_testkit::{BitWrite, BitWriter};
+
+    let mut fields = result(0, "detonate");
+    fields.drain(4..6);
+    let parent = fields.len() - 1;
+    let signatures = [
+        (81, "RoundResults", 1_690_573_007),
+        (82, "WinningTeam", 1_483_079_871),
+        (83, "WinningTeamRole", 1_956_960_439),
+        (84, "RoundResult", 933_158_172),
+        (85, "EliminatedTeams", 2_026_293_610),
+        (86, "EliminatedTeams", 2_200_299_280),
+    ];
+    let (raw, bits) = BitWriter::new()
+        .int_packed(1)
+        .int_packed(1)
+        .int_packed(83)
+        .int_packed(105)
+        .bit(false)
+        .i32(5)
+        .bytes(b"Blue")
+        .u8(0)
+        .i32(0)
+        .int_packed(84)
+        .int_packed(3)
+        .bits(2, 3)
+        .int_packed(85)
+        .int_packed(4)
+        .bits(2, 4)
+        .int_packed(86)
+        .int_packed(56)
+        .int_packed(1)
+        .int_packed(1)
+        .int_packed(87)
+        .int_packed(8)
+        .int_packed(42)
+        .int_packed(0)
+        .int_packed(0)
+        .int_packed(0)
+        .int_packed(0)
+        .finish();
+    fields[parent].handle = 81;
+    fields[parent].raw_bits = Some(raw.into());
+    fields[parent].bit_count = bits;
+    let routes = Routes::only(&[Route::RoundResults]);
+    for (n, outer) in [(5, 22), (6, 20), (6, 22)] {
+        let mut cache = NetGuidCache::new();
+        group(&mut cache, 1, BOMB_GAME_STATE, &signatures[..n]);
+        cache
+            .set_net_guid_path(42, "BlueTeam", Some(NetworkGuid(outer)))
+            .unwrap();
+        let mut capture = Capture::new("++Ares-Core+release-13.08", routes);
+        capture.block(&cache, &fields);
+        let records = ReplayRecords {
+            fields: &fields,
+            wire_routes: routes,
+            wire_values: Some(&capture.rows),
+            ..batch(&[], &[])
+        };
+        assert!(records.wire_at(parent - 1).is_none());
+        assert!(records.wire_at(parent + 1).is_none());
+        assert!(round_result_update(records, 0).is_none());
+        let observation = records.wire_at(parent).unwrap();
+        let rows = round_result_update(records, parent).unwrap();
+        if n != 6 || outer != 22 {
+            assert_eq!(observation.value, Err(Error::Declaration));
+            assert!(rows.items.is_empty());
+            assert_eq!(rows.refused, 1);
+            continue;
+        }
+        assert!(matches!(&observation.value, Ok(Value::RoundResults(_))));
+        assert_eq!(
+            rows.items[0].eliminated_teams.as_ref().unwrap()[0].component_net_guid,
+            42
+        );
+        let mut altered = fields.clone();
+        altered[2].value = FieldValue::Str("Red".to_owned());
+        assert_eq!(
+            round_result_update(
+                ReplayRecords {
+                    fields: &altered,
+                    ..records
+                },
+                parent
+            )
+            .unwrap()
+            .refused,
+            1
+        );
+        let mut b = rounds::Builder::default();
+        phase(&mut b, 3, 1, 1);
+        b.starts.push(start(1, 0));
+        b.results(&fields[parent], rows).unwrap();
+        let game = b.finish().unwrap();
+        let win = game.results().next().unwrap();
+        assert_eq!(win.winning_team, Team::Blue);
+        assert_eq!(
+            win.eliminated_teams.as_ref().unwrap()[0].component_net_guid,
+            42
+        );
+    }
+}
+
+#[test]
+fn legacy_team_pointer_uses_the_registered_game_outer_and_keeps_the_old_label() {
+    use vrf_schema::{NetGuidCache, NetworkGuid};
+    let rows = [field(
+        "TeamEconomy[1].ReplicationId",
+        45,
+        FieldValue::I64(64),
+    )];
+    let event = crate::gameplay::team_economy_events(&rows)
+        .items
+        .pop()
+        .unwrap();
+    assert_eq!(event.replication_id, Some(64));
+    assert_eq!(event.team_component_net_guid(), Some(64));
+    let mut cache = NetGuidCache::new();
+    assert_eq!(event.team(crate::PacketSchema(&cache)), None);
+    for (name, outer, expected) in [
+        ("BlueTeam", 22, Some(Team::Blue)),
+        ("RedTeam", 22, Some(Team::Red)),
+        ("RedTeam", 20, None),
+        ("Red", 22, None),
+    ] {
+        cache
+            .set_net_guid_path(64, name, Some(NetworkGuid(outer)))
+            .unwrap();
+        assert_eq!(event.team(crate::PacketSchema(&cache)), expected);
     }
 }

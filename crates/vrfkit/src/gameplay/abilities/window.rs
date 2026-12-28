@@ -2,11 +2,11 @@
 //! Check each projected child against its exact window in the parent.
 
 use super::{
-    Array, Effect, Error, FVector, Label, Player, RecordProvenance, Result, Shape, Target, Update,
-    Values, Write, sources::Accounts,
+    Array, ArrayPresence, Effect, Error, FVector, Label, Player, RecordProvenance, Result, Shape,
+    Target, Update, Values, Write, sources::Accounts,
 };
 use crate::gameplay::{actors::Actors, roster};
-use crate::wire::{health, matches_payload};
+use crate::wire::health;
 use crate::{FieldRecord, PacketSchema};
 use std::sync::Arc;
 use vrf_bitio::BitReader;
@@ -18,11 +18,11 @@ pub(super) const ROOT: &str = "AbilityCastsThisRound";
 const COMPONENT: &str = "Comp_AbilityStatisticsReplicator";
 pub(super) const REPORT: &str =
     "/Game/UI/InGame/CombatReport/AbilityEffects_Strings.AbilityEffects_Strings";
-const TABLES: &[&str] = &[
-    REPORT,
-    "/Game/Characters/Global/StringTables/Characters_Global_Strings.Characters_Global_Strings",
-    "/Game/UI/Screens/OutOfGame/MainMenu/MatchDetails/UI_Match_Strings.UI_Match_Strings",
-];
+pub(super) const GLOBAL: &str =
+    "/Game/Characters/Global/StringTables/Characters_Global_Strings.Characters_Global_Strings";
+pub(super) const MATCH: &str =
+    "/Game/UI/Screens/OutOfGame/MainMenu/MatchDetails/UI_Match_Strings.UI_Match_Strings";
+const TABLES: &[&str] = &[REPORT, GLOBAL, MATCH];
 
 pub(super) fn legacy(branch: &str) -> bool {
     use vrf_decode::replicated::ModifierLayout;
@@ -250,21 +250,7 @@ fn reference(row: &FieldRecord) -> Result<u32> {
 }
 
 fn vector(row: &FieldRecord) -> Result<FVector> {
-    let mut r = BitReader::new(raw(row)?);
-    let mut axis = || {
-        r.read_f64()
-            .ok()
-            .filter(|v| v.is_finite())
-            .ok_or(Error::Window)
-    };
-    let v = FVector {
-        x: axis()?,
-        y: axis()?,
-        z: axis()?,
-    };
-    (row.bit_count == 192 && r.at_end() && row.value_str() == Some(v.to_string().as_str()))
-        .then_some(v)
-        .ok_or(Error::Window)
+    crate::gameplay::checked_location(row).ok_or(Error::Window)
 }
 
 fn label(row: &FieldRecord) -> Result<Label> {
@@ -321,6 +307,11 @@ pub(super) struct Decoder<'a> {
     pub legacy: bool,
 }
 
+pub(super) struct State {
+    pub values: Arc<Values>,
+    pub presence: ArrayPresence,
+}
+
 struct Cursor<'a, 'b> {
     context: &'b Decoder<'a>,
     children: std::slice::Iter<'a, FieldRecord>,
@@ -334,8 +325,8 @@ impl<'a> Decoder<'a> {
         stage: &mut Stage,
         update: &mut Update,
         rows: &'a [FieldRecord],
-        old: Vec<Arc<Values>>,
-    ) -> Result<Vec<Arc<Values>>> {
+        old: Vec<State>,
+    ) -> Result<Vec<State>> {
         let (parent, children) = rows.split_last().ok_or(Error::Window)?;
         let actor = parent.actor_net_guid;
         let obj = parent.object_net_guid.ok_or(Error::Actor)?;
@@ -369,7 +360,7 @@ impl<'a> Decoder<'a> {
         let bytes = raw(parent)?;
         let r =
             BitReader::with_bit_len(bytes, parent.bit_count.into()).map_err(|_| Error::Window)?;
-        if !matches_payload(r.clone(), bytes, parent.bit_count) {
+        if !r.matches_remaining(bytes, parent.bit_count.into()) {
             return Err(Error::Window);
         }
         let mut cursor = Cursor {
@@ -383,7 +374,7 @@ impl<'a> Decoder<'a> {
             Array::Casts,
             Some(update.fields.end - 1),
             old,
-            |c, n, prior| c.cast(n, prior.map(Arc::as_ref)),
+            |c, n, prior| c.cast(n, prior),
         )?;
         if cursor.children.len() != 0 {
             return Err(Error::Window);
@@ -437,7 +428,7 @@ impl<'a> Cursor<'a, '_> {
     ) -> Result<Vec<T>> {
         let limit = match array {
             Array::Casts => 16,
-            Array::Effects { .. } => 3,
+            Array::Effects { .. } => super::MAX_EFFECTS as u32,
             Array::Locations { .. } | Array::Targets { .. } => 5,
         };
         let capacity = packed(&mut r)?;
@@ -516,7 +507,7 @@ impl<'a> Cursor<'a, '_> {
         if !named
             || row.handle != h as u32
             || row.compatible_checksum.is_some()
-            || !matches_payload(window, raw(row)?, row.bit_count)
+            || !window.matches_remaining(raw(row)?, row.bit_count.into())
             || row.value.is_none() != (h == 9)
         {
             return Err(Error::Window);
@@ -558,13 +549,15 @@ impl<'a> Cursor<'a, '_> {
         Ok(Write { ordinal, value })
     }
 
-    fn cast(&mut self, n: &Node<'a>, prior: Option<&Values>) -> Result<Arc<Values>> {
+    fn cast(&mut self, n: &Node<'a>, prior: Option<&State>) -> Result<State> {
         // A complete scalar replacement starts with no inherited subarrays,
         // even if it also supplies a partial update for an effect.
         let reset = [3, 4, 5, 6, 7, 8, 12]
             .iter()
             .all(|&h| n.members[h].is_some());
-        let p = prior.filter(|_| !reset);
+        let prior = prior.filter(|_| !reset);
+        let mut presence = prior.map(|s| s.presence).unwrap_or_default();
+        let p = prior.map(|s| s.values.as_ref());
         let player = self.player(n, p)?;
         let slot = self.field(n, 4, p.map(|v| &v.slot), small)?;
         let round = self.field(n, 5, p.map(|v| &v.round), integer)?;
@@ -574,6 +567,7 @@ impl<'a> Cursor<'a, '_> {
         let mut locations = p.map(|v| v.locations.clone()).unwrap_or_default();
         let cast = n.index;
         if let Some(r) = n.member(9) {
+            presence.locations = true;
             let ordinal = self.ordinal;
             self.physical(n, 9, r.clone())?;
             locations = self.array(
@@ -587,11 +581,16 @@ impl<'a> Cursor<'a, '_> {
         let destroyed = self.field(n, 12, p.map(|v| &v.destroyed), integer)?;
         let mut effects = p.map(|v| v.effects.clone()).unwrap_or_default();
         if let Some(r) = n.member(13) {
+            presence.effects = true;
             effects = self.array(r, Array::Effects { cast }, None, effects, |c, n, old| {
+                if n.members[18].is_some() {
+                    presence.targets[n.index as usize] = true;
+                }
                 c.effect(cast, n, old)
             })?;
+            presence.targets[effects.len()..].fill(false);
         }
-        Ok(Arc::new(Values {
+        let values = Arc::new(Values {
             player,
             slot,
             round,
@@ -601,7 +600,8 @@ impl<'a> Cursor<'a, '_> {
             destroyed,
             locations,
             effects,
-        }))
+        });
+        Ok(State { values, presence })
     }
 
     fn effect(&mut self, cast: u8, n: &Node<'a>, p: Option<&Effect>) -> Result<Effect> {

@@ -57,14 +57,25 @@ pub struct FVector {
     pub z: f64,
 }
 
+impl FVector {
+    /// Components in wire order.
+    #[must_use]
+    pub const fn to_array(self) -> [f64; 3] {
+        [self.x, self.y, self.z]
+    }
+
+    /// Whether every component is finite.
+    #[must_use]
+    pub fn is_finite(self) -> bool {
+        self.to_array().into_iter().all(f64::is_finite)
+    }
+}
+
 impl Geometry for FVector {
     fn initial_capacity(&self) -> usize {
         // Most integral vectors fit in eight bytes. Fractional vectors
         // frequently carry three full-precision components.
-        if [self.x, self.y, self.z]
-            .into_iter()
-            .all(|v| v as i64 as f64 == v)
-        {
+        if self.to_array().into_iter().all(|v| v as i64 as f64 == v) {
             8
         } else {
             64

@@ -60,7 +60,9 @@ class GeneratedSiblingTests(TempDirTestCase):
 
     def test_every_name_rust_can_write_is_recognised(self):
         for name in (
-            ".pub2.vrfkit-staging-55396-0",                     # the measured leftover
+            ".pub2.vrfkit-staging-55396-0",
+            "...vrfkit-staging-100-23117",
+            "...vrfkit-previous-101-41120",
             ".export.vrfkit-previous-4294967295-18446744073709551615",
             ".my export.v2.vrfkit-staging-1-0",                 # dots and spaces
             "..hidden.vrfkit-staging-1-0",                      # --out .hidden

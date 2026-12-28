@@ -2,9 +2,7 @@
 //! Matching sums establish arithmetic agreement only. No call carries a
 //! reference to a particular cast.
 
-use super::{
-    Delta, Error, History, Result, RoundStart, Slot, health, loadout::Loadout, window::REPORT,
-};
+use super::{Delta, Error, History, Result, RoundStart, Slot, Statistic, health, loadout::Loadout};
 use std::collections::BTreeMap;
 
 /// The first missing independent link for a heal, or a complete binding.
@@ -295,11 +293,7 @@ impl History {
             let frame = &self.frames[change.frame];
             let values = &frame.values;
             let effect = &values.effects[usize::from(change.effect)];
-            let label = &effect.label.value;
-            if effect.statistic.value != 9
-                || label.table != REPORT
-                || label.key.as_ref() != "HealingDone"
-            {
+            if effect.statistic_kind() != Some(Statistic::HealingDone) {
                 continue;
             }
             let update = &self.updates[frame.update];

@@ -170,6 +170,13 @@ class ChangeReportTests(TempDirTestCase):
         self.assertEqual([v["afk"] for v in conflict["votes"]], [True, False])
         self.assertEqual((end["kind"], end["afk"], end["status"]), ("consensus", True, 1))
 
+    def test_a_controller_that_writes_checked_fields_cannot_certify_a_vote(self):
+        for controller in (8, 12, 16, 20):
+            source = self.fixture(main=fixture.main_rows(controller))
+            output = self.tmp()
+            status, stdout, _ = run_cli(app.main, "--export-dir", source, "--out-dir", output / "changes")
+            self.assertEqual((status, stdout, list(output.iterdir())), (1, "", []))
+
     def test_unknown_owner_does_not_create_an_output(self):
         rows = fixture.main_rows()
         rows.append(dict(ref(OWNER, 16, 24), time_ms=60))

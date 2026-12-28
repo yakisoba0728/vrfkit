@@ -1,36 +1,14 @@
 #!/usr/bin/env python3
-"""Derive gunfight_state.json from an export: per-equippable ammo, zoom and
-state-machine writes, joined to the player who held the equippable.
+"""Join ammo, zoom and state-machine writes to their observed holders.
 
-Three components are read, each a sub-object of an equippable actor
-(`actor_net_guid` is the equippable, `object_net_guid` the component):
+Read each equippable's Owner in file order. Unresolved holders remain null,
+as do ambiguous class names. Keep every same-packet ammo write and split
+zoom and state-machine records at repeated members.
 
-* `AmmoComponent.AuthResourceAmount`: one component per resource, named by the
-  component's own net_guids path (`MagazineAmmo`, `ReserveAmmo` on every
-  measured build 13.01-13.11). Every write is kept with the amount it replaced;
-  the first write of a component has no previous amount, so its delta is null,
-  and so has the write after one that could not be read (counted).
-  A write is not a shot or a reload: the extractor reports the direction and
-  size of each change and never pairs a magazine rise with a reserve fall (no
-  pairing within 30 packets held on 13.11).
-* `ZoomMultiplierComponent`: Source/Target Fov, Fov1P and ZoomLevel,
-  `TotalTransitionTimeDuration` and the two 2-bit enums `TransitionState` and
-  `CooldownOption`. The exporter leaves both enums untyped, so each is read
-  from its raw bits and kept as the integer on the wire; no enum name is
-  invented. A member that is not on the wire is null, never 0.
-* `EquippableStateMachineComponent`: `CurrentState` and `TransitionContext`
-  (object references, named through net_guids), `AuthStartWorldTime` and the
-  `ClientResetStateMachine` RPC (counted per player).
-
-The holder is the equippable's own `Owner` as written at or before the row's
-packet (the last write of that actor in file order; GUID 0 is unowned), joined
-to a player through `player_identity.py`. A row whose owner is unwritten, null,
-zero or not a player body is counted and kept with a null subject. An actor that
-actors.parquet gives two class paths has a null class and name.
-
-Same-packet writes are never overwritten: two writes of one ammo component in a
-packet stay two records, and a zoom or state-machine member that repeats in a
-(component, packet) opens a new record. Counted.
+Ammo deltas require a readable predecessor on the same component. Magazine
+and reserve changes alone cannot identify shots or reloads. Preserve raw
+two-bit zoom codes and distinguish missing values from zero. Resolve state
+and transition references through net_guids and count client resets.
 """
 
 from __future__ import annotations

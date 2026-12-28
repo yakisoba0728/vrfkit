@@ -1,37 +1,16 @@
-//! Columnar (Parquet) output for decoded replay records: a replay yields
-//! ~1.3 M field rows and ~1.8 M movement samples, and readers (pandas, DuckDB,
-//! Spark) decode only the columns they need.
+//! Streaming Parquet writers for replay records.
 //!
-//! # Layout
+//! [`record`] types and [`ExportError`] are always available. The `parquet`
+//! feature adds the Arrow schemas and writer machinery. Each table feature
+//! enables its own writer and implies `parquet`.
 //!
-//! - [`record`] -- the input structs. No Arrow types, never feature-gated.
-//! - `schema` -- each table's columns, declared once for its schema and arrays.
-//! - `writer` -- the buffer-and-flush row-group machinery, written once.
-//! - `tables` -- one module per table: row-group size and dictionary columns.
+//! Default features include `fields`, `movement`, `actors`, `net-guids`,
+//! `events`, `partials` and the seven `checkpoint-context` tables.
+//! `snappy` optionally adds codec support. Writers use ZSTD.
 //!
-//! A `fields` row carries at most one typed value, in four sparse nullable
-//! columns rather than an Arrow Union: nulls compress to almost nothing and
-//! every reader handles them. Why, and which columns get a Parquet dictionary:
-//! docs/PERFORMANCE_NOTES.md#sparse-nullable-columns-vs-arrow-union and
-//! docs/PERFORMANCE_NOTES.md#dictionary-encoding-is-chosen-per-column.
-//!
-//! Row groups stay large (128 Ki rows for `fields`, 256 Ki for `movement`) for
-//! compression and predicate pushdown, while memory is bounded by converting
-//! much smaller batches to Arrow; `writer::MAX_BUFFERED_ROWS` has the one
-//! constraint that ties the two together.
-//!
-//! # Feature flags
-//!
-//! | feature | default | effect |
-//! |---|---|---|
-//! | `parquet` | yes | arrow + parquet + the writer machinery |
-//! | `fields`, `movement`, `actors`, `net-guids`, `events`, `partials` | yes | one writer each; each implies `parquet` |
-//! | `checkpoint-context` | yes | the seven checkpoint tables' writers; implies `parquet` |
-//! | `snappy` | no | adds Snappy to the Parquet codec set |
-//!
-//! With `--no-default-features` the crate is the record structs and
-//! [`ExportError`] alone, without arrow, parquet or zstd: what `vrfkit
-//! validate` uses, since it drives the whole decode and writes no file.
+//! Each field row populates at most one of four nullable value columns.
+//! Arrow batches stay smaller than the default row groups (131,072 rows,
+//! or 262,144 for movement). Payload budgets may close a group early.
 
 #![forbid(unsafe_code)]
 

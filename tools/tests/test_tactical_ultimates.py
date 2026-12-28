@@ -85,6 +85,27 @@ class UltimateEvidenceTests(TempDirTestCase):
                     self.assertIsNone(row["start_row_ordinal"])
                     self.assertTrue(row["candidate_start_rows"])
 
+    def test_repeated_payloads_share_a_count_but_never_break_a_tie_or_hide_another_pawn(self):
+        source = self.source([(200, 21, True)], [(200, 20), (200, 80), (200, 20), (200, 20)])
+        data = tool.Analysis(tool.Match(source))
+        counts = data.counts
+        self.assertEqual(counts["live_ultimate_events"], 4)
+        self.assertEqual(counts["live_distinct_ultimate_payloads"], 2)
+        self.assertEqual(counts["distinct_ultimate_payloads"], 2)
+        self.assertEqual(counts["repeated_ultimate_payloads"], 2)
+        self.assertEqual(counts["live_ultimate_matches"], 0)
+        self.assertEqual(counts["ambiguous_ultimate_starts"], 1)
+        events = data.rows["ultimate_events"]
+        self.assertEqual([r["first_payload_row_ordinal"] for r in events], [4, 5, 4, 4])
+        self.assertEqual([r["payload_index"] for r in events], [0, 0, 1, 2])
+        self.assertEqual([r["payload_count"] for r in events], [3, 1, 3, 3])
+        self.assertTrue(all("raw_payload" not in r for r in events))
+        self.assertEqual(data.rows["rounds"][0]["live_distinct_ultimate_payloads"], 2)
+
+    def test_regressed_ultimate_events_are_not_silently_reordered(self):
+        with self.assertRaisesRegex(WireError, "ultimate_event_order"):
+            tool.Match(self.source([], [(201, 20), (200, 20)]))
+
     def test_other_body_time_or_phase_is_never_a_unique_match(self):
         source = self.source([(70, 8, True), (85, 10, False), (160, 21, True)],
                              [(70, 20), (161, 80), (261, 20)])

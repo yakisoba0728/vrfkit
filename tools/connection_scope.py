@@ -78,6 +78,7 @@ class Scope:
         self.clears = []
         self._accounts = {}
         unique, subjects = {}, {}
+        writers = set()
         for field in fields:
             group, name = field["group_path"], field["field_name"]
             if name in identity.FIELDS and group in identity.GROUPS:
@@ -92,18 +93,24 @@ class Scope:
                     entries[key] = identity.decode_checked(field["raw_bits"], field["bit_count"], field["value_str"])
                 else:
                     entries[key] = identity._subject(field, declarations)
-            if name == "Owner" and group in GROUPS:
+            elif name == "Owner" and group in GROUPS:
                 guid = self.reference(field)
                 if guid and group in PLAYER_STATE_GROUPS:
                     actor = field["actor_net_guid"]
                     prior = self.controllers.setdefault(guid, actor)
                     if prior != actor or actor not in players:
                         raise WireError("connection_controller")
-            if name == SPAWN and group in PLAYER_STATE_GROUPS:
+            elif name == SPAWN and group in PLAYER_STATE_GROUPS:
                 if field["actor_net_guid"] not in players:
                     raise WireError("connection_spawn")
                 if not self.reference(field):
                     self.clears.append((field["time_ms"], field["actor_net_guid"]))
+            elif name != ARRAY:
+                continue
+            writers.add(field["actor_net_guid"])
+        # A view can precede its controller assignment within the same checkpoint.
+        if writers.intersection(self.controllers):
+            raise WireError("connection_controller")
         if unique != subjects:
             raise WireError("connection_identity")
         for (state, group), account in unique.items():
@@ -131,6 +138,8 @@ class Scope:
         opened = self.actors.on_channel(row)
         if not opened or opened["class_path"] != row["group_path"]:
             raise WireError("connection_actor")
+        if actor in self.controllers:
+            raise WireError("connection_controller")
 
     def reference(self, row):
         self._origin(row)

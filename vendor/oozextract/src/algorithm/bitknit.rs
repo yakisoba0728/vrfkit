@@ -10,6 +10,7 @@ struct Base<const F: usize, const A: usize, const L: usize> {
 }
 
 impl<const F: usize, const A: usize, const L: usize> ErrorContext for Base<F, A, L> {
+    #[cfg(feature = "verbose_errors")]
     fn describe(&self) -> Option<String> {
         Some(
             match F {

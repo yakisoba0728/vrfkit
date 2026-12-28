@@ -1,9 +1,4 @@
-//! The seven checkpoint-scoped tables: fields, actors, NetGUIDs and blocks as
-//! decoded from each checkpoint, plus its GUID entries and export declarations.
-//! The three declaration tables' numeric dictionary choices were measured
-//! while every 8,192-row batch closed its own row group (ten for the reference
-//! replay's GUID entries), not the one written now: re-measure before relying
-//! on them.
+//! Snapshot records and declarations prefixed with checkpoint identity.
 
 use std::sync::Arc;
 
@@ -23,46 +18,8 @@ use crate::schema::{
     checkpoint_fields_schema_ref, checkpoint_guid_entries_schema_ref,
     checkpoint_net_guids_schema_ref,
 };
-use crate::writer::{Table, TableWriter};
+use crate::writer::Table;
 
-/// The `checkpoint_fields` table: marker for [`TableWriter`], rows are
-/// [`CheckpointFieldRecord`].
-pub struct CheckpointFieldsTable;
-/// The `checkpoint_actors` table: marker for [`TableWriter`], rows are
-/// [`CheckpointActorRecord`].
-pub struct CheckpointActorsTable;
-/// The `checkpoint_net_guids` table: marker for [`TableWriter`], rows are
-/// [`CheckpointNetGuidRecord`].
-pub struct CheckpointNetGuidsTable;
-/// The `checkpoint_blocks` table: marker for [`TableWriter`], rows are
-/// [`CheckpointBlockRecord`].
-pub struct CheckpointBlocksTable;
-/// The `checkpoint_guid_entries` table: marker for [`TableWriter`], rows are
-/// [`CheckpointGuidEntryRecord`].
-pub struct CheckpointGuidEntriesTable;
-/// The `checkpoint_export_groups` table: marker for [`TableWriter`], rows are
-/// [`CheckpointExportGroupRecord`].
-pub struct CheckpointExportGroupsTable;
-/// The `checkpoint_export_fields` table: marker for [`TableWriter`], rows are
-/// [`CheckpointExportFieldRecord`].
-pub struct CheckpointExportFieldsTable;
-/// Streaming Parquet writer for checkpoint field rows.
-pub type CheckpointFieldWriter<W> = TableWriter<CheckpointFieldsTable, W>;
-/// Streaming Parquet writer for checkpoint actor rows.
-pub type CheckpointActorWriter<W> = TableWriter<CheckpointActorsTable, W>;
-/// Streaming Parquet writer for checkpoint NetGUID rows.
-pub type CheckpointNetGuidWriter<W> = TableWriter<CheckpointNetGuidsTable, W>;
-/// Streaming Parquet writer for checkpoint content-block rows.
-pub type CheckpointBlockWriter<W> = TableWriter<CheckpointBlocksTable, W>;
-/// Streaming Parquet writer for checkpoint GUID-entry rows.
-pub type CheckpointGuidEntryWriter<W> = TableWriter<CheckpointGuidEntriesTable, W>;
-/// Streaming Parquet writer for checkpoint export-group rows.
-pub type CheckpointExportGroupWriter<W> = TableWriter<CheckpointExportGroupsTable, W>;
-/// Streaming Parquet writer for checkpoint export-field rows.
-pub type CheckpointExportFieldWriter<W> = TableWriter<CheckpointExportFieldsTable, W>;
-
-/// A batch of the two identity columns every checkpoint schema starts with,
-/// then `columns`.
 fn checkpoint_batch<'a>(
     schema: Arc<Schema>,
     identities: impl ExactSizeIterator<Item = &'a CheckpointIdentity> + Clone,
@@ -73,21 +30,17 @@ fn checkpoint_batch<'a>(
     batch(schema, all)
 }
 
-/// One checkpoint table's [`Table`] impl. Every checkpoint table is the same
-/// shape: the two identity columns, then the columns of the wrapped record
-/// (`columns`, given the rows and returning the arrays). What differs is
-/// spelled out per table: the record, the schema, the dictionary columns and
-/// the payload size. Even a shared id occupies its full length per row in
-/// the Arrow string column. Charge it here so every table accounts for it.
+// Each Arrow row stores the full checkpoint id, including rows sharing an Arc.
 macro_rules! checkpoint_table {
     (
-        $table:ident, $row:ty, $schema:ident,
+        $table:ident, $writer:ident, $row:ident, $schema:ident,
         dictionary: [$($dictionary:literal),+ $(,)?],
         columns: |$rows:ident| $columns:expr,
         budget_mib: $budget:literal,
         bytes: |$record:ident| $bytes:expr
         $(, initial_capacity: $capacity:literal)? $(,)?
     ) => {
+        table!(@types $table, $writer, $row);
         impl Table for $table {
             type Row = $row;
             const DEFAULT_ROW_GROUP_SIZE: usize = 131_072;
@@ -111,7 +64,8 @@ macro_rules! checkpoint_table {
 }
 
 checkpoint_table! {
-    CheckpointGuidEntriesTable, CheckpointGuidEntryRecord, checkpoint_guid_entries_schema_ref,
+    CheckpointGuidEntriesTable, CheckpointGuidEntryWriter,
+    CheckpointGuidEntryRecord, checkpoint_guid_entries_schema_ref,
     dictionary: ["checkpoint_id", "literal_path", "flags"],
     columns: |rows| CheckpointGuidEntryRecord::columns(rows.iter()),
     budget_mib: 8,
@@ -119,7 +73,8 @@ checkpoint_table! {
 }
 
 checkpoint_table! {
-    CheckpointExportGroupsTable, CheckpointExportGroupRecord, checkpoint_export_groups_schema_ref,
+    CheckpointExportGroupsTable, CheckpointExportGroupWriter,
+    CheckpointExportGroupRecord, checkpoint_export_groups_schema_ref,
     dictionary: ["checkpoint_id", "group_path"],
     columns: |rows| CheckpointExportGroupRecord::columns(rows.iter()),
     budget_mib: 8,
@@ -127,17 +82,17 @@ checkpoint_table! {
 }
 
 checkpoint_table! {
-    CheckpointExportFieldsTable, CheckpointExportFieldRecord, checkpoint_export_fields_schema_ref,
+    CheckpointExportFieldsTable, CheckpointExportFieldWriter,
+    CheckpointExportFieldRecord, checkpoint_export_fields_schema_ref,
     dictionary: ["checkpoint_id", "rendered_name", "fname_kind", "fname_base"],
     columns: |rows| CheckpointExportFieldRecord::columns(rows.iter()),
     budget_mib: 8,
     bytes: |row| row.rendered_name.len() + row.fname_base.as_ref().map_or(0, String::len),
 }
 
-// Listed numbers 0.76-0.91, unlisted 1.04-4.18. Count all seven variable
-// paths at their full length, including those held in shared `Arc`s.
 checkpoint_table! {
-    CheckpointBlocksTable, CheckpointBlockRecord, checkpoint_blocks_schema_ref,
+    CheckpointBlocksTable, CheckpointBlockWriter,
+    CheckpointBlockRecord, checkpoint_blocks_schema_ref,
     dictionary: [
         "checkpoint_id",
         "class_net_guid",
@@ -167,11 +122,10 @@ checkpoint_table! {
     .fold(row.resolved_group_path.len(), |n, path| n.saturating_add(path.len())),
 }
 
-// Listed numbers 0.51-0.91, unlisted 1.08-1.37. raw_bits and value_f64 are
-// listed here, not in `fields`: snapshots restate values (7,084 distinct
-// raw_bits in 343,683 on the reference replay).
+// Snapshots repeat raw bits and floats across checkpoints.
 checkpoint_table! {
-    CheckpointFieldsTable, CheckpointFieldRecord, checkpoint_fields_schema_ref,
+    CheckpointFieldsTable, CheckpointFieldWriter,
+    CheckpointFieldRecord, checkpoint_fields_schema_ref,
     dictionary: [
         "checkpoint_index",
         "checkpoint_id",
@@ -190,11 +144,10 @@ checkpoint_table! {
     bytes: |row| row.field.variable_bytes(),
 }
 
-// Listed numbers 0.77-0.98, unlisted 1.07-1.93. The spawn columns are listed
-// here, not in `actors`: each checkpoint restates the live actors (163
-// distinct spawn_x in 2,549 on the reference replay).
+// Spawn coordinates recur for live actors in successive snapshots.
 checkpoint_table! {
-    CheckpointActorsTable, CheckpointActorRecord, checkpoint_actors_schema_ref,
+    CheckpointActorsTable, CheckpointActorWriter,
+    CheckpointActorRecord, checkpoint_actors_schema_ref,
     dictionary: [
         "checkpoint_id",
         "channel_index",
@@ -212,9 +165,9 @@ checkpoint_table! {
     initial_capacity: 4096,
 }
 
-// Listed number 0.92, unlisted 1.78-2.30.
 checkpoint_table! {
-    CheckpointNetGuidsTable, CheckpointNetGuidRecord, checkpoint_net_guids_schema_ref,
+    CheckpointNetGuidsTable, CheckpointNetGuidWriter,
+    CheckpointNetGuidRecord, checkpoint_net_guids_schema_ref,
     dictionary: ["checkpoint_index", "checkpoint_id", "path"],
     columns: |rows| NetGuidRecord::columns(rows.iter().map(|r| &r.net_guid)),
     budget_mib: 32,
@@ -232,7 +185,6 @@ mod tests {
     use arrow_array::types::{Int64Type, UInt8Type, UInt32Type, UInt64Type};
     use smallvec::smallvec;
 
-    /// A block row whose only per-row allocation is `actor_guid_path`.
     fn block_with_path(path_len: usize) -> CheckpointBlockRecord {
         CheckpointBlockRecord {
             checkpoint: CheckpointIdentity::new(0, "cp"),
@@ -287,7 +239,7 @@ mod tests {
             std::process::id()
         ));
         let file = std::fs::File::create(&path).unwrap();
-        let mut writer = TableWriter::<CheckpointBlocksTable, _>::new(file).unwrap();
+        let mut writer = CheckpointBlockWriter::new(file).unwrap();
         for _ in 0..3 {
             writer.push(block_with_path(5 * 1024 * 1024)).unwrap();
         }
@@ -316,7 +268,6 @@ mod tests {
         ]
     }
 
-    /// The column named `name`.
     fn col<'a>(batch: &'a RecordBatch, name: &str) -> &'a ArrayRef {
         batch
             .column_by_name(name)

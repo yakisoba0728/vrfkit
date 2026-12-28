@@ -32,9 +32,13 @@ def arrays():
         entry(29, 1, (1, 2, 3), subject=TWO, afk=0)])]
 
 
-def main_rows():
-    return [*identities(), assignment(8, 80), assignment(12, 82), *arrays(),
+def main_rows(controller=14):
+    rows = [*identities(), assignment(8, 80), assignment(12, 82), *arrays(),
             row(PLAYER, 8, 198, packed(0), timestamp=55)]
+    for field in rows:
+        if field["field_name"] == "Owner":
+            field.update(raw_bits=packed(controller), value_i64=controller)
+    return rows
 
 
 def write_table(root, name, rows, layout=None):
@@ -121,6 +125,17 @@ class CheckTests(TempDirTestCase):
         self.assertEqual((report["events"]["full_after_switch"], report["events"]["both_in_round"]), (1, 1))
         for group in report.values():
             self.assertTrue(all(type(x) is int for x in group.values()))
+
+    def test_controller_cannot_also_write_connection_evidence_in_that_scope(self):
+        for source in ("main", "saved"):
+            for controller in (8, 12, 16, 20):
+                with self.subTest(source=source, controller=controller):
+                    root = self.fixture(**{source: main_rows(controller)})
+                    with self.assertRaisesRegex(WireError, "connection_controller"):
+                        checker.check(root)
+        report = checker.check(self.fixture(main=main_rows(0), saved=main_rows(0)))
+        self.assertEqual(report["fields"]["null_owner"], 1)
+        self.assertEqual(report["checkpoint_fields"]["null_owner"], 2)
 
     def test_bad_parent_selected_by_name_checksum_or_handle(self):
         for edits in (dict(compatible_checksum=0), dict(field_name="bad"), dict(field_name="bad", compatible_checksum=0),

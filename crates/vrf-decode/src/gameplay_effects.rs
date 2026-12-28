@@ -114,12 +114,13 @@ const MAX_COUNT: u32 = 4096;
 const CNC_SLOTS: u32 = 37;
 
 /// Decode the complete measured item schema, including its two nested arrays.
-/// `payload` must be exactly `ceil(bit_count / 8)` bytes. Keep it on error.
+/// Require exactly `ceil(bit_count / 8)` bytes with zero padding. For a
+/// borrowed window sharing its last byte with another field, use [`decode_reader`].
 pub fn decode(payload: &[u8], bit_count: u32, window: Window) -> Result<Delta, Error> {
-    if payload.len() != (bit_count as usize).div_ceil(8) {
-        return Err(Error::Window);
-    }
-    decode_reader(BitReader::with_bit_len(payload, bit_count.into())?, window)
+    decode_reader(
+        crate::wire::window(payload, bit_count, Error::Window)?,
+        window,
+    )
 }
 
 /// Return the complete body of one measured ClassNetCache window after

@@ -4,12 +4,13 @@ import contextlib
 import io
 import json
 import signal
+import subprocess
 import sys
 from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-from support import TempDirTestCase, denied_lstat, denied_stat
+from support import TempDirTestCase, denied_lstat, denied_stat, write_manifest
 import benchmark_resources as bench
 import summary_counters as sc
 
@@ -79,14 +80,25 @@ class MeasurementTests(TempDirTestCase):
         usage.ru_maxrss = 0
         self.assertIsNone(bench.resource_metrics(usage, 4.0, "Windows")["peak_rss_bytes"])
 
-    def test_worker_measures_positive_cpu_and_peak_rss(self):
-        # Count time on CPU even when other test workers preempt this child.
-        code = ("x=bytearray(b'x')*(48*1024*1024)\n"
-                "import time\nend=time.process_time()+0.2\n"
-                "while time.process_time()<end: sum(range(1000))\n")
-        result = bench.run_worker([MEASURED_PYTHON, "-c", code], self.tmp(), 30)
-        values = result["measurements"]
+    def measure_allocation(self, mib):
+        # Keep the allocation live across Windows working-set samples, even under preemption.
+        size = mib * 1024 * 1024
+        code = (f"x=bytearray(b'x')*{size}\n"
+                "import sys, time\nend=time.process_time()+0.2\n"
+                "while time.process_time()<end: sum(range(1000))\n"
+                "if sys.platform == 'win32': time.sleep(.5)\n"
+                "print(len(x))")
+        directory = self.tmp()
+        result = bench.run_worker([MEASURED_PYTHON, "-c", code], directory, 30)
         self.assertEqual((result["status"], result["exit_code"]), ("completed", 0))
+        self.assertEqual((directory / "parser.log").read_text(encoding="utf-8").strip(), str(size))
+        values = result["measurements"]
+        bench.validate_measurements(values)
+        self.assertIsNotNone(values["peak_rss_bytes"])
+        return values
+
+    def test_worker_measures_positive_cpu_and_peak_rss(self):
+        values = self.measure_allocation(48)
         self.assertGreater(values["cpu_user_seconds"] + values["cpu_system_seconds"], 0.1)
         self.assertAlmostEqual(values["cpu_total_seconds"],
                                values["cpu_user_seconds"] + values["cpu_system_seconds"])
@@ -95,7 +107,6 @@ class MeasurementTests(TempDirTestCase):
         if sys.platform == "win32":
             self.assertIsNone(values["io_input_blocks"])
             self.assertIsNone(values["io_output_blocks"])
-        bench.validate_measurements(values)
 
     def test_windows_measurement_failure_is_null_not_zero(self):
         if sys.platform == "win32":
@@ -161,7 +172,10 @@ class MeasurementTests(TempDirTestCase):
                             result = bench.measure(["measured"], log, 30)
                             self.assertEqual((result["status"], result["exit_code"]), ("timeout", 9))
                             self.assertEqual(timer.call_args.args[0], 30)
-                            process.wait.assert_called_once_with()
+                            if nt:
+                                process.wait.assert_called_once_with(timeout=0.05)
+                            else:
+                                process.wait.assert_called_once_with()
                         else:
                             with self.assertRaises(KeyboardInterrupt):
                                 bench.measure(["measured"], log, 30)
@@ -226,6 +240,22 @@ class MeasurementTests(TempDirTestCase):
         self.assertEqual(result["measurements"]["cpu_total_seconds"], 2.0)
         self.assertFalse(taskkill.called or killpg.called or process.kill.called)
 
+    def test_windows_discarded_exit_peak_retains_live_bound_and_final_cpu_only(self):
+        def usage(peak, cpu):
+            return SimpleNamespace(ru_utime=cpu, ru_stime=0., ru_maxrss=peak, ru_inblock=None, ru_oublock=None)
+
+        for final, expected, cpu in ((usage(0, 3.), 4096, 3.), (usage(1024, 3.), 4096, 3.),
+                                     (usage(8192, 3.), 8192, 3.), (None, 4096, None)):
+            wait = mock.Mock(side_effect=[subprocess.TimeoutExpired("child", .05)] * 3 + [0])
+            with self.subTest(final=final), self.mock_measurement(wait, nt=True) as mocks:
+                mocks[-1].side_effect = [OSError("unavailable"), usage(4096, 1.), usage(4096, 2.), final]
+                result = bench.measure(["child"], self.tmp() / "m.log", 30)
+                values = result["measurements"]
+                self.assertEqual(values["peak_rss_bytes"], expected)
+                self.assertEqual(values["cpu_total_seconds"], cpu)
+                self.assertEqual(result["status"], "completed")
+                bench.validate_measurements(values)
+
     def test_run_worker_parent_interruption_stops_only_worker_with_bounded_grace(self):
         for nt in (False, True):
             for failure in (None, bench.subprocess.TimeoutExpired("worker", 1), OSError("wait")):
@@ -277,14 +307,9 @@ class MeasurementTests(TempDirTestCase):
         self.assertIsNone(result["exit_code"])
 
     def test_worker_rss_is_not_a_previous_childs_high_water_mark(self):
-        high = bench.run_worker([MEASURED_PYTHON, "-c", "x=bytearray(b'x')*(64*1024*1024); print(len(x))"], self.tmp(), 10)
-        low = bench.run_worker([MEASURED_PYTHON, "-c", "print('small')"], self.tmp(), 10)
-        high_rss, low_rss = (x["measurements"]["peak_rss_bytes"] for x in (high, low))
-        if high_rss is not None and low_rss is not None:
-            self.assertGreater(high_rss - low_rss, 32 * 1024 * 1024)
-        else:
-            self.assertIsNone(high_rss)
-            self.assertIsNone(low_rss)
+        high = self.measure_allocation(64)
+        low = self.measure_allocation(0)
+        self.assertGreater(high["peak_rss_bytes"] - low["peak_rss_bytes"], 32 * 1024 * 1024)
 
     def test_paired_order_warmups_and_statistics(self):
         self.assertEqual(list(bench.plan(1, 2)), [
@@ -325,7 +350,7 @@ class EquivalenceTests(TempDirTestCase):
         directory = self.tmp()
         for table in bench.MAIN_TABLES + (bench.CHECKPOINT_TABLES if checkpoints else ()):
             (directory / (table + ".parquet")).write_bytes(b"PAR1syntheticPAR1")
-        (directory / "manifest.json").write_text(json.dumps(valid_manifest(checkpoints)), encoding="utf-8")
+        write_manifest(directory, valid_manifest(checkpoints))
         log = self.tmp() / "parser.log"
         log.write_text(valid_log(checkpoints), encoding="utf-8")
         return directory, log
@@ -338,11 +363,11 @@ class EquivalenceTests(TempDirTestCase):
         manifest = valid_manifest()
         manifest["source_file"] = "/another/private/path.vrf"
         manifest["elapsed_ms"] = 200
-        (directory / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        write_manifest(directory, manifest)
         changed = bench.fingerprint(directory, log, False, 6)
         self.assertTrue(bench.same_output(original, changed))
         manifest["players"][0]["subject"] = "changed-private-player"
-        (directory / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        write_manifest(directory, manifest)
         self.assertFalse(bench.same_output(original, bench.fingerprint(directory, log, False, 6)))
         (directory / "fields.parquet").write_bytes(b"PAR1MUTATION!PAR1")
         self.assertNotEqual(original["tables"]["fields.parquet"], bench.fingerprint(directory, log, False, 6)["tables"]["fields.parquet"])
@@ -390,7 +415,7 @@ class EquivalenceTests(TempDirTestCase):
                 manifest = valid_manifest()
                 net, sink = manifest["quality"]["net"], manifest["quality"]["sink"]
                 net["content_blocks"] = sink["sink_content_blocks"] = value
-                (directory / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+                write_manifest(directory, manifest)
                 if accepted:
                     bench.fingerprint(directory, log, False, 6)
                 else:
@@ -582,33 +607,29 @@ class MainTests(TempDirTestCase):
                           ("measured", "baseline"), ("measured", "candidate")])
         self.assertEqual(len(report["reference_output"]["tables"]), 13)
 
-    def test_changed_raw_output_invalidates_even_equal_counters(self):
-        mutation = "with open(os.path.join(out,'fields.parquet'),'wb') as f: f.write(b'PAR1MUTATION!PAR1')"
-        result, report, _ = self.run_benchmark(self.executable("baseline"), self.executable("candidate", mutation))
+    def assert_rejected_candidate(self, mutation, *, exit_code, reason=None):
+        result, report, _ = self.run_benchmark(self.executable("baseline"),
+                                               self.executable("candidate", mutation))
         self.assertEqual(result, 1)
         self.assertFalse(report["equivalent"])
         self.assertIsNone(report["comparison"])
-        self.assertEqual(report["samples"][-1]["exit_code"], 0)
-        self.assertEqual((self.root / "private-work" / "warmup-000-test" / "error.txt")
-                         .read_text(encoding="utf-8"), "export outputs or counters differ")
+        self.assertEqual(report["samples"][-1]["exit_code"], exit_code)
+        if reason is not None:
+            log = self.root / "private-work" / "warmup-000-test" / "error.txt"
+            self.assertEqual(log.read_text(encoding="utf-8"), reason)
+        return report
+
+    def test_changed_raw_output_invalidates_even_equal_counters(self):
+        mutation = "with open(os.path.join(out,'fields.parquet'),'wb') as f: f.write(b'PAR1MUTATION!PAR1')"
+        report = self.assert_rejected_candidate(mutation, exit_code=0, reason="export outputs or counters differ")
         self.assertNotIn("reference_output", report)
 
     def test_real_failed_export_does_not_become_a_fast_sample(self):
-        result, report, _ = self.run_benchmark(self.executable("baseline"), self.executable("candidate", "raise SystemExit(9)"))
-        self.assertEqual(result, 1)
-        self.assertFalse(report["equivalent"])
-        self.assertIsNone(report["comparison"])
-        self.assertEqual(report["samples"][-1]["exit_code"], 9)
+        self.assert_rejected_candidate("raise SystemExit(9)", exit_code=9)
 
     def test_missing_summary_counter_prevents_comparison(self):
-        result, report, _ = self.run_benchmark(self.executable("baseline"), self.executable("candidate", "text='missing summaries'"))
-        self.assertEqual(result, 1)
-        self.assertFalse(report["equivalent"])
-        self.assertIsNone(report["comparison"])
-        self.assertEqual(report["samples"][-1]["exit_code"], 0)
-        self.assertEqual((self.root / "private-work" / "warmup-000-test" / "error.txt")
-                         .read_text(encoding="utf-8"),
-                         "summary counter is missing, duplicated or out of range")
+        self.assert_rejected_candidate("text='missing summaries'", exit_code=0,
+                                       reason="summary counter is missing, duplicated or out of range")
 
     def test_input_mutation_is_detected_after_measurements(self):
         mutation = "with open(sys.argv[2],'wb') as f: f.write(b'CHANGED')"

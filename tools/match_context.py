@@ -17,11 +17,12 @@ from extract_round_participants import PARENT, Participants, selection
 import extract_rounds
 import life_stream
 import tactical_signals as wire
-import team_history
 import team_state
-from wire_bits import FIELDS, PendingTuples, WireError, event_rows, require_field_clock, text_mask
+from ultimate_points import group_payloads
+from wire_bits import FIELDS, PendingTuples, WireError, event_rows, group_slots, require_field_clock, text_mask
 
-COUNTS = ("played_rounds", "awarded_unplayed", "objective_events", "switch_events", "ultimate_events",
+COUNTS = ("started_rounds", "played_rounds", "awarded_unplayed", "started_awards", "unknown_results",
+          "objective_events", "switch_events", "ultimate_events",
           "team_writes", "life_calls", "ultimate_writes",
           "participant_updates", "phases", "end_round_calls", "match_point_lists", "notification_calls",
           "controlled_notifications", "alarm_calls", "sighting_lists", "sightings", "score_bindings",
@@ -58,11 +59,9 @@ def _mask(roster, lives, routes):
     functions = "^(?:" + "|".join((*wire.PARAMETERS, *life_stream.ROUTES)) + ")"
     labels = pa.array(sorted({*wire.PROPERTIES, *team_state.GAME_NAMES, "AssignedTeamState"}))
     groups = pa.array([team_state.TEAM, team_state.BASE, team_state.INFO])
-    caches = pa.array(sorted(life_stream.CACHES))
-    slots = pa.array([*lives.handles, *_game_signals(lives)])
+    game = group_slots(life_stream.CACHES, [*lives.handles, *_game_signals(lives)])
+    routed = group_slots({g for g, _ in routes}, {h for _, h in routes})
     participants = selection(roster.build)
-    paths = pa.array(sorted({g for g, _ in routes}))
-    handles = pa.array(sorted({h for _, h in routes}))
 
     def by_name(name):
         return pc.or_kleene(pc.match_substring_regex(name, functions), pc.is_in(name, labels))
@@ -70,9 +69,8 @@ def _mask(roster, lives, routes):
     def mask(batch):
         named = text_mask(batch, "field_name", by_name)
         team = text_mask(batch, "group_path", pc.is_in, groups)
-        game = pc.and_(text_mask(batch, "group_path", pc.is_in, caches), pc.is_in(batch["handle"], slots))
-        routed = pc.and_(text_mask(batch, "group_path", pc.is_in, paths), pc.is_in(batch["handle"], handles))
-        return pc.or_kleene(pc.or_kleene(named, team), pc.or_kleene(game, pc.or_kleene(routed, participants(batch))))
+        calls = pc.or_kleene(game(batch), pc.or_kleene(routed(batch), participants(batch)))
+        return pc.or_kleene(pc.or_kleene(named, team), calls)
 
     return mask
 
@@ -109,24 +107,26 @@ class Match:
         self.rounds, counts, problems = extract_rounds.build(export)
         if problems:
             raise WireError("round_evidence")
-        self.counts["played_rounds"] = len(self.rounds)
+        self.counts["started_rounds"] = len(self.rounds)
+        self.counts["played_rounds"] = counts["RoundResults joined to a played round"]
+        self.counts["started_awards"] = counts["RoundResults awards at a started index"]
+        self.counts["unknown_results"] = counts["starts without a known result"]
         self.counts["awarded_unplayed"] = counts["RoundResults awarded, not played"]
         events = list(event_rows(export))
         self.starts = Rounds(events).starts
         self._check_events(events)
         self.participants = Participants(manifest, self.starts, {None: roster.declared}, {None: roster.actors})
         self.penalties = defaultdict(list)
-        self.teams = team_history.History(team_state.Decoder(roster.build, roster.declared,
-                                                             roster.registry, roster.actors))
+        self.teams = roster.teams
         lives = life_stream.Stream(roster)
         self.signals = defaultdict(list)
         self.combat = _Combat(roster, self._reject)
         routes = _routes(roster, lives, self.teams)
         pending = PendingTuples(_mask(roster, lives, routes), FIELDS, limit_bytes=buffer_bytes)
-        self.combat.read(export, pending, events=events)
-        self.combat.ledger()
+        self.combat.read(export, pending, events=events, include_teams=False)
         with closing(pending.dict_rows(export / "fields.parquet")) as rows:
             self._read_fields(rows, lives, routes)
+        self.combat.ledger()
         self.counts["rejected"] = len(self.rejections)
         self.counts = closed_counts(self.counts, COUNTS)
 
@@ -170,6 +170,7 @@ class Match:
         if Counter(self.objectives.keys()) != expected:
             raise WireError("objective_round")
         self.counts["objective_events"] = len(self.objectives)
+        group_payloads(events, self.ultimates)
         self.counts["ultimate_events"] = len(self.ultimates)
 
     def _read_fields(self, rows, lives, routes):

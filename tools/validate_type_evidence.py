@@ -1,32 +1,19 @@
-"""Validate proposed overlay types directly against exported raw field bits.
+"""Test proposed overlay types against raw field windows.
 
-An evidence tool, not type inference. Usage:
     python tools/validate_type_evidence.py EXPORT_OR_PARENT EVIDENCE.json [--compare-typed]
 
-EVIDENCE is ``[{"group": ..., "field": ..., "type": ...[, "checksum": u32]}]``
-or ``scoped_type_evidence.json`` (see `load_specifications`). Every matching
-payload must be consumed exactly, carry zero padding above ``bit_count`` and
-hold finite floats; the report gives widths and value ranges so a reviewer
-can reject a decodable but implausible type. UInt32 is read unsigned: an
-Int32 reading of the same bits passes the width check and is still wrong.
-EnumByte takes its 1..8-bit width from the payload. A ReplicatedMovement
-location's scale is not on the wire, so ``--compare-typed`` accepts it at /100
-or /1 and reports which (``location_scales``); the level each class must have
-is pinned by the Rust test
-``every_rep_movement_entry_carries_its_measured_location_level``.
+Supply group, field, type and optional checksum per entry, or use the scoped
+type evidence format. Directory scans require completed exports. Explicit
+tables and --export-id inputs are read as given.
 
-The decoders follow Unreal's wire layouts, not the Rust readers, so the two
-can disagree. A directory is searched recursively, skipping the leftovers of
-an interrupted ``vrfkit export`` (see export_scan.py) and refusing a table
-with no ``manifest.json`` beside it; a table file or ``--export-id`` is read
-as given.
+Check exact consumption, zero padding, finite floats and value ranges.
+Int32 and UInt32 share a width. EnumByte uses the observed 1..8 bits.
+Movement scale requires separate evidence, so --compare-typed reports both
+whole-unit and hundredth-unit matches under location_scales.
 
-The report's ``status`` is ``pass`` or ``fail``, matching the exit code. With
-``--output``, a run that does not finish leaves ``incomplete`` or ``error``
-there, with no counts. An existing ``--output`` is replaced only if it parses
-as one of this tool's reports. Input that cannot be used -- a missing export
-root, no finished field table, an unreadable or malformed specification --
-is one ``error:`` line on stderr and exit 2, like the argument refusals.
+Exit 0 on pass, 1 on failed evidence or 2 on unusable input. Only replace
+an existing --output if it is a report from this tool. Interrupted runs
+leave incomplete or error status without counts.
 """
 
 from __future__ import annotations
@@ -59,13 +46,7 @@ def _signed(value: int, width: int) -> int:
 
 
 class Bits(wire_bits.Bits):
-    """`wire_bits.Bits` over exactly ``bit_count`` bits of one payload, with this
-    tool's rejection reasons and the one extra rule below.
-
-    Reading past ``bit_count`` raises, and so does nonzero padding above it:
-    the exporter zero-fills it, so a set bit means the window is not the one
-    the type describes.
-    """
+    """Exact bit window with zero high padding and evidence-specific rejection reasons."""
 
     TRUNCATED = OVERRUN = "truncated payload: read past the end of the payload"
     PACKED_OVERFLOW = "overflowing IntPacked"
@@ -101,10 +82,6 @@ class Bits(wire_bits.Bits):
     def ieee(self, size: int) -> float:
         """A little-endian float of 32 or 64 bits."""
         return struct.unpack("<f" if size == 32 else "<d", self.bits(size).to_bytes(size // 8, "little"))[0]
-
-    def serialized_int(self, max_value: int) -> int:
-        """``FBitReader::SerializeInt``; a maximum under 2 has no bits to read."""
-        return self.serialize_int(max_value) if max_value >= 2 else 0
 
 
 def fname(reader: Bits) -> str:
@@ -399,12 +376,12 @@ def decode_exact(raw: bytes | None, bit_count: int, type_name: str):
 LOCATION_SCALES = (100, 1)
 
 
-def rep_movement_location_scale(decoded: dict, exported) -> str | None:
+def rep_movement_location_scale(decoded: dict, exported, *, scales=LOCATION_SCALES) -> str | None:
     """How `exported` renders `decoded`'s location, or None if it does not.
 
     Every other member must be equal exactly; the location may be the packed
-    integers divided by one scale in LOCATION_SCALES, the same on all three
-    components. A float fallback or an unscaled packing has one rendering.
+    integers divided by a single scale on all three axes. Pass only the
+    declared class scale to check that rendering, including at the origin.
     """
     if not isinstance(exported, dict) or exported.keys() != decoded.keys():
         return None
@@ -415,7 +392,7 @@ def rep_movement_location_scale(decoded: dict, exported) -> str | None:
         return "raw floats" if location["floats"] == got else None
     if not location["scaled"]:
         return "unscaled" if tuple(float(p) for p in location["packed"]) == got else None
-    for scale in LOCATION_SCALES:
+    for scale in scales:
         if tuple(p / scale for p in location["packed"]) == got:
             return f"/{scale}"
     return None

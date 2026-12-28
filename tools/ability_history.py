@@ -64,6 +64,20 @@ def _identity(cast):
     return None
 
 
+def content(node, *, omit_empty=False):
+    """Compare reconstructed values independently of their physical source rows."""
+    result = {}
+    for h, write in node.items():
+        if h in (9, 13, 18):
+            if write or not omit_empty:
+                result[h] = tuple(content(write[j], omit_empty=omit_empty) for j in range(len(write)))
+        elif h == 3:
+            result[h] = write.value and write.value["player_state_net_guid"]
+        else:
+            result[h] = write.value
+    return result
+
+
 @dataclass(frozen=True)
 class Frame:
     index: int
@@ -76,6 +90,10 @@ class Frame:
     def values(self):
         return _values(self.current)
 
+    @property
+    def changed(self):
+        return self.previous is None or (self.current is not self.previous and content(self.current) != content(self.previous))
+
 
 class History:
     def __init__(self):
@@ -84,6 +102,13 @@ class History:
 
     def reject(self, row):
         self.active.pop((row["actor_net_guid"], row["object_net_guid"]), None)
+
+    def snapshot(self, actor, obj):
+        """Freeze the current ordered slots. Later patches copy each modified node."""
+        state = self.active.get((actor, obj))
+        if state is not None:
+            return tuple(state[1].values())
+        return None
 
     def apply(self, row, tree):
         key = row["actor_net_guid"], row["object_net_guid"]
@@ -164,6 +189,7 @@ def changes(frame):
 
     for j, node, k, prior, ambiguous in _pairs(previous, current, key):
         if (prior and prior[16].value == node[16].value and prior[17].value == node[17].value
+                and (18 in prior) == (18 in node)
                 and _targets(prior) == _targets(node)):
             continue
         earlier = prior.get(18, {}) if prior else {}
@@ -173,4 +199,6 @@ def changes(frame):
         table, name = node[15].value
         yield {"cast_index": frame.index, "effect_index": j, "previous_effect_index": k,
                "statistic": node[14].value, "string_table": table, "localized_stat": name,
-               "time": node[17].value, "targets": targets, **_delta(prior, node, 16, ambiguous)}
+               "time": node[17].value, "targets_present": 18 in node,
+               "previous_targets_present": 18 in prior if prior else None, "targets": targets,
+               **_delta(prior, node, 16, ambiguous)}

@@ -3,10 +3,7 @@ import json
 import struct
 import unittest
 
-import pyarrow as pa
-import pyarrow.parquet as pq
-
-from support import TempDirTestCase, run_cli
+from support import TempDirTestCase, declaration_groups, run_cli, write_manifest, write_rows
 from check_checksum_types import chain_checksum
 import extract_gameplay_effects as extract
 import gameplay_effects as gas
@@ -250,10 +247,7 @@ def chained(bits, time=10):
 
 def fixture(main, snapshots=(), *, build=BUILD, wrong_outer=False, wrong_checkpoint=False,
             target="ExampleCharacter"):
-    declared = [
-        {"path": path, "fields": [{"handle": h, "name": n, "compatible_checksum": c}
-                                  for h, (n, c) in entries.items()]}
-        for path, entries in ((GROUP, DECLARED), (CNC, {1: SCHEMA.active}))]
+    declared = declaration_groups({GROUP: DECLARED, CNC: {1: SCHEMA.active}})
     manifest = {"replay_build": build, "net_field_export_groups": declared}
     tables = {"fields": (main, FIELD_SCHEMA),
               "checkpoint_fields": (snapshots, CHECKPOINT_FIELD_SCHEMA)}
@@ -289,9 +283,9 @@ def fixture(main, snapshots=(), *, build=BUILD, wrong_outer=False, wrong_checkpo
 def write_fixture(root, manifest, tables):
     src = root / "source"
     src.mkdir()
-    (src / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    write_manifest(src, manifest)
     for name, (rows, schema) in tables.items():
-        pq.write_table(pa.Table.from_pylist(rows, schema=schema), src / f"{name}.parquet")
+        write_rows(src / f"{name}.parquet", rows, schema)
     return src
 
 
@@ -382,13 +376,9 @@ class ExportTests(TempDirTestCase):
         out = root / "out"
         result = extract.extract(src, out)
         self.assertEqual(result["input_sha256_before"], result["input_sha256_after"])
-        self.assertEqual(result["counts"]["windows"], 7)
-        self.assertEqual(result["counts"]["changed_items"], 6)
-        self.assertEqual(result["counts"]["first_observations"], 2)
-        self.assertEqual(result["counts"]["repeated_updates"], 2)
-        self.assertEqual(result["counts"]["start_time_changes"], 2)
-        self.assertEqual(result["counts"]["deleted_histories"], 1)
-        self.assertEqual(result["counts"]["open_at_stream_end"], 1)
+        self.assert_fields(result["counts"], windows=7, changed_items=6, first_observations=2,
+                           repeated_updates=2, start_time_changes=2, deleted_histories=1,
+                           open_at_stream_end=1)
         self.assertFalse(result["rejection_reasons"])
         windows = records(out, "windows")
         self.assertEqual([r["physical_row_ordinal"] for r in windows], [0, 2, 4, 5, 6, 0, 1])
@@ -399,8 +389,7 @@ class ExportTests(TempDirTestCase):
             self.assertEqual(item["definition_path"], f"Definition{i}")
             self.assertEqual(item["context"]["source_class"], f"Source{i}")
         closed, opened = records(out, "histories")
-        self.assertEqual((closed["first_time_ms"], closed["last_time_ms"], closed["delete_time_ms"]),
-                         (14, 16, 18))
+        self.assert_fields(closed, first_time_ms=14, last_time_ms=16, delete_time_ms=18)
         self.assertEqual(opened["end_reason"], "stream_end")
         self.assertIsNone(opened["delete_time_ms"])
         self.assertEqual(result["routes"]["checkpoint_fields"]["named"]["windows"], 0)
@@ -426,8 +415,8 @@ class ExportTests(TempDirTestCase):
                 native(body(9, 8)), native(body().write(0, 1)), native(body(10, 9, [], (7,)))]
         result = extract.extract(generate(root, rows), root / "out")
         c = result["counts"]
-        self.assertEqual((c["definition_conflicts"], c["key_gaps"], c["orphan_deletions"]), (1, 2, 1))
-        self.assertEqual((c["unresolved_definitions"], c["interrupted_histories"]), (1, 3))
+        self.assert_fields(c, definition_conflicts=1, key_gaps=2, orphan_deletions=1,
+                           unresolved_definitions=1, interrupted_histories=3)
         self.assertEqual([r["end_reason"] for r in records(root / "out", "histories")],
                          ["definition_conflict", "key_gap", "rejected_window"])
 

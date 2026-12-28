@@ -2,10 +2,19 @@
 from __future__ import annotations
 
 from bisect import bisect_left
+from collections import deque
 
+import pyarrow as pa
+import pyarrow.compute as pc
+
+from combat_actors import Roster
+from controlled_pawns import FORMS, Possession
+from effect_links import REFERENCES, actor_ref
 from export_scan import is_u32
-from inventory_slots import BUILDS, INVENTORY, SHIFTED, reference
-from wire_bits import WireError
+from inventory_slots import (BUILDS, INVENTORY, MULTI, SHIFTED, SINGLE, InventoryState,
+                             reference, row_reference)
+from player_identity import PLAYER_STATE_GROUPS
+from wire_bits import WireError, check_typed_column, same_coordinates, sorted_u32, text_mask
 
 EQUIP = "NewCurrentEquippable"
 CHECKSUM = 3387035138
@@ -132,3 +141,138 @@ class Equipment:
             i += 1
         after = writes[i] if i < len(ordinals) else None
         return before, after
+
+
+POSSESSED = "PossessedCharacter"
+BODY = "SpawnedCharacter"
+PLAYER = "PlayerState"
+SLOT_NAMES = {SINGLE: "Contents", MULTI: "MultiContents", INVENTORY: "ItemSlots"}
+REF_HANDLES = {11: "Owner", 13: "Instigator", 14: PLAYER, 198: BODY, 199: POSSESSED}
+
+
+class AlternateInventory:
+    """Strictly preceding references on the two player-controlled forms."""
+
+    def __init__(self, build, declared, actors, registry):
+        self.roster = Roster(build, declared, registry, actors)
+        self.pawns = Possession(self.roster)
+        self.forms = {a for a, opened in actors.opens.items() if opened["class_path"] in FORMS}
+        self.slots = InventoryState()
+        self.pending = deque()
+        self.cutoff = -1
+        self._ids = sorted_u32(self.forms)
+        self._handles = pa.array(list(REF_HANDLES), pa.uint32())
+        self._names = pa.array(list(REF_HANDLES.values()))
+        self._groups = pa.array(list(SLOT_NAMES))
+        self._classes = pa.array(sorted({r["class_path"] for r in actors.opens.values() if r["class_path"]}),
+                                 pa.string())
+
+    def mask(self, batch):
+        form = pc.is_in(batch.column("actor_net_guid"), self._ids)
+        slot = pc.and_(form, text_mask(batch, "group_path", pc.is_in, self._groups))
+        reference = pc.or_(pc.is_in(batch.column("handle"), self._handles),
+                           text_mask(batch, "field_name", pc.is_in, self._names))
+        direct = text_mask(batch, "group_path", pc.is_in, self._classes)
+        return pc.or_(slot, pc.and_(direct, reference))
+
+    def _reference(self, row, key):
+        group = row["group_path"]
+        opened = self.roster.actors.on_channel(row)
+        if (not opened or opened["class_path"] != group or row["field_name"] != key
+                or not same_coordinates(row, row) or row["object_net_guid"] is not None):
+            raise WireError("item_actor")
+        if key in REFERENCES:
+            return actor_ref(row, self.roster.declared)
+        if (key != POSSESSED or group not in PLAYER_STATE_GROUPS or row["handle"] != 199
+                or row["compatible_checksum"] != 338293695
+                or self.roster.declared.get(group, {}).get(199) != (POSSESSED, 338293695)):
+            raise WireError("item_possession")
+        check_typed_column(row, "value_i64", "item_reference")
+        return row_reference(row)
+
+    def observe(self, i, row):
+        """A damaged reference or slot supersedes its previous value."""
+        actor, group, name = (row[k] for k in ("actor_net_guid", "group_path", "field_name"))
+        if group in SLOT_NAMES:
+            if actor in self.forms and (name == SLOT_NAMES[group] or self._slot_handle(row)):
+                self.pending.append((i, row))
+            return
+        opened = self.roster.actors.opens.get(actor)
+        if not opened:
+            return
+        path = opened["class_path"]
+        for key in {name, REF_HANDLES.get(row["handle"])}:
+            if key is None:
+                continue
+            if ((path in FORMS and key in ("Owner", "Instigator", PLAYER))
+                    or ((path in FORMS.values() or actor in self.roster.states) and key == "Owner")):
+                if key == name:
+                    self.pawns.observe(i, row)
+                else:
+                    self.pawns.history[actor, key].append(dict(physical_row_ordinal=i, value=None))
+            elif (path in FORMS.values() and key == PLAYER) or (actor in self.roster.states and key == BODY):
+                if key == name:
+                    self.roster.observe(i, row)
+                else:
+                    self.roster.history[actor, key].append((i, row["time_ms"], row["packet_id"], None))
+            elif key in REFERENCES or (actor in self.roster.states and key == POSSESSED):
+                try:
+                    value = self._reference(row, key)
+                except WireError:
+                    value = None
+                self.roster.history[actor, key].append((i, row["time_ms"], row["packet_id"], value))
+
+    def _slot_handle(self, row):
+        h = row["handle"]
+        if row["group_path"] == INVENTORY:
+            return is_u32(h) and 2 <= h < (19 if self.roster.build in SHIFTED else 18)
+        return h == (0 if row["group_path"] == SINGLE else 1)
+
+    def _advance(self, i):
+        if i < self.cutoff:
+            raise WireError("item_follow_order")
+        self.cutoff = i
+        while self.pending and self.pending[0][0] < i:
+            ordinal, row = self.pending.popleft()
+            g, h = row["group_path"], row["handle"]
+            decl = self.roster.declared.get(g, {}).get(h)
+            if (not same_coordinates(row, row) or not self.roster.actors.on_channel(row)
+                    or decl != (row["field_name"], row["compatible_checksum"])
+                    or (g == INVENTORY and self.roster.registry.get(row["object_net_guid"])
+                        != (COMPONENT, row["actor_net_guid"]))):
+                self.slots.discard(row)
+                continue
+            try:
+                self.slots.observe(ordinal, row, self.roster.build)
+            except WireError:
+                self.slots.discard(row)
+
+    def match(self, gear, row, i, first, state, body, item):
+        """Corroborate alternate equipment at a same-item trailer-zero follow-up."""
+        pawn, possessed = self.roster._prior(state, POSSESSED, row, i)
+        if pawn not in self.forms:
+            return None
+        owner, owner_i = self.roster._prior(item, "Owner", row, i)
+        instigator, inst_i = self.roster._prior(item, "Instigator", row, i)
+        if owner != pawn or instigator != pawn:
+            return None
+        link = self.pawns.resolve(pawn, row, i)
+        if (not link or link["source_body"]["character_net_guid"] != body
+                or link["source_body"]["player_state_net_guid"] != state):
+            return None
+        prior, after = gear.bracket(pawn, i)
+        if (prior and prior["physical_row_ordinal"] > first and prior["item_net_guid"] == item
+                and prior["time_ms"] <= row["time_ms"] and prior["packet_id"] <= row["packet_id"]):
+            mode, write = "alternate_between", prior
+        elif (after and after["item_net_guid"] == item and after["time_ms"] == row["time_ms"]
+              and after["packet_id"] >= row["packet_id"]):
+            mode, write = "alternate_same_ms", after
+        else:
+            return None
+        self._advance(i)
+        slot = self.slots.unique_item(pawn, write["object_net_guid"], item, at=(row["time_ms"], row["packet_id"]))
+        if slot:
+            return dict(mode=mode, equipment_row_ordinal=write["physical_row_ordinal"],
+                        possession=link, possessed_row_ordinal=possessed,
+                        item_owner_row_ordinal=owner_i, item_instigator_row_ordinal=inst_i, slot=slot)
+        return None

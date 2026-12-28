@@ -1,14 +1,8 @@
-"""Pinned wire examples for the live Python shot-effect decoder, which
-tools/tests/test_check_effect_decoder.py runs through `check`.
+"""Check the Python shot-effect decoder against shared Rust and bundle vectors.
 
-The first nine cases are the wire vectors the Rust decoder's tests pin in
-``crates/vrf-decode/src/effect/tests.rs``: six non-empty hex blobs and the three
-one-byte empty arrays. Here they run through the Python decoder that produces
-the valplay bundle, so the same vectors are checked on both sides. The two
-``reference_*`` cases come from the reference bundle's ``events.ndjson`` for
-replay 02d4d478: packet 39959 ``FloatValues`` adds
-``FiringState.BurstShotNumber``; packet 15347 ``ObjectValues`` adds a
-singleton ``FXC.EffectContext``.
+The first nine vectors match vrf-decode's effect tests, including three empty
+arrays. The two reference cases exercise FiringState.BurstShotNumber and a
+single FXC.EffectContext.
 """
 
 from __future__ import annotations

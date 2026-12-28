@@ -1,12 +1,4 @@
-"""Guards for the RPC parameter comparison.
-
-Both sides empty must not exit 0 (the shared `verdict` is tested in
-test_compare_combat_report.py). The one expected difference (a 02d4d478
-damage record only vrfkit emits; see docs/FOLLOWUP.md) is driven through the
-real loaders over written files, and must not widen (another record, other
-values, another packet, another replay, no manifest) or outlive what it
-describes (STALE fails the run).
-"""
+"""Check the exact C# damage exception and stale-record failures on real files."""
 import collections
 import contextlib
 import io
@@ -20,6 +12,7 @@ import pyarrow.parquet as pq
 
 
 from support import DEEP_JSON, TempDirTestCase, read_parquet, retained_parquet_readers, run_cli
+import compare_combat_report
 import compare_rpc_params as guard
 
 
@@ -74,8 +67,19 @@ class InputTests(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn(str(missing), err.getvalue())
 
-    def test_the_default_reference_is_not_the_valplay_bundle(self):
-        self.assertNotIn("valplay", guard.DEFAULT_REFERENCE.lower())
+    def test_help_and_missing_default_describe_generic_native_paths(self):
+        for tool, name in ((guard, "rpc_params"), (compare_combat_report, "combat_report")):
+            path = str(Path("out") / "csharp-reference" / (name + ".ndjson"))
+            self.assertEqual(tool.DEFAULT_REFERENCE, path)
+            with (mock.patch("sys.argv", ["compare"]), mock.patch("sys.stdout", new_callable=io.StringIO) as out,
+                  self.assertRaises(SystemExit) as exit_code):
+                tool.main(argv=["--help"])
+            self.assertEqual(exit_code.exception.code, 0)
+            with mock.patch.object(Path, "is_file", return_value=False):
+                code, _, err = run_cli(tool.main, prog="compare")
+            self.assertEqual(code, 2)
+            self.assertIn(path, err)
+            self.assertNotRegex(out.getvalue() + err, r"(?i)[0-9a-f]{8}|%LOCALAPPDATA%")
 
     def test_regional_damage_ordinals_follow_the_enum(self):
         """EAresRegionalDamage: RegionCount = 3, Invalid_Radial = 4."""
@@ -279,6 +283,10 @@ class ExpectedDifferenceTests(FileTest):
         code, out = self.compare_files(COMMON, COMMON + [listed()])
         self.assertEqual(code, 0, out)
         self.assertIn("1 applied, 0 stale", out)
+        self.assertIn("Dizzy damage reference", out)
+        self.assertNotIn(str(self.dir), out)
+        self.assertNotIn(LISTED.replay_sha256, out)
+        self.assertNotRegex(LISTED.describe(), r"(?i)[0-9a-f]{8}")
         self.assertIn("vrfkit-only records: 0", out)
 
     def test_another_vrfkit_only_record_still_fails(self):

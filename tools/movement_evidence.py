@@ -7,14 +7,13 @@ import math
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
-import pyarrow.parquet as pq
 
-from domain_lifetimes import LIFETIME_COLUMNS, Dormancy, channel_opening
+from domain_lifetimes import LIFETIME_COLUMNS, Dormancy, channel_opening, class_changed
 from export_scan import is_u32
 from replication_schema import read_declarations, snapshot_index
 from wire_bits import (InputError, checkpoint_labels, column_records, movement_key,
-                       read_parquet, require_checkpoint_keys, require_projection, require_u32_keys,
-                       rows_at, selected_batches, uint32_column)
+                       projected_file, read_parquet, require_checkpoint_keys, require_u32_keys,
+                       rows_at, selected_batches, sorted_u32, uint32_column)
 
 
 class Actors:
@@ -50,6 +49,8 @@ class Actors:
         require_u32_keys(ordinal, row, "actors", *keys)
         if not actor or (actor & 1 and not self._include_static):
             return
+        if event != "open" and actor in self.opens and class_changed(self.opens[actor], row):
+            self.conflicts.add(actor)
         woke = self._dormancy.continues(actor, event)
         if event == "dormant" and actor in self.opens and actor not in self._channel_events:
             opened = self.opens[actor]
@@ -131,7 +132,7 @@ def checkpoint_registries(export, scopes, *, include_static=False, labels=None):
         return {}, {}
     if not all(map(is_u32, guids)):
         raise InputError("invalid checkpoint_index in requested snapshots")
-    wanted = pa.array(sorted(guids), pa.uint32())
+    wanted = sorted_u32(guids)
     labels = {} if labels is None else labels
 
     def mask(batch):
@@ -141,8 +142,7 @@ def checkpoint_registries(export, scopes, *, include_static=False, labels=None):
     def selected(name, columns, *, as_tuple=False):
         path = export / ("checkpoint_" + name + ".parquet")
         keys = ["checkpoint_index", *columns]
-        with pq.ParquetFile(path, pre_buffer=False) as source:
-            require_projection(source, keys)
+        with projected_file(path, keys) as source:
             for ordinal, batch, keep in selected_batches(
                     source, [*keys, "checkpoint_id"], mask, probe_columns=["checkpoint_index"]):
                 checkpoint_labels(batch, labels, keep)
@@ -217,6 +217,21 @@ def _point_positions(characters, times, targets):
     return np.flatnonzero(keep)
 
 
+def movement_batches(source, columns, batch_size, mismatch):
+    """Keep physical ordinals within the declared track even on sparse scans."""
+    size = source.metadata.num_rows
+    start = 0
+    for batch in source.iter_batches(batch_size=batch_size, columns=list(columns), use_threads=False):
+        end = start + len(batch)
+        if end > size:
+            raise mismatch
+        if end > start:
+            yield start, end, batch
+        start = end
+    if start != size:
+        raise mismatch
+
+
 class Movement:
     """Read the character's adjacent packets, preserving physical ordinals.
 
@@ -263,10 +278,10 @@ class Movement:
         """
         path = export / "movement.parquet"
         columns = list(cls.INTS + cls.FLOATS)
+        mismatch = InputError("movement row count differs from Parquet metadata")
         if queries is None:
-            with pq.ParquetFile(path, pre_buffer=False) as source:
+            with projected_file(path, columns) as source:
                 schema, size = source.schema_arrow, source.metadata.num_rows
-                require_projection(source, columns)
                 # On the writer's fixed-width non-nullable schema, build the
                 # final NumPy arrays directly and release each input batch.
                 types = {name: np.uint32 if name in cls.INTS else np.float32 for name in columns}
@@ -274,25 +289,18 @@ class Movement:
                            for k, kind in types.items()):
                     return cls(source.read(columns=columns, use_threads=False))
                 data = {k: np.empty(size, dtype=kind) for k, kind in types.items()}
-                offset = 0
-                for batch in source.iter_batches(batch_size=cls.BATCH_SIZE, columns=columns, use_threads=False):
+                for start, end, batch in movement_batches(source, columns, cls.BATCH_SIZE, mismatch):
                     for name, array in data.items():
-                        array[offset:offset + len(batch)] = batch[name].to_numpy()
-                    offset += len(batch)
-                if offset != size:
-                    raise InputError("movement row count differs from Parquet metadata")
+                        array[start:end] = batch[name].to_numpy()
                 return cls(pa.table(data))
         points = {}
         for actor, time in queries:
             points.setdefault(actor, set()).add(time)
         targets = {a: np.array(sorted(ts), dtype=np.int64) for a, ts in points.items()}
         batches, ordinals = [], []
-        offset = last_packet = last_time = 0
-        with pq.ParquetFile(path, pre_buffer=False) as source:
-            require_projection(source, columns)
-            for batch in source.iter_batches(batch_size=cls.BATCH_SIZE, columns=columns, use_threads=False):
-                if not len(batch):
-                    continue
+        last_packet = last_time = 0
+        with projected_file(path, columns) as source:
+            for offset, _, batch in movement_batches(source, columns, cls.BATCH_SIZE, mismatch):
                 actors, packets, times, _ = (movement_key(batch, k).to_numpy() for k in cls.INTS)
                 if (packets[0] < last_packet or times[0] < last_time
                         or np.any(packets[1:] < packets[:-1]) or np.any(times[1:] < times[:-1])):
@@ -302,7 +310,6 @@ class Movement:
                 if positions.size or not batches:
                     batches.append(batch.take(positions))
                     ordinals.append(offset + positions)
-                offset += len(batch)
             if not batches:
                 return cls(source.read(columns=columns, use_threads=False))
         result = cls(pa.Table.from_batches(batches))

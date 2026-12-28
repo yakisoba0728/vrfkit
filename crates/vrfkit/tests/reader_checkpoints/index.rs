@@ -21,6 +21,18 @@ fn direct_reads_keep_ordinals_and_local_ranges_despite_bad_unrelated_bodies() {
     assert_eq!(reader.metadata().remaining_offset, replay_preamble().len());
     assert_eq!(reader.checkpoints().len(), 4);
     assert!(reader.at_or_before(1999).is_none());
+    assert_eq!(reader.at_or_after(2001).unwrap().checkpoint_index, 1);
+    assert_eq!(reader.at_or_after(5000).unwrap().checkpoint_index, 1);
+    assert!(reader.at_or_after(8001).is_none());
+    assert_eq!(
+        reader
+            .in_window(2000..8000)
+            .map(|c| c.checkpoint_index)
+            .collect::<Vec<_>>(),
+        [1, 2, 3],
+    );
+    assert_eq!(reader.in_window(5000..=5000).count(), 2);
+    assert_eq!(reader.in_window(5000..5000).count(), 0);
     for (ms, ordinal) in [
         (2000, 2),
         (4999, 2),
@@ -80,6 +92,7 @@ fn direct_reads_keep_ordinals_and_local_ranges_despite_bad_unrelated_bodies() {
         );
         assert_eq!(blocks_seen, 1);
         assert_eq!(result.metadata.identity.checkpoint_index, index);
+        assert_eq!(result.frame_time_ms(), Some(1500));
         assert_eq!(
             result.net_guids[0].path.as_ref(),
             ["Earlier", "OutOfOrder", "Later"][index as usize - 1]
@@ -168,6 +181,7 @@ fn a_stopped_callback_or_schema_limit_does_not_poison_a_later_seek() {
         .read(1, options(), |_| Ok::<(), Infallible>(()))
         .unwrap();
     assert_eq!(summary.net_guids[0].path.as_ref(), "Good");
+    assert_eq!(summary.frame_time_ms(), None);
 }
 
 #[test]

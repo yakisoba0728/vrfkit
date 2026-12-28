@@ -1,40 +1,14 @@
-//! Decoders for Valorant struct-array blobs that arrive as opaque raw bits.
+//! Sparse RepLayout arrays for rounds and economy.
 //!
-//! | Field | Export group | Purpose | Module |
-//! |-------|-------------|---------|--------|
-//! | `RoundResults` | `BombGameState` | Per-round winning team and outcome | `round_results` |
-//! | `TeamEconomy` | `BombGameState` | Team loadout value per round | `team_economy` |
-//! | `RoundInfos` | `OwnerExclusivePlayerInfo` | Per-player per-round credit | `round_infos` |
+//! Supply a reader bounded to the blob and the group's member names indexed
+//! by handle. Handles vary by build. An undeclared member fails the update.
+//! Inline FName strings are limited to 1,024 bytes.
 //!
-//! All three use the RepLayout dynamic-array framing the effect arrays use
-//! (diagrammed in the `effect` module docs); an FName member goes through
-//! `FieldType::FName`'s reader with a 1024-byte string cap.
-//!
-//! # Members are selected by DECLARED NAME, not by handle number
-//!
-//! Handle numbers are a per-build layout detail: 13.02 moved `RoundResults`'
-//! members down by eight, which a handle-keyed decoder reads as nothing. So the
-//! decoders take, besides a `reader` over exactly the blob's declared bits,
-//! `declared`: the enclosing group's field export names indexed by handle. An
-//! empty declaration is an error, never a fallback to build-specific numbers.
-//!
-//! Members and payload types, with each build's handles as a reading aid ONLY:
-//!
-//! - RoundResults (`BombGameState`; 13.01: 93..=96, 13.02: 81..=84,
-//!   13.09: 82..=93):
-//!   `WinningTeam` (FName), `WinningTeamRole` and `RoundResult` (enum bytes of
-//!   variable width), `EliminatedTeams` (skipped; declared at TWO consecutive
-//!   handles in every build, one name arm covering both). 13.09 adds
-//!   `WinningTeamMode` (an enum byte with unknown names, kept raw) and the
-//!   nested `TeamResults` array (typed members by declared name, raw parent retained).
-//! - RoundInfos (`OwnerExclusivePlayerInfo`; 40..=44 in both builds):
-//!   `RoundNumber`, `StartOfRoundMoney`, `StartOfRoundLoadoutValue`,
-//!   `EndOfRoundMoney`, `EndOfRoundLoadoutValue` (all Int32).
-//! - TeamEconomy (`BombGameState` through 13.01; 53..=55 in the 12.01-12.05
-//!   samples, 56..=58 from 12.06): `241`, the ReplicationId declared as a
-//!   hardcoded FName index (IntPacked), and `LoadoutValue`,
-//!   `AverageLoadoutValue` (Int32). From 13.02 the property lives in
-//!   separately replicated BaseTeamState actors.
+//! - [`RoundResultLayout`] distinguishes both `EliminatedTeams` declarations
+//!   and reads the nested `TeamResults` and raw `WinningTeamMode` from 13.09.
+//! - [`decode_round_infos`] reads per-player credits and loadout values.
+//! - [`decode_team_economy_declared`] reads `BombGameState.TeamEconomy`
+//!   through 13.01. From 13.02 team state actors carry these updates.
 
 mod framing;
 mod round_infos;
@@ -46,12 +20,13 @@ mod tests;
 
 pub use round_infos::{PlayerRoundInfo, decode_round_infos};
 pub use round_results::{
-    AresRoundOutcome, AresTeamRole, RoundResult, TeamRoundResult, decode_round_results,
+    AresRoundOutcome, AresTeamRole, EliminatedTeam, RoundResult, RoundResultLayout,
+    RoundResultUpdate, TeamRoundResult, decode_round_results,
 };
 pub use team_economy::{TeamEconomyUpdate, decode_team_economy_declared};
 
 /// Errors that can occur while decoding a struct-array blob.
-#[derive(Debug, Clone, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum StructBlobError {
     #[error("bit read: {0}")]
     BitIo(#[from] vrf_bitio::BitError),

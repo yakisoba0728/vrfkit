@@ -1,29 +1,13 @@
-"""Measure each class's `ReplicatedMovement` location level against its spawn.
+"""Measure each class's ReplicatedMovement layout and location scale.
 
-usage: python tools/check_rep_movement_levels.py EXPORT_OR_PARENT [...]
+Scaled vectors omit the divisor. Infer it from matched, non-origin main-stream
+spawns and require every axis to fit within 0.5 / scale + 0.06 world units.
+Test both rotator widths independently, including their ambiguous overlap.
+Paprika has a separate coordinate check in check_paprika_movement.py.
 
-The wire packs `round(world * scale)` and says only "scaled", so a wrong level
-decodes with no error (docs/DATA.md#replicatedmovementlocation-is-world-units-at-a-per-class-level).
-Per class, the main `fields.parquet` rows are read from `raw_bits` by
-validate_type_evidence's reader:
-
-- join: an `actors.parquet` `open` row with |spawn| >= 50 and the first row of
-  the same actor, class, channel and `time_ms` (and packet when available); ratio = |packed| / |spawn| on scaled
-  rows. The level is the scale (1, 10, 100) nearest the median ratio; it is
-  clean when every join reads within rounding (0.5 / scale + 0.06) of the spawn.
-- speed: consecutive rows of one actor, 0 < dt <= 0.2 s, |velocity| >= 200:
-  median of (|step| / dt) / |velocity| at the measured level.
-- rotator: rows consumed exactly as byte only / short only / either / neither.
-  A stationary class must also pass its stricter presence-bit and zero-velocity
-  checks. Two successful reads alone do not rule out conflicting angles.
-
-A class the overlay types (`table.rs`, `scoped_types.rs`) must measure clean
-at its declared level, with no row only the other rotator width consumes and
-a typed value (`value_str`) on every row. `--require-all` also fails on
-missing classes and on typed classes with no usable spawn join. The three
-Paprika classes use world-space evidence from check_paprika_movement.py
-when they have no join. Exit 1 on a failed check and 2 when there is no
-export or no `ReplicatedMovement` row.
+--compare-typed also checks the complete rendering at the declared scale.
+--checkpoints measures saved rows separately, without using them as main
+spawns or speed samples. Exit 1 for a failed measurement and 2 for bad input.
 """
 from __future__ import annotations
 
@@ -40,16 +24,17 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from atomic_io import console, load_manifest
-from check_paprika_movement import CLASSES as PAPRIKA_CLASSES
+from check_paprika_movement import CLASSES as PAPRIKA_CLASSES, MOVEMENT_ID
 from export_scan import discover_exports
 from overlay_mirror import overlay_entries, scoped_entries
-from validate_type_evidence import decode_exact, movement_layouts
+from validate_type_evidence import decode_exact, exported_value, movement_layouts, rep_movement_location_scale
 from wire_bits import (VALUE_COLUMNS, finite_measurements, iter_selected, iter_text_matches,
-                       require_selected_keys, require_u32_keys, text_mask)
+                       remember_checkpoint, require_selected_keys, require_u32_keys, text_mask)
 
 FIELD = "ReplicatedMovement"
 SRC = Path(__file__).resolve().parents[1] / "crates" / "vrf-decode" / "src"
 LEVELS = {1: "RoundWholeNumber", 10: "RoundOneDecimal", 100: "RoundTwoDecimals"}
+SCALES = {v: (k,) for k, v in LEVELS.items()}
 WIDTHS = {"ByteComponents": "RepMovementByte", "ShortComponents": "RepMovementShort"}
 MIN_SPAWN, MIN_SPEED, MAX_DT = 50.0, 200.0, 0.2
 #: The spawn itself is sent to a tenth of a unit, plus f32 slack.
@@ -80,6 +65,8 @@ def declared_types(src: Path = SRC) -> dict[str, tuple[str, str] | str]:
 class ClassStats:
     def __init__(self):
         self.rows = self.typed = 0
+        self.compared = self.mismatches = self.wrong_identity = 0
+        self.ambiguous_values = 0
         self.stationary = 0
         self.rotator = Counter()
         self.checksums, self.builds, self.join_builds = Counter(), set(), set()
@@ -94,15 +81,39 @@ class ClassStats:
         self.speeds = array("d")
 
 
-def decode(raw: bytes | None, bits: int):
-    """(location, velocity, width) or None; width is "either" when both
-    rotator widths consume the payload exactly."""
+def _layout(raw, bits, preferred=None):
     results = movement_layouts(raw, bits)
     if not results:
-        return None
+        return None, "neither", False
     width = "either" if len(results) == 2 else next(iter(results))
-    value = next(iter(results.values()))
-    return value["location"], value["linear_velocity"], width
+    value = results.get(preferred) or next(iter(results.values()))
+    conflict = width == "either" and results["RepMovementByte"] != results["RepMovementShort"]
+    return value, width, conflict
+
+
+def decode(raw: bytes | None, bits: int):
+    """Return location, velocity and width, or None when neither layout fits."""
+    value, width, _ = _layout(raw, bits)
+    return (value["location"], value["linear_velocity"], width) if value else None
+
+
+def _measure_row(s, group, decl, raw, bits, text, stationary, compare):
+    preferred = WIDTHS.get(decl[0]) if isinstance(decl, tuple) else None
+    value, width, conflict = _layout(raw, bits, preferred)
+    s.rotator[width] += 1
+    s.ambiguous_values += conflict
+    if group in stationary:
+        try:
+            value = decode_exact(raw, bits, "RepMovementStationary")
+        except ValueError:
+            return None
+        s.stationary += 1
+    if compare and isinstance(decl, tuple) and value is not None and text is not None:
+        observed = exported_value({"value_str": text}, preferred or "RepMovementStationary")
+        s.compared += 1
+        s.mismatches += (width not in ("either", preferred)
+                         or rep_movement_location_scale(value, observed, scales=SCALES[decl[1]]) is None)
+    return value
 
 
 def _spawns(export):
@@ -129,16 +140,27 @@ def _movement(batch):
     return selected
 
 
-def read_export(export: Path, stats: dict[str, ClassStats], unjoined: Counter, stationary: set[str]) -> int:
+def read_export(export: Path, stats: dict[str, ClassStats], unjoined: Counter, stationary: set[str],
+                *, declared=None, compare_typed=False, checkpoints=False) -> int:
     build = load_manifest(export).get("replay_build", "?")
     if not isinstance(build, str):
         raise ValueError("invalid replay_build")
-    spawns = _spawns(export)
-    rows, last = 0, {}
-    movement = iter_selected(export / "fields.parquet", FIELD_COLUMNS, _movement, as_tuple=True,
+    spawns = {} if checkpoints else _spawns(export)
+    if declared is None:
+        declared = declared_types() if compare_typed else {}
+    rows, last, labels = 0, {}, {}
+    columns = [*FIELD_COLUMNS, "checkpoint_index", "checkpoint_id"] if checkpoints else FIELD_COLUMNS
+    table = "checkpoint_fields.parquet" if checkpoints else "fields.parquet"
+    movement = iter_selected(export / table, columns, _movement, as_tuple=True,
                              require_columns=True, text_columns=("group_path", "field_name", "value_str"),
                              presence=("rival", (*VALUE_COLUMNS[:-1], "object_net_guid")))
-    for _, (t, c, g, group, checksum, bits, raw, text, _field, packet, _handle, rival) in movement:
+    for _, values in movement:
+        if checkpoints:
+            index, label = values[-3:-1]
+            if not remember_checkpoint(labels, dict(checkpoint_index=index, checkpoint_id=label)):
+                raise ValueError("invalid or conflicting checkpoint identity")
+            values = values[:-3] + values[-1:]
+        t, c, g, group, checksum, bits, raw, text, _field, packet, handle, rival = values
         if not group or rival or text == "":
             raise ValueError("invalid movement group or typed projection")
         # A damaged first payload still consumes the slot for that spawn.
@@ -151,23 +173,19 @@ def read_export(export: Path, stats: dict[str, ClassStats], unjoined: Counter, s
             stats[group] = s = ClassStats()
         s.rows += 1
         s.typed += text is not None
+        s.wrong_identity += (checksum != MOVEMENT_ID[1] or (handle is not None and handle != MOVEMENT_ID[0])
+                             or (compare_typed and handle is None))
         s.checksums[checksum] += 1
         s.builds.add(build)
-        decoded = decode(raw, bits)
-        s.rotator[decoded[2] if decoded else "neither"] += 1
-        if group in stationary:
-            try:
-                decode_exact(raw, bits, "RepMovementStationary")
-            except ValueError:
-                pass  # verdict requires a successful read for every row
-            else:
-                s.stationary += 1
+        decoded = _measure_row(s, group, declared.get(group), raw, bits, text, stationary, compare_typed)
+        if checkpoints:
+            continue
         if decoded is None:
             last.pop((c, g), None)
             if spawn is not None:
                 unjoined[cls] += 1
             continue
-        location, velocity, _width = decoded
+        location, velocity = decoded["location"], decoded["linear_velocity"]
         packed = location.get("packed") if location.get("scaled") else None
         if spawn is not None:
             if packed is None:
@@ -224,6 +242,8 @@ def verdict(declared, m: dict, s: ClassStats) -> tuple[str, bool]:
         level = m["level"] if m["clean"] else "not clean"
         return f"{state}, {level}, rotator {m['width'] or 'inconsistent'}", False
     rotator, level = declared
+    if s.wrong_identity:
+        return f"FAILED: {s.wrong_identity} wrong movement identities", True
     if rotator == "Stationary":
         if s.stationary != s.rows or s.rotator["either"] != s.rows:
             return "FAILED: not every row matches the stationary layout", True
@@ -231,6 +251,8 @@ def verdict(declared, m: dict, s: ClassStats) -> tuple[str, bool]:
         return f"FAILED: {rotator} does not consume every row", True
     if s.typed < s.rows:
         return f"FAILED: {s.rows - s.typed} of {s.rows} rows have no typed value", True
+    if s.mismatches:
+        return f"FAILED: {s.mismatches} of {s.compared} typed values disagree", True
     if m["level"] is None:
         return "typed, no joins", False
     if not m["clean"]:
@@ -250,21 +272,29 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("roots", nargs="+", type=Path)
     parser.add_argument("--require-all", action="store_true",
                         help="require every typed class and a usable spawn join except for Paprika")
+    parser.add_argument("--compare-typed", action="store_true", help="compare each declared movement rendering")
+    parser.add_argument("--checkpoints", action="store_true", help="also validate saved movement layouts")
     args = parser.parse_args(argv)
     try:
         exports = discover_exports(args.roots)
         declared = declared_types()
         stationary = {g for g, t in declared.items() if isinstance(t, tuple) and t[0] == "Stationary"}
         stats: dict[str, ClassStats] = {}
+        snapshots: dict[str, ClassStats] = {}
         unjoined = Counter()
-        rows = sum(read_export(export, stats, unjoined, stationary) for export in exports)
+        rows = 0
+        for export in exports:
+            rows += read_export(export, stats, unjoined, stationary, declared=declared, compare_typed=args.compare_typed)
+            if args.checkpoints:
+                read_export(export, snapshots, Counter(), stationary, declared=declared,
+                            compare_typed=args.compare_typed, checkpoints=True)
     except (KeyError, OSError, TypeError, ValueError, pa.ArrowException) as exc:
         console(f"FAILED: {exc}", file=sys.stderr)
         return 2
     builds = set().union(*(s.builds for s in stats.values())) if stats else set()
     print(f"exports {len(exports)}, builds {len(builds)}, {FIELD} rows {rows:,}, "
           f"classes {len(stats)}")
-    if not rows:
+    if not rows and not snapshots:
         print(f"FAILED: no {FIELD} row", file=sys.stderr)
         return 2
     print("class | rows | typed | joins (builds) | opens unjoined | unscaled | ratio p1/p50/p99 | "
@@ -282,6 +312,18 @@ def main(argv: list[str] | None = None) -> int:
                 f"{fmt(m['worst'], '.4f')} | {fmt(m['speed'], '.2f')} ({len(s.steps)}) | {rot} | "
                 f"{sums} | {text} | {group}")
     typed = {group for group, d in declared.items() if isinstance(d, tuple)}
+    for group, s in sorted(snapshots.items()):
+        text, fails = verdict(declared.get(group), measure(s), s)
+        if fails:
+            failed += 1
+            console(f"checkpoint {group}: {text}", file=sys.stderr)
+    for label, data in (("main", stats), ("checkpoint", snapshots)):
+        if data and (args.compare_typed or args.checkpoints):
+            counts = Counter()
+            for s in data.values():
+                counts.update({k: getattr(s, k) for k in ("rows", "compared", "mismatches", "ambiguous_values")})
+            print(f"{label}: {len(data)} classes, {counts['rows']:,} rows, {counts['compared']:,} compared, "
+                  f"{counts['mismatches']:,} mismatches, {counts['ambiguous_values']:,} conflicting layouts")
     missing = typed - stats.keys()
     no_join = {group for group in typed & stats.keys() if not stats[group].joins}
     independent = no_join.intersection(PAPRIKA_CLASSES)

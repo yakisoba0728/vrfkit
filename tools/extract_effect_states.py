@@ -35,11 +35,14 @@ from wire_bits import WireError
 INPUTS = (*combat_stream.INPUTS, "events.parquet")
 SOURCES = source_files(__file__)
 OUTPUTS = ("commands", "snapshots", "communications", "spike", "history", "links", "custody", "unmatched_haloes",
-           "releases", "charges", "plants", "attempts", "registrations", "signals", "pings", "unmatched_pulses")
+           "releases", "charges", "plants", "attempts", "registrations", "signals", "pings", "unmatched_pulses",
+           "spike_ownership")
 COUNTS = (*OUTPUTS, "rejected", "selected_rows", "command_rows", "snapshot_rows", "communication_rows",
           "spike_rows", "checkpoint_rows", "initial_items", "checkpoint_items", "repeat_stops",
           "transfers", "projectile_links", "release_evidence", "plant_events", "attempt_stops",
-          "controlled_pawns", "attributed_pings", "controlled_pings", "preceding_signals", "following_signals")
+          "controlled_pawns", "attributed_pings", "controlled_pings", "preceding_signals", "following_signals",
+          "spike_proxy_links", "spike_unattributed", "spike_prior", "spike_prior_same_tick_close", "spike_same_tick_before",
+          "spike_same_tick_after", "spike_missing", "spike_ambiguous")
 ROW_COUNTS = {"commands": "command_rows", "communications": "communication_rows",
               "snapshots": "snapshot_rows", "spike": "spike_rows"}
 
@@ -66,7 +69,7 @@ class States(Report):
         self.people = Participants(roster, team.Decoder(*args))
         self.timeline = Timeline()
         self.custody = Custody(self.effects)
-        self.projectiles = Projectiles(self.custody.gear)
+        self.projectiles = Projectiles(self.custody.gear, (spike.BOT,))
         self.charges = Charges(charge.Decoder(*args), self.custody.gear)
         self.signals = Signals()
         self.records = Records(spike.Decoder(*args), plants)
@@ -141,7 +144,10 @@ class States(Report):
             if kind == "communications":
                 value["participants"] = self.people.communication(event, first, i)
             elif kind == "spike" and event.get("character_net_guid"):
-                value["participant"] = self.people.find(event["character_net_guid"], first, i)
+                person = self.people.spike(event, first, i, self.projectiles.origins)
+                value["participant"] = person
+                self.counts["spike_unattributed"] += person is None
+                self.counts["spike_proxy_links"] += bool(person and "proxy_instigator_row_ordinal" in person)
         self.emit(kind, value)
 
     def read(self, export, with_checkpoints):
@@ -191,6 +197,9 @@ class States(Report):
         for rec in self.records.attempts():
             self.counts["attempt_stops"] += rec["stop_row_ordinal"] is not None
             self.emit("attempts", rec)
+        for rec in self.records.ownership(self.custody):
+            self.counts["spike_" + rec["basis"]] += 1
+            self.emit("spike_ownership", rec)
         for rec in self.people.pawns.registrations():
             self.counts["controlled_pawns"] += rec["evidence"] is not None
             self.emit("registrations", rec)

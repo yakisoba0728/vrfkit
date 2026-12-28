@@ -1,79 +1,16 @@
 #!/usr/bin/env python3
-"""Report, per game build, whether each name-keyed overlay entry is still declared.
+"""Check overlay declarations across builds in one region, including checkpoints.
 
-Almost every typed value vrfkit emits is keyed on something the replay
-declares. A patch that moves, renames or stops replicating it breaks nothing
-loudly: the key stops matching, the rows arrive untyped and `Decode errors: 0`
-holds (Cypher's tripwire moved from `.../Gumshoe/S0/Ability_E/` to
-`.../Ability_4/` between 13.00 and 13.01). Only declarations are read: the
-manifest's `net_field_export_groups` and, when present, the checkpoint
-`checkpoint_export_groups` / `checkpoint_export_fields` tables joined on
-(`checkpoint_index`, `group_ordinal`). Nothing is decoded; no game install is
-read.
+Resolve aliases, remaps and measured route roots in Rust order. Search for
+moved groups by name or rare shared declarations and compare their resolved
+types. Nested tables and individual RPC or blob schemas are out of scope.
 
-Entries, parsed from the Rust sources on every run (a count that disagrees
-with the array length its source declares fails):
+For k sightings in c prior exports, the chance of zero in m more is
+C(c+m-k, m) / C(c+m, m). Require MIN_CONTEXT and p <= ALPHA before
+reporting loss. Include preceding builds in the selected roots.
 
-  table     `OVERLAY_TABLE` (table.rs): (group, field name) -> type
-  handle    `OVERLAY_HANDLE_TABLE` (table.rs): (group, handle) -> field name
-  scoped    `SCOPED_TYPES` (scoped_types.rs): (name, group, checksum) -> type
-  checksum  `CHECKSUM_TYPES` (checksum_table.rs): checksum -> type
-  route     measured property, RPC parameter and nested array declarations
-            in `measured_routes!` (sink/measured_routes.rs)
-  remap     the class groups `KNOWN_SUBOBJECT_CLASS_PATHS` (sink/paths.rs)
-            routes components to, read through `check_component_remaps`
-  alias     the source groups of `GROUP_ALIASES` (overlay.rs)
-
-Not covered: the handle-keyed member tables of the array routes, the
-`MulticastRespondToValidMapClick` gate and the life-change schemas in
-sink/rpc.rs, the `struct_blob_kind` names, and the effect-blob parameter names
-(vrf-decode/src/effect.rs).
-
-`table` entries match in `resolve_entry`'s order (overlay_mirror), so `Role` /
-`RemoteRole`, declared as `215` / `216`, count only through a handle entry; a
-real name at a mapped handle the table does not know is a conflict, as in
-overlay.rs. Per (entry, build) an entry is declared, field-missing (its group
-is; for a checksum, a group carrying it anywhere in the input) or not observed.
-
-Each build is compared with its REFERENCE WINDOW: the builds before it, newest
-first, until they hold `REFERENCE_REPLAYS` replays (13.00 alone is one replay
-without the old tripwire groups). An entry declared there and not in the build
-is field-missing (its group still is), moved (the group is gone and a
-SUCCESSOR appears: a new group of the same kind whose class name is the same,
-differs in one `_` token of at most `SHORT_TOKEN` characters, or declares one
-of the old group's (name, checksum) pairs that at most `RARE_PAIR_GROUPS`
-reference groups declare), or vanished. A move is `covered` when the
-successor's field resolves to the entry's own type, `lost` otherwise. `drift`
-(a table or handle entry declared under a checksum its single-checksum
-reference never carried) and `conflicts` are reported, never failed.
-
-An absence is EVIDENCE when p <= `ALPHA` -- the chance that the build's `m`
-replays all miss the `k` of `c` reference replays declaring it, C(c+m-k, m) /
-C(c+m, m) -- and the build has `MIN_CONTEXT` such replays; otherwise it is
-weak and never fails. On the 1,018-replay corpus (24 builds) the largest
-evidenced p was 1.9e-4 and the smallest weak one 0.0165.
-
-Exit 1 on an evidenced field-missing entry or lost move not listed with its
-reason in `tools/fixtures/entry_survival_expected.json`, on a listed item for a
-judgeable build that matches nothing (STALE), a checkpoint field joining no one
-group, a main-stream field without a name or checksum, and a Rust table that
-does not parse. A build is judgeable when it is after the first and has
-`MIN_CONTEXT` replays; a listed item naming any other build is not applicable,
-and one naming a build of another region is filtered out and counted.
-Exit 2 when there is nothing to judge: no export, no declarations, a build with
-no version, fewer than two builds, no judgeable build, or no (entry, build)
-pair judged. A new build is judged
-against the builds before it, so export it into the same --root as they are.
-
-A regional build (`release-china-13.11`) is a separate lineage: it is not
-judged against the global builds, and the two cannot be ordered together. A run
-judges one region (`--region`, default `global`); exports of any other region
-are skipped, counted and listed per build in the report, never dropped quietly.
-
-Usage:
-    python tools/check_entry_survival.py --root <exports-root> [--root ...]
-    python tools/check_entry_survival.py --root <root> --show 'Gumshoe'
-    python tools/check_entry_survival.py --root <root> --json report.json
+Exit 1 for unexpected loss, uncovered moves, stale exceptions or malformed
+input. Exit 2 for insufficient evidence.
 """
 
 from __future__ import annotations
@@ -597,9 +534,8 @@ def _span(builds: list[str]) -> str:
 
 
 def summary_lines(tally_: Tally, judgement: Judgement) -> list[str]:
-    lines = ["states per build: declared / field-missing / not observed"]
     head = f"{'build':<6} {'replays':>7}  " + "  ".join(f"{k:>16}" for k in KINDS)
-    lines.append(head)
+    lines = ["states per build: declared / field-missing / not observed", head]
     for b in tally_.builds:
         c = judgement.per_build[b]
         cells = []
@@ -658,8 +594,7 @@ def _by_group(findings):
     return groups
 
 
-def _move_lines(lines, evidenced):
-    moved = [f for f in evidenced if f.category == "moved"]
+def _move_lines(lines, moved):
     groups = _by_group(moved)
     lost = sum(f.coverage != "covered" for f in moved)
     lines.append("")
@@ -680,8 +615,7 @@ def _move_lines(lines, evidenced):
                          f"{f.entry.name or '-'}: {f.coverage_detail}")
 
 
-def _vanished_lines(lines, evidenced):
-    vanished = [f for f in evidenced if f.category == "vanished"]
+def _vanished_lines(lines, vanished):
     vgroups = _by_group(vanished)
     lines.append("")
     lines.append(f"vanished with evidence, no successor found (reported, never failed): "
@@ -692,10 +626,12 @@ def _vanished_lines(lines, evidenced):
 
 
 def finding_lines(judgement: Judgement, verbose: bool) -> list[str]:
-    lines = []
-    evidenced = [f for f in judgement.findings if f.evidenced]
-    missing = [f for f in evidenced if f.category == "field-missing"]
-    lines.append(f"structural findings (field-missing with evidence): {len(missing)}")
+    evidenced, weak = collections.defaultdict(list), []
+    for finding in judgement.findings:
+        target = evidenced[finding.category] if finding.evidenced else weak
+        target.append(finding)
+    missing = evidenced["field-missing"]
+    lines = [f"structural findings (field-missing with evidence): {len(missing)}"]
     for f in missing:
         lines.append(f"  {short(f.build)}  {_verdict(f):<8} {f.entry.label}")
         lines.append(f"         {_counts(f)}; new in the group this build: "
@@ -704,10 +640,9 @@ def finding_lines(judgement: Judgement, verbose: bool) -> list[str]:
         if f.expected is not None:
             lines.append(f"         listed: {f.expected['reason']}")
 
-    _move_lines(lines, evidenced)
-    _vanished_lines(lines, evidenced)
+    _move_lines(lines, evidenced["moved"])
+    _vanished_lines(lines, evidenced["vanished"])
 
-    weak = [f for f in judgement.findings if not f.evidenced]
     wc = collections.Counter(f.category for f in weak)
     lines.append("")
     lines.append(f"weak findings (too few replays, or p > {ALPHA:g}; never failed): "
@@ -807,9 +742,7 @@ def _print_results(t, catalog, stats, judgement, judgeable, verbose, show):
         console(line)
     dead = never_declared(t, catalog)
     dc = collections.Counter(e.kind for e in dead)
-    print()
-    print("never declared in any build of the input: "
-          + ", ".join(f"{dc[k]} {k}" for k in KINDS))
+    print("\nnever declared in any build of the input: " + ", ".join(f"{dc[k]} {k}" for k in KINDS))
     if verbose:
         for e in dead:
             console(f"  {e.label}")

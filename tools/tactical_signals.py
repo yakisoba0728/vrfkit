@@ -12,7 +12,7 @@ from combat_reports import _typed
 from continuous_effects import SUFFIX, parameters, same_coordinates, signature
 from continuous_values import scalar, small, transform
 from controlled_pawns import PAWNS
-from export_scan import release_builds
+from hold_interactions import ACTIVE, state_routes
 from inventory_slots import BUILDS, row_reference
 from life_calls import EARLY, route
 from player_identity import PLAYER_STATE_GROUPS
@@ -25,9 +25,6 @@ ALARM = "SoundTheAlarm"
 END = "MulticastEndRound"
 PHASE = "MulticastSetPhase"
 SIGHTINGS = "SpottedCharactersOnDeath"
-ACTIVE = "bUltimateActive"
-_ACTIVE_212 = release_builds("11.06 11.07 11.08 11.09 11.10")
-_ACTIVE_197 = release_builds("11.11 12.00 12.01 12.02 12.03 12.04 12.05")
 CALLER = ALARM + ".CallingCharacter"
 SCORE = "/Script/ShooterGame.PlayerScoreComponent"
 CLUTCH = ("/Game/ClutchCeremony.ClutchCeremony_C", "/Game/Ceremonies/ClutchCeremony.ClutchCeremony_C")
@@ -111,8 +108,7 @@ def _property(roster, name, row):
     if name != "Score" and (path != group or obj is not None):
         raise WireError("property_owner")
     if name == ACTIVE:
-        slot = 212 if roster.build in _ACTIVE_212 else 197 if roster.build in _ACTIVE_197 else 200
-        if roster.build not in OBSERVED or h != slot or actor not in roster.states:
+        if roster.build not in OBSERVED or h != state_routes(roster.build)[ACTIVE][0] or actor not in roster.states:
             raise WireError("ultimate_slot")
     if name in ("bShouldDisplayCeremony", ACTIVE):
         _typed(row, "value_bool")

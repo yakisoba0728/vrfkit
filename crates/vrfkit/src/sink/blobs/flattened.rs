@@ -13,10 +13,12 @@ use super::leaves::decode_leaf;
 use super::nested::{
     EFFECT_LOCATIONS_ARRAY, decode_effect_locations, decode_nested, effect_locations_declared,
 };
-use super::rules::{LEAF_RULES, Leaf, combat_report_fallback, leaf_rule, rule_handles};
+use super::rules::{
+    LEAF_RULES, Leaf, LeafRule, blind_rules, combat_report_fallback, leaf_rule, rule_handles,
+};
 use super::single_object::single_object_array_spec;
 use super::{ArrayKind, declared_at, declared_names};
-use crate::groups::BOMB_COMBAT_REPORT;
+use crate::groups::{BOMB_COMBAT_REPORT, blind_members, declares};
 use crate::sink::{ArrayDecoders, ExportSink, ExportStats, MeasuredArrayRoute, TABLE};
 
 /// One entry per leaf of a walk, in walk order. `None` leaves it untyped.
@@ -109,11 +111,38 @@ impl ExportSink<'_> {
             if !self.admits(route) {
                 return;
             }
+            if matches!(
+                route,
+                MeasuredArrayRoute::VisibleCharacterOverrides | MeasuredArrayRoute::ActiveBlinds
+            ) && parent_handle != 2
+            {
+                self.stats.array_leaf_refusals += 1;
+                return;
+            }
             if let Some(spec) = single_object_array_spec(route) {
                 self.emit_single_object_array(decoder, parent_handle, raw, bit_count, spec);
                 return;
             }
         }
+        let group = self.cache.get_group_by_path(&self.current_group_path);
+        let blinds;
+        let rules: &[LeafRule] = if route == Some(MeasuredArrayRoute::ActiveBlinds) {
+            let Some(layout) = self.array_routes.effects else {
+                return;
+            };
+            // Even a partial update must agree with the complete indexed layout.
+            if layout.source_id() == vrf_decode::continuous_effects::EffectSource::IndexedZero
+                && (!group.is_some_and(|g| declares(g, 3, &blind_members(layout.source_first())))
+                    || layout.decode_blinds(raw, bit_count).is_err())
+            {
+                self.stats.array_leaf_refusals += 1;
+                return;
+            }
+            blinds = blind_rules(layout);
+            &blinds
+        } else {
+            LEAF_RULES
+        };
         let (schema, array_bits) = match kind {
             ArrayKind::Rounds if self.release_1310_layouts() => {
                 (Some(&COMBAT_ROUNDS_SCHEMA_1310), bit_count)
@@ -121,14 +150,14 @@ impl ExportSink<'_> {
             ArrayKind::Rounds => (Some(&COMBAT_ROUNDS_SCHEMA), bit_count),
             ArrayKind::AbilityCasts => (Some(&ABILITY_CASTS_SCHEMA), bit_count),
             ArrayKind::Measured(route) => {
-                let Some(array_bits) = measured_array_bits(route, raw, bit_count, self.stats)
+                let Some(array_bits) =
+                    measured_array_bits(route, rules, raw, bit_count, self.stats)
                 else {
                     return;
                 };
                 (None, array_bits)
             }
         };
-        let group = self.cache.get_group_by_path(&self.current_group_path);
         let names = declared_names(group);
         let mut walk = ArrayDecodeStats::default();
         // Only a preflighted, counted trailer can shorten the window. The
@@ -154,7 +183,7 @@ impl ExportSink<'_> {
             &names,
             group,
             (&self.current_group_path, self.current_group_hash),
-            kind,
+            (kind, rules),
             !self.release_1310_layouts(),
             &mut self.stats.array_leaf_refusals,
         );
@@ -229,6 +258,7 @@ impl ExportSink<'_> {
 /// count to walk. `None` keeps only the raw parent; the reason is counted here.
 fn measured_array_bits(
     route: MeasuredArrayRoute,
+    rules: &[LeafRule],
     raw: &[u8],
     bit_count: u32,
     stats: &mut ExportStats,
@@ -249,7 +279,7 @@ fn measured_array_bits(
     }
     // Require declared handles and explicit terminators on these routes.
     if route.requires_exact_members()
-        && !strict_nested_array_preflight(raw, array_bits, &rule_handles(LEAF_RULES, route))
+        && !strict_nested_array_preflight(raw, array_bits, &rule_handles(rules, route))
     {
         stats.array.errors += 1;
         return None;
@@ -272,7 +302,7 @@ fn type_leaves(
     names: &[Option<&str>],
     group: Option<&NetFieldExportGroup>,
     (group_path, group_hash): (&str, GroupHashState),
-    kind: ArrayKind,
+    (kind, rules): (ArrayKind, &[LeafRule]),
     legacy: bool,
     refusals: &mut u64,
 ) -> Leaves {
@@ -296,14 +326,14 @@ fn type_leaves(
                     resolved
                 }
             };
-            leaf_for(kind, f, name, group, resolved, legacy, refusals)
+            leaf_for((kind, rules), f, name, group, resolved, legacy, refusals)
         })
         .collect()
 }
 
 /// One leaf's type, from what the overlay `resolved` for it.
 fn leaf_for(
-    kind: ArrayKind,
+    (kind, rules): (ArrayKind, &[LeafRule]),
     field: &FlattenedField,
     name: Option<&str>,
     group: Option<&NetFieldExportGroup>,
@@ -333,7 +363,7 @@ fn leaf_for(
         .and_then(|group| group.get_field(field.handle))
         .map(|field| field.compatible_checksum);
     leaf_rule(
-        LEAF_RULES,
+        rules,
         route,
         field.handle,
         field.bit_count,

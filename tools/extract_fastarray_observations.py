@@ -19,7 +19,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
-from atomic_io import load_manifest, run_report_cli, staged_output, write_line
+from atomic_io import load_manifest, report_tool, write_line
 from domain_report import stream_hashes
 from export_scan import SAMPLED_26, SAMPLED_29, release_builds
 from wire_bits import (RAW_FIELDS as COLUMNS, VALUE_COLUMNS, Bits as _Bits, InputError, WireError,
@@ -41,11 +41,9 @@ ROUTES = {
 ROUTE_BY_IDENTITY = {identity: route for route, identity in ROUTES.items()}
 STREAMS = ("fields", "checkpoint_fields")
 
-#: (route, stream) -> builds whose windows were all walked exactly, in
-#: agreement with an independent reader: measured, not supported. Another build
-#: rejects as `unvalidated_build`, an empty set as `unvalidated_*_route`, and
-#: the exit is nonzero. cnc_h1 has no 12.10/12.11 or checkpoint windows; its
-#: 13.00 entry rests on six windows (docs/GAS_AND_PATCHVOLUME_INVESTIGATION.md).
+# Admit only windows checked by an independent reader. The cnc_h1 route
+# has no checkpoint, 12.10 or 12.11 evidence. Its six 13.00 windows are
+# documented in docs/GAS_AND_PATCHVOLUME_INVESTIGATION.md.
 ACCEPTED_BUILDS = {
     ("cnc_h1", "fields"): SAMPLED_26 | release_builds("13.00"),
     ("cnc_h1", "checkpoint_fields"): frozenset(),
@@ -177,42 +175,48 @@ def tally(counts: Counter, prefix: str, record: dict) -> None:
     counts[prefix + "raw_fields"] += sum(len(item["fields"]) for item in structure["changed_items"])
 
 
+def _write(export_dir: Path, stage: Path) -> dict:
+    manifest = load_manifest(export_dir)
+    if not isinstance(manifest.get("replay_build"), str):
+        raise ValueError("manifest must declare a replay_build string")
+    build = manifest["replay_build"]
+    counts, reasons = empty_counts(), Counter()
+    output = stage / "observations.ndjson"
+    with output.open("w", encoding="utf-8", newline="\n") as handle:
+        for stream in STREAMS:
+            path = export_dir / f"{stream}.parquet"
+            unselected = [0]
+            with closing(selected_rows(path, stream == "checkpoint_fields", unselected)) as rows:
+                for ordinal, row in rows:
+                    record = observation(row, ordinal, stream, build)
+                    counts[stream + "_rows"] += 1
+                    tally(counts, "", record)
+                    tally(counts, f"{record['route']}.{stream}.", record)
+                    if record["structure"] is None:
+                        reasons[record["status"]] += 1
+                    write_line(handle, record)
+            counts[f"unselected_route_name.{stream}.rows"] += unselected[0]
+    return {"schema_version": SCHEMA_VERSION, "replay_build": build,
+            "routes": {route: {"group_path": group, "field_name": name, "handle": ROUTE_HANDLE}
+                       for route, (group, name) in ROUTES.items()},
+            "counts": dict(counts), "rejection_reasons": dict(reasons),
+            **stream_hashes(stage, __file__, "observations", extractor=Path(__file__).name,
+                            wire_bits="wire_bits.py"),
+            "scope": "Numeric FastArray boundaries; no field names, gameplay meanings, casts, or player attribution."}
+
+
+def _rejected(receipt):
+    return receipt["counts"]["rejected"]
+
+
+_extract, main = report_tool(
+    __doc__, "fastarray", ("manifest.json", *(f"{s}.parquet" for s in STREAMS)), _write,
+    prefix=".fastarray-", out_help="New directory outside the export", summaries=("counts",),
+    error_detail=True, failure=_rejected)
+
+
 def extract(export_dir: Path, out_dir: Path) -> dict:
-    def write(stage: Path) -> dict:
-        manifest = load_manifest(export_dir)
-        if not isinstance(manifest.get("replay_build"), str):
-            raise ValueError("manifest must declare a replay_build string")
-        build = manifest["replay_build"]
-        counts, reasons = empty_counts(), Counter()
-        output = stage / "observations.ndjson"
-        with output.open("w", encoding="utf-8", newline="\n") as handle:
-            for stream in STREAMS:
-                path = export_dir / f"{stream}.parquet"
-                unselected = [0]
-                with closing(selected_rows(path, stream == "checkpoint_fields", unselected)) as rows:
-                    for ordinal, row in rows:
-                        record = observation(row, ordinal, stream, build)
-                        counts[stream + "_rows"] += 1
-                        tally(counts, "", record)
-                        tally(counts, f"{record['route']}.{stream}.", record)
-                        if record["structure"] is None:
-                            reasons[record["status"]] += 1
-                        write_line(handle, record)
-                counts[f"unselected_route_name.{stream}.rows"] += unselected[0]
-        return {"schema_version": SCHEMA_VERSION, "replay_build": build,
-                "routes": {route: {"group_path": group, "field_name": name, "handle": ROUTE_HANDLE}
-                           for route, (group, name) in ROUTES.items()},
-                "counts": dict(counts), "rejection_reasons": dict(reasons),
-                **stream_hashes(stage, __file__, "observations", extractor=Path(__file__).name,
-                                wire_bits="wire_bits.py"),
-                "scope": "Numeric FastArray boundaries; no field names, gameplay meanings, casts, or player attribution."}
-    return staged_output(export_dir, out_dir, ("manifest.json", *(f"{s}.parquet" for s in STREAMS)),
-                         write, prefix=".fastarray-")
-
-
-def main(argv=None) -> int:
-    return run_report_cli(__doc__, extract, "fastarray", argv, out_help="New directory outside the export",
-                          summaries=("counts",), error_detail=True, failure=lambda r: r["counts"]["rejected"])
+    return _extract(export_dir, out_dir)
 
 
 if __name__ == "__main__":

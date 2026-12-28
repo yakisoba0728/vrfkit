@@ -40,7 +40,7 @@ SINK_NET_EQUAL = summary_counters.SINK_NET_EQUAL
 NET_COUNTS = sorted({*NET_ZERO, "content_blocks", "skipped_bits", "rpc_stream_failures",
                      "unresolved_rpc_payloads_preserved"})
 SINK_COUNTS = sorted({*SINK_ZERO, *CHECKPOINT_SINK_ZERO, *baseline.SINK_TALLY_KEYS, "movement_fast_forward_flags",
-                      "overlay_decoded_ok", "overlay_raw_or_skip", "overlay_not_in_table", "overlay_no_field_name",
+                      *summary_counters.OVERLAY_SUMMARY,
                       "struct_blobs_decoded", "overlay_handle_conflicts_refused", "cnc_bruteforce_payloads_attempted"})
 
 
@@ -94,9 +94,7 @@ def manifest_counts(manifest):
         if lost != 0:
             failures.append(f"{prefix}_rpc_loss={lost}")
         counts[f"{prefix}_overlay_offered"] = sum(
-            counts[f"{prefix}_{key}"] for key in
-            ("overlay_decoded_ok", "overlay_decoded_err", "overlay_raw_or_skip",
-             "overlay_not_in_table", "overlay_no_field_name"))
+            counts[f"{prefix}_{key}"] for key in summary_counters.OVERLAY_SUMMARY)
     counts["checkpoint_chunks"] = require_count(checkpoints, "checkpoint_chunks")
     if not counts["main_content_blocks"]:
         failures.append("no main content blocks")

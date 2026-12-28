@@ -155,7 +155,7 @@ impl Layout {
             // header against all 37 slots while it is still available.
             (AbilitiesAndBuffs | Chained, Some(reader)) => {
                 let body = effects::class_net_cache_body(reader)?;
-                require(super::matches_payload(body, raw, row.bit_count))?;
+                require(body.matches_remaining(raw, row.bit_count.into()))?;
                 effects::decode(raw, row.bit_count, Window::Body)?
             }
             (Named, None) => effects::decode(raw, row.bit_count, Window::Body)?,

@@ -5,8 +5,9 @@ The input directories contain fields.parquet. Every matching parent is checked
 for explicit array/element terminators, exact bit consumption, known member
 handles, and the member widths the descriptors declare (pinned in ROUTES).
 Blind member handles are read from each export's manifest by name and checksum
-(11.06 orders EffectID and SourceID differently). Exit 1 on any failure, else 2
-when no export holds a row of either route.
+(older builds swap EffectID and SourceID). Predicted paths require ordered
+complete points with strictly increasing times from zero. Exit 1 on any
+failure, else 2 when no export holds a row of either route.
 """
 
 from __future__ import annotations
@@ -15,11 +16,13 @@ import argparse
 from collections import Counter
 import math
 from pathlib import Path
+from typing import NamedTuple
 
 import pyarrow as pa
 import pyarrow.compute as pc
 
 from atomic_io import console, load_manifest
+from blind_manager import shape_issue
 from replication_schema import main_declarations
 from validate_type_evidence import Bits, fname
 from wire_bits import (FIELD_LABELS, GROUP_COORDINATES, OBJECT_COORDINATES, VALUE_COLUMNS, array_window, iter_selected,
@@ -101,11 +104,37 @@ def member_value(handle: int, data: bytes, width: int, path_point: bool):
     return result
 
 
-def inspect(row: dict, spec: dict) -> tuple[int, Counter, dict]:
+class PathPoint(NamedTuple):
+    elapsed_seconds: float
+    location: tuple[float, float, float]
+    velocity: tuple[float, float, float]
+
+
+def _prediction(size, children):
+    if not size or len(children) != size * 3:
+        raise ValueError(f"{len(children)} members for {size} path points")
+    points = []
+    leaves = iter(children.items())
+    for index in range(size):
+        values = []
+        for name, _, _ in ROUTES[PATH].values():
+            key, leaf = next(leaves)
+            if key != f"{PATH[1]}[{index}].{name}":
+                raise ValueError("path points or members out of order")
+            values.append(leaf[-1])
+        point = PathPoint(*values)
+        if (not points and point.elapsed_seconds != 0
+                or points and point.elapsed_seconds <= points[-1].elapsed_seconds):
+            raise ValueError("path elapsed time must increase strictly from zero")
+        points.append(point)
+    return tuple(points)
+
+
+def _decode(row, spec, *, build=None):
     raw, count = row["raw_bits"], row["bit_count"]
     if not valid_window(raw, count):
         raise ValueError("invalid raw_bits or bit_count")
-    (_, seen, leaves), trailer = array_window(raw, count, spec, canonical=True)
+    (size, seen, leaves), trailer = array_window(raw, count, spec, canonical=True)
     path_point = row["field_name"].startswith("MulticastSetPath.")
     if trailer and (path_point or seen):
         raise ValueError("only an empty ActiveBlinds delta admits a zero trailer")
@@ -118,9 +147,40 @@ def inspect(row: dict, spec: dict) -> tuple[int, Counter, dict]:
         column, value = member_value(CANONICAL[path_point, name], data, width, path_point)
         children[child_name] = (handle, width, data, column, value)
         observations[(handle, width)] += 1
-    if path_point and len(children) != seen * 3:
-        raise ValueError(f"{len(children)} members for {seen} elements")
-    return seen, observations, children
+    points = _prediction(size, children) if path_point else ()
+    issue = None
+    if not path_point:
+        issue = shape_issue(size, seen, trailer, build=build, leaves=leaves if spec == ROUTES[BLINDS] else None)
+        if len({j for j, *_ in leaves}) != seen:
+            issue = "blind_profile_empty_item"
+        elif any(a[:2] >= b[:2] for a, b in zip(leaves, leaves[1:])):
+            issue = "blind_profile_member_order"
+    return (seen, observations, children), points, issue
+
+
+def inspect(row: dict, spec: dict) -> tuple[int, Counter, dict]:
+    """Inspect array syntax, including unmeasured empty-delta layouts."""
+    return _decode(row, spec)[0]
+
+
+def inspect_blind(row, spec, *, build=None):
+    """Return syntax observations and an independent measured-shape refusal, if any."""
+    if (row.get("group_path"), row.get("field_name"), row.get("compatible_checksum")) != BLINDS:
+        raise ValueError("wrong ActiveBlinds route")
+    parsed, _, issue = _decode(row, spec, build=build)
+    return parsed, issue
+
+
+def projectile_path(row: dict) -> tuple[PathPoint, ...]:
+    """Read the prediction in one MulticastSetPath parent, in wire order.
+
+    For an export, check declared_specs first. Points are relative to the
+    path start and do not establish observed positions, bounces or impacts.
+    """
+    if (row.get("group_path") != PATH[0] or row.get("field_name") != PATH[1]
+            or type(row.get("compatible_checksum")) is not int or row["compatible_checksum"] != PATH[2]):
+        raise ValueError("wrong projectile path route")
+    return _decode(row, ROUTES[PATH])[1]
 
 
 def _blind_spec(members: dict) -> dict:
@@ -140,13 +200,17 @@ def _blind_spec(members: dict) -> dict:
 
 
 def declared_specs(export: Path) -> tuple[dict, dict]:
-    """`(specs, problems)`: the member spec each route of one export is read
-    with, and `{route, or None for the manifest: why}` for the unusable ones."""
+    """Return route specifications and problems keyed by route or None for the manifest."""
+    return _export_specs(export)[:2]
+
+
+def _export_specs(export):
     specs = {PATH: ROUTES[PATH]}
     try:
-        groups = main_declarations(load_manifest(export), paths={BLINDS[0], PATH_GROUP})
+        manifest = load_manifest(export)
+        groups = main_declarations(manifest, paths={BLINDS[0], PATH_GROUP})
     except (OSError, TypeError, ValueError) as exc:
-        return specs, {None: exc}
+        return specs, {None: exc}, None
     problems = {}
     try:
         specs[BLINDS] = _blind_spec(groups[BLINDS[0]])
@@ -160,7 +224,7 @@ def declared_specs(export: Path) -> tuple[dict, dict]:
         if observed is not None and observed.get(handle) != declaration:
             problems[PATH] = ValueError(f"{label} handle {handle}: {observed.get(handle)} != {declaration}")
             break
-    return specs, problems
+    return specs, problems, manifest.get("replay_build")
 
 
 def compare_children(parent: dict, expected: dict, emitted: list[dict]) -> None:
@@ -198,7 +262,7 @@ def compare_children(parent: dict, expected: dict, emitted: list[dict]) -> None:
             raise ValueError(f"{name}: multiple typed columns")
 
 
-def relevant_rows(export: Path, compare_typed: bool):
+def relevant_rows(export: Path, compare_typed: bool, *, with_ordinals=False):
     columns = ["group_path", "field_name", "compatible_checksum", "bit_count", "raw_bits"]
     if compare_typed:
         columns += [*OBJECT_COORDINATES, "handle", *VALUE_COLUMNS]
@@ -215,22 +279,23 @@ def relevant_rows(export: Path, compare_typed: bool):
     def select(batch):
         return text_mask(batch, "field_name", selected_names)
 
-    for _, row in iter_selected(export / "fields.parquet", columns, select, text_columns=FIELD_LABELS):
-        yield row
+    for i, row in iter_selected(export / "fields.parquet", columns, select, text_columns=FIELD_LABELS):
+        yield (i, row) if with_ordinals else row
 
 
-def check_export(export: Path, compare_typed: bool) -> tuple[bool, Counter]:
+def check_export(export: Path, compare_typed: bool, *, require_blind_shape=False) -> tuple[bool, Counter]:
     """One export's report line; `(failed, inspected parent rows per route)`."""
     failed = False
     rows = Counter({key[1]: 0 for key in ROUTES})
     elements = Counter()
     members = Counter()
     typed = Counter({key[1]: 0 for key in ROUTES})
+    shapes = Counter()
     pending = {key[1]: [] for key in ROUTES}
-    specs, problems = declared_specs(export)
+    specs, problems, build = _export_specs(export)
     routes = {key[:2]: key for key in ROUTES}
     seen = set()
-    for row in relevant_rows(export, compare_typed):
+    for i, row in relevant_rows(export, compare_typed, with_ordinals=True):
         if compare_typed:
             child_route = next(
                 (key[1] for key in ROUTES if row["group_path"] == key[0] and row["field_name"] is not None
@@ -238,7 +303,7 @@ def check_export(export: Path, compare_typed: bool) -> tuple[bool, Counter]:
                 None,
             )
             if child_route:
-                pending[child_route].append(row)
+                pending[child_route].append((i, row))
                 continue
         key = routes.get((row["group_path"], row["field_name"]))
         if key is None:
@@ -254,9 +319,18 @@ def check_export(export: Path, compare_typed: bool) -> tuple[bool, Counter]:
             pending[key[1]].clear()
             continue
         try:
-            count, observed, expected_children = inspect(row, specs[key])
+            if key == BLINDS:
+                parsed, issue = inspect_blind(row, specs[key], build=build)
+                shapes[issue or "measured"] += 1
+                failed |= bool(issue and require_blind_shape)
+            else:
+                parsed = inspect(row, specs[key])
+            count, observed, expected_children = parsed
             if compare_typed:
-                compare_children(row, expected_children, pending[key[1]])
+                emitted = pending[key[1]]
+                compare_children(row, expected_children, [r for _, r in emitted])
+                if any(j != i - len(emitted) + k for k, (j, _) in enumerate(emitted)):
+                    raise ValueError("noncontiguous array children")
                 typed[key[1]] += len(expected_children)
         except ValueError as exc:
             failed = True
@@ -275,7 +349,7 @@ def check_export(export: Path, compare_typed: bool) -> tuple[bool, Counter]:
             failed = True
             console(f"{export}: declaration mismatch: {why}")
     console(f"{export}: rows={dict(rows)} elements={dict(elements)} "
-            f"typed_children={dict(typed)} members={dict(members)}")
+            f"typed_children={dict(typed)} members={dict(members)} blind_shapes={dict(shapes)}")
     return failed, rows
 
 
@@ -284,12 +358,14 @@ def main(argv=None) -> int:
     parser.add_argument("exports", nargs="+", type=Path)
     parser.add_argument("--require-routes", action="store_true", help="fail if either route has zero rows across all exports")
     parser.add_argument("--compare-typed", action="store_true", help="compare emitted child rows to an independent decode of parent raw bits")
+    parser.add_argument("--require-blind-shape", action="store_true",
+                        help="also require measured ActiveBlinds capacities, order and empty-update trailers")
     args = parser.parse_args(argv)
     failed = False
     total_rows = Counter()
     for export in args.exports:
         try:
-            bad, rows = check_export(export, args.compare_typed)
+            bad, rows = check_export(export, args.compare_typed, require_blind_shape=args.require_blind_shape)
         except (OSError, pa.ArrowException, KeyError, ValueError) as exc:
             failed = True
             console(f"{export}: cannot read: {exc}")

@@ -9,7 +9,7 @@ a stale baseline is how the next regression hides. `--checkpoints` times
 
 Usage:
     python tools/bench_export.py --exe ./target/release/vrfkit.exe \\
-        --replay "$VRFKIT_CORPUS_DIR/02d4d478-....vrf"
+        --replay "$REPLAY"
     python tools/bench_export.py --exe ... --replay ... [--checkpoints] --update
 """
 

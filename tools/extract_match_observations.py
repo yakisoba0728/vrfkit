@@ -1,19 +1,13 @@
 #!/usr/bin/env python3
-"""Extract conservative, joined match observations from a vrfkit export.
+"""Join match observations, purchases, equipment, results and votes.
 
-Publishes observations and their evidence, never a game metric the replay
-cannot support. PurchasedItemComponent rows are snapshots; only Money
-decreases are economic events, except those between `switchTeams` and the
-next `roundStarted` (no buy phase is open): the team-switch credit reset,
-published as `money_decreases_in_team_switch_window`, never as purchases.
+Keep purchase snapshots, requests, deliveries, payer debits and team-switch
+decreases distinct. Suppress all-zero RoundInfos start money but retain
+explicit zeros in a mixed export. Separate played results from score awards
+and compare each against completion and voting evidence.
 
-RoundInfos start money was populated through 12.03. From 12.04 through
-13.11 every start was zero. Suppress all-zero starts and count them. Keep
-explicit zeros when another start in the export is nonzero.
-
-An equip interval ends at the next inventory write or at the inventory actor's
-close, whichever comes first, and `end_boundary` names which. A `weapon_guid`
-of 0 is the wire's empty hand (a null reference), not a weapon.
+An equip interval ends at the next inventory write or actor close. A zero
+weapon_guid means an empty hand.
 """
 
 from __future__ import annotations
@@ -29,16 +23,19 @@ from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.compute as pc
-import pyarrow.parquet as pq
 
-from atomic_io import is_file, run_json_cli, sha256_file
-from domain_report import source_files
+from atomic_io import is_file, run_json_cli, sha256_file, source_hashes
+from domain_report import CHECKPOINTS, source_files
 from export_scan import is_u32
+import gun_requests
+import match_results
+import match_votes
+import player_info
 from player_identity import PLAYER_STATE_GROUPS
 from team_state import GAME
-from wire_bits import (InputError, column_records, column_rows, event_table, indexed_member, load_net_guids,
-                       optional_scalar, owner_reference, read_selected, remember_component, require_projection,
-                       require_selected_keys, require_text_columns, selected_batches, text_mask, valid_window)
+from wire_bits import (InputError, column_rows, event_table, indexed_member, iter_selected, load_net_guids,
+                       optional_scalar, owner_reference, read_selected, remember_component, require_selected_keys,
+                       text_mask, valid_window)
 
 
 _REQUIRED = ("fields.parquet", "net_guids.parquet", "events.parquet")
@@ -86,6 +83,8 @@ EVIDENCE_RULES = {
                           "one unambiguous start in this export was nonzero"),
     "defuse_completion": "events.spikeDefused is authoritative; progress is never completion",
     "purchase": "PurchasedItemComponent rows are snapshots; Money decreases are separate events",
+    "gun_requests": ("Keep the make, cancel and fulfillment in order. A same-time debit is independent "
+                     "of the matched gun, payer and recipient."),
     "money_team_switch": ("a Money decrease at or after switchTeams and before the "
                           "next roundStarted (or the end of the stream) is published "
                           "in money_decreases_in_team_switch_window, not "
@@ -193,30 +192,29 @@ def _event_times(path):
 
 
 def _observation_fields(path):
-    scalar = pa.array([*_COMPONENTS, *_ACTOR_CLASSES, SHOT_EFFECT_ID, WEAPON_RPC])
+    scalar = pa.array([*_COMPONENTS, *_ACTOR_CLASSES, SHOT_EFFECT_ID, WEAPON_RPC, player_info.FIELD,
+                       "SpawnedCharacter", "PlayerState", *match_results.ROOTS, *match_votes.CLOCKS])
+    groups = pa.array([gun_requests.CACHE, gun_requests.TEAM, *match_votes.GROUPS])
     arrays = (r"^(?:RoundInfos\[.*\]\.(?:StartOfRoundMoney|EndOfRoundMoney)"
               r"|TeamEconomy\[.*\]\.(?:LoadoutValue|AverageLoadoutValue))$")
 
     def observed(names):
-        return pc.or_kleene(pc.is_in(names, value_set=scalar),
+        return pc.or_kleene(pc.or_kleene(pc.is_in(names, value_set=scalar),
+                                         pc.starts_with(names, match_results.ARRAY)),
                             pc.match_substring_regex(names, arrays))
 
-    def mask(batch):
-        return text_mask(batch, "field_name", observed)
-
-    # Older projections lack some or all raw and nonnumeric columns.
     keys = ("time_ms", "packet_id", "actor_net_guid")
-    columns = [*keys, "object_net_guid", "group_path", "field_name", "value_i64", "value_f64"]
-    extras = dict.fromkeys(("bit_count", "raw_bits", "value_bool", "value_str"))
-    with pq.ParquetFile(path, pre_buffer=False) as source:
-        columns.extend(k for k in extras if k in source.schema_arrow.names)
-        require_projection(source, columns)
-        require_text_columns(source.schema_arrow, "group_path", "field_name")
-        missing = extras.keys() - set(columns)
-        for _, batch, selected in selected_batches(source, columns, mask):
-            require_selected_keys(batch, selected, keys, ("object_net_guid",))
-            records = column_records(batch.filter(selected))
-            yield from (extras | row for row in records) if missing else records
+    required = [*keys, "object_net_guid", "group_path", "field_name", "value_i64", "value_f64"]
+    optional = ("bit_count", "raw_bits", "value_bool", "value_str", *player_info.EXTRAS)
+
+    def mask(batch):
+        selected = pc.or_kleene(text_mask(batch, "field_name", observed),
+                                text_mask(batch, "group_path", pc.is_in, groups))
+        require_selected_keys(batch, selected, keys, ("object_net_guid",))
+        return selected
+
+    yield from iter_selected(path, [*required, *optional], mask, require_columns=required, fill_missing=optional,
+                             text_columns=("group_path", "field_name"))
 
 
 def _near(sorted_times: list[int], time_ms: int, window_ms: int) -> int:
@@ -270,6 +268,11 @@ class _Streams:
         self.money = defaultdict(list)
         self.defuse_progress = defaultdict(list)
         self.balances = defaultdict(list)
+        self.balance_rows = {}
+        self.links = []
+        self.request_evidence = []
+        self.result_rows = []
+        self.vote_rows = []
         self.team_samples = defaultdict(list)
         self.purchase_updates = defaultdict(list)
         self.owner_info_controllers = defaultdict(list)
@@ -327,7 +330,25 @@ def _scalar(row, name, slot):
 def _read_streams(export_dir: Path, path_of: dict) -> _Streams:
     streams = _Streams()
     owners = {}
-    for ordinal, row in enumerate(_observation_fields(export_dir / "fields.parquet")):
+    for ordinal, row in _observation_fields(export_dir / "fields.parquet"):
+        field = row["field_name"] or ""
+        if field in match_results.TERMINAL or field.startswith(match_results.ARRAY):
+            streams.result_rows.append((ordinal, row))
+            continue
+        if row["group_path"] in match_votes.GROUPS or field in match_votes.CLOCKS:
+            streams.vote_rows.append((ordinal, row))
+            continue
+        if row["group_path"] == gun_requests.TEAM:
+            streams.vote_rows.append((ordinal, row))
+        if gun_requests.relevant(row):
+            streams.request_evidence.append((ordinal, row))
+        if row["group_path"] in (gun_requests.CACHE, gun_requests.TEAM) or row["field_name"] in (
+                "SpawnedCharacter", "PlayerState"):
+            continue
+        if row["field_name"] == player_info.FIELD:
+            if row["group_path"] in PLAYER_STATE_GROUPS:
+                streams.links.append((ordinal, row))
+            continue
         actor, obj = row["actor_net_guid"], row["object_net_guid"]
         route = _route(row["group_path"] or "", row["field_name"])
         if route is None:
@@ -380,6 +401,7 @@ def _read_streams(export_dir: Path, path_of: dict) -> _Streams:
             streams.weapon_rpc_times[actor].append(time_ms)
         else:
             streams.balances[(actor, slot, name)].append(sample)
+            streams.balance_rows.setdefault((actor, slot, time_ms, packet_id), (ordinal, row))
     streams.shot_times.sort()
     for times in streams.weapon_rpc_times.values():
         times.sort()
@@ -591,8 +613,8 @@ def _defuse_progress(samples_by_bomb: dict, ambiguous: Counter) -> list:
     return transitions
 
 
-def _round_balances(streams: _Streams, ambiguous: Counter) -> tuple[list, int]:
-    """RoundInfos money, joined to the player state owned by the same controller."""
+def _round_balances(streams: _Streams, ambiguous: Counter, bindings) -> tuple[list, int]:
+    """Keep the direct player and controller observations independently auditable."""
     info_timelines = {info: _timeline(samples, ambiguous, "owner_info")
                       for info, samples in streams.owner_info_controllers.items()}
     player_timelines = {player: _timeline(samples, ambiguous, "player_owner")
@@ -607,15 +629,24 @@ def _round_balances(streams: _Streams, ambiguous: Counter) -> tuple[list, int]:
                 player for player, timeline in player_timelines.items()
                 if controller not in (None, 0) and _value_at(timeline, time_ms, packet_id) == controller
             ]
-            player = players[0] if len(players) == 1 else None
+            owners = [info for info, timeline in info_timelines.items()
+                      if controller and _value_at(timeline, time_ms, packet_id) == controller]
+            state = players[0] if len(players) == len(owners) == 1 else None
+            matches = bindings.prior(*streams.balance_rows[info_guid, slot, time_ms, packet_id])
+            link = player_info.reconcile(state, [matches], witnesses=players)
             join_source = "unavailable"
-            if player is not None:
-                state = ("Swiftplay_EoRCredits_PlayerState"
-                         if streams.state_groups[player] == PLAYER_STATE_GROUPS[1] else "BombPlayerState")
-                join_source = f"OwnerExclusivePlayerInfo.Owner@time -> {state}.Owner@time"
+            if link.direct and link.player:
+                join_source = "PlayerState.PlayerInfo@prior"
+            elif link.player:
+                kind = ("Swiftplay_EoRCredits_PlayerState"
+                        if streams.state_groups[link.player] == PLAYER_STATE_GROUPS[1] else "BombPlayerState")
+                join_source = f"OwnerExclusivePlayerInfo.Owner@time -> {kind}.Owner@time"
             balances.append({
                 "time_ms": time_ms, "packet_id": packet_id, "owner_exclusive_info_guid": info_guid,
-                "owner_controller_guid": controller, "player_state_guid": player, "player_join_source": join_source,
+                "owner_controller_guid": controller, "player_state_guid": link.player, "player_join_source": join_source,
+                "player_link": link.source, "controller_player_state_guid": link.controller,
+                "controller_player_state_candidates": link.controller_candidates,
+                "direct_player_state_guid": link.direct, "player_info_row_ordinals": link.ordinals,
                 "round_info_slot": slot, "value_kind": value_kind, "money": value,
             })
     starts = [row for row in balances if row["value_kind"] == "StartOfRoundMoney"]
@@ -754,7 +785,7 @@ def _attribution_coverage(equip_intervals: list, round_balances: list) -> dict:
     }
 
 
-def build(export_dir: Path) -> dict:
+def build(export_dir: Path, *, with_checkpoints=False) -> dict:
     """Build evidence-labelled observations for one export directory."""
     missing = [name for name in _REQUIRED if not (export_dir / name).is_file()]
     if missing:
@@ -779,7 +810,8 @@ def build(export_dir: Path) -> dict:
     ]
     reload_increases = _magazine_increases(reload_intervals, increases)
     progress_transitions = _defuse_progress(streams.defuse_progress, ambiguous)
-    round_balances, suppressed = _round_balances(streams, ambiguous)
+    bindings = player_info.Bindings.read(export_dir, streams.links)
+    round_balances, suppressed = _round_balances(streams, ambiguous, bindings)
     team_loadouts = _team_loadouts(streams.team_samples, ambiguous)
     money_decreases, switch_window_decreases = _money_decreases(
         streams.money, outer_of, switch_windows, ambiguous)
@@ -808,6 +840,9 @@ def build(export_dir: Path) -> dict:
             "closed_by_round_start": closed, "closed_by_end_of_stream": len(switch_windows) - closed,
         },
         "transaction_snapshots": _stable_rows(snapshots),
+        "gun_requests": gun_requests.build(export_dir, streams.request_evidence, net, bindings.actors),
+        **match_results.report(export_dir, streams.result_rows, net, bindings.actors,
+                               vote_rows=streams.vote_rows, with_checkpoints=with_checkpoints),
         "attribution_coverage": _attribution_coverage(equip_intervals, round_balances),
         "equip_end_boundary_counts": {
             boundary: sum(row["end_boundary"] == boundary for row in equip_intervals)
@@ -850,19 +885,22 @@ def summary(result, out):
         yield f"  quality gap: {gap}"
 
 
-def _input_hashes(export_dir):
+def _input_hashes(export_dir, with_checkpoints):
     files = list(_REQUIRED)
-    if is_file(export_dir / "actors.parquet"):
-        files.append("actors.parquet")
+    if with_checkpoints:
+        files.extend(CHECKPOINTS)
+    for name in ("actors.parquet", "manifest.json"):
+        if is_file(export_dir / name):
+            files.append(name)
     return {name: sha256_file(export_dir / name) for name in files}
 
 
-def extract(export_dir):
+def extract(export_dir, *, with_checkpoints=False):
     """Bracket the CLI's inputs, including the optional actor lifecycle table."""
-    before = _input_hashes(export_dir)
-    sources = {name: sha256_file(Path(__file__).with_name(name)) for name in source_files(__file__)}
-    result = build(export_dir)
-    if _input_hashes(export_dir) != before:
+    before = _input_hashes(export_dir, with_checkpoints)
+    sources = source_hashes(source_files(__file__))
+    result = build(export_dir, with_checkpoints=True) if with_checkpoints else build(export_dir)
+    if _input_hashes(export_dir, with_checkpoints) != before:
         raise InputError("match observation inputs changed during extraction")
     result["provenance"] = {"input_sha256": before, "source_sha256": sources}
     return result
@@ -870,7 +908,8 @@ def extract(export_dir):
 
 def main(argv=None) -> int:
     sources = [Path(__file__).with_name(name) for name in source_files(__file__)]
-    return run_json_cli(__doc__, extract, summary, argv, sources=sources, indent=2)
+    return run_json_cli(__doc__, extract, summary, argv, sources=sources, indent=2,
+                        switches={"with_checkpoints": "check saved results against the main history"})
 
 
 if __name__ == "__main__":

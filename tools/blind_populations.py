@@ -7,15 +7,13 @@ from dataclasses import dataclass
 import pyarrow.compute as pc
 
 from blind_assets import resolve
+from blind_effects import confirmed_refreshes
 from blind_history import History
-from blind_manager import ARRAY, GROUP, LONGEST, Decoder
+from blind_manager import ARRAY, COLUMNS, GLOBAL_13_11, GROUP, LONGEST, Decoder, shape_issue, window as _window
 from combat_reports import COORDS
 from movement_evidence import snapshot_evidence
 from replication_schema import Declarations
 from wire_bits import WireError, iter_selected, text_mask
-
-COLUMNS = [*COORDS, "field_name", "handle", "compatible_checksum", "bit_count", "raw_bits",
-           "value_i64", "value_bool", "value_f64", "value_str"]
 
 
 @dataclass
@@ -52,13 +50,6 @@ def _groups(rows):
         yield "array", group
 
 
-def _window(i, row):
-    # A rejected name or group could be unrelated. Preserve the coordinates
-    # of every original window without copying arbitrary field payloads.
-    return {"physical_row_ordinal": i, **{k: row.get(k) for k in (
-        "checkpoint_index", *COORDS, "field_name", "handle", "compatible_checksum", "bit_count")}}
-
-
 def _same(a, b):
     return (a["checkpoint_index"] == b["checkpoint_index"] and all(a[k] == b[k] for k in COORDS)
             and a["last_row_ordinal"] + 1 == b["first_row_ordinal"])
@@ -87,7 +78,7 @@ def _compare(writes):
                              "expiry_equal": value == state["latest_expiry_initial"] if duration else None}
 
 
-def read(rows, build, scopes, registries, actors):
+def read(rows, build, scopes, registries, actors, *, _refreshes=()):
     histories, decoders, writes = {}, {}, []
     for kind, batch in _groups(rows):
         i, row = batch[-1]
@@ -108,8 +99,13 @@ def read(rows, build, scopes, registries, actors):
             if kind == "longest":
                 record["value"] = decoder.duration(row)
             else:
-                record["delta"] = decoder.array(batch)
-                record["state"] = histories[scope].apply(i, row, record["delta"])
+                delta = record["delta"] = decoder.array(batch)
+                issue = shape_issue(delta["size"], delta["writes"], delta["extra_zero"], build=build)
+                record["array_shape"] = issue or "measured"
+                if issue:
+                    raise WireError(issue)
+                refresh = scope is None and build == GLOBAL_13_11 and i in _refreshes
+                record["state"] = histories[scope].apply(i, row, delta, _refresh=refresh)
             record.update(status="decoded", raw_bits_hex=row["raw_bits"].hex())
         except WireError as error:
             record["status"] = str(error)
@@ -137,9 +133,28 @@ def main_stream(export, roster, *, rows=None):
     source = nullcontext(rows) if rows is not None else closing(iter_selected(
         export / "fields.parquet", COLUMNS, manager_mask, probe_columns=["group_path", "field_name"]))
     registries = {None: roster.registry}
+    scopes = {None: Declarations(roster.declared)}
+
+    def decode(selected, refreshes=()):
+        population = read(selected, roster.build, scopes, registries, {None: roster.actors}, _refreshes=refreshes)
+        return _configured(population, registries)
+
     with source as stream:
-        population = read(stream, roster.build, {None: Declarations(roster.declared)}, registries, {None: roster.actors})
-    return _configured(population, registries)
+        if roster.build != GLOBAL_13_11:
+            return decode(stream)
+        selected = list(stream)
+    baseline = decode(selected)
+    pending = {w["last_row_ordinal"] for w in baseline.writes if w["status"] == "blind_partial_new"}
+    if not pending:
+        return baseline
+
+    # A sparse Guide replacement needs both independent play/stop pairs.
+    # Failed proposals must still break the chain, including subsequent deltas.
+    proposal = decode(selected, pending)
+    confirmed = confirmed_refreshes(export, roster, proposal)
+    if not confirmed:
+        return baseline
+    return proposal if confirmed == pending else decode(selected, confirmed)
 
 
 def checkpoints(export, manifest):

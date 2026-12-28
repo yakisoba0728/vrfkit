@@ -65,6 +65,17 @@ class History:
         entry = _prior(self.fields.get(key, ()), at)
         return (entry["value"], ORDER(entry)) if entry else (None, None)
 
+    def player_code(self, state, hit):
+        """A consistent, earlier BombTeam code on a live PlayerState. Zero is a team."""
+        entries = self.fields.get((state, "241"), ())
+        if not entries or len({r["value"] for r in entries if r["value"] is not None}) != 1:
+            return None
+        at = {**hit, "physical_row_ordinal": hit["first_row_ordinal"]}
+        entry = _prior(entries, at)
+        if entry is None or not self.actors.at(state, at):
+            return None
+        return {"code": entry["value"], "row_ordinal": ORDER(entry)}
+
     def team(self, code, row, i):
         """Read only previously observed fields. A missing score remains null."""
         at = {**row, "physical_row_ordinal": i}

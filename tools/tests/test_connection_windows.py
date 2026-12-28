@@ -54,10 +54,16 @@ def nonminimal(value):
     return bytes([((value & 127) << 1) | 1, 0])
 
 
-def assert_reason(test, raw, bits, parent, reason):
+def wire_failure(test, operation, reason, *args):
     with test.assertRaises(WireError) as raised:
-        decode(raw, bits, parent)
-    test.assertEqual(str(raised.exception), reason)
+        operation(*args)
+    message = str(raised.exception)
+    test.assertEqual(message, reason)
+    return message
+
+
+def assert_reason(test, raw, bits, parent, reason):
+    wire_failure(test, decode, reason, raw, bits, parent)
 
 
 class DecodeTests(unittest.TestCase):

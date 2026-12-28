@@ -6,6 +6,7 @@ import unittest
 
 import support  # noqa: F401  (puts tools/ on sys.path)
 from effect_records import Records
+import test_effect_custody as custody
 import test_spike_calls as f
 from wire_fixtures import packed
 
@@ -53,6 +54,55 @@ def plant(**kwargs):
 
 
 class RecordTests(unittest.TestCase):
+    def test_custody_rpc_does_not_interrupt_defuse_evidence(self):
+        marker = f.change(f.extra(3, 52), time_ms=900, packet_id=18)
+        normal = attempt()
+        self.assertEqual(attempt(extra=[marker], dc=f.reader(f.EXTENDED)), normal)
+
+    def test_ownership_uses_the_prior_holder_and_keeps_same_tick_order(self):
+        tracker = Records(f.reader(f.EXTENDED), [])
+        gear = custody.history()
+        gear.observe(40, custody.owner(20, 30, 90))
+        gear.observe(60, custody.owner(50, 70, 90))
+        for h, i, who in ((6, 50, 20), (8, 51, 50), (0, 70, 50)):
+            tracker.observe(f.change(f.extra(h, i, who=who), time_ms=70, packet_id=70))
+        rows = list(tracker.ownership(gear))
+        self.assertEqual([(r["basis"], r["owner_row_ordinal"]) for r in rows],
+                         [("prior", 40), ("same_tick_after", 60), ("prior", 60)])
+        gear.observe(75, custody.owner(50, 70, 90))
+        self.assertEqual(list(tracker.ownership(gear))[1]["basis"], "ambiguous")
+
+    def test_plant_can_close_the_equippable_earlier_in_the_same_millisecond_only(self):
+        for when, expected in ((99, "missing"), (100, "prior_same_tick_close")):
+            close = dict(event="close", actor_net_guid=90, channel_index=12, packet_id=10, time_ms=when,
+                         class_path=None)
+            gear = custody.history(more=[close])
+            gear.observe(7, dict(custody.owner(20, 30, 90), packet_id=4))
+            tracker = Records(f.reader(), [])
+            tracker.observe(f.command(10, i=10, t=100, p=11))
+            row, = tracker.ownership(gear)
+            self.assertEqual(row["basis"], expected)
+            self.assertEqual(row["owner_row_ordinal"], 7 if when == 100 else None)
+            self.assertEqual(row["equippable_close_actor_ordinal"] is not None, when == 100)
+
+    def test_pickup_cannot_reuse_a_superseded_or_contested_owner(self):
+        for change, expected in ((None, "same_tick_before"), ("cleared", "missing"),
+                                 ("malformed", "missing"), ("duplicate", "ambiguous")):
+            with self.subTest(change=change):
+                tracker = Records(f.reader(f.EXTENDED), [])
+                gear = custody.history()
+                gear.observe(40, custody.owner(20, 70, 90))
+                if change == "cleared":
+                    gear.observe(41, custody.owner(0, 70, 90))
+                if change == "malformed":
+                    gear.observe(41, dict(custody.owner(20, 70, 90), handle=1))
+                tracker.observe(f.change(f.extra(8, 50), time_ms=70, packet_id=70))
+                if change == "duplicate":
+                    tracker.observe(f.change(f.extra(8, 51), time_ms=70, packet_id=70))
+                rows = list(tracker.ownership(gear))
+                self.assertEqual([r["basis"] for r in rows], [expected] * (2 if change == "duplicate" else 1))
+                self.assertEqual(rows[0]["owner_row_ordinal"], None if change else 40)
+
     def test_truncation_and_plant_identity(self):
         value = plant()
         self.assertEqual(value["plant_row_ordinal"], 21)

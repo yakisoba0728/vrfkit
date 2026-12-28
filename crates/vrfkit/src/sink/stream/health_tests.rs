@@ -76,11 +76,7 @@ fn read(
     sink.current_actor_guid = if placed { 11 } else { 8 };
     sink.current_object_guid = Some(if placed { 13 } else { 102 });
     let (bytes, width) = bits.finish();
-    sink.on_rpc(
-        slot,
-        width,
-        BitReader::with_bit_len(&bytes, width.into()).unwrap(),
-    );
+    sink.test_rpc(slot, &bytes, width);
     sink.records.finish_wire_block(sink.cache);
     let wire = sink.records.wire.as_ref().unwrap();
     let [obs] = wire.rows.as_slice() else {

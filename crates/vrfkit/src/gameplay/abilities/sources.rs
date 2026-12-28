@@ -131,6 +131,9 @@ pub(super) fn controlled(
         .body(body, at)
         .filter(|b| b.player_state_net_guid == state)?;
     let (owner, row) = prior.reference(id, EvidenceKind::Owner, at)?;
+    if owner == id {
+        return None;
+    }
     let shared_owner = prior.controller(owner, link, at)?;
     Some((
         link,

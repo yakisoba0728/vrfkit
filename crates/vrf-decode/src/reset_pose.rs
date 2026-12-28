@@ -58,18 +58,8 @@ fn triple(window: (&[u8], u32)) -> Result<[f64; 3], Error> {
     if bits != 192 || raw.len() != 24 {
         return Err(Error::Window);
     }
-    let mut xyz = [0.0; 3];
-    for (index, value) in xyz.iter_mut().enumerate() {
-        let start = index * 8;
-        let mut bytes = [0u8; 8];
-        bytes.copy_from_slice(&raw[start..start + 8]);
-        let parsed = f64::from_le_bytes(bytes);
-        if !parsed.is_finite() {
-            return Err(Error::Value);
-        }
-        *value = parsed;
-    }
-    Ok(xyz)
+    let v = crate::FVector::read_doubles(&mut BitReader::new(raw))?;
+    v.is_finite().then_some(v.to_array()).ok_or(Error::Value)
 }
 
 fn yaw_degrees(z: f64) -> f64 {
@@ -80,31 +70,54 @@ fn yaw_degrees(z: f64) -> f64 {
     yaw
 }
 
+/// Measured game-state function slot for one full branch name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Layout(u32);
+
+impl Layout {
+    #[must_use]
+    pub fn for_branch(branch: &str) -> Option<Self> {
+        Some(Self(match wire::measured_version(branch)? {
+            "11.06" | "11.07" | "11.08" | "11.09" => 31,
+            _ => 33,
+        }))
+    }
+
+    #[must_use]
+    pub const fn function_handle(self) -> u32 {
+        self.0
+    }
+
+    /// Decode the four ordered windows. See [`decode`] for required checks.
+    pub fn decode(self, windows: [(&[u8], u32); 4]) -> Result<ResetPose, Error> {
+        let character_net_guid = character(windows[0])?;
+        let rotation_xyz = triple(windows[1])?;
+        let translation = triple(windows[2])?;
+        let scale = triple(windows[3])?;
+        if rotation_xyz[0] != 0.0
+            || rotation_xyz[1] != 0.0
+            || rotation_xyz[2].abs() > 1.0
+            || scale.iter().any(|&component| component != 1.0)
+        {
+            return Err(Error::Value);
+        }
+        Ok(ResetPose {
+            character_net_guid,
+            rotation_xyz,
+            translation,
+            scale,
+            yaw_degrees: yaw_degrees(rotation_xyz[2]),
+        })
+    }
+}
+
 /// Decode the four windows of one measured `MulticastResetForRespawn` call.
 ///
 /// The windows must be the raw bits and declared bit counts of
 /// `ShooterCharacter`, `249`, `Translation` and `Scale3D`, in that order.
 /// Verify the function, parameter declarations and reciprocal actors first.
 pub fn decode(build: &str, windows: [(&[u8], u32); 4]) -> Result<ResetPose, Error> {
-    if wire::measured_version(build).is_none() {
-        return Err(Error::Scope);
-    }
-    let character_net_guid = character(windows[0])?;
-    let rotation_xyz = triple(windows[1])?;
-    let translation = triple(windows[2])?;
-    let scale = triple(windows[3])?;
-    if rotation_xyz[0] != 0.0
-        || rotation_xyz[1] != 0.0
-        || rotation_xyz[2].abs() > 1.0
-        || scale.iter().any(|&component| component != 1.0)
-    {
-        return Err(Error::Value);
-    }
-    Ok(ResetPose {
-        character_net_guid,
-        rotation_xyz,
-        translation,
-        scale,
-        yaw_degrees: yaw_degrees(rotation_xyz[2]),
-    })
+    Layout::for_branch(build)
+        .ok_or(Error::Scope)?
+        .decode(windows)
 }

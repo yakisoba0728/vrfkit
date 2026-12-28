@@ -1,7 +1,8 @@
 """Compare tag-4 item sequences with inventory, round and death observations.
 
 Read one export on a measured input build. Write runs.ndjson plus a receipt
-with counts for all tag-4 calls, including the trailer-zero controls.
+with counts for all tag-4 calls, including the trailer-zero controls. Separate
+body equipment from independently verified inventory on an alternate form.
 See docs/INPUT_EVENTS.md for the population and interpretation limits.
 """
 from __future__ import annotations
@@ -14,7 +15,7 @@ import pyarrow.compute as pc
 from atomic_io import load_manifest, report_hashes, report_tool, write_line
 from domain_report import source_files
 import extract_input_actions as actions
-from input_equipment import CHECKSUM, EQUIP, Equipment
+from input_equipment import CHECKSUM, EQUIP, AlternateInventory, Equipment
 from input_item_evidence import Evidence
 from inventory_slots import INVENTORY, SHIFTED
 from movement_evidence import Actors
@@ -25,7 +26,7 @@ INPUTS = (*actions.INPUTS, "net_guids.parquet", "events.parquet")
 SOURCES = source_files(__file__)
 
 
-def _writes(export, build, *, collect=()):
+def _writes(export, build, *, collect=(), alternate=None):
     handle = 22 if build in SHIFTED else 21
     extra = ["value_f64", "value_bool", "value_str"]
 
@@ -47,9 +48,17 @@ def _writes(export, build, *, collect=()):
             raise WireError("item_parameter")
         named = pc.or_kleene(pc.equal(name, EQUIP), pc.equal(checksum, CHECKSUM))
         scoped = pc.and_kleene(pc.equal(group, INVENTORY), pc.equal(index, handle))
-        return pc.or_kleene(named, scoped)
+        equipment = pc.or_kleene(named, scoped)
+        return pc.or_kleene(equipment, alternate.mask(batch)) if alternate else equipment
 
-    return iter_selected(export / "fields.parquet", actions.COLUMNS + extra, mask, collect=collect)
+    rows = iter_selected(export / "fields.parquet", actions.COLUMNS + extra, mask, collect=collect)
+    with closing(rows):
+        for i, row in rows:
+            if (row["field_name"] == EQUIP or row["compatible_checksum"] == CHECKSUM
+                    or (row["group_path"] == INVENTORY and row["handle"] == handle)):
+                yield i, row
+            elif alternate:
+                alternate.observe(i, row)
 
 
 def write(export, stage):
@@ -63,9 +72,12 @@ def write(export, stage):
     actors = Actors.read(export)
     registry = load_net_guids(export, "path", "outer_net_guid")
     pending = actions.pending_rows()
-    with closing(_writes(export, build, collect=(pending,))) as rows:
+    alternate = AlternateInventory(build, declared, actors, registry)
+    if not alternate.forms:
+        alternate = None
+    with closing(_writes(export, build, collect=(pending,), alternate=alternate)) as rows:
         gear = Equipment(build, declared, actors, registry, rows)
-    evidence = Evidence(gear, event_rows(export))
+    evidence = Evidence(gear, event_rows(export), alternate=alternate)
     selected, errors = Counter(), Counter()
     records = actions.observations(export, manifest, selected, errors, collected=pending)
     path = stage / "runs.ndjson"
@@ -80,7 +92,7 @@ def write(export, stage):
         "schema_version": 1, "replay_build": build, "counts": evidence.counts,
         "calls": evidence.calls, "runs": evidence.runs,
         **report_hashes(stage, SOURCES),
-        "scope": "Same-character main-stream comparisons. No completed-action or causal inference.",
+        "scope": "Main-stream body and alternate-form comparisons. No completed-action or causal inference.",
     }
 
 

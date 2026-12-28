@@ -22,7 +22,7 @@ const SWITCH: &[Signature] = &[
 ];
 
 #[derive(Clone, Copy, Debug)]
-pub(super) struct Layout {
+pub(in crate::wire) struct Layout {
     switches: u32,
     allies: Option<u32>,
     early_priority: bool,
@@ -30,7 +30,7 @@ pub(super) struct Layout {
 }
 
 impl Layout {
-    pub(super) fn new(version: &str) -> Self {
+    pub(in crate::wire) fn new(version: &str) -> Self {
         Self {
             switches: match version {
                 "11.06" | "11.07" | "11.08" | "11.09" => 7,
@@ -63,6 +63,14 @@ impl Layout {
                 version,
                 "13.01" | "13.02" | "13.04" | "13.05" | "13.10" | "13.11"
             ),
+        }
+    }
+
+    pub(in crate::wire) fn priority_crc(self) -> u32 {
+        if self.early_priority {
+            3_577_416_193
+        } else {
+            2_146_801_015
         }
     }
 
@@ -123,6 +131,11 @@ impl Layout {
     }
 }
 
+pub(in crate::wire) fn receiver(path: &str) -> bool {
+    (path.starts_with("/Game/Audio/VOComponent/") || path == PROTOTYPE)
+        && path.ends_with("_ClassNetCache")
+}
+
 fn origin(cache: &NetGuidCache, row: &FieldRecord) -> bool {
     let path = row.group_path.as_ref();
     row.actor_net_guid & 1 == 0
@@ -165,11 +178,7 @@ impl Plan {
             _ => return Err(Error::Unmeasured),
         };
         let cnc = row.group_path.as_ref();
-        require(
-            row.handle == slot
-                && (cnc.starts_with("/Game/Audio/VOComponent/") || cnc == PROTOTYPE)
-                && cnc.ends_with("_ClassNetCache"),
-        )?;
+        require(row.handle == slot && receiver(cnc))?;
         let group = call_group(cache, Some(path), cnc, slot, function, params)?;
         let check = |slot, signature: &[Signature]| {
             h == slot
@@ -184,11 +193,7 @@ impl Plan {
                 layout.event(cache, request, row)
             }
             Route::VoicePriority => {
-                let crc = if layout.early_priority {
-                    3_577_416_193
-                } else {
-                    2_146_801_015
-                };
+                let crc = layout.priority_crc();
                 require(check(1, &[("Priority", crc)]) && origin(cache, row))?;
                 layout.priority(request, row)
             }

@@ -4,7 +4,9 @@
 
 use vrf_bitio::BitReader;
 
-use super::framing::{MAX_ARRAY_COUNT, consume_trailing_terminator, expect_width, settle_field};
+use super::framing::{
+    MAX_ARRAY_COUNT, check_index, consume_trailing_terminator, expect_width, settle_field,
+};
 use super::{
     EffectBlobError, EffectHandles, FLOAT_HANDLES, OBJECT_HANDLES, Result, VECTOR_HANDLES,
 };
@@ -65,11 +67,7 @@ impl EffectValue for FVector {
 
     fn read(reader: &mut BitReader<'_>, payload_bits: u32) -> Result<Self> {
         expect_width("EffectDataVector value", 192, payload_bits)?;
-        Ok(FVector {
-            x: reader.read_f64()?,
-            y: reader.read_f64()?,
-            z: reader.read_f64()?,
-        })
+        Ok(FVector::read_doubles(reader)?)
     }
 }
 
@@ -108,12 +106,7 @@ pub(super) fn walk_elements<V: EffectValue>(
             array_terminated = true;
             break;
         };
-        if index < next {
-            return Err(EffectBlobError::NonAscendingIndex {
-                index,
-                previous: next - 1,
-            });
-        }
+        check_index(index, next)?;
         for skipped in next..index {
             emit(skipped as usize, absent);
         }
@@ -134,6 +127,14 @@ pub(super) fn walk_elements<V: EffectValue>(
                 });
             }
 
+            if (handle == handles.tag && elem.tag_index.is_some())
+                || (handle == handles.value && elem.value.is_some())
+            {
+                return Err(EffectBlobError::NonAdjacentHandles {
+                    first: handle,
+                    second: handle,
+                });
+            }
             let start_pos = reader.position();
             if handle == handles.tag {
                 elem.tag_index = Some(reader.read_int_packed()?);
@@ -155,8 +156,7 @@ pub(super) fn walk_elements<V: EffectValue>(
         next = index + 1;
     }
 
-    // A zero-count array carries no elements and no terminator -- the count
-    // byte is the whole blob -- so only a populated array owes one.
+    // A count of zero can occupy the whole window.
     if count > 0 && !array_terminated {
         return Err(EffectBlobError::MissingTerminator {
             context: V::CONTEXT,

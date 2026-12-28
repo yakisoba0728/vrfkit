@@ -7,8 +7,9 @@ import struct
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import ExportTestCase, read_parquet, replace_column_value, retained_parquet_readers, run_cli
-from wire_fixtures import FIELD_SCHEMA, BitWriter, conflicting_integer_overlays, field_row
+from support import (ExportTestCase, read_parquet, replace_column_value, retained_parquet_readers,
+                     run_cli, write_manifest, write_rows)
+from wire_fixtures import FIELD_SCHEMA, BitWriter, conflicting_integer_overlays, field_row, write_ordered_fields
 import extract_input_events as events
 
 CONTROLLER = 7
@@ -46,9 +47,8 @@ def seq_event(value, flag=0, n=41):
 
 class EventsFixture(ExportTestCase):
     def write(self, rows, build="++Ares-Core+release-test"):
-        pq.write_table(pa.Table.from_pylist(sorted(rows, key=lambda r: (r["time_ms"], r["packet_id"])),
-                                            schema=FIELD_SCHEMA), self.export / "fields.parquet")
-        (self.export / "manifest.json").write_text(json.dumps({"replay_build": build}), encoding="utf-8")
+        write_ordered_fields(self.export, rows)
+        write_manifest(self.export, {"replay_build": build})
         return self.export
 
     def build(self, *rows, **kw):
@@ -147,8 +147,7 @@ class FramingTests(EventsFixture):
     def test_an_unframed_event_is_kept_with_null_framing_fields(self):
         document = self.build(call(1000, 1, 256, window(41, 1, 0, 0, remaining=48)), include_events=True)
         event = document["events"][0]
-        self.assertEqual((event["tag"], event["flag"], event["payload"], event["bit_length"], event["sequence"]),
-                         (None, None, None, None, None))
+        self.assert_fields(event, tag=None, flag=None, payload=None, bit_length=None, sequence=None)
         self.assertIn("remaining bits differ", event["framing_error"])
 
 
@@ -157,7 +156,7 @@ class SequenceTests(EventsFixture):
         value = (1 << 35) | 12345
         document = self.build(call(1000, 1, 256, seq_event(value)), include_events=True)
         event = document["events"][0]
-        self.assertEqual((event["tag"], event["bit_length"], event["sequence"]), (0, 41, value))
+        self.assert_fields(event, tag=0, bit_length=41, sequence=value)
         self.assertEqual(document["counts"]["tag 0 payloads with bits above the 36-bit sequence"], 0)
 
     def test_bits_above_the_36_bit_field_are_counted_and_masked_off(self):
@@ -187,7 +186,7 @@ class SequenceTests(EventsFixture):
         self.assertEqual((c["sequence repeats"], c["sequence steps of one"], c["sequence jumps up"],
                           c["sequence decreases"]), (1, 2, 1, 1))
         other = self.player(document, 257)["sequence"]
-        self.assertEqual((other["events"], other["steps_of_one"], other["jumps_up"]), (1, 0, 0))
+        self.assert_fields(other, events=1, steps_of_one=0, jumps_up=0)
 
     def test_the_sequence_does_not_carry_over_between_players(self):
         document = self.build(call(1000, 1, 256, seq_event(10)), call(1100, 2, 257, seq_event(11)),
@@ -200,9 +199,8 @@ class SequenceTests(EventsFixture):
         document = self.build(*rows, include_events=True)
         self.assertTrue(all(e["sequence"] is None for e in document["events"]))
         (subtype,) = document["subtypes"]
-        self.assertEqual((subtype["tag"], subtype["flag"], subtype["bit_length"], subtype["events"]), (4, 1, 41, 3))
-        self.assertEqual((subtype["distinct_payloads"], subtype["top_payloads"]), (2, [[7, 2], [9, 1]]))
-        self.assertEqual((subtype["payload_min"], subtype["payload_max"]), (7, 9))
+        self.assert_fields(subtype, tag=4, flag=1, bit_length=41, events=3, distinct_payloads=2,
+                           top_payloads=[[7, 2], [9, 1]], payload_min=7, payload_max=9)
 
     def test_the_sequence_subtype_reports_no_distinct_payload_count(self):
         document = self.build(call(1000, 1, 256, seq_event(5)))
@@ -433,8 +431,8 @@ class PairingTests(EventsFixture):
 
     def test_the_player_id_is_never_joined_to_a_manifest_guid(self):
         export = self.write([*call(1000, 1, 256, window(41, 1, 0, 1))])
-        (export / "manifest.json").write_text(json.dumps({"replay_build": "x", "players": [
-            {"actor_net_guid": 256, "subject": "someone", "character_net_guid": 256}]}), encoding="utf-8")
+        write_manifest(export, {"replay_build": "x", "players": [
+            {"actor_net_guid": 256, "subject": "someone", "character_net_guid": 256}]})
         document = events.build(export)
         self.assertEqual(set(document["players"][0]), {
             "player_id", "events", "first_time_ms", "last_time_ms", "unframed_events", "tags", "flags",
@@ -460,8 +458,8 @@ class PairingTests(EventsFixture):
         win = window(41, 1, 0, 1)
         rows = [*call(1000, 5, 256, win), *call(1100, 3, 256, win)]
         export = self.export
-        pq.write_table(pa.Table.from_pylist(rows, schema=FIELD_SCHEMA), export / "fields.parquet")
-        (export / "manifest.json").write_text(json.dumps({"replay_build": "x"}), encoding="utf-8")
+        write_rows(export / "fields.parquet", rows, FIELD_SCHEMA)
+        write_manifest(export, {"replay_build": "x"})
         self.assertEqual(events.build(export)["counts"]["rows out of packet order"], 2)
 
 
@@ -472,17 +470,15 @@ class DistributionTests(EventsFixture):
                 call(1400, 5, 257, window(41, 0, 0, 9))]
         document = self.build(*rows)
         s = document["summary"]
-        self.assertEqual(s["events"], 5)
-        self.assertEqual(s["players"], 2)
-        self.assertEqual(s["tag_distribution"], {"0": 1, "1": 2, "3": 1, "8": 1})
-        self.assertEqual(s["flag_distribution"], {"0": 3, "1": 2})
-        self.assertEqual(s["bit_length_distribution"], {"17": 1, "41": 4})
+        self.assert_fields(s, events=5, players=2, tag_distribution={"0": 1, "1": 2, "3": 1, "8": 1},
+                           flag_distribution={"0": 3, "1": 2},
+                           bit_length_distribution={"17": 1, "41": 4})
         self.assertEqual(s["tag_flag_distribution"],
                          {"tag 0 flag 0": 1, "tag 1 flag 0": 1, "tag 1 flag 1": 1, "tag 3 flag 1": 1,
                           "tag 8 flag 0": 1})
         a = self.player(document, 256)
-        self.assertEqual((a["events"], a["first_time_ms"], a["last_time_ms"], a["tags"], a["flags"]),
-                         (2, 1000, 1100, {"1": 1, "3": 1}, {"0": 1, "1": 1}))
+        self.assert_fields(a, events=2, first_time_ms=1000, last_time_ms=1100, tags={"1": 1, "3": 1},
+                           flags={"0": 1, "1": 1})
         self.assertEqual(sum(p["events"] for p in document["players"]), s["events"])
         self.assertEqual(sum(row["events"] for row in document["subtypes"]), s["events"])
 
@@ -505,9 +501,8 @@ class DistributionTests(EventsFixture):
         document = self.build(*rows)
         self.assertEqual(document["counts"]["payloads past the distinct cap"], 2)
         subtype = document["subtypes"][0]
-        self.assertEqual((subtype["events"], subtype["distinct_payloads"]), (5, 2))
-        self.assertEqual(subtype["top_payloads"], [[1, 2], [2, 1]])
-        self.assertEqual((subtype["payload_min"], subtype["payload_max"]), (1, 4))
+        self.assert_fields(subtype, events=5, distinct_payloads=2, top_payloads=[[1, 2], [2, 1]],
+                           payload_min=1, payload_max=4)
 
     def test_every_counter_is_present_as_an_int_even_with_no_events(self):
         document = self.build()

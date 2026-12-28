@@ -10,9 +10,8 @@
 use std::path::{Path, PathBuf};
 
 use vrf_container::{
-    ChunkIterator, ChunkType, KNOWN_EVENT_GROUPS, decompress_replay_data_with_trailing,
-    event_payload_seconds_matches_time, parse_event_chunk, parse_known_event_payload,
-    parse_preamble,
+    ChunkIterator, ChunkType, EventValidation, KNOWN_EVENT_GROUPS,
+    decompress_replay_data_with_trailing, parse_event_chunk, parse_preamble, validate_known_event,
 };
 
 /// What one file contributed to the tally.
@@ -28,6 +27,7 @@ struct FileReport {
     unknown_chunks: u64,
     event_rows: u64,
     unknown_event_groups: u64,
+    bookmarks: u64,
     /// Event payloads that matched their group's measured layout.
     known_events: u64,
     /// Largest `|payload seconds * 1000 - Time1|` among them, in ms.
@@ -94,24 +94,27 @@ fn scan_file(data: &[u8]) -> FileReport {
                 problems.push("event chunk Time1 and Time2 no longer agree".to_string());
                 continue;
             }
-            // Keep the table's `&'static str`, never the wire string.
-            let Some(known) = KNOWN_EVENT_GROUPS.iter().find(|k| k.group == event.group) else {
+            let (group, seconds) = if event.group == "bookmark" {
+                let seconds = event.bookmark_seconds(&preamble.header.replay_version.branch);
+                report.bookmarks += u64::from(seconds.is_some());
+                ("bookmark", seconds)
+            } else if let Some(known) = KNOWN_EVENT_GROUPS.iter().find(|k| k.group == event.group) {
+                let seconds = validate_known_event(&event, EventValidation::Strict)
+                    .ok()
+                    .map(|parsed| parsed.seconds);
+                (known.group, seconds)
+            } else {
                 report.unknown_event_groups += 1;
                 continue;
             };
-            // The driver's check for events.parquet: arity, tag, name and time.
-            match parse_known_event_payload(known.group, event.payload)
-                .filter(|parsed| event_payload_seconds_matches_time(event.time1, parsed.seconds))
-            {
-                Some(parsed) => {
-                    report.known_events += 1;
-                    let delta = (f64::from(parsed.seconds) * 1000.0 - f64::from(event.time1)).abs();
-                    report.max_event_time_delta_ms = report.max_event_time_delta_ms.max(delta);
-                }
-                None => problems.push(format!(
-                    "known event group {} no longer fits its measured layout",
-                    known.group
-                )),
+            if let Some(seconds) = seconds {
+                report.known_events += 1;
+                let delta = (f64::from(seconds) * 1000.0 - f64::from(event.time1)).abs();
+                report.max_event_time_delta_ms = report.max_event_time_delta_ms.max(delta);
+            } else {
+                problems.push(format!(
+                    "known event group {group} no longer fits its measured layout"
+                ));
             }
             continue;
         }
@@ -173,6 +176,7 @@ fn parse_all_vrf_files() {
     let mut event_rows = 0u64;
     let mut unknown_event_groups = 0u64;
     let mut known_events = 0u64;
+    let mut bookmarks = 0u64;
     let mut max_event_time_delta_ms = 0.0f64;
 
     for entry in std::fs::read_dir(dir).expect("read corpus dir") {
@@ -206,6 +210,7 @@ fn parse_all_vrf_files() {
         event_rows += report.event_rows;
         unknown_event_groups += report.unknown_event_groups;
         known_events += report.known_events;
+        bookmarks += report.bookmarks;
         max_event_time_delta_ms = max_event_time_delta_ms.max(report.max_event_time_delta_ms);
         for problem in report.problems {
             failures.push((filename.clone(), problem));
@@ -223,6 +228,7 @@ fn parse_all_vrf_files() {
     }
     eprintln!("Oodle decompress OK: {oodle_ok}");
     eprintln!("Unknown-type chunks: {unknown_chunks}");
+    eprintln!("Validated bookmarks: {bookmarks}");
     eprintln!(
         "Event payloads: {known_events}/{event_rows} known layouts; \
          {unknown_event_groups} unknown group(s)"
@@ -263,6 +269,7 @@ fn parse_all_vrf_files() {
         unknown_event_groups, 0,
         "{unknown_event_groups} Event chunk(s) use a group outside the measured vocabulary"
     );
+    assert_eq!(known_events, event_rows);
 }
 
 /// A minimal but structurally valid replay: only enough to reach the chunk walk.

@@ -11,28 +11,88 @@
 //! lifecycle evidence. [`InputTimeline`] associates controller inputs with
 //! preceding field writes. [`connections`] tracks independently owned AFK and
 //! status votes. [`economy`] collects credit histories and purchases.
+//! [`scores`] compares each score and combat counter write with earlier hits.
+//! [`ultimates`] separates point balances, native uses and active flags.
 //! [`effects`] follows explicit gameplay-effect updates and
 //! deletions. [`health`] traces section updates and their independent sources.
 //! [`abilities`] follows sparse cast statistics and checks reported target
-//! increments against independently bound heals. [`targets`] links reusable
-//! target IDs to actor lifetimes and checkpoints. All observations remain
+//! increments against independently bound heals. [`classes`] maps exact
+//! class paths to catalog labels. [`arenas`] checks Sequoia cover attachments.
+//! [`weapons`] follows Deadeye's ability weapon bindings. [`blinds`]
+//! tracks overlapping blind effects across slot changes and checkpoints.
+//! [`firing`] checks shot references and every projectile direction.
+//! [`lives`] binds complete respawns and resurrections to their prior bodies.
+//! [`targets`] links target IDs to actor lifetimes and checkpoints. Observations remain
 //! provisional until the read ends successfully. File order need not be
-//! timestamp order.
+//! timestamp order. Histories that join by time reject a summary with a
+//! non-finite frame time. The low-level reader retains the original rows.
+
+// Preserve the first callback error through completion.
+macro_rules! checked_observation {
+    ($builder:ident, $operation:expr) => {{
+        let result = $builder.error.map_or_else(|| $operation, Err);
+        $builder.error = result.err();
+        result
+    }};
+}
+
+// Main-only histories accept metadata exactly once, before any other event.
+macro_rules! main_observation {
+    ($builder:ident, $event:expr, $slot:expr, |$branch:ident| $setup:block $(, $native:ident)?) => {
+        checked_observation!($builder, match (&$slot, $event) {
+            (None, ReplayEvent::Metadata(metadata)) => {
+                let $branch = &metadata.header.replay_version.branch;
+                $setup
+                $slot = Some($branch.clone());
+                Ok(())
+            }
+            (Some(_), ReplayEvent::Records(batch)) => $builder.records(*batch),
+            (Some(_), ReplayEvent::ContainerEvent(_chunk)) => {
+                $($builder.$native(_chunk)?;)?
+                Ok(())
+            }
+            (Some(_), ReplayEvent::Checkpoint(_)) => Ok(()),
+            _ => Err(Error::Incomplete),
+        })
+    };
+}
+
+// Binary searches require one final registry entry per GUID, in increasing order.
+fn ordered_registry(entries: &[crate::NetGuidRecord]) -> bool {
+    entries.is_sorted_by(|a, b| a.net_guid < b.net_guid)
+}
+
+fn check_clock<E>(first: Option<E>, non_finite_times: u64, clock_error: E) -> Result<(), E> {
+    match first {
+        Some(error) => Err(error),
+        None if non_finite_times != 0 => Err(clock_error),
+        None => Ok(()),
+    }
+}
 
 pub mod abilities;
-mod actors;
+pub(crate) mod actors;
+pub mod arenas;
+pub mod blinds;
+pub mod classes;
 pub mod connections;
+mod counters;
 pub mod economy;
 pub mod effects;
+pub mod firing;
 pub mod health;
 mod identity;
 mod inputs;
+pub mod lives;
 mod records;
 mod roster;
+pub mod scores;
 mod summary;
 pub mod targets;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
+pub mod ultimates;
+pub mod weapons;
 
 pub use inputs::{
     InputAssociation, InputSpawn, InputSummary, InputTimeline, InputTimelineError, Inventory,
@@ -41,10 +101,10 @@ pub use inputs::{
 
 pub use summary::{
     AresRoundOutcome, AresTeamRole, CustodyInterval, CustodySource, Death, DeathIdentity,
-    DeathLedger, DeathRound, IdentityStatus, KillMatch, KillObservation, MatchBuilder, MatchError,
-    MatchSummary, PlantSite, PlayedRound, RewardEnd, RewardLedger, RewardLife, RewardPosition,
-    RoundCounts, RoundStart, RoundTable, RoundWin, SiteSource, Spike, SpikeCarrier, SpikeCustody,
-    SpikeHolder, Team, read_path,
+    DeathLedger, DeathRound, DefuseEvidence, IdentityStatus, KillMatch, KillObservation,
+    MatchBuilder, MatchError, MatchSummary, PhaseTransition, PlantSite, PlayedRound, RewardEnd,
+    RewardLedger, RewardLife, RewardPosition, RoundCounts, RoundStart, RoundTable, RoundWin,
+    SiteSource, Spike, SpikeCarrier, SpikeCustody, SpikeHolder, Team, read_path,
 };
 
 pub use roster::{
@@ -60,7 +120,7 @@ pub use identity::{
 pub use records::{
     DamageEvent, DamageKind, KillEvent, LifeChange, Projection, RecordProvenance, RoundInfoEvent,
     RoundResultEvent, TeamEconomyEvent, TeamResult, damage_events, kill_events, round_info_events,
-    round_result_events, team_economy_events,
+    round_result_events, round_result_update, team_economy_events,
 };
 
 use crate::{ReadError, ReadOptions, ReplayEvent, ReplayReader, ReplaySummary};
@@ -85,10 +145,13 @@ fn read_history<B: Default, H, E>(
     Ok((history, replay))
 }
 
+fn checked_location(field: &FieldRecord) -> Option<vrf_decode::FVector> {
+    let v = vrf_decode::FVector::from_finite_doubles(field.raw_bits.as_deref()?, field.bit_count)?;
+    (field.value_str()? == v.to_string()).then_some(v)
+}
+
 const PHASE_FIELD: &str = "MulticastSetPhase.NewPhase";
-const PHASE_GROUP: &str = "/Game/GameModes/Bomb/BombGameState.BombGameState_C_ClassNetCache";
-const PHASE_SWIFT_PLAY_GROUP: &str = "/Game/GameModes/_Development/Swiftplay_EndOfRoundCredits/\
-Swiftplay_EoRCredits_GameState.Swiftplay_EoRCredits_GameState_C_ClassNetCache";
+use crate::groups::{BOMB_STATE_CNC as PHASE_GROUP, SWIFT_STATE_CNC as PHASE_SWIFT_PLAY_GROUP};
 const PHASE_CHECKSUM: u32 = 3_954_716_686;
 
 /// The boundary of the evidence, not a numeric confidence estimate.
@@ -149,6 +212,19 @@ pub enum RoundPhase {
 }
 
 impl RoundPhase {
+    /// Decode a phase label, preserving unrecognized values.
+    #[must_use]
+    pub const fn from_wire(value: u8) -> Self {
+        match value {
+            2 => Self::Reset,
+            3 => Self::RoundStart,
+            4 => Self::BuyPhaseEnd,
+            5 => Self::UnnamedPostRound,
+            6 => Self::SideSwitch,
+            other => Self::Unknown(other),
+        }
+    }
+
     /// The original byte, including unknown values.
     #[must_use]
     pub const fn wire_value(self) -> u8 {
@@ -183,6 +259,14 @@ pub enum GameplayKind {
     /// This native payload does not identify a defuser.
     SpikeDefused,
     SpikeExploded,
+    /// Native use on a character, independent of any point changes.
+    CharacterUltimateUsed {
+        character: ActorReference,
+    },
+    /// Zero-based completed round, including overtime.
+    SwitchTeams {
+        completed_round: u32,
+    },
     /// One replication observation, not an inferred transition. Repeated
     /// observations stay repeated, and unknown values retain their byte.
     RoundPhaseObserved(RoundPhase),
@@ -256,6 +340,10 @@ pub enum GameplayError {
     PayloadLayout,
     #[error("native Event payload timestamp is non-finite or disagrees with its header")]
     PayloadTime,
+    #[error("native activity event has unequal header times")]
+    ActivityTime,
+    #[error("native activity word conflicts with its group or metadata")]
+    ActivityWord,
     #[error("round-phase field has an unsupported group, subobject or checksum")]
     PhaseIdentity,
     #[error("round-phase field lacks one unambiguous byte-valued integer overlay")]
@@ -280,8 +368,30 @@ pub enum GameplayError {
 pub fn native_event<'a>(
     event: &'a EventChunk<'_>,
 ) -> Result<Option<GameplayEvent<'a>>, GameplayError> {
+    project_event(event, false)
+}
+
+/// Extend [`native_event`] with ultimate uses and team switches. Both require
+/// matching header clocks. A use requires a dynamic pawn reference and a
+/// switch requires the completed round in canonical decimal metadata.
+/// Unrecognized groups remain available through the original chunk.
+pub fn native_event_with_activity<'a>(
+    event: &'a EventChunk<'_>,
+) -> Result<Option<GameplayEvent<'a>>, GameplayError> {
+    project_event(event, true)
+}
+
+fn project_event<'a>(
+    event: &'a EventChunk<'_>,
+    activity: bool,
+) -> Result<Option<GameplayEvent<'a>>, GameplayError> {
     match event.group.as_str() {
         "roundStarted" | "characterDeath" | "spikePlanted" | "spikeDefused" | "spikeExploded" => {}
+        "characterUltimateUsed" | "switchTeams" if activity => {
+            if event.time1 != event.time2 {
+                return Err(GameplayError::ActivityTime);
+            }
+        }
         _ => return Ok(None),
     }
     let payload = checked_payload(event)?;
@@ -300,6 +410,22 @@ pub fn native_event<'a>(
         "spikePlanted" => GameplayKind::SpikePlanted,
         "spikeDefused" => GameplayKind::SpikeDefused,
         "spikeExploded" => GameplayKind::SpikeExploded,
+        "characterUltimateUsed" => {
+            let net_guid = payload.words[0];
+            if net_guid == 0 || net_guid & 1 != 0 {
+                return Err(GameplayError::ActivityWord);
+            }
+            GameplayKind::CharacterUltimateUsed {
+                character: ActorReference { net_guid },
+            }
+        }
+        "switchTeams" => {
+            let completed_round = payload.words[0];
+            if event.metadata != completed_round.to_string() {
+                return Err(GameplayError::ActivityWord);
+            }
+            GameplayKind::SwitchTeams { completed_round }
+        }
         _ => unreachable!("supported groups were selected above"),
     };
     Ok(Some(GameplayEvent {
@@ -358,14 +484,7 @@ pub fn round_phase_event(field: &FieldRecord) -> Result<Option<GameplayEvent<'_>
     if field.bit_count != 8 || field.raw_bits.as_deref() != Some(&[value][..]) {
         return Err(GameplayError::PhaseRawValue);
     }
-    let phase = match value {
-        2 => RoundPhase::Reset,
-        3 => RoundPhase::RoundStart,
-        4 => RoundPhase::BuyPhaseEnd,
-        5 => RoundPhase::UnnamedPostRound,
-        6 => RoundPhase::SideSwitch,
-        other => RoundPhase::Unknown(other),
-    };
+    let phase = RoundPhase::from_wire(value);
     Ok(Some(GameplayEvent {
         kind: GameplayKind::RoundPhaseObserved(phase),
         source: GameplaySource::MainField(field),

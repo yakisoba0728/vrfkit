@@ -5,7 +5,7 @@ subsequently replicated. For example, an equip input contains a NetGUID. A
 slot press contains a slot selection. To find out which item the character
 actually equipped, check `NewCurrentEquippable` too.
 
-Start with a [CLI export](USAGE.md) made with `--checkpoints`. Choose four
+Start with a [CLI export](USAGE.md#export) made with `--checkpoints`. Choose four
 new output directories outside the export. Only the modifiers and the optional
 effect join need the checkpoint tables.
 
@@ -16,9 +16,18 @@ python tools/extract_slot_modifiers.py --export-dir export --out-dir modifiers
 python tools/extract_hold_interactions.py --export-dir export --out-dir holds --with-effects
 ```
 
-Each report includes a receipt. Physical row ordinals count from zero in
-the corresponding Parquet file before filtering. Keep the report private.
-It includes raw field windows, times and in-replay identifiers.
+Read `receipt.json` before using each report. Physical row ordinals
+count from zero in the source table before filtering. Keep the raw
+windows, times and in-replay identifiers private.
+
+The [15 capture builds](#slots-and-item-references) begin at 12.08.
+`extract_item_sequences.py` requires one of these builds and the capture
+declarations. On older builds, `extract_input_actions.py` skips state and
+inventory tracking. A zero `counts.inventory_rows` in its receipt says
+nothing about whether the replay contains inventory writes. The Rust
+[input history](GAMEPLAY_API.md#controller-inputs-and-inventory) still
+tracks main-stream inventory on those measured branches. Slot modifiers
+and hold evidence can also exist without captures.
 
 ## Find the character
 
@@ -53,9 +62,9 @@ work on 385,401 calls and equating it to the character NetGUID on zero.
 
 ## Read the second parameter
 
-An independent reader using integer shifts, the Rust
-`vrf_decode::input_event::decode` reader and `tools/input_event.py` read
-the entire parameter LSB first. Pass the full `replay_build`, including the
+The [Rust decoder](../crates/vrf-decode/src/input_event.rs) and
+[Python decoder](../tools/input_event.py) read the entire parameter
+least significant bit first. Pass the full `replay_build`, including the
 `++Ares-Core+release-` prefix. A one-byte IntPacked integer gives a body
 length in bits. The low four body bits are the tag. Zero pad the body to
 the next byte boundary, then read one more byte. Only tag 4 admits a
@@ -89,8 +98,9 @@ In 10,420,801 of those pairs both edges were releases.
 
 ### Timed buttons and jumps
 
-Tag 0 carried 113,744 copies of `-1.0` and 21,708,628 positive times.
-Keep the sentinel and allow clock resets. Of the positive times, 21,451,243
+Both decoders require tag-0 codes 0–14 and finite times. They allow
+nonnegative seconds and the sentinel `-1.0`. The sample carried 113,744
+copies of `-1.0` and 21,708,628 positive times. Allow clock resets. Of the positive times, 21,451,243
 had a same-character `movement.parquet` sample within 30 ms of the input.
 In 19,658,218 cases the clock differed from `timestamp / 128` of the
 nearest sample by less than 100 ms. Moving the query forward by two seconds
@@ -163,8 +173,10 @@ a prefix. The measured main-stream sparse changes comprise 725 appends,
 seven replacements of item zero and three replacements of items zero and
 one. Unwritten items retain their own source ordinals.
 
-Tags 4 and 8 begin with an IntPacked at body offset 4, with minimal width
-and a nonzero even reference except for the one-byte null on tag 4.
+Tags 4 and 8 use a minimal IntPacked reference at body offset 4.
+The one-byte form is a tag-4 null. Nonzero references must be even
+and occupy two or three bytes. The readers reject tag 8 on 12.10,
+12.11 and 13.00.
 All 6,290,852 nonzero references resolved to an actor class. Of the
 6,193,274 nonzero tag-4 calls, 5,237,678 matched the nearest same-character
 `NewCurrentEquippable` within 50 ms by **item**, and 4,523,349 matched at
@@ -175,8 +187,7 @@ trailer with the next input and independently observed inventory writes.
 For tag 8 the nearest loss of ownership within 50 ms was for the same
 item on 97,572 of 97,578 calls. Looking for any loss of ownership at the
 shifted time gave 1,690 hits. There were 48,789 adjacent same-player
-pairs of tag-8 calls identical in time and item. Keep both. Tag 8 was
-absent on 12.10, 12.11 and 13.00.
+pairs of tag-8 calls identical in time and item. Keep both.
 
 ### Item sequences
 

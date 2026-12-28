@@ -155,7 +155,7 @@ mod tests {
             bytes[14] = invalid;
             assert_eq!(decode(&bytes, 408), Err(Error::Identifier));
         }
-        for valid in [b'0', b'9', b'b', b'f'] {
+        for valid in *b"09bf" {
             bytes[14] = valid;
             assert!(decode(&bytes, 408).is_ok());
         }

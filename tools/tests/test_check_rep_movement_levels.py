@@ -60,6 +60,13 @@ def write_tiny(root):
                         [(100, 1, 10, UNTYPED, movement((1000, -2000, 300)))])
 
 
+def rendering(point, angles=(0, 0, 0), **changes):
+    data = dict(location=dict(zip("xyz", point)), linear_velocity=dict.fromkeys("xyz", 0), angular_velocity=None,
+                rotation=dict(zip(("pitch", "yaw", "roll"), angles)), simulated_physics_sleep=False,
+                rep_physics=False, server_frame=None, server_physics_handle=None)
+    return json.dumps({**data, **changes})
+
+
 class LevelTests(TempDirTestCase):
     def run_tool(self, opens, rows, *flags):
         code, out, err = run_cli(levels.main, write_export(self.tmp() / "e", opens, rows),
@@ -187,6 +194,64 @@ class LevelTests(TempDirTestCase):
                 self.assertEqual(table[PICKUP][9], counts, out)
                 self.assertEqual((code, table[PICKUP][11]),
                                  (1, "FAILED: ByteComponents does not consume every row"), out)
+
+    def test_typed_comparison_requires_the_declared_scale_and_every_member_without_a_spawn(self):
+        raw = movement((1500, -700, 200))
+        p = (15, -7, 2)
+        root = write_export(self.tmp() / "e", [], [(100, 1, 10, TURRET, raw, rendering(p))])
+        path = root / "fields.parquet"
+        replace_column_value(path, "handle", 10)
+        self.assertEqual(run_cli(levels.main, root, "--compare-typed")[0], 0)
+        for text in (rendering((1500, -700, 200)), rendering((15, -7, 2.01)), rendering(p, server_frame=0),
+                     rendering(p, simulated_physics_sleep=True), rendering(p, angles=(1, 0, 0)), "{}", "bad"):
+            with self.subTest(text=text):
+                replace_column_value(path, "value_str", text)
+                code, out, err = run_cli(levels.main, root, "--compare-typed")
+                self.assertEqual((code, err), (1, ""))
+                self.assertIn("1 of 1 typed values disagree", out)
+
+    def test_two_valid_readings_with_different_angles_do_not_override_the_declared_width(self):
+        data = BitWriter().write(0, 4).write(64 + 12, 7)
+        for v in (1500, -700, 200):
+            data.write(v, 12)
+        for value, width in ((1, 1), (16, 8), (1, 1), (60, 8), (0, 1)):
+            data.write(value, width)
+        payload = data.write(65, 7).write(0, 3).to_bytes()
+        p = (15, -7, 2)
+        short = rendering(p, (170.244140625, 0, 0))
+        byte = rendering(p, (22.5, 84.375, 0))
+        root = write_export(self.tmp() / "e", [], [(100, 1, 10, TURRET, payload, short)])
+        path = root / "fields.parquet"
+        replace_column_value(path, "handle", 10)
+        code, out, _ = run_cli(levels.main, root, "--compare-typed")
+        self.assertEqual(code, 0, out)
+        self.assertIn("1 conflicting layouts", out)
+        replace_column_value(path, "value_str", byte)
+        self.assertEqual(run_cli(levels.main, root, "--compare-typed")[0], 1)
+
+    def test_rendering_checks_identity_and_keeps_saved_values_out_of_speed_and_spawn_measurements(self):
+        raw = movement((0, 0, 0))
+        root = write_export(self.tmp() / "e", [], [(100, 1, 10, TURRET, raw, rendering((0, 0, 0)))])
+        path = root / "fields.parquet"
+        self.assertEqual(run_cli(levels.main, root, "--compare-typed")[0], 1)
+        replace_column_value(path, "handle", 10)
+        cp = root / "checkpoint_fields.parquet"
+        saved = (read_parquet(path).append_column("checkpoint_index", pa.array([2]))
+                 .append_column("checkpoint_id", pa.array(["one"])))
+        pq.write_table(saved, cp)
+        code, out, _ = run_cli(levels.main, root, "--checkpoints", "--compare-typed")
+        self.assertEqual(code, 0, out)
+        self.assertIn("checkpoint: 1 classes, 1 rows, 1 compared, 0 mismatches", out)
+        for column, change in (("handle", 12), ("compatible_checksum", 0), ("value_str", rendering((1, 0, 0)))):
+            pq.write_table(saved, cp)
+            replace_column_value(cp, column, change)
+            code, _, err = run_cli(levels.main, root, "--checkpoints", "--compare-typed")
+            self.assertEqual(code, 1, column)
+            self.assertIn("checkpoint", err)
+            self.assertEqual(run_cli(levels.main, root, "--compare-typed")[0], 0)
+        pq.write_table(pa.concat_tables([saved, saved.set_column(saved.column_names.index("checkpoint_id"),
+                                                             "checkpoint_id", pa.array(["another"]))]), cp)
+        self.assertEqual(run_cli(levels.main, root, "--checkpoints")[0], 2)
 
     def test_stationary_is_stricter_than_both_widths_consuming_the_row(self):
         spawn = (1500, -700, 200)

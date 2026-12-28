@@ -71,6 +71,22 @@ fn declaration(
     Ok(())
 }
 
+fn reference(row: &FieldRecord) -> Result<u32, Error> {
+    let id = checked_guid(row).map_err(|_| Error::Reference)?;
+    if id == row.actor_net_guid || Some(id) == row.object_net_guid {
+        return Err(Error::Reference);
+    }
+    Ok(id)
+}
+
+fn actor_reference(row: &FieldRecord) -> Result<u32, Error> {
+    let id = reference(row)?;
+    if id & 1 != 0 {
+        return Err(Error::Reference);
+    }
+    Ok(id)
+}
+
 fn credit(row: &FieldRecord, ordinal: u64, credit: Credit) -> Result<Write, Error> {
     let value = row
         .value_i64()
@@ -192,7 +208,7 @@ impl Source {
                         }
                     };
                     declaration(schema, row, 11, ("Owner", 1_022_089_157))?;
-                    let controller = checked_guid(row).map_err(|_| Error::Reference)?;
+                    let controller = actor_reference(row)?;
                     self.updates
                         .owner((row.time_ms, row.packet_id), side, actor, controller);
                 }

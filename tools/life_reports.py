@@ -3,12 +3,11 @@ from __future__ import annotations
 
 from contextlib import closing
 
-import pyarrow as pa
 import pyarrow.compute as pc
 
 import combat_reports as reports
 from force_damage import LATE
-from wire_bits import FIELDS, InputError, WireError, iter_selected, require_field_clock, text_mask
+from wire_bits import FIELDS, InputError, WireError, iter_selected, require_field_clock, sorted_u32, text_mask
 
 KEY = "ResurrectorPlayerState"
 
@@ -44,7 +43,7 @@ def read(export, roster, times, *, discovered=None):
         return
     if None in wanted:
         raise InputError("missing report time_ms")
-    stamps = pa.array(sorted(wanted), pa.uint32())
+    stamps = sorted_u32(wanted)
 
     def mask(batch):
         named = text_mask(batch, "field_name", pc.starts_with, "Rounds")

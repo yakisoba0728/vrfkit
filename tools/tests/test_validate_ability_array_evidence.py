@@ -3,6 +3,7 @@
 from collections import Counter
 import json
 from pathlib import Path
+import struct
 import tempfile
 import unittest
 from unittest import mock
@@ -10,9 +11,11 @@ from unittest import mock
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, malformed_manifests, read_parquet, run_cli
+from support import (TempDirTestCase, declaration_fields, declaration_groups, malformed_manifests, read_parquet,
+                     run_cli, write_manifest)
+import blind_fixtures as blind
 import validate_ability_array_evidence as evidence
-from wire_fixtures import BitWriter, array
+from wire_fixtures import BitWriter, array, field_row, field_schema
 
 
 def path_point(fields=((1, 32), (2, 192), (3, 192))):
@@ -21,7 +24,40 @@ def path_point(fields=((1, 32), (2, 192), (3, 192))):
             "raw_bits": raw, "bit_count": count}
 
 
+def prediction(times, indices=None):
+    location = struct.pack("<3d", -2, 4.25, 13)
+    slots = range(len(times)) if indices is None else indices
+    raw, width = array((i, [(1, 32, struct.pack("<f", t)), (2, 192, location), (3, 192, bytes(24))])
+                       for i, t in zip(slots, times, strict=True))
+    return {"group_path": evidence.PATH[0], "field_name": evidence.PATH[1],
+            "compatible_checksum": evidence.PATH[2], "raw_bits": raw, "bit_count": width}
+
+
 class AbilityArrayEvidenceTests(unittest.TestCase):
+    def test_path_times_are_relative_and_repeated_locations_and_zero_velocity_are_valid(self):
+        path = evidence.projectile_path(prediction([0, 0.125, 1]))
+        self.assertEqual([p.elapsed_seconds for p in path], [0, 0.125, 1])
+        self.assertTrue(all(p.location == (-2, 4.25, 13) and p.velocity == (0, 0, 0) for p in path))
+        self.assertEqual(evidence.projectile_path(prediction([0])), path[:1])
+
+    def test_invalid_path_route_cannot_be_read_as_a_prediction(self):
+        row = prediction([0])
+        for key, value in (("group_path", "Other"), ("field_name", "Other"),
+                           ("compatible_checksum", float(evidence.PATH[2])), ("compatible_checksum", 0)):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "route"):
+                evidence.projectile_path({**row, key: value})
+
+    def test_both_readers_reject_sparse_unordered_or_nonmonotonic_predictions(self):
+        for row in (prediction([]), prediction([0], [1]), prediction([0, 1], [1, 0]),
+                    prediction([0.125]), prediction([0, 0]), prediction([0, -1]),
+                    prediction([0, 2, 1]), prediction([0, float("inf")]), prediction([float("nan")]),
+                    {**prediction([0]), **path_point(((2, 192), (1, 32), (3, 192)))}):
+            with self.subTest(width=row["bit_count"]):
+                with self.assertRaises(ValueError):
+                    evidence.projectile_path(row)
+                with self.assertRaises(ValueError):
+                    evidence.inspect(row, evidence.ROUTES[evidence.PATH])
+
     def test_high_bit_is_signed_only_for_effect_id(self):
         for handle, raw, expected in ((3, b"\xff" * 4, 2**32 - 1),
                                       (4, b"\xff" * 8, -1),
@@ -65,15 +101,13 @@ class AbilityArrayEvidenceTests(unittest.TestCase):
                 evidence.inspect(row, evidence.ROUTES[root])
 
     def test_complete_path_point_consumes_entire_window(self):
-        key = next(key for key in evidence.ROUTES if "NetworkedProjectilePath" in key[1])
-        count, members, children = evidence.inspect(path_point(), evidence.ROUTES[key])
+        count, members, children = evidence.inspect(path_point(), evidence.ROUTES[PATH_KEY])
         self.assertEqual(count, 1)
         self.assertEqual(members, Counter({(1, 32): 1, (2, 192): 1, (3, 192): 1}))
         self.assertEqual(len(children), 3)
 
     def test_changed_width_unknown_handle_and_suffix_are_rejected(self):
-        key = next(key for key in evidence.ROUTES if "NetworkedProjectilePath" in key[1])
-        spec = evidence.ROUTES[key]
+        spec = evidence.ROUTES[PATH_KEY]
         for row in (
             path_point(((1, 32), (2, 184), (3, 192))),
             path_point(((1, 32), (4, 192), (3, 192))),
@@ -83,16 +117,14 @@ class AbilityArrayEvidenceTests(unittest.TestCase):
                 evidence.inspect(row, spec)
 
     def test_missing_terminator_or_truncated_member_is_rejected(self):
-        key = next(key for key in evidence.ROUTES if "NetworkedProjectilePath" in key[1])
-        spec = evidence.ROUTES[key]
+        spec = evidence.ROUTES[PATH_KEY]
         row = path_point()
         for width in (row["bit_count"] - 1, row["bit_count"] - 8, 16):
             with self.subTest(width=width), self.assertRaises(ValueError):
                 evidence.inspect({**row, "bit_count": width}, spec)
 
     def test_missing_member_and_zero_width_unknown_are_rejected(self):
-        key = next(key for key in evidence.ROUTES if "NetworkedProjectilePath" in key[1])
-        spec = evidence.ROUTES[key]
+        spec = evidence.ROUTES[PATH_KEY]
         for row in (
             path_point(((1, 32), (2, 192))),
             path_point(((1, 32), (2, 192), (3, 192), (4, 0))),
@@ -101,40 +133,24 @@ class AbilityArrayEvidenceTests(unittest.TestCase):
                 evidence.inspect(row, spec)
 
     def test_a_payload_shorter_than_its_bit_count_is_a_reported_failure(self):
-        """main() reports each row's ValueError and moves on; an `assert` would
-        escape that handler, and vanish under `python -O`."""
+        """Validation must also run under python -O."""
         key = next(key for key in evidence.ROUTES if key[1] == "ActiveBlinds")
         row = {"field_name": key[1], "raw_bits": b"\x02", "bit_count": 16}
         with self.assertRaisesRegex(ValueError, "bit_count"):
             evidence.inspect(row, evidence.ROUTES[key])
 
     def test_an_int_packed_fifth_byte_past_32_bits_is_refused(self):
-        """Only four bits of the fifth byte fit in a u32, the limit vrf-bitio
-        and validate_type_evidence enforce."""
         self.assertEqual(evidence.Bits(b"\xff\xff\xff\xff\x1e", 40).int_packed(), 0xFFFFFFFF)
         with self.assertRaisesRegex(ValueError, "IntPacked"):
             evidence.Bits(b"\xff\xff\xff\xff\x20", 40).int_packed()
 
     def test_typed_comparison_fails_if_children_disappear_or_go_null(self):
-        key = next(key for key in evidence.ROUTES if "NetworkedProjectilePath" in key[1])
-        row = path_point()
-        row.update({"time_ms": 1, "packet_id": 2, "channel_index": 3,
-                    "actor_net_guid": 4, "object_net_guid": 5, "group_path": key[0]})
-        _, _, expected = evidence.inspect(row, evidence.ROUTES[key])
+        row = dict(path_point(), **CONTEXT, group_path=PATH_KEY[0])
+        _, _, expected = evidence.inspect(row, evidence.ROUTES[PATH_KEY])
         with self.assertRaisesRegex(ValueError, "emitted children"):
             evidence.compare_children(row, expected, [])
-        emitted = []
-        for name, (handle, width, raw, column, value) in expected.items():
-            child = {key: row[key] for key in (
-                "time_ms", "packet_id", "channel_index", "actor_net_guid", "object_net_guid", "group_path")}
-            child.update({"field_name": name, "handle": 0, "compatible_checksum": None,
-                          "bit_count": width, "raw_bits": raw, "value_i64": None,
-                          "value_f64": None, "value_bool": None, "value_str": None})
-            if column == "value_str" and isinstance(value, tuple):
-                child[column] = "(" + ",".join(str(v) for v in value) + ")"
-            else:
-                child[column] = value
-            emitted.append(child)
+        emitted = [field_row(child, **CONTEXT, group_path=PATH_KEY[0])
+                   for child in path_rows(handle=0, vector="(0.0,0.0,0.0)")[:-1]]
         evidence.compare_children(row, expected, emitted)
         evidence.compare_children(dict(row, handle=8), expected, [dict(c, handle=8) for c in emitted])
         first, vector = emitted[0], next(c for c in emitted if c["value_str"] is not None)
@@ -166,8 +182,8 @@ class AbilityArrayEvidenceTests(unittest.TestCase):
             evidence.compare_children(row, expected, emitted)
 
 
-PATH_KEY = next(key for key in evidence.ROUTES if "NetworkedProjectilePath" in key[1])
-#: Independent literal manifest declaration for the path parameter group.
+PATH_KEY = ("/Script/ShooterGame.PrecalculatedProjectileMovementComponent_ClassNetCache",
+            "MulticastSetPath.NetworkedProjectilePath", 2930105559)
 PATH_DECLARATION = (
     (0, "NetworkedProjectilePath", 2930105559),
     (1, "Timestamp", 428236735),
@@ -177,37 +193,33 @@ PATH_DECLARATION = (
 CONTEXT = {"time_ms": 1, "packet_id": 2, "channel_index": 3, "actor_net_guid": 4, "object_net_guid": 5}
 
 
-def export_rows(parent):
-    """A path parent preceded by its emitted children, as vrfkit writes them."""
-    _, _, expected = evidence.inspect(parent, evidence.ROUTES[PATH_KEY])
-    rows = []
-    for name, (_handle, width, raw, column, value) in expected.items():
-        child = {"field_name": name, "handle": 1, "compatible_checksum": None,
-                 "bit_count": width, "raw_bits": raw}
-        child[column] = "(0,0,0)" if isinstance(value, tuple) else value
-        rows.append(child)
-    return rows + [{**parent, "handle": 1, "compatible_checksum": PATH_KEY[2]}]
+def path_rows(*, handle=1, vector="(0,0,0)", omit=None):
+    """Use literal child columns independent of the inspector under test."""
+    children = (("ElapsedSeconds", 32, "value_f64", 0.0),
+                ("Location", 192, "value_str", vector), ("Velocity", 192, "value_str", vector))
+    rows = [{"field_name": f"{PATH_KEY[1]}[0].{name}", "handle": handle, "compatible_checksum": None,
+             "bit_count": width, "raw_bits": bytes(width // 8), column: value}
+            for name, width, column, value in children if name != omit]
+    return rows + [dict(path_point(), handle=handle, compatible_checksum=PATH_KEY[2])]
 
 
 def manifest_text(declaration=None, declared=True, groups=None):
-    fields = declaration or [
-        {"handle": h, "name": n, "compatible_checksum": c} for h, n, c in PATH_DECLARATION]
+    fields = declaration_fields(PATH_DECLARATION) if declaration is None else declaration
     if groups is None:
         groups = [{"path": evidence.PATH_GROUP, "fields": fields}] if declared else []
     return json.dumps({"net_field_export_groups": groups})
 
 
-def write_export(export, rows, manifest):
+def write_export(export, rows, manifest, *, row_group_size=None):
     if manifest is not None:
         (export / "manifest.json").write_text(manifest, encoding="utf-8")
-    types = {"compatible_checksum": pa.uint32(), "bit_count": pa.uint32(), "raw_bits": pa.binary(),
-             "handle": pa.uint32(), "field_name": pa.string(), "value_i64": pa.int64(),
-             "value_f64": pa.float64(), "value_bool": pa.bool_(), "value_str": pa.string()}
+    typed = field_schema(("compatible_checksum", "bit_count", "raw_bits", "handle", "field_name",
+                          "value_i64", "value_f64", "value_bool", "value_str"))
     pq.write_table(pa.table({
-        "group_path": [PATH_KEY[0]] * len(rows),
+        "group_path": [r.get("group_path", PATH_KEY[0]) for r in rows],
         **{name: [value] * len(rows) for name, value in CONTEXT.items()},
-        **{name: pa.array([row.get(name) for row in rows], kind) for name, kind in types.items()},
-    }), export / "fields.parquet")
+        **{f.name: pa.array([row.get(f.name) for row in rows], f.type) for f in typed},
+    }), export / "fields.parquet", row_group_size=row_group_size)
 
 
 def run_main(rows, declared=True, flags=("--compare-typed", "--require-routes"), declaration=None, groups=None):
@@ -236,9 +248,7 @@ def blind_export(export, effect_handle, source_handle, hardcoded_source=False):
                              (source_handle, width, source.to_bytes()[0])])])
     declared = [{"handle": 2, "name": "ActiveBlinds", "compatible_checksum": evidence.BLINDS[2]}]
     declared += [{"handle": handles[n], "name": n, "compatible_checksum": c} for n, c in BLIND_MEMBERS]
-    (export / "manifest.json").write_text(
-        json.dumps({"net_field_export_groups": [{"path": evidence.BLINDS[0], "fields": declared}]}),
-        encoding="utf-8")
+    write_manifest(export, {"net_field_export_groups": [{"path": evidence.BLINDS[0], "fields": declared}]})
     pq.write_table(pa.table({
         "group_path": [evidence.BLINDS[0]], "field_name": ["ActiveBlinds"],
         "compatible_checksum": pa.array([evidence.BLINDS[2]], pa.uint32()),
@@ -248,6 +258,34 @@ def blind_export(export, effect_handle, source_handle, hardcoded_source=False):
 
 
 class MainTests(TempDirTestCase):
+    def test_strict_fourth_append_is_build_specific_across_row_groups(self):
+        export = self.tmp()
+        rows = [r for _, r in blind.delta(4, [(3, blind.item())])]
+        groups = declaration_groups(blind.declarations())
+        for release, status in (("13.11", "measured"), ("13.10", "blind_profile_capacity"),
+                                ("china-13.11", "blind_profile_capacity")):
+            manifest = {"replay_build": blind.PREFIX + release, "net_field_export_groups": groups}
+            write_export(export, rows, json.dumps(manifest), row_group_size=2)
+            code, out, err = run_cli(evidence.main, export, "--compare-typed", "--require-blind-shape")
+            self.assertEqual(code, int(status != "measured"), out + err)
+            self.assertIn(f"'{status}': 1", out)
+            self.assertIn("'ActiveBlinds': 1", out)
+
+    def test_shape_gate_retains_the_count_of_readable_parents(self):
+        export = blind_export(self.tmp(), 4, 5)
+        path = export / "fields.parquet"
+        table = read_parquet(path)
+        row = table.to_pylist()[0]
+        for raw, status in [(bytes([2, 0]), "blind_profile_missing_zero"), (bytes([2, 0, 0]), "measured")]:
+            parent = dict(row, raw_bits=raw, bit_count=len(raw) * 8)
+            pq.write_table(pa.Table.from_pylist([parent], schema=table.schema), path)
+            for strict in (False, True):
+                args = ["--require-blind-shape"] if strict else []
+                code, out, _ = run_cli(evidence.main, export, *args)
+                self.assertEqual(code, int(strict and status != "measured"))
+                self.assertIn("'ActiveBlinds': 1", out)
+                self.assertIn(status, out)
+
     def test_a_hardcoded_source_name_is_read_at_its_own_width(self):
         export = blind_export(self.tmp(), effect_handle=5, source_handle=4, hardcoded_source=True)
         code, out, err = run_cli(evidence.main, export)
@@ -276,7 +314,7 @@ class MainTests(TempDirTestCase):
             self.assertEqual(list(typed[0]), base + ["handle"])
 
     def test_children_pair_with_the_parent_after_them(self):
-        rows = export_rows(path_point())
+        rows = path_rows()
         code, out = run_main(rows)
         self.assertIn("rows={'ActiveBlinds': 0, 'MulticastSetPath.NetworkedProjectilePath': 1} "
                       "elements={'MulticastSetPath.NetworkedProjectilePath': 1} "
@@ -287,8 +325,53 @@ class MainTests(TempDirTestCase):
         self.assertNotIn("orphan", out)
         self.assertNotIn("declaration", out)
 
+    def test_every_path_member_and_the_declaration_are_required(self):
+        for name in ("ElapsedSeconds", "Location", "Velocity"):
+            with self.subTest(name=name):
+                code, out = run_main(path_rows(omit=name), flags=["--compare-typed"])
+                self.assertEqual(code, 1, out)
+                self.assertIn("2 emitted children, expected 3", out)
+        code, out = run_main(path_rows(), declaration=[], flags=["--compare-typed"])
+        self.assertEqual(code, 1, out)
+        self.assertIn("declaration mismatch", out)
+
+    def test_filtered_out_row_breaks_physical_child_adjacency(self):
+        rows = path_rows()
+        for position in (1, 2, 3):
+            with self.subTest(position=position):
+                gap = dict(rows[0], field_name="Unrelated")
+                code, out = run_main([*rows[:position], gap, *rows[position:]], flags=["--compare-typed"])
+                self.assertEqual(code, 1)
+                self.assertIn("noncontiguous array children", out)
+
+    def test_empty_blind_delta_between_triples_but_never_inside_one(self):
+        groups = json.loads(manifest_text())["net_field_export_groups"]
+        path, label, crc = evidence.BLINDS
+        members = [(label, crc), *BLIND_MEMBERS]
+        groups.append({"path": path, "fields": [
+            dict(handle=h, name=n, compatible_checksum=c) for h, (n, c) in enumerate(members, 2)]})
+        empty = dict(group_path=path, field_name=label, compatible_checksum=crc,
+                     handle=2, bit_count=16, raw_bits=b"\x02\0")
+        rows = path_rows()
+        code, out = run_main([*rows, empty, *rows], groups=groups)
+        self.assertEqual(code, 0, out)
+        code, out = run_main([*rows[:-1], empty, rows[-1]], groups=groups)
+        self.assertEqual(code, 1)
+        self.assertIn("noncontiguous array children", out)
+
+    def test_adjacent_parents_can_span_batches_and_row_groups(self):
+        directory = self.tmp()
+        rows = path_rows()
+        write_export(directory, rows + rows, manifest_text(), row_group_size=3)
+        select = evidence.iter_selected
+        with mock.patch.object(evidence, "iter_selected",
+                               side_effect=lambda *a, **kw: select(*a, **kw, batch_size=1)):
+            code, out, err = run_cli(evidence.main, directory, "--compare-typed")
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertIn("NetworkedProjectilePath': 6", out)
+
     def test_bad_checksum_beside_a_good_parent_cannot_disappear(self):
-        parent = export_rows(path_point())[-1]
+        parent = path_rows()[-1]
         for checksum in (None, 0, PATH_KEY[2] - 1):
             with self.subTest(checksum=checksum):
                 code, out = run_main([parent, dict(parent, compatible_checksum=checksum)], flags=())
@@ -296,7 +379,7 @@ class MainTests(TempDirTestCase):
                 self.assertIn("checksum", out)
 
     def test_a_typed_parent_cannot_verify_the_emitted_children(self):
-        rows = export_rows(path_point())
+        rows = path_rows()
         rows[-1]["value_bool"] = False
         code, out = run_main(rows, flags=("--compare-typed",))
         self.assertEqual(code, 1, out)
@@ -304,7 +387,7 @@ class MainTests(TempDirTestCase):
 
     def test_float_parent_context_and_keys_cannot_validate_by_numeric_equality(self):
         export = self.tmp()
-        write_export(export, export_rows(path_point()), manifest_text())
+        write_export(export, path_rows(), manifest_text())
         path = export / "fields.parquet"
         table = read_parquet(path)
         for key in (*CONTEXT, "handle", "compatible_checksum"):
@@ -316,7 +399,7 @@ class MainTests(TempDirTestCase):
                 self.assertIn(key, out)
 
     def test_an_orphan_child_and_a_missing_declaration_fail(self):
-        rows = export_rows(path_point())
+        rows = path_rows()
         code, out = run_main(rows + rows[:1], declared=False)
         self.assertEqual(code, 1)
         self.assertIn("orphan children: {'ActiveBlinds': 0, 'MulticastSetPath.NetworkedProjectilePath': 1}", out)
@@ -353,7 +436,7 @@ class MainTests(TempDirTestCase):
             bad.mkdir()
             good.mkdir()
             write_export(bad, [], "[]")
-            write_export(good, export_rows(path_point()), manifest_text())
+            write_export(good, path_rows(), manifest_text())
             code, out, err = run_cli(evidence.main, bad, good, "--compare-typed", encoding="cp1252")
         self.assertEqual(code, 1)
         self.assertNotIn("Traceback", out + err)
@@ -391,7 +474,7 @@ class MainTests(TempDirTestCase):
     def test_an_unreadable_export_does_not_stop_later_exports(self):
         empty, good = self.tmp(), self.tmp()
         (empty / "manifest.json").write_text(manifest_text(), encoding="utf-8")
-        write_export(good, export_rows(path_point()), manifest_text())
+        write_export(good, path_rows(), manifest_text())
         code, out, err = run_cli(evidence.main, empty, good)
         self.assertEqual(code, 1, out)
         self.assertNotIn("Traceback", out + err)
@@ -403,27 +486,25 @@ class MainTests(TempDirTestCase):
             {h: (n, c) for h, n, c in PATH_DECLARATION})
 
     def test_a_changed_path_member_declaration_fails(self):
-        rows = export_rows(path_point())
+        rows = path_rows()
         for handle in (1, 2, 3):
             with self.subTest(handle=handle):
-                fields = [
-                    {"handle": h, "name": n, "compatible_checksum": c}
-                    for h, n, c in PATH_DECLARATION]
+                fields = declaration_fields(PATH_DECLARATION)
                 fields[handle]["name"] = "Other"
                 code, out = run_main(rows, flags=["--compare-typed"], declaration=fields)
                 self.assertEqual(code, 1)
                 self.assertIn(f"declaration mismatch: MulticastSetPath handle {handle}", out)
 
     def test_children_in_the_wrong_order_are_not_counted(self):
-        rows = export_rows(path_point())
+        rows = path_rows()
         code, out = run_main([rows[1], rows[0], *rows[2:]])
         self.assertEqual(code, 1)
         self.assertIn("child path", out)
         self.assertIn("typed_children={'ActiveBlinds': 0, 'MulticastSetPath.NetworkedProjectilePath': 0}", out)
 
     def test_ambiguous_or_coerced_path_declarations_fail(self):
-        rows = export_rows(path_point())
-        good = [{"handle": h, "name": n, "compatible_checksum": c} for h, n, c in PATH_DECLARATION]
+        rows = path_rows()
+        good = declaration_fields(PATH_DECLARATION)
         base = {"path": evidence.PATH_GROUP}
         def edit(match, **changes):
             return [{**f, **changes} if f["handle"] == match else f for f in good]

@@ -50,14 +50,8 @@ pub trait Table {
     /// against how large a column chunk ZSTD gets to work on.
     const DEFAULT_ROW_GROUP_SIZE: usize;
 
-    /// The only columns written with a Parquet dictionary, the rest PLAIN:
-    /// every string column, as the docs promise, and any other only where a
-    /// dictionary measured smaller over a 45-replay sample. Most tables give
-    /// their listed/unlisted dictionary/plain byte ratio ranges (below 1 when
-    /// the dictionary is smaller); the declaration tables and partials say why
-    /// they have none: docs/PERFORMANCE_NOTES.md#dictionary-encoding-is-chosen-per-column.
-    /// parquet-rs ignores a name matching no column and never gives BOOLEAN a
-    /// dictionary; the roundtrip tests reject both and check every file's pages.
+    /// String columns and numeric columns selected by measured compression.
+    /// Round-trip tests check each name and the dictionary pages in the file.
     const DICTIONARY_COLUMNS: &'static [&'static str];
 
     /// Optional byte budget (zero: none) over [`Self::retained_bytes`] of every

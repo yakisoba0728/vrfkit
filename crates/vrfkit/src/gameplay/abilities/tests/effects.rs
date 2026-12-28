@@ -9,15 +9,13 @@ use vrf_testkit::gameplay_effects::{body, fields};
 const CAUSER: u32 = 202;
 
 fn setup() -> Fixture {
-    let mut f = Fixture::bound();
-    f.single(ITEM);
-    let class = "/Game/Test.Causer_C";
+    let mut f = Fixture::equipped();
     f.actors.push(ActorRecord {
         time_ms: 900,
         spawn_x: Some(0.3), // 0.25 rounds away from zero.
         spawn_y: Some(-13.5),
         spawn_z: Some(4.),
-        ..actor(CAUSER, class)
+        ..actor(CAUSER, "/Game/Test.Causer_C")
     });
     f.cache.set_net_guid_path(301, "Definition", None).unwrap();
     f.summary.net_guids.push(crate::NetGuidRecord {
@@ -74,7 +72,7 @@ fn collect(mut f: Fixture) -> std::result::Result<contexts::History, contexts::E
 #[test]
 fn group_by_all_references_and_word_without_using_the_word_as_a_cast_index() {
     let mut f = setup();
-    f.add(array(1, [(0, cast(0.))]));
+    f.add(first_slot(cast(0.)));
     let mut ctx = context();
     let first = add_effect(&mut f, 1010, ctx);
     ctx.extra_word = None;
@@ -101,6 +99,9 @@ fn group_by_all_references_and_word_without_using_the_word_as_a_cast_index() {
         let link = g.direct.result(Final).unwrap();
         assert_eq!(link.cast, 0);
         assert_eq!(link.inventory.item_net_guid, ITEM);
+        let (active, point) = g.direct.unique_active_position(Final).unwrap();
+        assert_eq!(active, link);
+        assert_eq!((point.cast, point.location), (0, 0));
         assert_eq!(g.opening.unwrap().actor_row_ordinal, 3);
         let row = &h.abilities().frames()[0].values.locations[0];
         assert_eq!(
@@ -119,7 +120,7 @@ fn the_same_quantized_location_can_identify_one_cast_without_selecting_a_positio
         if second_cast {
             f.add(array(2, [(0, a), (1, cast(2.))]));
         } else {
-            f.add(array(1, [(0, a)]));
+            f.add(first_slot(a));
         }
         add_effect(&mut f, 1001, context());
         let h = collect(f).unwrap();
@@ -129,6 +130,7 @@ fn the_same_quantized_location_can_identify_one_cast_without_selecting_a_positio
             if second_cast { 3 } else { 2 }
         );
         assert_eq!(h.coverage.final_positions.unique_position, 0);
+        assert!(group.direct.unique_active_position(Final).is_none());
         if second_cast {
             assert_eq!(group.direct.result(Final), Err(Reason::MultipleCasts));
             assert_eq!(h.unresolved(Final, Reason::MultipleCasts), 1);
@@ -146,15 +148,19 @@ fn same_time_joins_report_later_actor_and_cast_writes_separately() {
         f.actors[3].time_ms = 1000;
         if later_actor {
             f.actors[3].packet_id = 1;
-            f.add(array(1, [(0, cast(0.))]));
+            f.add(first_slot(cast(0.)));
         }
         add_effect(&mut f, 1000, context());
         if !later_actor {
-            f.add(array(1, [(0, cast(0.))]));
+            f.add(first_slot(cast(0.)));
         }
         let h = collect(f).unwrap();
         let link = h.groups()[0].direct.result(Final).unwrap();
         assert_eq!(link.active_by_packet, !later_actor);
+        assert_eq!(
+            h.groups()[0].direct.unique_active_position(Final).is_some(),
+            !later_actor
+        );
         assert_eq!(link.cast_preceding, later_actor);
         assert_eq!(link.location_preceding, later_actor);
         assert!(!link.observed_before());
@@ -174,7 +180,7 @@ fn keep_conflicting_evidence_and_reject_inexact_spawns() {
         (7, Reason::InventoryUnverified),
     ] {
         let mut f = setup();
-        f.add(array(1, [(0, cast(0.))]));
+        f.add(first_slot(cast(0.)));
         match variant {
             0 => {
                 f.actors.pop();
@@ -206,7 +212,7 @@ fn invalid_windows_cannot_be_dropped_from_an_effect_comparison() {
 #[test]
 fn a_rewrite_does_not_erase_when_the_point_was_first_observed() {
     let mut f = setup();
-    f.add(array(1, [(0, cast(0.))]));
+    f.add(first_slot(cast(0.)));
     f.add(target(1.)); // Carries the original location without writing it.
     let effect = add_effect(&mut f, 1000, context());
     f.add(one(9, one(10, point())));
@@ -227,12 +233,8 @@ fn a_rewrite_does_not_erase_when_the_point_was_first_observed() {
 fn removed_positions_remain_evidence_even_when_a_different_cast_survives() {
     for another in [false, true] {
         let mut f = setup();
-        let mut casts = vec![(0, cast(0.))];
-        if another {
-            casts.push((1, cast(1.)));
-        }
-        let size = casts.len() as u32;
-        f.add(array(size, casts));
+        let size = if another { 2 } else { 1 };
+        f.add(array(size, (0..size).map(|i| (i, cast(i as f32)))));
         add_effect(&mut f, 1000, context());
         f.add(array(size, [(0, vec![(9, array(0, []))])]));
         let h = collect(f).unwrap();
@@ -257,7 +259,7 @@ fn an_earlier_row_does_not_prove_a_later_cast_reported_it_in_time() {
     for open in [21_000, 21_001] {
         let mut f = setup();
         f.actors[3].time_ms = open;
-        f.add(array(1, [(0, cast(0.))]));
+        f.add(first_slot(cast(0.)));
         let change = add_effect(&mut f, open, context());
         let start = f.fields.len();
         f.add(one(7, amount(2.)));
@@ -326,9 +328,9 @@ fn the_body_and_controlled_form_can_report_the_same_point_without_sharing_cast_i
     for body in [false, true] {
         let mut f = controlled();
         if body {
-            f.add(array(1, [(0, cast(0.))]));
+            f.add(first_slot(cast(0.)));
         }
-        f.add_on(PAWN, 26, array(1, [(0, cast(1.))]));
+        f.add_on(PAWN, 26, first_slot(cast(1.)));
         add_effect(&mut f, 1001, context());
         let h = collect(f).unwrap();
         let g = &h.groups()[0];
@@ -365,7 +367,7 @@ fn each_controlled_owner_reference_and_item_must_precede_the_first_effect() {
             let mut f = controlled();
             let i = f.fields.len() - 6 + index;
             let missing = f.fields.remove(i);
-            f.add(array(1, [(0, cast(0.))]));
+            f.add(first_slot(cast(0.)));
             add_effect(&mut f, 1001, context());
             if later {
                 f.fields.push(missing);
@@ -374,8 +376,7 @@ fn each_controlled_owner_reference_and_item_must_precede_the_first_effect() {
             let h = collect(f).unwrap();
             let g = &h.groups()[0];
             assert!(g.controlled_owner().is_none(), "{index}");
-            // Omitting the second Owner write leaves only the original
-            // character's earlier assignment and its separate inventory.
+            // Without the reassignment the original character still owns the item.
             assert_eq!(g.direct.result(All).is_ok(), index == 3);
         }
     }
@@ -389,7 +390,7 @@ fn an_incompatible_slot_or_later_possession_conflict_refuses_the_report() {
         if moved {
             fake[1] = (4, unpack(&[5]));
         }
-        f.add_on(PAWN, 26, array(1, [(0, fake)]));
+        f.add_on(PAWN, 26, first_slot(fake));
         add_effect(&mut f, 1000, context());
         if !moved {
             f.fields.push(field(PAWN, FORM, OWNER, 36));

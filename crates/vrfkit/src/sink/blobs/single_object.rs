@@ -24,6 +24,7 @@ pub(super) struct SingleObjectArraySpec {
 
 pub(super) fn single_object_array_spec(route: MeasuredArrayRoute) -> Option<SingleObjectArraySpec> {
     let spec = match route {
+        // Character classes and the possessable camera inherit this array.
         MeasuredArrayRoute::FocusProjectiles => SingleObjectArraySpec {
             route,
             name: "FocusProjectiles",
@@ -65,15 +66,8 @@ pub(super) fn single_object_array_spec(route: MeasuredArrayRoute) -> Option<Sing
 }
 
 impl ExportSink<'_> {
-    /// Expand only the measured parent and member declarations, before the
-    /// unchanged raw parent. A malformed array emits no partial child list.
-    /// A routed parent whose handles or member declaration differ is counted,
-    /// so a refused route cannot read as "no array in the match".
-    ///
-    /// The array is inherited by every character PC (and the possessable
-    /// camera pawn), so the group is not part of the route identity; the live
-    /// declarations must both carry the measured checksums and match the row's
-    /// parent handle.
+    /// Emit all children before the raw parent or none. Count mismatched
+    /// declarations separately from malformed arrays.
     pub(super) fn emit_single_object_array(
         &mut self,
         decoder: &mut StructArrayDecoder,

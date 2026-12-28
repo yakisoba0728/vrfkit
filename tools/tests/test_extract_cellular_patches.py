@@ -2,10 +2,8 @@
 import json
 from unittest.mock import patch
 
-import pyarrow as pa
-import pyarrow.parquet as pq
-
-from support import TempDirTestCase, expected_source_hashes, run_cli
+from support import (TempDirTestCase, declaration_groups, expected_source_hashes, run_cli,
+                     write_manifest, write_rows)
 from atomic_io import sha256_file
 from cellular_fixtures import BUILD, FOOT, OPEN, OPEN_PC, P, PAWN, REG, SCHEMA, footstep, grid, pulse, sample
 import extract_cellular_patches as app
@@ -27,15 +25,13 @@ def effect(*, identities=(5,), causer=200, t=875, packet=7, component=30):
 def export(root, rows, *, version="13.01", cp=(), definition=SLOW, actor=OPEN, body=OPEN_PC):
     src = gas.generate(root, rows, snapshots=cp, build=BUILD + version)
     manifest = json.loads((src / "manifest.json").read_bytes())
-    for group, fields in SCHEMA.items():
-        declared = [{"handle": h, "name": k, "compatible_checksum": v} for h, (k, v) in fields.items()]
-        manifest["net_field_export_groups"].append({"path": group, "fields": declared})
-    (src / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    manifest["net_field_export_groups"].extend(declaration_groups(SCHEMA))
+    write_manifest(src, manifest)
     guids = {**REG, 30: ("AbilitiesAndBuffsComponent", 100), 321: (definition, 333), 333: ("Class", None)}
     names = [dict(net_guid=k, path=p, outer_net_guid=o) for k, (p, o) in guids.items()]
     moves = [sample(), sample(128, 11, 908, vel_z=0.)]
     for name, values in (("net_guids", names), ("actors", [actor, body]), ("movement", moves)):
-        pq.write_table(pa.Table.from_pylist(values), src / (name + ".parquet"))
+        write_rows(src / (name + ".parquet"), values)
     return src
 
 
@@ -84,8 +80,7 @@ class ReportTests(TempDirTestCase):
                         plane_matches=0, edge_points=0, true_pulses=1, true_with_steps=1, empty_with_steps=0,
                         pawn_footsteps=0, with_prior_grid=2, with_prior_debuff=2, with_true_pulse=2,
                         bracketed=2, next_tick_equal=2, landing_transition=2, with_geometry=2, near_state_3=2)
-        self.assertEqual(doc["counts"], expected)
-        self.assertEqual(doc["node_states"], {"0": 3, "2": 1, "3": 2, "4": 9})
+        self.assert_fields(doc, counts=expected, node_states={"0": 3, "2": 1, "3": 2, "4": 9})
         used = []
         for kind in app.CALLS:
             for entry in data[kind]:
@@ -106,28 +101,24 @@ class ReportTests(TempDirTestCase):
             self.assertEqual(shot["same_time_pulses"], [{"physical_row_ordinal": 28, "flag": True,
                                                        "later_packet": True}])
             self.assertEqual(shot["grid_row_ordinal"], 1)
-            self.assertEqual(shot["event"]["patch_open_ordinal"], 0)
-            self.assertEqual(shot["event"]["recipient_open_ordinal"], 1)
+            self.assert_fields(shot["event"], patch_open_ordinal=0, recipient_open_ordinal=1)
             self.assertEqual(shot["movement"]["next"]["physical_row_ordinal"], 1)
             self.assertEqual([(v["physical_row_ordinal"], v["replication_id"]) for v in shot["prior_debuffs"]],
                              [(11, 5), (11, 8)])
         for obs in data["causers"]:
             self.assertEqual(obs["item"]["context"]["causer_net_guid"], 200)
             self.assertEqual(obs["item"]["definition_path"], SLOW)
-            self.assertEqual(obs["physical_row_ordinal"], 11)
-            self.assertEqual(obs["grid_row_ordinal"], 1)
+            self.assert_fields(obs, physical_row_ordinal=11, grid_row_ordinal=1)
 
     def test_footsteps_alone_retain_a_pawn_and_its_own_movement(self):
         doc, data = self.run_report(calls(footstep()), body=OPEN_PC | {"class_path": PAWN})
         self.assertEqual(doc["counts"]["pawn_footsteps"], 1)
         shot, = data["footsteps"]
-        self.assertEqual(shot["event"]["recipient_class"], PAWN)
-        self.assertEqual(shot["event"]["container_path"], FOOT)
+        self.assert_fields(shot["event"], recipient_class=PAWN, container_path=FOOT)
         self.assertIsNone(shot["grid_row_ordinal"])
         self.assertEqual(shot["movement"]["previous"]["character_net_guid"], 100)
         self.assertIsNone(shot["movement"]["previous"]["square"])
-        self.assertEqual(shot["prior_debuffs"], [])
-        self.assertEqual(shot["same_time_pulses"], [])
+        self.assert_fields(shot, prior_debuffs=[], same_time_pulses=[])
 
     def test_prior_effect_is_by_two_netguids_and_definition_and_cannot_look_ahead(self):
         # Keep every GAS update at or before the footstep timestamp so only
@@ -159,8 +150,7 @@ class ReportTests(TempDirTestCase):
         broken = calls(grid())
         broken[2]["bit_count"] = 31
         doc, data = self.run_report([*calls(grid()), *broken, *calls(footstep())])
-        self.assertEqual(doc["counts"]["rejected"], 1)
-        self.assertEqual(doc["counts"]["rejected_rows"], 10)
+        self.assert_fields(doc["counts"], rejected=1, rejected_rows=10)
         self.assertEqual(data["grids"][1]["status"], "cellular_scalar_width")
         self.assertIsNone(data["grids"][1]["event"])
         self.assertIsNone(data["footsteps"][0]["grid_row_ordinal"])
@@ -173,13 +163,11 @@ class ReportTests(TempDirTestCase):
     def test_early_pandemic_grid_and_unsupported_checkpoint_are_distinct(self):
         cp = [dict(r, checkpoint_index=1, checkpoint_id="repeat") for r in calls(grid(P))]
         doc, data = self.run_report(calls(grid(P)), version="12.00", actor=OPEN | {"class_path": P}, cp=cp)
-        self.assertEqual(doc["counts"]["edge_points"], 1)
-        self.assertEqual(doc["counts"]["rejected"], 1)
+        self.assert_fields(doc["counts"], edge_points=1, rejected=1)
         self.assertEqual(doc["rejection_reasons"], {"unvalidated_checkpoint_route": 1})
         first, other = data["grids"]
         self.assertIsNone(first["event"]["frame"])
-        self.assertEqual(other["checkpoint_index"], 1)
-        self.assertEqual(other["population"], "checkpoint_fields")
+        self.assert_fields(other, checkpoint_index=1, population="checkpoint_fields")
         self.assertEqual(other["windows"][7]["raw_bits_hex"], cp[7]["raw_bits"].hex())
         self.assertIsNone(other["event"])
 
@@ -189,19 +177,18 @@ class ReportTests(TempDirTestCase):
         src, dest = export(root, [], cp=cp), root / "out"
         names = [{"checkpoint_index": i, "net_guid": 141, "path": path, "outer_net_guid": 143}
                  for i, path in ((0, "Another_C"), (1, FOOT))]
-        pq.write_table(pa.Table.from_pylist(names), src / "checkpoint_net_guids.parquet")
+        write_rows(src / "checkpoint_net_guids.parquet", names)
         doc = app.extract(src, dest)
         self.assertEqual(doc["counts"]["rejected_rows"], 8)
         shot, = report(dest)["footsteps"]
-        self.assertEqual((shot["first_row_ordinal"], shot["checkpoint_index"]), (8, 1))
-        self.assertEqual(shot["status"], "unvalidated_checkpoint_route")
+        self.assert_fields(shot, first_row_ordinal=8, checkpoint_index=1,
+                           status="unvalidated_checkpoint_route")
         self.assertIsNone(shot["event"])
 
     def test_time_alignment_does_not_imply_a_flag_or_a_unique_match(self):
         rows = [*calls(footstep()), pulse(False, packet=9), pulse(ms=904)]
         doc, data = self.run_report(rows)
-        self.assertEqual(doc["counts"]["empty_with_steps"], 1)
-        self.assertEqual(doc["counts"]["with_true_pulse"], 0)
+        self.assert_fields(doc["counts"], empty_with_steps=1, with_true_pulse=0)
         self.assertEqual(data["footsteps"][0]["same_time_pulses"],
                          [{"physical_row_ordinal": 8, "later_packet": False, "flag": None}])
         self.assertEqual(data["pulses"][1]["footstep_row_ordinals"], [])
@@ -213,15 +200,13 @@ class ReportTests(TempDirTestCase):
         bad[1]["raw_bits"] = b"\2"
         row = pulse() | {"value_bool": False}
         doc, data = self.run_report([*bad, row])
-        self.assertEqual(doc["counts"]["rejected"], 2)
-        self.assertEqual(doc["counts"]["rejected_rows"], 9)
+        self.assert_fields(doc["counts"], rejected=2, rejected_rows=9)
         self.assertEqual(data["footsteps"][0]["windows"][1]["raw_bits_hex"], "02")
         self.assertEqual(data["pulses"][0]["status"], "cellular_pulse_overlay")
         self.assertIsNone(doc["effect_receipt_sha256"])
         self.assertEqual(data["causers"], [])
         doc, data = self.run_report([effect(component=32), *calls(footstep())])
-        self.assertEqual(doc["counts"]["rejected"], 0)
-        self.assertEqual(doc["counts"]["effect_rejections"], 1)
+        self.assert_fields(doc["counts"], rejected=0, effect_rejections=1)
         self.assertEqual(sum(doc["effect_rejection_reasons"].values()), 1)
         self.assertFalse(data["footsteps"][0]["prior_debuffs"])
 

@@ -26,7 +26,7 @@ import levitation_items
 from levitation_tracks import Scene, attach_motion
 from replication_schema import population_table, read_declarations, snapshot_index
 from wire_bits import (VALUE_COLUMNS, WireError, column_records, finite_measurements, iter_selected, load_net_guids,
-                       movement_key, require_u32_keys, text_mask)
+                       movement_key, require_u32_keys, sorted_u32, text_mask)
 
 INPUTS = ("manifest.json", "checkpoint_export_groups.parquet", "checkpoint_export_fields.parquet",
           "actors.parquet", "checkpoint_actors.parquet", "fields.parquet", "checkpoint_fields.parquet",
@@ -87,7 +87,7 @@ def add_movement(export, zones, scene, counts):
     queries = {z["start_ms"] for z in zones if z["players"]}
     if not queries:
         return
-    times = pa.array(sorted(queries), pa.uint32())
+    times = sorted_u32(queries)
     columns = ["character_net_guid", "time_ms", "packet_id", "pos_x", "pos_y", "pos_z"]
     samples = defaultdict(list)
 

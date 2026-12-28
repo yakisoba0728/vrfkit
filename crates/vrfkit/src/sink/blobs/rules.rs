@@ -66,7 +66,7 @@ pub(super) type LeafRule = (
 /// corpus, not the values' meaning or units.
 #[rustfmt::skip]
 pub(super) const LEAF_RULES: &[LeafRule] = {
-    use FieldType::{Bool, Byte, EnumByte, FName, FTextTree, Float, Int32, Int64, ObjectNetGuid, UInt32, UniqueNetIdRepl, VectorDouble};
+    use FieldType::{Bool, Byte, EnumByte, FName, FTextTree, Float, Int32, Int64, ObjectNetGuid, UniqueNetIdRepl, VectorDouble};
     use EffectArrayKind::{Float as Floats, Object as Objects};
     use Leaf::{Effect, Field, Nested, WeaponTheme};
     use MeasuredArrayRoute::*;
@@ -125,19 +125,6 @@ pub(super) const LEAF_RULES: &[LeafRule] = {
         (ServerActiveEffects, 33, None, None, Field(Float), SameType, &[]),
         (ServerActiveEffects, 34, None, None, Field(EnumByte), SameType, &[]),
         (RequestedIgnoreActors, 5, Some("RequestedIgnoreActors"), Some(3_344_674_359), Field(ObjectNetGuid), NoneOrSame, &[]),
-        // All or nothing (`emit_flattened_array`), at the measured widths.
-        (ActiveBlinds, 3, Some("BlindId"), Some(2_836_858_544), Field(UInt32), NoneOrSame, &[32]),
-        // Signed: 3321413110 reproduces only as int64 (uint64 gives 2854897423),
-        // recomputed in tools/tests/test_compatible_checksum_facts.py.
-        (ActiveBlinds, 4, Some("EffectID"), Some(3_321_413_110), Field(Int64), NoneOrSame, &[64]),
-        (ActiveBlinds, 5, Some("SourceID"), Some(4_130_766_059), Field(FName), NoneOrSame, &[297]),
-        (ActiveBlinds, 6, Some("bLocalEffect"), Some(2_802_682_995), Field(Bool), NoneOrSame, &[1]),
-        (ActiveBlinds, 7, Some("bTransient"), Some(815_378_154), Field(Bool), NoneOrSame, &[1]),
-        (ActiveBlinds, 8, Some("InitialDuration"), Some(1_370_668_337), Field(Float), NoneOrSame, &[32]),
-        (ActiveBlinds, 9, Some("StartNetMovementTime"), Some(2_358_118_895), Field(Float), NoneOrSame, &[32]),
-        (ActiveBlinds, 10, Some("BlindConfig"), Some(4_121_438_116), Field(ObjectNetGuid), NoneOrSame, &[16]),
-        // A null actor is the one-byte IntPacked zero.
-        (ActiveBlinds, 11, Some("CausingActor"), Some(2_370_661_694), Field(ObjectNetGuid), NoneOrSame, &[8, 16, 24]),
         // The property arrays hold one object reference per element, at the
         // widths measured on every build that declares them (no table entry).
         (VisibleCharacterOverrides, 3, Some("VisibleCharacterOverrides"), Some(3_002_942_450), Field(ObjectNetGuid), NoEntry, &[16, 24]),
@@ -145,6 +132,48 @@ pub(super) const LEAF_RULES: &[LeafRule] = {
         (SpawnedAttributes, 55, Some("SpawnedAttributes"), Some(3_229_084_341), Field(ObjectNetGuid), NoEntry, &[8, 16, 24]),
     ]
 };
+
+/// The source and signed effect ID exchange slots after 12.04. The source
+/// changes from indexed to literal on the later character builds.
+pub(super) fn blind_rules(layout: vrf_decode::continuous_effects::Layout) -> [LeafRule; 9] {
+    use FieldType::{Bool, FName, Float, Int64, ObjectNetGuid, UInt32};
+    let members = crate::groups::blind_members(layout.source_first());
+    let rule = |h: usize, ty, widths: &'static [u32]| {
+        let (name, checksum) = members[h - 3];
+        (
+            MeasuredArrayRoute::ActiveBlinds,
+            h as u32,
+            Some(name),
+            Some(checksum),
+            Leaf::Field(ty),
+            Overlay::NoneOrSame,
+            widths,
+        )
+    };
+    let id = |h| {
+        if (h == 4) == layout.source_first() {
+            let widths: &'static [u32] = if layout.source_id().bit_count() == 9 {
+                &[9]
+            } else {
+                &[297]
+            };
+            rule(h, FName, widths)
+        } else {
+            rule(h, Int64, &[64])
+        }
+    };
+    [
+        rule(3, UInt32, &[32]),
+        id(4),
+        id(5),
+        rule(6, Bool, &[1]),
+        rule(7, Bool, &[1]),
+        rule(8, Float, &[32]),
+        rule(9, Float, &[32]),
+        rule(10, ObjectNetGuid, &[16]),
+        rule(11, ObjectNetGuid, &[8, 16, 24]),
+    ]
+}
 
 /// The members of a [`Leaf::Nested`] container's array, apart from
 /// [`LEAF_RULES`] so a top-level leaf at the same handle is never typed.

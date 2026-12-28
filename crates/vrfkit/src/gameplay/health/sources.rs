@@ -4,8 +4,8 @@
 use super::{
     Actors, Builder, Call, Clock, Error, History, RecordProvenance, Update, clocks::Tick, health,
 };
+use crate::gameplay::counters::player;
 use crate::gameplay::identity::SPAWNED_CHARACTER_CHECKSUM;
-use crate::groups::BOMB_PLAYER_STATE;
 use crate::{FieldRecord, PacketSchema, ReplayRecords};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -95,7 +95,7 @@ pub struct Body {
     pub spawned_row_ordinal: u64,
 }
 
-/// Both earlier Owner writes identify the transmitted controller.
+/// Both earlier Owner writes identify a controller distinct from the body and state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Controller {
@@ -139,10 +139,6 @@ pub struct Links {
     pub controller: Option<Controller>,
     pub origin: Option<Origin>,
     pub clock: Clock,
-}
-
-fn player(class: &str) -> bool {
-    vrf_decode::canonical_group(class) == BOMB_PLAYER_STATE
 }
 
 impl EvidenceKind {
@@ -246,6 +242,21 @@ impl Builder {
 }
 
 impl Evidence {
+    pub(in crate::gameplay) fn binding(
+        actors: &Actors,
+        spawn: u32,
+        row: &FieldRecord,
+        schema: PacketSchema<'_>,
+        ordinal: u64,
+    ) -> Option<Self> {
+        Self::capture(actors, spawn, row, schema, ordinal, |kind, class| {
+            matches!(
+                kind,
+                EvidenceKind::PlayerState | EvidenceKind::SpawnedCharacter
+            ) && kind.relevant(class)
+        })
+    }
+
     pub(in crate::gameplay) fn capture(
         actors: &Actors,
         spawn: u32,
@@ -349,9 +360,16 @@ impl<'a> Prior<'a> {
         sender: Body,
         at: RecordProvenance,
     ) -> Option<Controller> {
+        if id == 0
+            || id & 1 != 0
+            || id == sender.character_net_guid
+            || id == sender.player_state_net_guid
+        {
+            return None;
+        }
         let (body, b) = self.reference(sender.character_net_guid, EvidenceKind::Owner, at)?;
         let (state, s) = self.reference(sender.player_state_net_guid, EvidenceKind::Owner, at)?;
-        (id != 0 && body == id && state == id).then_some(Controller {
+        (body == id && state == id).then_some(Controller {
             controller_net_guid: id,
             body_owner_row_ordinal: b,
             state_owner_row_ordinal: s,

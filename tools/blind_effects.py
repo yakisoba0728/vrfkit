@@ -14,12 +14,11 @@ import struct
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from blind_assets import EFFECTS
-from blind_manager import UNOBSERVED
-from blind_populations import COLUMNS, _window
+from blind_assets import EFFECTS, GUIDE
+from blind_manager import COLUMNS, UNOBSERVED, window
 from combat_reports import _typed
 import continuous_effects as fx
-from wire_bits import WireError, iter_selected, packed_guid, text_mask
+from wire_bits import WireError, iter_selected, packed_guid, sorted_u32, text_mask
 
 LOCATION = "FXC.FinalLocation"
 CONTAINER = fx.PLAY + ".EffectContainer"
@@ -64,7 +63,7 @@ def selected(export, roster, entries, *, collect=()):
 
 
 def packet_mask(markers):
-    packets = pa.array(sorted(set(markers.values())), pa.uint32())
+    packets = sorted_u32(set(markers.values()))
     return lambda batch: pc.is_in(batch.column("packet_id"), packets)
 
 
@@ -165,13 +164,13 @@ class Effects:
             first = rows[0][1]
             indices = sorted(idx for n in _numbers(rows) for idx in by_id.get(n, ()))
             record = dict(first_row_ordinal=rows[0][0], last_row_ordinal=rows[-1][0], entry_candidates=indices,
-                          windows=[_window(*pair) for pair in rows], event=None,
+                          windows=[window(*pair) for pair in rows], event=None,
                           **{k: first[k] for k in fx.COORDINATES})
             try:
                 record["event"] = _decode(decoder, rows)
                 record["status"] = "decoded"
-                for window, (_, r) in zip(record["windows"], rows, strict=True):
-                    window["raw_bits_hex"] = r["raw_bits"].hex()
+                for part, (_, r) in zip(record["windows"], rows, strict=True):
+                    part["raw_bits_hex"] = r["raw_bits"].hex()
             except WireError as exc:
                 record["status"] = str(exc)
             self.calls.append(record)
@@ -219,3 +218,42 @@ class Effects:
                 tick = int(clock * 128)
                 link.update(stop_tick=tick, stop_difference=tick-start-nominal)
         return link
+
+
+def confirmed_refreshes(export, roster, population):
+    """Require a live Guide source, three duration checks and two closed effects."""
+    entries = population.entries
+    candidates = [e for e in entries if "CausingActor" in e["inherited"]]
+    if not candidates:
+        return set()
+    writes = {w["last_row_ordinal"]: w for w in population.writes if w["kind"] == "array"}
+    effects = Effects.read(export, roster, entries)
+    accepted = set()
+    for fresh in candidates:
+        ordinal = fresh["first_parent_ordinal"]
+        departed = writes[ordinal]["state"]["departures"]
+        if len(departed) != 1 or not fresh["end"]:
+            continue
+        old = entries[departed[0]]
+        source = fresh["values"]["CausingActor"]
+        if old["inherited"] or any(e["moves"] or e["causer_clear"] or e["config_path"] != GUIDE.config[0]
+                                   for e in (old, fresh)):
+            continue
+        if any(not (actor := roster.actors.at(source, e)) or actor["class_path"] not in GUIDE.causers
+               for e in (old, fresh)):
+            continue
+        start, end = writes[old["first_parent_ordinal"]], writes[fresh["end"]["parent_row_ordinal"]]
+        if (start["delta"]["size"] != 1 or end["delta"]["size"] != 0
+                or any(not w["duration"]["adjacent"] or not w["duration"]["max_equal"]
+                       for w in (start, writes[ordinal], end))):
+            continue
+        first, second = (effects.connect(e, GUIDE) for e in (old, fresh))
+        if not (first["start_difference"] == first["stop_difference"] == second["stop_difference"] == 0
+                and first["start_tick"] == second["start_tick"] and second["play_row"] < first["stop_row"]):
+            continue
+        prior, play = (effects.by_entry[e["entry_index"], fx.PLAY][0] for e in (old, fresh))
+        stop, = effects.by_entry[old["entry_index"], fx.STOP]
+        if (old["packet_id"] < play["packet_id"] < stop["packet_id"]
+                and prior["event"]["manager_net_guid"] == play["event"]["manager_net_guid"]):
+            accepted.add(ordinal)
+    return accepted

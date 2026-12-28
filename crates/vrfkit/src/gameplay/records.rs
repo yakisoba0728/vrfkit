@@ -1,39 +1,18 @@
-//! Typed projections of decoded `FieldRecord` batches: damage notifications,
-//! round results, team economy, kill data and per-round economy.
+//! Typed projections of damage, kills, round results and economy updates
+//! from a batch of `FieldRecord` rows. [`ActorReference`] retains the wire value.
 //!
-//! Every function is a pure pass over a slice the caller already holds
-//! (`ReplayEvent::Records`' fields). [`super::MatchBuilder`] uses the round and
-//! kill projections. Reader and export keep the original rows unchanged.
+//! Rows share a frame when their canonical group, name prefix, packet,
+//! channel, actor and subobject agree. Other groups are skipped. An unrelated
+//! row of the same group, repeated member or parent following its children
+//! ends the frame. Swiftplay uses the canonical `BombGameState` group.
+//! Arrays group known members by index.
 //!
-//! # Grouping
+//! Rows have no invocation ordinal. Two calls in one packet may merge
+//! until a repeated member identifies the second call.
 //!
-//! A projection keeps one frame per replicated invocation: the rows of its
-//! canonical group and name prefix that share packet, channel, actor and
-//! subobject and arrive one after another (rows of other groups between them
-//! are skipped). A frame ends where any of those change, where the prefix
-//! changes, where an unrelated row of the same group appears, where a member
-//! repeats, or after a parent row that follows its child rows. Swiftplay's
-//! canonical bomb game state group is matched as `BombGameState`. Array
-//! projections cut each frame into its `Name[i]` elements; unknown nested
-//! members create no element.
-//!
-//! A repeated member is the only sign of a second invocation in one packet:
-//! rows carry no invocation ordinal. So a member the first invocation omitted
-//! and the second sends before its first repeated one joins the first.
-//!
-//! # Refusals
-//!
-//! A frame or element that names a member this module reads but carries it
-//! with another value type is refused whole and counted in
-//! [`Projection::refused`]: a partly read record would pass as a complete one.
-//! An RPC invocation the reader could not walk whole, which it follows with a
-//! raw row named after the function alone (same packet, channel, actor,
-//! subobject and handle), is refused too. A call that emits no parameters
-//! has no earlier rows to invalidate.
-//! A member the wire did not send is `None`, never zero, and a member this
-//! module does not read is ignored. Nothing here resolves a reference to a
-//! player, awards credit or joins an event to another: [`ActorReference`] stays
-//! a bare wire value.
+//! Missing members stay `None`. A wrong value type rejects the whole frame
+//! or element. A trailing raw RPC with the same source and handle rejects
+//! the preceding partial call. [`Projection::refused`] counts these rejections.
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -472,12 +451,88 @@ pub struct RoundResultEvent {
     pub winning_team_role: Option<String>,
     pub winning_team_mode: Option<i64>,
     pub teams: Vec<TeamResult>,
+    /// Present only through [`round_result_update`] with the RoundResults
+    /// route selected and an explicit list in this update.
+    pub eliminated_teams: Option<Vec<crate::wire::EliminatedTeam>>,
 }
 
 /// The `RoundResults` elements in `fields`.
 #[must_use]
 pub fn round_result_events(fields: &[FieldRecord]) -> Projection<RoundResultEvent> {
     array_events(fields, BOMB_GAME_STATE, "RoundResults", round_result)
+}
+
+/// Project a single RoundResults parent and its preceding children. When
+/// [`crate::wire::Route::RoundResults`] is selected, verify the projection
+/// against the complete wire entries and retain eliminated-team references.
+/// A missing or conflicting companion refuses the whole parent. Returns
+/// `None` for an out-of-bounds index or an unrelated field.
+#[must_use]
+pub fn round_result_update(
+    records: crate::ReplayRecords<'_>,
+    parent_index: usize,
+) -> Option<Projection<RoundResultEvent>> {
+    use crate::wire::{Route, Value};
+    let field = records.fields.get(parent_index)?;
+    if field.field_name.as_deref() != Some("RoundResults")
+        || vrf_decode::canonical_group(&field.group_path) != BOMB_GAME_STATE
+    {
+        return None;
+    }
+    let mut rows = round_result_events(parent(records.fields, parent_index, "RoundResults"));
+    if records.wire_routes.contains(Route::RoundResults) {
+        let updates = records
+            .wire_at(parent_index)
+            .and_then(|value| match &value.value {
+                Ok(Value::RoundResults(updates))
+                    if value.route == Route::RoundResults
+                        && value.fields == (parent_index..parent_index + 1) =>
+                {
+                    Some(updates)
+                }
+                _ => None,
+            });
+        if let Some(updates) = updates.filter(|updates| {
+            rows.refused == 0
+                && updates.len() == rows.items.len()
+                && rows
+                    .items
+                    .iter()
+                    .zip(*updates)
+                    .all(|(row, u)| row.agrees(&u.result))
+        }) {
+            for (row, update) in rows.items.iter_mut().zip(updates) {
+                row.eliminated_teams.clone_from(&update.eliminated_teams);
+            }
+        } else {
+            rows.items.clear();
+            rows.refused = 1;
+        }
+    }
+    Some(rows)
+}
+
+impl RoundResultEvent {
+    fn agrees(&self, rr: &vrf_decode::structs::RoundResult) -> bool {
+        self.index == rr.round_number as usize
+            && self.round_number == Some(rr.round_number.into())
+            && self.winning_team == rr.winning_team
+            && self.winning_team_mode == rr.winning_team_mode.map(i64::from)
+            && self.winning_team_role.as_deref() == rr.winning_team_role.map(|r| r.as_str())
+            && self.result.as_deref() == rr.round_result.map(|r| r.as_str())
+            && self.teams.len() == rr.team_results.as_ref().map_or(0, Vec::len)
+            && self
+                .teams
+                .iter()
+                .zip(rr.team_results.iter().flatten())
+                .all(|(a, b)| {
+                    a.index == b.index as usize
+                        && a.team_name == b.team_name
+                        && a.team_number == b.team_number.map(i64::from)
+                        && a.team_role.as_deref() == b.team_role.map(|r| r.as_str())
+                        && a.team_outcome == b.team_outcome.map(i64::from)
+                })
+    }
 }
 
 fn round_result(
@@ -494,6 +549,7 @@ fn round_result(
         winning_team_role: None,
         winning_team_mode: None,
         teams: Vec::new(),
+        eliminated_teams: None,
     };
     let mut teams: BTreeMap<usize, TeamResult> = BTreeMap::new();
     for &(_, member, field) in rows {
@@ -546,9 +602,30 @@ pub struct TeamEconomyEvent {
     /// The other members are often absent from a delta: only what changed is
     /// sent.
     pub index: Option<i64>,
+    /// The Team component reference, under the historical Parquet name.
     pub replication_id: Option<i64>,
     pub loadout_value: Option<i64>,
     pub average_loadout_value: Option<i64>,
+}
+
+impl TeamEconomyEvent {
+    /// A nonzero dynamic reference. Sparse updates can omit the pointer.
+    #[must_use]
+    pub fn team_component_net_guid(&self) -> Option<u32> {
+        u32::try_from(self.replication_id?)
+            .ok()
+            .filter(|id| *id != 0 && id & 1 == 0)
+    }
+
+    /// Resolve the transmitted reference in this batch's registry.
+    #[must_use]
+    pub fn team(&self, schema: crate::PacketSchema<'_>) -> Option<super::Team> {
+        super::Team::from_component(
+            schema,
+            self.source.actor_net_guid,
+            self.team_component_net_guid()?,
+        )
+    }
 }
 
 /// The `TeamEconomy` elements in `fields`.

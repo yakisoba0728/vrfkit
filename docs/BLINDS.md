@@ -18,7 +18,7 @@ inputs, reader sources and output files. Keep both the export and the
 results private. Row ordinals are zero-based in the original source table,
 before any selection. Entry and write indices are local to this report.
 
-The following measurements cover fresh checkpoint exports of 1,073 replays
+The measurements below used checkpoint exports of 1,073 replays
 on 29 builds. The reader rejected zero selected records. A separate bit
 reader checked the parent arrays and commands. Independent joins checked
 cast counters, movement samples, cue locations and control windows.
@@ -56,12 +56,16 @@ cast counters, movement samples, cue locations and control windows.
 | `SourceID` | Indexed FName zero in the earlier layouts, then `DedicatedServerWorldSourceID` |
 | `bLocalEffect`, `bTransient` | One bit each, both false |
 | `InitialDuration`, `StartNetMovementTime` | Positive f32 seconds and a nonnegative f32 on the 128 Hz grid |
-| `BlindConfig`, `CausingActor` | Odd 16-bit packed reference and even packed reference, including literal zero |
+| `BlindConfig`, `CausingActor` | Odd 16-bit packed reference and even 8-, 16- or 24-bit packed reference, including a zero causer |
 
-Through 12.04, `SourceID` precedes `EffectID`. They swap in 12.05. The earlier indexed form has only the parent window. From
-13.01 each expanded child must match the corresponding window, name,
-coordinate and typed value. There is no measured manager population for
-12.10, 12.11 or 13.00.
+Through 12.04, `SourceID` precedes `EffectID`. They swap in 12.05.
+The indexed `SourceID` layouts through 12.09 use only the parent
+window. On measured builds from 13.01, the ordered child rows must
+immediately precede the parent. Each child must match its window,
+name, coordinates and typed value. The decoder accepts changed member
+widths from 1 through 297 bits and checks each member's format. A
+checkpoint declaration must have 15 slots. There is no measured manager
+population for 12.10, 12.11 or 13.00.
 
 The duration scalar equals the largest initial duration in the active
 set on all 59,175 main writes, counting an empty set as zero. Compare

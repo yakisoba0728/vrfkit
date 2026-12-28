@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use super::{
-    Coverage, Error, FieldRecord, PacketSchema, RecordProvenance, Schedule, checked_guid,
-    declaration,
+    Coverage, Error, FieldRecord, PacketSchema, RecordProvenance, Schedule, actor_reference,
+    declaration, reference,
 };
 use crate::gameplay::{BodyClaim, Roster, economy::Purchase};
 use crate::{ActorRecord, NetGuidRecord};
@@ -29,7 +29,7 @@ impl Items {
         // Only require a valid first Owner for actual purchase actors.
         self.owners.entry(row.actor_net_guid).or_insert_with(|| {
             declaration(schema, row, 11, ("Owner", 1_022_089_157))?;
-            checked_guid(row).map_err(|_| Error::Reference)
+            actor_reference(row)
         });
     }
 
@@ -73,9 +73,8 @@ impl Items {
         if item.source.object_net_guid != row.object_net_guid {
             return Err(Error::Reference);
         }
-        let guid = || checked_guid(row).map_err(|_| Error::Reference);
         match handle {
-            2 => item.purchaseable_net_guid = Some(guid()?),
+            2 => item.purchaseable_net_guid = Some(reference(row)?),
             3 => {
                 let value = row.value_bool().ok_or(Error::Field)?;
                 if row.bit_count != 1 || row.raw_bits.as_deref() != Some(&[u8::from(value)]) {
@@ -83,7 +82,7 @@ impl Items {
                 }
                 item.is_current_session_purchase = Some(value);
             }
-            4 => item.buyer_player_state_net_guid = Some(guid()?),
+            4 => item.buyer_player_state_net_guid = Some(actor_reference(row)?),
             _ => {
                 let code = row
                     .value_i64()
@@ -105,6 +104,9 @@ impl Items {
         guids: &[NetGuidRecord],
         counts: &mut Coverage,
     ) -> Result<Vec<Purchase>, Error> {
+        if !self.actors.is_empty() && !crate::gameplay::ordered_registry(guids) {
+            return Err(Error::Reference);
+        }
         let mut items = Vec::with_capacity(self.actors.len());
         for (actor, mut item) in self.actors {
             item.round = schedule.at(item.source.time_ms);
@@ -115,6 +117,9 @@ impl Items {
                 .and_then(|id| guids.binary_search_by_key(&id, |row| row.net_guid).ok())
                 .map(|index| Arc::clone(&guids[index].path));
             item.owner_net_guid = self.owners.get(&actor).copied().transpose()?;
+            if item.owner_net_guid.is_some() && item.owner_net_guid == item.source.object_net_guid {
+                return Err(Error::Reference);
+            }
             let buyer = item
                 .buyer_player_state_net_guid
                 .filter(|&id| id != 0)

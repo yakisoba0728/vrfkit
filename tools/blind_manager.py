@@ -1,18 +1,20 @@
 """Read ActiveBlinds in its own declaration and actor population.
 
-The legacy exporter preserves only the parent window. Newer builds
-also expose a row for each changed leaf. Offsets always refer to the
-parent, including when a leaf has no separate physical row.
+Older exports may omit changed leaves for indexed sources. Offsets refer
+to the parent. Keep readable array syntax separate from the measured shape.
 """
 from __future__ import annotations
 
-from combat_reports import _typed
+from combat_reports import COORDS, _typed
 from continuous_effects import INDEXED_SOURCE, PREFIX, SOURCE_FIRST
 import continuous_values as payload
 from inventory_slots import BUILDS, reference
 from wire_bits import ExactBits, MAX_ELEMENTS, WireError, field_scope, same_array_source, same_coordinates, valid_window
 
 GROUP = "/Script/ShooterGame.BlindManagerComponent"
+GLOBAL_13_11 = PREFIX + "13.11"
+COLUMNS = [*COORDS, "field_name", "handle", "compatible_checksum", "bit_count", "raw_bits",
+           "value_i64", "value_bool", "value_f64", "value_str"]
 COMPONENT = "BlindManagerComponent"
 ARRAY = "ActiveBlinds"
 LONGEST = "LongestActiveBlindDuration"
@@ -25,6 +27,40 @@ MEMBERS = {
     13: (LONGEST, 3668710569),
 }
 KEYS = frozenset(MEMBERS[h][0] for h in range(3, 12))
+
+
+def window(i, row):
+    """Preserve coordinates without copying unrelated payloads on a rejected route."""
+    return {"physical_row_ordinal": i, **{k: row.get(k) for k in (
+        "checkpoint_index", *COORDS, "field_name", "handle", "compatible_checksum", "bit_count")}}
+
+
+def _fourth_append(changed, leaves):
+    if leaves is None:
+        # Decoder.array already checked each member and its wire order.
+        if not isinstance(changed, dict) or changed.keys() != {3}:
+            return False
+        slot = changed[3]
+        return slot.keys() == KEYS and bool(slot["CausingActor"]["value"])
+    if changed != 1 or [(j, h) for j, h, *_ in leaves] != [(3, h) for h in range(3, 12)]:
+        return False
+    try:
+        for _, handle, width, data in leaves:
+            _, value = _member(MEMBERS[handle][0], data, width, False)
+            if handle == 11 and not value:
+                return False
+    except WireError:
+        return False
+    return True
+
+
+def shape_issue(size, changed, extra_zero, *, build=None, leaves=None):
+    """Only global 13.11 has a measured fourth slot, as one complete append."""
+    if size > 3 and not (size == 4 and build == GLOBAL_13_11 and _fourth_append(changed, leaves)):
+        return "blind_profile_capacity"
+    if (size > 0 and not changed) != extra_zero:
+        return "blind_profile_extra_zero" if extra_zero else "blind_profile_missing_zero"
+    return None
 
 
 def _member(name, raw, width, indexed):
@@ -137,7 +173,9 @@ class Decoder:
                 raw = bits.take_bytes(width)
                 key, value = _member(name, raw, width, self.indexed)
                 ordinal = None
-                if not self.indexed:
+                # Older indexed sources may carry only the parent. When
+                # children exist they must cover the complete delta.
+                if not self.indexed or len(rows) > 1:
                     child = next(children, None)
                     if child is None:
                         raise WireError("blind_missing_child")

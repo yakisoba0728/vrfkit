@@ -1,9 +1,9 @@
 use super::*;
-use crate::ReplayReader;
-use crate::gameplay::tests::{batch, declaration, group};
+use crate::gameplay::tests::{
+    batch, count_wire, declaration, group, open, packet, refused, sample,
+};
 use crate::groups::BOMB_PLAYER_STATE;
-use crate::{ActorRecord, FieldRecord, FieldValue, NetGuidRecord, PacketSchema};
-use std::convert::Infallible;
+use crate::{ActorRecord, FieldRecord, FieldValue, NetGuidRecord};
 use vrf_schema::NetGuidCache;
 
 const HERO: &str = "/Game/Characters/Vampire/Vampire_PC.Vampire_PC_C";
@@ -266,13 +266,33 @@ fn intervals_require_the_actual_previous_section_and_the_same_source() {
     assert_eq!(b.balance_difference, -0.5);
 }
 
-fn open(id: u32, class: &str) -> ActorRecord {
-    ActorRecord {
-        event: "open",
-        actor_net_guid: id,
-        channel_index: id,
-        class_path: Some(class.into()),
-        ..ActorRecord::default()
+#[test]
+fn reciprocal_owners_must_name_a_separate_dynamic_controller() {
+    use EvidenceKind::*;
+
+    let mut actors = Actors::default();
+    actors.observe(&open(2, HERO), |_| true);
+    actors.observe(&open(12, BOMB_PLAYER_STATE), |_| true);
+    for id in [0, 2, 3, 12, 6] {
+        let mut update = heal(4.);
+        let Update::Heal(h) = &mut update else {
+            unreachable!()
+        };
+        h.event_instigator = Some(id);
+        let mut history = history(vec![call(1, update)]);
+        history.evidence = vec![
+            write(2, 0, PlayerState, 12),
+            write(12, 1, SpawnedCharacter, 2),
+            write(2, 2, Owner, id),
+            write(12, 3, Owner, id),
+        ];
+        history.link(&actors);
+        let link = &history.links()[0];
+        assert!(link.sender.is_some());
+        assert_eq!(
+            link.controller.map(|c| c.controller_net_guid),
+            (id == 6).then_some(id)
+        );
     }
 }
 
@@ -323,15 +343,7 @@ fn invalid_later_write_shadows_old_evidence_and_only_breaks_the_dependent_links(
 }
 
 fn replay() -> ReplaySummary {
-    let mut summary = ReplayReader
-        .read_with_options(
-            &vrf_testkit::replay_preamble(),
-            ReadOptions::default().with_wire_routes(Builder::WIRE_ROUTES),
-            |_| Ok::<(), Infallible>(()),
-        )
-        .unwrap();
-    summary.metadata.header.replay_version.branch = "++Ares-Core+release-13.11".into();
-    summary
+    sample("13.11", Builder::WIRE_ROUTES)
 }
 
 fn start(summary: &ReplaySummary) -> Builder {
@@ -369,7 +381,7 @@ fn a_callback_carries_real_physical_ordinals_and_raw_evidence_must_match() {
         &[(198, "SpawnedCharacter", 1413303948)],
     );
     let actors = [open(2, HERO), open(12, BOMB_PLAYER_STATE)];
-    for case in 0..5 {
+    for case in 0..6 {
         let mut fields = [
             evidence_row(2, HERO, "PlayerState", 14, 3964024390, 12),
             evidence_row(
@@ -409,12 +421,9 @@ fn a_callback_carries_real_physical_ordinals_and_raw_evidence_must_match() {
             value: Ok(Value::Health(value(heal(7.)))),
         };
         let records = ReplayRecords {
-            schema: PacketSchema(&cache),
-            fields: &fields,
-            actors: &actors,
             wire_routes: Routes::ALL,
             wire_values: Some(std::slice::from_ref(&obs)),
-            ..batch(&[], &[])
+            ..packet(&cache, &actors, &fields)
         };
         let mut summary = replay();
         let mut builder = start(&summary);
@@ -422,12 +431,18 @@ fn a_callback_carries_real_physical_ordinals_and_raw_evidence_must_match() {
         summary.field_rows = 4;
         summary.actor_rows = 2;
         summary.packets = 1;
-        summary
-            .wire_counts
-            .as_mut()
-            .unwrap()
-            .get_mut(Route::Heal)
-            .observe(&fields[2..3], &obs.value);
+        count_wire(&mut summary, &fields, &obs);
+        if case == 5 {
+            summary
+                .net_guids
+                .extend(["Health", "Shield"].map(|name| NetGuidRecord {
+                    net_guid: 10,
+                    path: name.into(),
+                    outer_net_guid: Some(2),
+                }));
+            assert_eq!(builder.finish(&summary), Err(Error::Incomplete));
+            continue;
+        }
         let history = builder.finish(&summary).unwrap();
         let link = &history.links()[0];
         assert_eq!(history.calls()[0].fields, 2..3);
@@ -448,14 +463,11 @@ fn a_callback_carries_real_physical_ordinals_and_raw_evidence_must_match() {
 fn missing_routes_dropped_batches_and_invalid_metadata_fail_closed() {
     let mut summary = replay();
     let mut builder = start(&summary);
-    let empty = batch(&[], &[]);
-    assert_eq!(
-        builder.observe(&ReplayEvent::Records(empty)),
-        Err(Error::MissingWire)
-    );
-    assert_eq!(
-        builder.observe(&ReplayEvent::Metadata(&summary.metadata)),
-        Err(Error::MissingWire)
+    refused(
+        |event| builder.observe(event),
+        batch(&[], &[]),
+        &summary,
+        Error::MissingWire,
     );
     assert_eq!(builder.finish(&summary), Err(Error::MissingWire));
     for field in 0..4 {
@@ -521,12 +533,7 @@ fn a_refusal_stays_local_but_an_inconsistent_batch_poisons_observation() {
         result.unwrap();
         summary.packets = 1;
         summary.field_rows = 2;
-        summary
-            .wire_counts
-            .as_mut()
-            .unwrap()
-            .get_mut(Route::Heal)
-            .observe(&fields[..1], &obs.value);
+        count_wire(&mut summary, &fields, &obs);
         let h = builder.finish(&summary).unwrap();
         assert_eq!(h.coverage.rejected_calls, 1);
         assert!(h.links().is_empty() && h.balances().is_empty());
@@ -547,12 +554,9 @@ fn a_lost_actor_member_name_invalidates_the_previous_link_at_that_slot() {
         fields[1].field_name = name.map(Into::into);
         let mut b = start(&replay());
         let packet = ReplayRecords {
-            schema: PacketSchema(&cache),
-            fields: &fields,
-            actors: &actors,
             wire_values: Some(&[]),
             wire_routes: Routes::ALL,
-            ..batch(&[], &[])
+            ..packet(&cache, &actors, &fields)
         };
         b.observe(&ReplayEvent::Records(packet)).unwrap();
         let [first, last] = b.history.evidence() else {
@@ -630,6 +634,7 @@ fn an_intermediate_projectile_can_have_closed_but_the_ability_must_still_be_live
                 event: "close",
                 time_ms: 100,
                 packet_id: 1,
+                class_path: None,
                 ..open(closed, "")
             },
             |_| true,

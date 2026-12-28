@@ -549,30 +549,30 @@ fn append_bytes(dst: &mut Vec<u8>, src: &[u8], bit_count: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use PartialDiscardCause::Sequence;
+    use PartialResourceLimit::{ActiveStates, BufferedBits};
+    use PartialSequenceKind::*;
 
-    /// Many one-byte fragments must grow the buffer geometrically: an exact
-    /// reservation reallocates on every fragment (4096 capacities seen), which
-    /// is quadratic copying. Counts distinct capacities rather than timing.
+    // Distinct capacities test amortized growth without relying on timing.
     #[test]
     fn many_small_fragments_reassemble_with_amortized_growth() {
         const FRAGMENTS: usize = 4_096;
-        let mut acc = PartialBunchAccumulator::new();
-        let mut c = Counters::default();
-        c.add(&mut acc, initial(1, 1, false), &[0], 8);
+        let mut c = Assembly::default();
+        c.add(initial(1, 1, false), &[0], 8);
         let mut capacities = std::collections::BTreeSet::new();
         for i in 1..FRAGMENTS {
             let last = i + 1 == FRAGMENTS;
-            let result = c.add(&mut acc, continuation(1, 1, last), &[i as u8], 8);
+            let result = c.add(continuation(1, 1, last), &[i as u8], 8);
             assert_eq!(result.error_kind, None);
             assert_eq!(result.resource_limit, None);
             assert_eq!(result.should_process, last);
-            if let Some(state) = acc.fragments.get(&1) {
+            if let Some(state) = c.acc.fragments.get(&1) {
                 capacities.insert(state.partial.buffer.capacity());
             }
         }
         assert_eq!(c.errs, 0);
-        assert_eq!(acc.total_buffered_bits(), FRAGMENTS * 8);
-        let (buffer, bits, _) = acc.take_completed(1).unwrap();
+        assert_eq!(c.acc.total_buffered_bits(), FRAGMENTS * 8);
+        let (buffer, bits, _) = c.acc.take_completed(1).unwrap();
         assert_eq!(bits, FRAGMENTS * 8);
         assert!(buffer.iter().enumerate().all(|(i, b)| *b == i as u8));
         assert!(
@@ -582,38 +582,33 @@ mod tests {
         );
     }
 
-    /// Amortized growth must not weaken the aggregate cap.
     #[test]
     fn amortized_growth_still_respects_the_buffered_bits_cap() {
-        let mut acc = PartialBunchAccumulator::with_limits(2, 64);
-        let mut c = Counters::default();
-        c.add(&mut acc, initial(1, 1, false), &[0; 4], 32);
-        c.add(&mut acc, continuation(1, 1, false), &[0; 4], 32);
-        let refused = c.add(&mut acc, continuation(1, 1, false), &[0; 1], 8);
-        assert_eq!(
-            refused.resource_limit,
-            Some(PartialResourceLimit::BufferedBits)
-        );
-        assert_eq!(acc.total_buffered_bits(), 0);
+        let mut c = Assembly::limited(2, 64);
+        c.add(initial(1, 1, false), &[0; 4], 32);
+        c.add(continuation(1, 1, false), &[0; 4], 32);
+        let refused = c.add(continuation(1, 1, false), &[0; 1], 8);
+        assert_eq!(refused.resource_limit, Some(BufferedBits));
+        assert_eq!(c.acc.total_buffered_bits(), 0);
     }
 
     #[test]
     fn drain_unfinished_is_ordered_by_channel() {
-        let mut acc = PartialBunchAccumulator::new();
-        let mut c = Counters::default();
+        let mut c = Assembly::default();
         for ch in [900, 3, 77, 12, 5000, 1] {
-            c.add(&mut acc, initial(ch, 1, false), &[ch as u8], 8);
+            c.add(initial(ch, 1, false), &[ch as u8], 8);
         }
         // A completed assembly is not a loss and is skipped.
-        c.add(&mut acc, initial(40, 1, false), &[1], 8);
-        c.add(&mut acc, continuation(40, 1, true), &[2], 8);
-        let order: Vec<u32> = acc
+        c.add(initial(40, 1, false), &[1], 8);
+        c.add(continuation(40, 1, true), &[2], 8);
+        let order: Vec<u32> = c
+            .acc
             .drain_unfinished()
             .iter()
             .map(|p| p.header.ch_index)
             .collect();
         assert_eq!(order, [1, 3, 12, 77, 900, 5000]);
-        assert_eq!(acc.total_buffered_bits(), 0);
+        assert_eq!(c.acc.total_buffered_bits(), 0);
     }
 
     #[test]
@@ -624,33 +619,42 @@ mod tests {
         assert_eq!(dst, vec![0xAA, 0x55, 0x1F]);
     }
 
-    /// The three counters `add_fragment` moves, threaded through every call.
     #[derive(Default)]
-    struct Counters {
+    struct Assembly {
+        acc: PartialBunchAccumulator,
         errs: u64,
         frags: u64,
         comps: u64,
     }
 
-    impl Counters {
-        /// Add a fragment on its header's own channel.
-        fn add(
-            &mut self,
-            acc: &mut PartialBunchAccumulator,
-            header: RawBunchHeader,
-            data: &[u8],
-            bits: usize,
-        ) -> PartialBunchResult {
-            let ch_index = header.ch_index;
-            acc.add_fragment(
-                ch_index,
+    impl Assembly {
+        fn limited(active: usize, bits: usize) -> Self {
+            Self {
+                acc: PartialBunchAccumulator::with_limits(active, bits),
+                ..Self::default()
+            }
+        }
+
+        #[track_caller]
+        fn add(&mut self, header: RawBunchHeader, data: &[u8], bits: usize) -> PartialBunchResult {
+            let before = self.acc.total_buffered_bits();
+            let completed = self.comps;
+            let result = self.acc.add_fragment(
+                header.ch_index,
                 header,
                 data,
                 bits,
                 &mut self.errs,
                 &mut self.frags,
                 &mut self.comps,
-            )
+            );
+            let supplied = bits.min(data.len().saturating_mul(8));
+            assert_eq!(
+                self.acc.total_buffered_bits() + result.discarded_bits,
+                before + supplied
+            );
+            assert_eq!(self.comps, completed + u64::from(result.should_process));
+            result
         }
     }
 
@@ -687,35 +691,33 @@ mod tests {
 
     #[test]
     fn accumulator_initial_plus_final() {
-        let mut acc = PartialBunchAccumulator::new();
-        let mut c = Counters::default();
+        let mut c = Assembly::default();
 
-        let r1 = c.add(&mut acc, initial(1, 1, true), &[0xAB], 8);
+        let r1 = c.add(initial(1, 1, true), &[0xAB], 8);
         assert!(!r1.should_process);
 
-        let r2 = c.add(&mut acc, reliable_final(1), &[0xCD], 8);
+        let r2 = c.add(reliable_final(1), &[0xCD], 8);
         assert!(r2.should_process);
         assert_eq!(c.errs, 0);
 
-        let (buf, bits, _hdr) = acc.take_completed(1).unwrap();
+        let (buf, bits, _hdr) = c.acc.take_completed(1).unwrap();
         assert_eq!(bits, 16);
         assert_eq!(buf[0], 0xAB);
         assert_eq!(buf[1], 0xCD);
-        assert_eq!(acc.total_buffered_bits(), 0);
+        assert_eq!(c.acc.total_buffered_bits(), 0);
     }
 
     #[test]
     fn a_short_fragment_is_rejected_without_panicking_or_inventing_bits() {
         for (bytes, bits) in [(&[][..], 8), (&[0xAB][..], 9), (&[0xCD][..], usize::MAX)] {
-            let mut acc = PartialBunchAccumulator::new();
-            let mut c = Counters::default();
-            let result = c.add(&mut acc, initial(1, 1, true), bytes, bits);
+            let mut c = Assembly::default();
+            let result = c.add(initial(1, 1, true), bytes, bits);
             assert!(result.header.has_partial_error);
-            assert_eq!(result.error_kind, Some(PartialSequenceKind::PayloadOverrun));
+            assert_eq!(result.error_kind, Some(PayloadOverrun));
             assert!(!result.should_process);
             assert_eq!(result.discarded_bits, bytes.len() * 8);
-            assert_eq!(acc.active_count(), 0);
-            assert_eq!(acc.total_buffered_bits(), 0);
+            assert_eq!(c.acc.active_count(), 0);
+            assert_eq!(c.acc.total_buffered_bits(), 0);
             assert_eq!((c.errs, c.frags, c.comps), (1, 0, 0));
         }
     }
@@ -723,51 +725,41 @@ mod tests {
     #[test]
     fn a_short_fragment_preserves_the_retired_assembly_and_allows_recovery() {
         for replacement in [false, true] {
-            let mut acc = PartialBunchAccumulator::new();
-            let mut c = Counters::default();
-            c.add(&mut acc, initial(1, 1, true), &[0xAA], 8);
+            let mut c = Assembly::default();
+            c.add(initial(1, 1, true), &[0xAA], 8);
             let header = if replacement {
                 initial(1, 2, true)
             } else {
                 reliable_final(1)
             };
-            let rejected = c.add(&mut acc, header, &[0xBB], 16);
+            let rejected = c.add(header, &[0xBB], 16);
             assert!(rejected.header.has_partial_error);
             assert!(!rejected.should_process);
             assert_eq!(rejected.discarded_bits, 16, "only the two supplied bytes");
             assert_eq!(rejected.displaced.len(), 1);
             assert_eq!(rejected.displaced[0].0.buffer, [0xAA]);
             assert_eq!(rejected.displaced[0].0.bit_count, 8);
-            assert_eq!(
-                rejected.displaced[0].1,
-                PartialDiscardCause::Sequence(PartialSequenceKind::PayloadOverrun)
-            );
-            assert_eq!(acc.active_count(), 0);
-            assert_eq!(acc.total_buffered_bits(), 0);
+            assert_eq!(rejected.displaced[0].1, Sequence(PayloadOverrun));
+            assert_eq!(c.acc.active_count(), 0);
+            assert_eq!(c.acc.total_buffered_bits(), 0);
             assert_eq!((c.errs, c.frags, c.comps), (1, 1, 0));
 
-            c.add(&mut acc, initial(1, 1, true), &[0xCC], 8);
-            assert!(
-                c.add(&mut acc, reliable_final(1), &[0xDD], 8)
-                    .should_process
-            );
-            let (bytes, bits, _) = acc.take_completed(1).unwrap();
+            c.add(initial(1, 1, true), &[0xCC], 8);
+            assert!(c.add(reliable_final(1), &[0xDD], 8).should_process);
+            let (bytes, bits, _) = c.acc.take_completed(1).unwrap();
             assert_eq!((bytes, bits), (vec![0xCC, 0xDD], 16));
             assert_eq!((c.errs, c.frags, c.comps), (1, 3, 1));
         }
     }
 
-    /// A zero-payload final is still the second fragment: `partial_fragments`
-    /// counts it, not only `partial_completed`.
     #[test]
     fn a_zero_payload_final_fragment_still_counts_as_a_fragment() {
-        let mut acc = PartialBunchAccumulator::new();
-        let mut c = Counters::default();
+        let mut c = Assembly::default();
 
-        c.add(&mut acc, initial(1, 1, true), &[0xAB], 8);
+        c.add(initial(1, 1, true), &[0xAB], 8);
         assert_eq!(c.frags, 1);
 
-        let r2 = c.add(&mut acc, reliable_final(1), &[], 0);
+        let r2 = c.add(reliable_final(1), &[], 0);
         assert!(r2.should_process);
         assert_eq!(c.errs, 0);
         assert_eq!(c.comps, 1);
@@ -777,15 +769,11 @@ mod tests {
         );
     }
 
-    /// A final that arrives already errored (it re-declares `b_partial_initial`
-    /// over an in-flight assembly) is not a completion, and its buffered bits
-    /// are reported discarded rather than leaked.
     #[test]
     fn an_error_flagged_final_fragment_is_not_reported_as_a_completion() {
-        let mut acc = PartialBunchAccumulator::new();
-        let mut c = Counters::default();
+        let mut c = Assembly::default();
 
-        c.add(&mut acc, initial(1, 1, true), &[0xAA], 8);
+        c.add(initial(1, 1, true), &[0xAA], 8);
         assert_eq!(c.frags, 1);
 
         // Overlapping initial: also final, on the same header.
@@ -793,7 +781,7 @@ mod tests {
             b_partial_final: true,
             ..initial(1, 2, true)
         };
-        let r2 = c.add(&mut acc, h2, &[0xBB], 8);
+        let r2 = c.add(h2, &[0xBB], 8);
 
         assert_eq!(c.errs, 1, "the overlapping initial must be flagged");
         assert!(!r2.should_process);
@@ -808,160 +796,117 @@ mod tests {
              buffered bits (8 bits), not left to leak uncounted"
         );
         assert!(
-            acc.take_completed(1).is_none(),
+            c.acc.take_completed(1).is_none(),
             "nothing was left behind to hand to a caller"
         );
         assert!(
-            acc.drain_unfinished().is_empty(),
+            c.acc.drain_unfinished().is_empty(),
             "nothing was left behind for drain_unfinished to skip, either"
         );
     }
 
-    /// An unreliable continuation may repeat the largest sequence number: no
-    /// `+ 1` overflow.
     #[test]
     fn a_continuation_at_the_largest_sequence_does_not_overflow() {
-        let mut acc = PartialBunchAccumulator::new();
-        let mut c = Counters::default();
-        c.add(&mut acc, initial(1, i32::MAX, false), &[0xAA], 8);
-        let last = c.add(&mut acc, continuation(1, i32::MAX, true), &[0xBB], 8);
+        let mut c = Assembly::default();
+        c.add(initial(1, i32::MAX, false), &[0xAA], 8);
+        let last = c.add(continuation(1, i32::MAX, true), &[0xBB], 8);
         assert!(last.should_process);
         assert_eq!(c.errs, 0);
     }
 
     #[test]
     fn a_reliable_continuation_may_not_repeat_its_sequence() {
-        let mut acc = PartialBunchAccumulator::new();
-        let mut c = Counters::default();
-        c.add(&mut acc, initial(1, 5, true), &[0xAA], 8);
+        let mut c = Assembly::default();
+        c.add(initial(1, 5, true), &[0xAA], 8);
         let mut repeat = continuation(1, 5, true);
         repeat.b_reliable = true;
-        let last = c.add(&mut acc, repeat, &[0xBB], 8);
-        assert_eq!(
-            last.error_kind,
-            Some(PartialSequenceKind::MismatchedContinuation)
-        );
+        let last = c.add(repeat, &[0xBB], 8);
+        assert_eq!(last.error_kind, Some(MismatchedContinuation));
         assert_eq!(c.errs, 1);
     }
 
     #[test]
     fn partial_reassembly_refuses_more_active_states_than_its_budget() {
-        let mut acc = PartialBunchAccumulator::with_limits(1, 64);
-        let mut c = Counters::default();
-        let first = c.add(&mut acc, initial(1, 0, false), &[0xAA], 8);
+        let mut c = Assembly::limited(1, 64);
+        let first = c.add(initial(1, 0, false), &[0xAA], 8);
         assert_eq!(first.resource_limit, None);
-        let refused = c.add(&mut acc, initial(2, 0, false), &[0xBB], 8);
-        assert_eq!(
-            refused.resource_limit,
-            Some(PartialResourceLimit::ActiveStates)
-        );
+        let refused = c.add(initial(2, 0, false), &[0xBB], 8);
+        assert_eq!(refused.resource_limit, Some(ActiveStates));
         assert_eq!(refused.discarded_bits, 8);
-        assert_eq!(acc.active_count(), 1);
-        assert_eq!(acc.total_buffered_bits(), 8);
+        assert_eq!(c.acc.active_count(), 1);
+        assert_eq!(c.acc.total_buffered_bits(), 8);
     }
 
     #[test]
     fn one_assembly_cannot_spend_the_whole_partial_budget() {
-        let mut acc = PartialBunchAccumulator::default();
-        let mut c = Counters::default();
+        let mut c = Assembly::default();
         let payload = vec![0; 256 * 1024];
         let bits = payload.len() * 8;
-        let full = c.add(&mut acc, initial(1, 0, false), &payload, bits);
+        let full = c.add(initial(1, 0, false), &payload, bits);
         assert_eq!(full.resource_limit, None);
-        let other = c.add(&mut acc, initial(2, 0, false), &[0], 8);
+        let other = c.add(initial(2, 0, false), &[0], 8);
         assert_eq!(other.resource_limit, None);
-        let refused = c.add(&mut acc, continuation(1, 0, true), &[0], 1);
-        assert_eq!(
-            refused.resource_limit,
-            Some(PartialResourceLimit::BufferedBits)
-        );
+        let refused = c.add(continuation(1, 0, true), &[0], 1);
+        assert_eq!(refused.resource_limit, Some(BufferedBits));
         assert_eq!(refused.discarded_bits, bits + 1);
-        assert_eq!(acc.total_buffered_bits(), 8);
-        assert_eq!(acc.active_count(), 1);
+        assert_eq!(c.acc.total_buffered_bits(), 8);
+        assert_eq!(c.acc.active_count(), 1);
     }
 
     #[test]
     fn partial_reassembly_checks_the_total_before_growing_its_buffer() {
-        let mut acc = PartialBunchAccumulator::with_limits(2, 12);
-        let mut c = Counters::default();
-        c.add(&mut acc, initial(1, 0, false), &[0xAA], 8);
-        let refused = c.add(&mut acc, continuation(1, 0, true), &[0x1F], 5);
-        assert_eq!(
-            refused.resource_limit,
-            Some(PartialResourceLimit::BufferedBits)
-        );
+        let mut c = Assembly::limited(2, 12);
+        c.add(initial(1, 0, false), &[0xAA], 8);
+        let refused = c.add(continuation(1, 0, true), &[0x1F], 5);
+        assert_eq!(refused.resource_limit, Some(BufferedBits));
         assert_eq!(refused.discarded_bits, 13, "8 buffered + 5 current");
-        assert_eq!(acc.active_count(), 0, "oversized partial is discarded");
-        assert_eq!(acc.total_buffered_bits(), 0);
+        assert_eq!(c.acc.active_count(), 0, "oversized partial is discarded");
+        assert_eq!(c.acc.total_buffered_bits(), 0);
     }
 
     #[test]
     fn rejected_partial_fragments_report_every_discarded_bit() {
-        let mut acc = PartialBunchAccumulator::new();
-        let mut c = Counters::default();
-        c.add(&mut acc, initial(1, 1, true), &[0xAA], 8);
+        let mut c = Assembly::default();
+        c.add(initial(1, 1, true), &[0xAA], 8);
 
         // Unreliable after a reliable initial.
-        let rejected = c.add(&mut acc, continuation(1, 2, true), &[0x1F], 5);
-        assert_eq!(
-            rejected.error_kind,
-            Some(PartialSequenceKind::MismatchedContinuation)
-        );
+        let rejected = c.add(continuation(1, 2, true), &[0x1F], 5);
+        assert_eq!(rejected.error_kind, Some(MismatchedContinuation));
         assert_eq!(rejected.discarded_bits, 13, "8 buffered + 5 current");
-        assert_eq!(acc.total_buffered_bits(), 0);
+        assert_eq!(c.acc.total_buffered_bits(), 0);
 
-        let rejected = c.add(&mut acc, continuation(2, 0, true), &[0x7F], 7);
-        assert_eq!(
-            rejected.error_kind,
-            Some(PartialSequenceKind::MissingInitial)
-        );
+        let rejected = c.add(continuation(2, 0, true), &[0x7F], 7);
+        assert_eq!(rejected.error_kind, Some(MissingInitial));
         assert_eq!(rejected.discarded_bits, 7, "the refused current fragment");
     }
 
     #[test]
     fn overlapping_initial_reports_the_replaced_payload_but_keeps_the_new_one() {
-        let mut acc = PartialBunchAccumulator::new();
-        let mut c = Counters::default();
-        c.add(&mut acc, initial(1, 1, true), &[0xAA], 8);
-        let replacement = c.add(&mut acc, initial(1, 2, true), &[0xBB, 0xCC], 16);
+        let mut c = Assembly::default();
+        c.add(initial(1, 1, true), &[0xAA], 8);
+        let replacement = c.add(initial(1, 2, true), &[0xBB, 0xCC], 16);
         assert_eq!(replacement.discarded_bits, 8);
-        assert_eq!(
-            replacement.error_kind,
-            Some(PartialSequenceKind::OverlappingInitial)
-        );
+        assert_eq!(replacement.error_kind, Some(OverlappingInitial));
         assert!(replacement.overlapping_initial);
         assert_eq!(replacement.displaced.len(), 1);
-        assert_eq!(
-            replacement.displaced[0].1,
-            PartialDiscardCause::Sequence(PartialSequenceKind::OverlappingInitial)
-        );
-        assert_eq!(acc.total_buffered_bits(), 16);
-        assert_eq!(acc.active_count(), 1);
+        assert_eq!(replacement.displaced[0].1, Sequence(OverlappingInitial));
+        assert_eq!(c.acc.total_buffered_bits(), 16);
+        assert_eq!(c.acc.active_count(), 1);
     }
 
     #[test]
     fn non_aligned_nonfinal_reports_buffered_and_current_bits() {
-        let mut acc = PartialBunchAccumulator::new();
-        let mut c = Counters::default();
-        c.add(&mut acc, initial(1, 0, false), &[0xAA], 8);
-        let rejected = c.add(&mut acc, continuation(1, 0, false), &[0x07], 3);
+        let mut c = Assembly::default();
+        c.add(initial(1, 0, false), &[0xAA], 8);
+        let rejected = c.add(continuation(1, 0, false), &[0x07], 3);
         assert_eq!(rejected.discarded_bits, 11);
         assert_eq!(rejected.header.partial_error_kind, rejected.error_kind);
-        assert_eq!(
-            rejected.error_kind,
-            Some(PartialSequenceKind::NonByteAlignedFragment)
-        );
-        assert_eq!(acc.total_buffered_bits(), 0);
+        assert_eq!(rejected.error_kind, Some(NonByteAlignedFragment));
+        assert_eq!(c.acc.total_buffered_bits(), 0);
         assert_eq!(rejected.displaced.len(), 1);
-        assert_eq!(
-            rejected.displaced[0].1,
-            PartialDiscardCause::Sequence(PartialSequenceKind::NonByteAlignedFragment)
-        );
+        assert_eq!(rejected.displaced[0].1, Sequence(NonByteAlignedFragment));
     }
 
-    /// A refused initial displaces nothing of its own: the empty assembly
-    /// `validate_sequence` started for it before the alignment and budget
-    /// checks is retired, not handed back as a displaced payload.
     #[test]
     fn a_refused_initial_displaces_nothing_of_its_own() {
         let displaced_bits = |result: &PartialBunchResult| {
@@ -971,76 +916,60 @@ mod tests {
                 .map(|(p, _)| p.bit_count)
                 .collect::<Vec<_>>()
         };
-        let mut c = Counters::default();
-
-        let mut acc = PartialBunchAccumulator::new();
-        let unaligned = c.add(&mut acc, initial(1, 0, false), &[0x1F], 5);
-        assert_eq!(
-            unaligned.error_kind,
-            Some(PartialSequenceKind::NonByteAlignedFragment)
-        );
+        let mut c = Assembly::default();
+        let unaligned = c.add(initial(1, 0, false), &[0x1F], 5);
+        assert_eq!(unaligned.error_kind, Some(NonByteAlignedFragment));
         assert_eq!(displaced_bits(&unaligned), Vec::<usize>::new());
         assert_eq!(unaligned.discarded_bits, 5);
-        assert_eq!((acc.active_count(), acc.total_buffered_bits()), (0, 0));
+        assert_eq!((c.acc.active_count(), c.acc.total_buffered_bits()), (0, 0));
 
-        let mut acc = PartialBunchAccumulator::with_limits(2, 4);
-        let over_budget = c.add(&mut acc, initial(1, 0, false), &[0xAA], 8);
-        assert_eq!(
-            over_budget.resource_limit,
-            Some(PartialResourceLimit::BufferedBits)
-        );
+        c.acc = PartialBunchAccumulator::with_limits(2, 4);
+        let over_budget = c.add(initial(1, 0, false), &[0xAA], 8);
+        assert_eq!(over_budget.resource_limit, Some(BufferedBits));
         assert_eq!(displaced_bits(&over_budget), Vec::<usize>::new());
         assert_eq!(over_budget.discarded_bits, 8);
-        assert_eq!((acc.active_count(), acc.total_buffered_bits()), (0, 0));
+        assert_eq!((c.acc.active_count(), c.acc.total_buffered_bits()), (0, 0));
         assert_eq!(c.errs, 2);
     }
 
     #[test]
     fn overlapping_empty_initial_retains_its_cause() {
-        let mut acc = PartialBunchAccumulator::new();
-        let mut c = Counters::default();
-        c.add(&mut acc, initial(1, 0, false), &[0xAA], 8);
-        let result = c.add(&mut acc, initial(1, 0, false), &[], 0);
+        let mut c = Assembly::default();
+        c.add(initial(1, 0, false), &[0xAA], 8);
+        let result = c.add(initial(1, 0, false), &[], 0);
         assert!(result.overlapping_initial);
-        assert_eq!(
-            result.error_kind,
-            Some(PartialSequenceKind::OverlappingInitial)
-        );
+        assert_eq!(result.error_kind, Some(OverlappingInitial));
         assert_eq!(result.header.partial_error_kind, result.error_kind);
         assert_eq!(c.errs, 1);
     }
 
     #[test]
     fn a_flagged_empty_final_reports_the_assembly_it_discards() {
-        let mut acc = PartialBunchAccumulator::new();
-        let mut c = Counters::default();
-        c.add(&mut acc, initial(1, 1, true), &[0xAB], 8);
-        let kind = PartialSequenceKind::MismatchedContinuation;
+        let mut c = Assembly::default();
+        c.add(initial(1, 1, true), &[0xAB], 8);
+        let kind = MismatchedContinuation;
         let flagged = RawBunchHeader {
             has_partial_error: true,
             partial_error_kind: Some(kind),
             ..reliable_final(1)
         };
-        let result = c.add(&mut acc, flagged, &[], 0);
+        let result = c.add(flagged, &[], 0);
         assert!(!result.should_process);
         assert_eq!(result.discarded_bits, 8);
         assert_eq!(result.displaced.len(), 1);
         assert_eq!(result.displaced[0].0.buffer, [0xAB]);
-        assert_eq!(result.displaced[0].1, PartialDiscardCause::Sequence(kind));
+        assert_eq!(result.displaced[0].1, Sequence(kind));
         assert_eq!(result.error_kind, Some(kind));
-        assert_eq!((acc.active_count(), acc.total_buffered_bits()), (0, 0));
+        assert_eq!((c.acc.active_count(), c.acc.total_buffered_bits()), (0, 0));
         assert_eq!((c.frags, c.comps), (2, 0));
     }
 
-    /// An overlapping initial that is also refused on its own (unaligned, or
-    /// over the buffered-bits budget) keeps both causes and counts two
-    /// errors; only the replaced 8-bit assembly is a displaced payload, not
-    /// the empty one started for the refused initial.
+    // Two failures displace only the preexisting assembly.
     #[test]
     fn an_overlapping_initial_refused_on_its_own_keeps_both_causes() {
-        let unaligned = Some(PartialSequenceKind::NonByteAlignedFragment);
-        let over_budget = Some(PartialResourceLimit::BufferedBits);
-        for (mut acc, data, bits, error_kind, resource_limit) in [
+        let unaligned = Some(NonByteAlignedFragment);
+        let over_budget = Some(BufferedBits);
+        for (acc, data, bits, error_kind, resource_limit) in [
             (
                 PartialBunchAccumulator::new(),
                 &[0x07][..],
@@ -1056,9 +985,12 @@ mod tests {
                 over_budget,
             ),
         ] {
-            let mut c = Counters::default();
-            c.add(&mut acc, initial(1, 0, false), &[0xAA], 8);
-            let result = c.add(&mut acc, initial(1, 0, false), data, bits);
+            let mut c = Assembly {
+                acc,
+                ..Default::default()
+            };
+            c.add(initial(1, 0, false), &[0xAA], 8);
+            let result = c.add(initial(1, 0, false), data, bits);
             assert!(result.overlapping_initial);
             assert_eq!(result.error_kind, error_kind);
             if let Some(kind) = error_kind {
@@ -1066,10 +998,7 @@ mod tests {
             }
             assert_eq!(result.resource_limit, resource_limit);
             assert_eq!(result.displaced.len(), 1);
-            assert_eq!(
-                result.displaced[0].1,
-                PartialDiscardCause::Sequence(PartialSequenceKind::OverlappingInitial)
-            );
+            assert_eq!(result.displaced[0].1, Sequence(OverlappingInitial));
             assert_eq!(result.displaced[0].0.bit_count, 8);
             assert_eq!(result.discarded_bits, 8 + bits, "replaced + current");
             assert_eq!(c.errs, 2);

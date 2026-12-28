@@ -1,5 +1,7 @@
 //! Argument parsing -- hand-rolled, no external dependencies.
 
+#[cfg(feature = "export")]
+use std::io::IsTerminal;
 use std::io::{self, Write};
 
 use crate::error::CliError;
@@ -7,17 +9,21 @@ use crate::inspect;
 use crate::oracle;
 use crate::terminal::safe;
 
-const USAGE: &str = "\
-vrfkit -- VALORANT replay (.vrf) toolkit
+const USAGE: &[&str] = &[
+    "vrfkit -- VALORANT replay (.vrf) toolkit
 
 USAGE:
     vrfkit inspect  <file.vrf> [--redact-identifiers] [--json]
     vrfkit validate <file.vrf> [--diagnostics]
     vrfkit gameplay <file.vrf> [--json]
     vrfkit diag     <file.vrf> [--json <path>] [--include-payloads]
+",
+    #[cfg(feature = "export")]
+    "    vrfkit vrfview  <file.vrf> [--sample-hz <rate>] [--gzip]
     vrfkit export   <file.vrf> --out <dir> [--checkpoints] [--low-resource]
                     [--progress] [--cancel-file <path>]
-    vrfkit --help | -h       Print this text (also `vrfkit <subcommand> --help`)
+",
+    "    vrfkit --help | -h       Print this text (also `vrfkit <subcommand> --help`)
     vrfkit --version | -V    Print the vrfkit version (also after a subcommand)
 
 SUBCOMMANDS:
@@ -37,6 +43,13 @@ SUBCOMMANDS:
               into one bounded JSON document. Writes no table.
               --json  Write the aggregate to a file instead of stdout
               --include-payloads  Include bounded raw payload samples
+",
+    #[cfg(feature = "export")]
+    "    vrfview   Write a redacted vrfview v1 JSON bundle to stdout
+              --sample-hz  Integer 1 to 1000 for movement sampling (default 12)
+                           or 0 for all distinct timestamps
+              --gzip       Write reproducible gzip to a file or pipe
+                           (redirect stdout, terminal output is refused)
     export    Write six Parquet tables (fields, movement, actors,
               net_guids, events, partials) + manifest.json into --out,
               which must be new, empty or hold only export output:
@@ -55,21 +68,22 @@ SUBCOMMANDS:
                              events are unaffected either way; checkpoint
                              partial rejections, if any, are added to
                              partials.
-";
+",
+];
 
 /// Dispatch one command line and return its exit code: 0, except that
 /// `validate` is an oracle and returns its own, so `Ok` does not mean "clean".
 /// See [`oracle::Verdict`].
 pub fn run(args: &[String]) -> Result<u8, CliError> {
     if args.len() < 2 {
-        return Err(CliError::Usage(USAGE.to_string()));
+        return Err(CliError::Usage(USAGE.concat()));
     }
 
     let subcommand = args[1].as_str();
     if SUBCOMMANDS.contains(&subcommand) {
         match info_request(subcommand, &args[2..]) {
             Some(InfoRequest::Help) => {
-                writeln!(io::stdout(), "{USAGE}")?;
+                writeln!(io::stdout(), "{}", USAGE.concat())?;
                 return Ok(0);
             }
             Some(InfoRequest::Version) => {
@@ -84,7 +98,8 @@ pub fn run(args: &[String]) -> Result<u8, CliError> {
         "inspect" => {
             let (file, [redact_identifiers, json], []) =
                 parse(args, ["--redact-identifiers", "--json"], [])?;
-            inspect::run(file, redact_identifiers, json).map(|()| 0)
+            let result = inspect::run(file, redact_identifiers, json);
+            public_result(result, redact_identifiers)
         }
         "validate" => {
             let (file, [diagnostics], []) = parse(args, ["--diagnostics"], [])?;
@@ -92,7 +107,7 @@ pub fn run(args: &[String]) -> Result<u8, CliError> {
         }
         "gameplay" => {
             let (file, [json], []) = parse(args, ["--json"], [])?;
-            crate::gameplay_cli::run(file, json).map(|()| 0)
+            public_result(crate::gameplay_cli::run(file, json), json)
         }
         "diag" => {
             let (file, [include_payloads], [json]) = parse(
@@ -102,9 +117,16 @@ pub fn run(args: &[String]) -> Result<u8, CliError> {
             )?;
             crate::diagnose::run(file, json, include_payloads).map(|()| 0)
         }
+        #[cfg(feature = "export")]
         "export" => export(args).map(|()| 0),
+        #[cfg(feature = "export")]
+        "vrfview" => vrfview(args, io::stdout().is_terminal()).map(|()| 0),
+        #[cfg(not(feature = "export"))]
+        "export" | "vrfview" => Err(CliError::Usage(format!(
+            "{subcommand} is not available: this binary was built without the `export` feature"
+        ))),
         "help" | "--help" | "-h" => {
-            writeln!(io::stdout(), "{USAGE}")?;
+            writeln!(io::stdout(), "{}", USAGE.concat())?;
             Ok(0)
         }
         "--version" | "-V" => {
@@ -112,18 +134,36 @@ pub fn run(args: &[String]) -> Result<u8, CliError> {
             Ok(0)
         }
         other => Err(CliError::Usage(format!(
-            "unknown subcommand: {}\n{USAGE}",
-            safe(other)
+            "unknown subcommand: {}\n{}",
+            safe(other),
+            USAGE.concat()
         ))),
     }
 }
 
-const SUBCOMMANDS: [&str; 5] = ["inspect", "validate", "gameplay", "diag", "export"];
+fn public_result(result: Result<(), CliError>, redact: bool) -> Result<u8, CliError> {
+    result
+        .map(|()| 0)
+        .map_err(|e| if redact { e.redacted() } else { e })
+}
+
+const SUBCOMMANDS: &[&str] = &[
+    "inspect",
+    "validate",
+    "gameplay",
+    "diag",
+    #[cfg(feature = "export")]
+    "export",
+    #[cfg(feature = "export")]
+    "vrfview",
+];
 
 /// Every option that takes the next argument as its value, whatever it looks
 /// like. `--json` is one for `diag` (a path) and a flag for `inspect` and `gameplay`.
 fn valued_options(subcommand: &str) -> &'static [&'static str] {
-    if matches!(subcommand, "inspect" | "gameplay") {
+    if subcommand == "vrfview" {
+        &["--sample-hz"]
+    } else if matches!(subcommand, "inspect" | "gameplay") {
         &["--out", "--cancel-file"]
     } else {
         &["--json", "--out", "--cancel-file"]
@@ -196,10 +236,20 @@ fn parse<'a, const F: usize, const V: usize>(
             } else {
                 ""
             };
+            let sensitive = match args[1].as_str() {
+                "vrfview" => true,
+                "gameplay" => args[2..].iter().any(|v| v == "--json"),
+                "inspect" => args[2..].iter().any(|v| v == "--redact-identifiers"),
+                _ => false,
+            };
+            let detail = if sensitive {
+                String::new()
+            } else {
+                format!(": {}", safe(arg))
+            };
             CliError::Usage(format!(
-                "unknown {} option or surplus argument: {}{hint}",
-                args[1],
-                safe(arg)
+                "unknown {} option or surplus argument{detail}{hint}",
+                args[1]
             ))
         };
         let duplicate = |name: &str| CliError::Usage(format!("duplicate option: {name}"));
@@ -260,13 +310,35 @@ fn export(args: &[String]) -> Result<(), CliError> {
     )
 }
 
-/// Refusal, not silence: without the `export` feature there are no writers,
-/// and printing nothing with exit 0 would look like the files were written.
-#[cfg(not(feature = "export"))]
-fn export(_args: &[String]) -> Result<(), CliError> {
-    Err(CliError::Usage(
-        "export is not available: this binary was built without the `export` feature".to_string(),
-    ))
+#[cfg(feature = "export")]
+fn vrfview(args: &[String], terminal: bool) -> Result<(), CliError> {
+    const RATE: &str = "--sample-hz requires an integer in 0..=1000";
+    let (file, [gzip], [rate]) = parse(args, ["--gzip"], [("--sample-hz", RATE)])?;
+    let mut options = crate::vrfview::Options::default();
+    if let Some(rate) = rate {
+        options = rate
+            .parse()
+            .ok()
+            .and_then(|hz| options.with_sample_hz(hz).ok())
+            .ok_or_else(|| CliError::Usage(RATE.to_owned()))?;
+    }
+    if gzip && terminal {
+        return Err(CliError::Usage(
+            "refusing --gzip output to a terminal, redirect stdout to a file or pipe".into(),
+        ));
+    }
+    let (bundle, _) = options
+        .read_path(file)
+        .map_err(|e| CliError::from_read(e).redacted())?;
+    let mut out = io::BufWriter::new(io::stdout().lock());
+    if gzip {
+        bundle.write_gzip(out)?;
+    } else {
+        bundle.write_json(&mut out).map_err(io::Error::from)?;
+        writeln!(out)?;
+        out.flush()?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -317,6 +389,18 @@ mod tests {
                 other => panic!("{args:?}: {other:?}"),
             }
         }
+    }
+
+    #[cfg(feature = "export")]
+    #[test]
+    fn compressed_terminal_output_is_refused_before_opening_the_replay() {
+        let args = argv(&["vrfview", "missing.vrf", "--gzip"]);
+        assert!(matches!(
+            vrfview(&args, true),
+            Err(CliError::Usage(s)) if s.contains("--gzip") && s.contains("redirect stdout to a file or pipe")
+        ));
+        assert!(matches!(vrfview(&args, false), Err(CliError::Io(_))));
+        assert!(matches!(vrfview(&args[..3], true), Err(CliError::Io(_))));
     }
 
     fn argv(args: &[&str]) -> Vec<String> {

@@ -16,7 +16,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use arrow_array::cast::AsArray;
-use arrow_array::types::{Float32Type, Int32Type, Int64Type, UInt8Type, UInt32Type};
+use arrow_array::types::{
+    ArrowPrimitiveType, Float32Type, Int32Type, Int64Type, UInt8Type, UInt32Type,
+};
 use arrow_array::{Array, ArrayAccessor, ArrayRef, RecordBatch, StringArray};
 use arrow_schema::DataType;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
@@ -28,9 +30,7 @@ use vrf_export::{
     Table, TableWriter,
 };
 
-/// Test output directory: `VRFKIT_INTEROP_DIR` when set, used as the exact
-/// root (CI's interop step reads `<root>/interop`), else `<target>/tmp/vrf-export`,
-/// separate per checkout unless the target directory is shared.
+/// CI reads the `interop` subdirectory of `VRFKIT_INTEROP_DIR`.
 fn test_dir() -> PathBuf {
     let dir = std::env::var_os("VRFKIT_INTEROP_DIR")
         .map(PathBuf::from)
@@ -39,7 +39,6 @@ fn test_dir() -> PathBuf {
     dir
 }
 
-/// A FieldRecord whose values follow from `i`.
 fn make_field_record(i: u32) -> FieldRecord {
     FieldRecord {
         time_ms: i * 10,
@@ -72,7 +71,6 @@ fn make_field_record(i: u32) -> FieldRecord {
     }
 }
 
-/// A MovementRecord whose values follow from `i`.
 fn make_movement_record(i: u32) -> MovementRecord {
     MovementRecord {
         time_ms: i * 16,
@@ -133,7 +131,6 @@ fn streamed_checkpoint_ids_count_once_per_row_even_when_shared() {
     assert_eq!(row_groups(&path), [32, 1]);
 }
 
-/// Read all record batches from a Parquet file.
 fn read_all_batches(path: &Path) -> Vec<RecordBatch> {
     let file = fs::File::open(path).unwrap();
     let reader = ParquetRecordBatchReaderBuilder::try_new(file)
@@ -143,8 +140,6 @@ fn read_all_batches(path: &Path) -> Vec<RecordBatch> {
     reader.collect::<Result<Vec<_>, _>>().unwrap()
 }
 
-/// Write `rows` through table `T`'s writer at `row_group_size`, one `push`
-/// per row or all of them through one `push_batch`, and return the path.
 fn write_rows<T: Table>(
     name: &str,
     row_group_size: usize,
@@ -165,32 +160,53 @@ fn write_rows<T: Table>(
     path
 }
 
-/// Write `rows` through table `T` at 1,024 rows per row group, one `push` per
-/// row, and read the file back as the single batch it holds.
 fn roundtrip<T: Table>(name: &str, rows: impl IntoIterator<Item = T::Row>) -> RecordBatch {
     let mut batches = read_all_batches(&write_rows::<T>(name, 1024, rows, false));
     assert_eq!(batches.len(), 1, "{name}: one batch expected");
     batches.remove(0)
 }
 
-/// The column named `name`.
 fn col<'a>(batch: &'a RecordBatch, name: &str) -> &'a ArrayRef {
     batch
         .column_by_name(name)
         .unwrap_or_else(|| panic!("no column named {name}"))
 }
 
-// --- fields ---------------------------------------------------------------
+#[track_caller]
+fn values<T: ArrowPrimitiveType>(
+    batch: &RecordBatch,
+    name: &str,
+    expected: impl IntoIterator<Item = Option<T::Native>>,
+) {
+    let actual = col(batch, name).as_primitive::<T>().iter();
+    assert_eq!(
+        actual.collect::<Vec<_>>(),
+        expected.into_iter().collect::<Vec<_>>(),
+        "{name}"
+    );
+}
+
+#[track_caller]
+fn dictionary<'a>(
+    batch: &RecordBatch,
+    name: &str,
+    expected: impl IntoIterator<Item = Option<&'a str>>,
+) {
+    let dict = col(batch, name).as_dictionary::<Int32Type>();
+    let strings = dict.downcast_dict::<StringArray>().unwrap();
+    let actual = (0..batch.num_rows()).map(|i| dict.is_valid(i).then(|| strings.value(i)));
+    assert_eq!(
+        actual.collect::<Vec<_>>(),
+        expected.into_iter().collect::<Vec<_>>(),
+        "{name}"
+    );
+}
 
 #[test]
 fn field_roundtrip_basic() {
     let batch = roundtrip::<FieldsTable>("field_roundtrip_basic", (0..50).map(make_field_record));
     assert_eq!(batch.num_rows(), 50);
-
-    let time_ms = col(&batch, "time_ms").as_primitive::<UInt32Type>();
-    assert_eq!(time_ms.value(0), 0);
-    assert_eq!(time_ms.value(1), 10);
-    assert_eq!(time_ms.value(49), 490);
+    values::<UInt32Type>(&batch, "time_ms", (0..50).map(|i| Some(i * 10)));
 }
 
 #[test]
@@ -224,45 +240,22 @@ fn field_null_preservation() {
         ],
     );
 
-    let handle = col(&batch, "handle").as_primitive::<UInt32Type>();
-    assert_eq!(handle.value(1), u32::MAX);
-
-    let field_name = col(&batch, "field_name").as_dictionary::<Int32Type>();
-    assert!(field_name.is_null(0));
-    assert!(!field_name.is_null(1));
-    let field_name_values = field_name.downcast_dict::<StringArray>().unwrap();
-    assert_eq!(field_name_values.value(1), "Health");
-
-    let raw_bits = col(&batch, "raw_bits").as_binary::<i32>();
-    assert!(raw_bits.is_null(0));
-    assert_eq!(raw_bits.value(1), &[0xAB]);
-    assert!(!raw_bits.is_null(2));
-    assert!(raw_bits.value(2).is_empty());
-    assert!(raw_bits.is_null(3));
-    let bits = col(&batch, "bit_count").as_primitive::<UInt32Type>();
-    for row in [2, 3] {
-        assert_eq!(bits.value(row), 0);
-        for name in ["value_i64", "value_f64", "value_bool", "value_str"] {
-            assert!(col(&batch, name).is_null(row), "{name} on row {row}");
-        }
-    }
-
-    let value_i64 = col(&batch, "value_i64").as_primitive::<Int64Type>();
-    assert!(!value_i64.is_null(0));
-    assert_eq!(value_i64.value(0), 0);
-    assert!(value_i64.is_null(1));
-
-    let value_str = col(&batch, "value_str").as_dictionary::<Int32Type>();
-    assert!(value_str.is_null(0));
-    assert!(!value_str.is_null(1));
-    let value_str_values = value_str.downcast_dict::<StringArray>().unwrap();
-    assert_eq!(value_str_values.value(1), "hello");
-
+    values::<UInt32Type>(&batch, "handle", [0, u32::MAX, 2, 3].map(Some));
+    values::<UInt32Type>(&batch, "bit_count", [1, 2, 0, 0].map(Some));
+    dictionary(
+        &batch,
+        "field_name",
+        [None, Some("Health"), Some("Field_2"), None],
+    );
+    let raw = col(&batch, "raw_bits").as_binary::<i32>();
+    assert_eq!(
+        raw.iter().collect::<Vec<_>>(),
+        [None, Some(&[0xAB][..]), Some(&[]), None]
+    );
+    values::<Int64Type>(&batch, "value_i64", [Some(0), None, None, None]);
+    dictionary(&batch, "value_str", [None, Some("hello"), None, None]);
     for name in ["value_f64", "value_bool"] {
-        assert!(
-            col(&batch, name).is_null(0) && col(&batch, name).is_null(1),
-            "{name}"
-        );
+        assert_eq!(col(&batch, name).null_count(), 4, "{name}");
     }
 }
 
@@ -356,12 +349,8 @@ fn group_path_runs_keep_exact_parquet_bytes_across_batches() {
     }
 }
 
-// --- movement -------------------------------------------------------------
-
 #[test]
 fn movement_keeps_column_order_narrow_types_and_exact_values() {
-    // The last row holds each column's extreme and f32s that must survive bit
-    // for bit.
     let extreme = MovementRecord {
         pos_x: std::f32::consts::PI,
         pos_y: -std::f32::consts::E,
@@ -377,63 +366,60 @@ fn movement_keeps_column_order_narrow_types_and_exact_values() {
     let batch = roundtrip::<MovementTable>("movement_roundtrip", rows.iter().copied());
     assert_eq!(batch.num_rows(), rows.len());
 
-    // Consumers address movement columns by position (column 3 = pos_x,
-    // column 8 = vel_x); every column is dense.
+    use DataType::{Float32, UInt8, UInt32};
     let schema = batch.schema();
-    let names: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
-    assert_eq!(
-        names,
-        [
-            "time_ms",
-            "packet_id",
-            "character_net_guid",
-            "pos_x",
-            "pos_y",
-            "pos_z",
-            "yaw",
-            "pitch",
-            "vel_x",
-            "vel_y",
-            "vel_z",
-            "timestamp",
-            "movement_state",
-            "move_type",
-        ]
-    );
-    for field in schema.fields() {
-        assert!(
-            !field.is_nullable(),
-            "{} must not be nullable",
-            field.name()
-        );
-    }
-    // Parquet stores a u8 as INT32 with an INTEGER(8, false) annotation; a
-    // reader must still hand it back as UInt8, not widened.
-    assert_eq!(
-        schema.field_with_name("timestamp").unwrap().data_type(),
-        &DataType::UInt32
-    );
-    for name in ["movement_state", "move_type"] {
-        let field = schema.field_with_name(name).unwrap();
-        assert_eq!(field.data_type(), &DataType::UInt8, "{name} was widened");
+    // Movement consumers rely on positional columns and narrow integers.
+    let columns = [
+        ("time_ms", UInt32),
+        ("packet_id", UInt32),
+        ("character_net_guid", UInt32),
+        ("pos_x", Float32),
+        ("pos_y", Float32),
+        ("pos_z", Float32),
+        ("yaw", Float32),
+        ("pitch", Float32),
+        ("vel_x", Float32),
+        ("vel_y", Float32),
+        ("vel_z", Float32),
+        ("timestamp", UInt32),
+        ("movement_state", UInt8),
+        ("move_type", UInt8),
+    ];
+    assert_eq!(schema.fields().len(), columns.len());
+    for (field, (name, kind)) in schema.fields().iter().zip(columns) {
+        assert_eq!(field.name(), name);
+        assert_eq!(field.data_type(), &kind, "{name}");
+        assert!(!field.is_nullable(), "{name}");
+        assert_eq!(col(&batch, name).null_count(), 0, "{name}");
     }
 
-    let pos_x = col(&batch, "pos_x").as_primitive::<Float32Type>();
-    let vel_x = col(&batch, "vel_x").as_primitive::<Float32Type>();
-    let timestamp = col(&batch, "timestamp").as_primitive::<UInt32Type>();
-    let movement_state = col(&batch, "movement_state").as_primitive::<UInt8Type>();
-    let move_type = col(&batch, "move_type").as_primitive::<UInt8Type>();
+    let floats = [
+        "pos_x", "pos_y", "pos_z", "yaw", "pitch", "vel_x", "vel_y", "vel_z",
+    ]
+    .map(|name| col(&batch, name).as_primitive::<Float32Type>());
+    let ints = ["time_ms", "packet_id", "character_net_guid", "timestamp"]
+        .map(|name| col(&batch, name).as_primitive::<UInt32Type>());
     for (i, r) in rows.iter().enumerate() {
-        assert_eq!(pos_x.value(i).to_bits(), r.pos_x.to_bits(), "row {i} pos_x");
-        assert_eq!(vel_x.value(i).to_bits(), r.vel_x.to_bits(), "row {i} vel_x");
-        assert_eq!(timestamp.value(i), r.timestamp, "row {i} timestamp");
+        let expected = [
+            r.pos_x, r.pos_y, r.pos_z, r.yaw, r.pitch, r.vel_x, r.vel_y, r.vel_z,
+        ];
         assert_eq!(
-            movement_state.value(i),
-            r.movement_state,
-            "row {i} movement_state"
+            floats.map(|c| c.value(i).to_bits()),
+            expected.map(f32::to_bits),
+            "row {i}"
         );
-        assert_eq!(move_type.value(i), r.move_type, "row {i} move_type");
+        assert_eq!(
+            ints.map(|c| c.value(i)),
+            [r.time_ms, r.packet_id, r.character_net_guid, r.timestamp],
+            "row {i}"
+        );
     }
+    values::<UInt8Type>(
+        &batch,
+        "movement_state",
+        rows.iter().map(|r| Some(r.movement_state)),
+    );
+    values::<UInt8Type>(&batch, "move_type", rows.iter().map(|r| Some(r.move_type)));
 }
 
 /// Write the files python_interop.py verifies.
@@ -457,60 +443,25 @@ fn write_interop_files() {
     writer.finish().unwrap();
 }
 
-// --- actors ---------------------------------------------------------------
-
-/// An ActorRecord whose values follow from `i` and whether it is an open.
 fn make_actor_record(i: u32, is_open: bool) -> ActorRecord {
+    let agent = i % 5;
+    let base = format!("/Game/Characters/Agent_{agent}/Agent_{agent}_PC");
+    let rotated = is_open && i % 2 == 0;
     ActorRecord {
         time_ms: i * 16,
         packet_id: i / 2,
         channel_index: i % 64,
         actor_net_guid: 2000 + i,
         event: if is_open { "open" } else { "close" },
-        class_path: if i % 4 == 0 {
-            None
-        } else {
-            Some(
-                format!(
-                    "/Game/Characters/Agent_{}/Agent_{}_PC.Agent_{}_PC_C",
-                    i % 5,
-                    i % 5,
-                    i % 5
-                )
-                .into(),
-            )
-        },
-        archetype_path: if is_open && i % 3 != 0 {
-            Some(
-                format!(
-                    "/Game/Characters/Agent_{}/Agent_{}_PC.Default__Agent_{}_PC_C",
-                    i % 5,
-                    i % 5,
-                    i % 5
-                )
-                .into(),
-            )
-        } else {
-            None
-        },
-        spawn_x: if is_open { Some(i as f32 * 10.0) } else { None },
-        spawn_y: if is_open { Some(i as f32 * 20.0) } else { None },
-        spawn_z: if is_open { Some(100.0) } else { None },
-        spawn_pitch: if is_open && i % 2 == 0 {
-            Some(5.0)
-        } else {
-            None
-        },
-        spawn_yaw: if is_open && i % 2 == 0 {
-            Some(90.0)
-        } else {
-            None
-        },
-        spawn_roll: if is_open && i % 2 == 0 {
-            Some(0.0)
-        } else {
-            None
-        },
+        class_path: (i % 4 != 0).then(|| format!("{base}.Agent_{agent}_PC_C").into()),
+        archetype_path: (is_open && i % 3 != 0)
+            .then(|| format!("{base}.Default__Agent_{agent}_PC_C").into()),
+        spawn_x: is_open.then_some(i as f32 * 10.0),
+        spawn_y: is_open.then_some(i as f32 * 20.0),
+        spawn_z: is_open.then_some(100.0),
+        spawn_pitch: rotated.then_some(5.0),
+        spawn_yaw: rotated.then_some(90.0),
+        spawn_roll: rotated.then_some(0.0),
         spawn_vx: is_open.then_some(-(i as f32)),
         spawn_vy: is_open.then_some(0.0),
         spawn_vz: is_open.then_some(3200.0),
@@ -519,41 +470,32 @@ fn make_actor_record(i: u32, is_open: bool) -> ActorRecord {
 
 #[test]
 fn actor_roundtrip_keeps_events_null_paths_and_open_only_spawns() {
-    // Every third row (i % 3 == 2) is a close; class_path is None when i % 4 == 0.
-    let batch = roundtrip::<ActorsTable>(
-        "actor_roundtrip",
-        (0..100).map(|i| make_actor_record(i, i % 3 != 2)),
-    );
+    let rows: Vec<_> = (0..100).map(|i| make_actor_record(i, i % 3 != 2)).collect();
+    let batch = roundtrip::<ActorsTable>("actor_roundtrip", rows.iter().cloned());
     assert_eq!(batch.num_rows(), 100);
-
-    let time_ms = col(&batch, "time_ms").as_primitive::<UInt32Type>();
-    assert_eq!(time_ms.value(0), 0);
-    assert_eq!(time_ms.value(1), 16);
-
+    values::<UInt32Type>(&batch, "time_ms", (0..100).map(|i| Some(i * 16)));
     let event = col(&batch, "event").as_string::<i32>();
+    let class = col(&batch, "class_path").as_dictionary::<Int32Type>();
     assert_eq!(event.value(0), "open");
     assert_eq!(event.value(2), "close");
-
-    let class_path = col(&batch, "class_path").as_dictionary::<Int32Type>();
-    assert!(class_path.is_null(0));
-    assert!(!class_path.is_null(1));
-    let class_path_values = class_path.downcast_dict::<StringArray>().unwrap();
+    assert!(class.is_null(0));
     assert_eq!(
-        class_path_values.value(1),
-        "/Game/Characters/Agent_1/Agent_1_PC.Agent_1_PC_C"
+        rows[1].class_path.as_deref(),
+        Some("/Game/Characters/Agent_1/Agent_1_PC.Agent_1_PC_C")
     );
-
-    // An open carries a spawn location and velocity; a close does not.
-    let spawn_x = col(&batch, "spawn_x").as_primitive::<Float32Type>();
-    assert_eq!(spawn_x.value(4), 40.0);
-    assert!(spawn_x.is_null(5));
-    let velocity = ["spawn_vx", "spawn_vy", "spawn_vz"]
-        .map(|name| col(&batch, name).as_primitive::<Float32Type>().clone());
-    assert_eq!(velocity.each_ref().map(|v| v.value(4)), [-4.0, 0.0, 3200.0]);
-    assert!(velocity.iter().all(|v| v.is_null(5)));
+    let classes = rows.iter().map(|r| r.class_path.as_deref());
+    let archetypes = rows.iter().map(|r| r.archetype_path.as_deref());
+    dictionary(&batch, "class_path", classes);
+    dictionary(&batch, "archetype_path", archetypes);
+    let spawned =
+        |value: fn(f32) -> f32| (0..100).map(move |i| (i % 3 != 2).then(|| value(i as f32)));
+    values::<Float32Type>(&batch, "spawn_x", spawned(|i| i * 10.0));
+    values::<Float32Type>(&batch, "spawn_y", spawned(|i| i * 20.0));
+    values::<Float32Type>(&batch, "spawn_z", spawned(|_| 100.0));
+    values::<Float32Type>(&batch, "spawn_vx", spawned(|i| -i));
+    values::<Float32Type>(&batch, "spawn_vy", spawned(|_| 0.0));
+    values::<Float32Type>(&batch, "spawn_vz", spawned(|_| 3200.0));
 }
-
-// --- net_guids -------------------------------------------------------------
 
 #[test]
 fn net_guid_roundtrip_preserves_outer_chain() {
@@ -577,43 +519,29 @@ fn net_guid_roundtrip_preserves_outer_chain() {
     );
     assert_eq!(batch.num_rows(), 2);
 
-    let net_guid = col(&batch, "net_guid").as_primitive::<UInt32Type>();
-    assert_eq!(net_guid.value(0), 2910);
-    assert_eq!(net_guid.value(1), 3086);
-
-    let path_col = col(&batch, "path").as_dictionary::<Int32Type>();
-    let path_values = path_col.downcast_dict::<StringArray>().unwrap();
-    assert_eq!(path_values.value(1), "FiringState");
-
-    let outer = col(&batch, "outer_net_guid").as_primitive::<UInt32Type>();
-    // No declared outer is null, not 0, the invalid-GUID sentinel.
-    assert!(outer.is_null(0));
-    assert_eq!(outer.value(1), 2910);
+    values::<UInt32Type>(&batch, "net_guid", [Some(2910), Some(3086)]);
+    let paths = col(&batch, "path").as_dictionary::<Int32Type>();
+    assert_eq!(
+        paths.downcast_dict::<StringArray>().unwrap().value(1),
+        "FiringState"
+    );
+    values::<UInt32Type>(&batch, "outer_net_guid", [None, Some(2910)]);
 }
 
 #[test]
 fn field_object_net_guid_roundtrips_and_is_nullable() {
-    // `None` (the actor itself) must stay distinct from any GUID, 0 included,
-    // or a character's ItemSlots collapse onto one key downstream.
-    let mut actor_block = make_field_record(1);
-    actor_block.object_net_guid = None;
-    let mut subobject_block = make_field_record(2);
-    subobject_block.object_net_guid = Some(4242);
-    let batch = roundtrip::<FieldsTable>("field_object_net_guid", [actor_block, subobject_block]);
-
-    let object_net_guid = col(&batch, "object_net_guid").as_primitive::<UInt32Type>();
-    assert!(
-        object_net_guid.is_null(0),
-        "actor blocks carry no subobject GUID"
-    );
-    assert_eq!(object_net_guid.value(1), 4242);
+    let row = |i, object_net_guid| FieldRecord {
+        object_net_guid,
+        ..make_field_record(i)
+    };
+    let rows = [row(1, None), row(2, Some(4242))];
+    let batch = roundtrip::<FieldsTable>("field_object_net_guid", rows);
+    values::<UInt32Type>(&batch, "object_net_guid", [None, Some(4242)]);
+    let sentinel = FieldsTable::build_batch(&[row(1, None), row(2, Some(0))]).unwrap();
+    values::<UInt32Type>(&sentinel, "object_net_guid", [None, Some(0)]);
 }
 
-// --- events ---------------------------------------------------------------
-
-/// The first `roundStarted` payload from the reference replay, byte for byte.
-/// It carries an embedded 0x00 and a tail that is not valid text, which is the
-/// point: this column has to survive bytes that are not a string.
+/// Embedded NULs and a non-UTF-8 tail must survive Parquet encoding.
 const REFERENCE_EVENT_PAYLOAD: [u8; 46] = [
     0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1E, 0x00, 0x00, 0x00, b'E', b'R', b'e', b'p',
     b'l', b'a', b'y', b'E', b'v', b'e', b'n', b't', b'G', b'r', b'o', b'u', b'p', b':', b':', b'R',
@@ -622,11 +550,13 @@ const REFERENCE_EVENT_PAYLOAD: [u8; 46] = [
 
 #[test]
 fn event_roundtrip_preserves_payload_bytes_exactly() {
+    const ROUND: &str = "test-round-start";
+    const DEATH: &str = "test-character-death";
     let batch = roundtrip::<EventsTable>(
         "event_roundtrip",
         [
             EventRecord {
-                id: "02d4d478_DC4D6C49E0C640FD814D88134F0A8642".into(),
+                id: ROUND.into(),
                 group: "roundStarted".into(),
                 metadata: "0".into(),
                 time1: 62,
@@ -641,7 +571,7 @@ fn event_roundtrip_preserves_payload_bytes_exactly() {
             },
             // A second group, so the dictionary column carries more than one value.
             EventRecord {
-                id: "02d4d478_0B756A9C4B10407DB9D3A4093C057D43".into(),
+                id: DEATH.into(),
                 group: "characterDeath".into(),
                 metadata: String::new(),
                 time1: 50402,
@@ -658,73 +588,60 @@ fn event_roundtrip_preserves_payload_bytes_exactly() {
     );
     assert_eq!(batch.num_rows(), 2);
 
-    let id = col(&batch, "id").as_string::<i32>();
-    assert_eq!(id.value(0), "02d4d478_DC4D6C49E0C640FD814D88134F0A8642");
-
-    let group = col(&batch, "group").as_dictionary::<Int32Type>();
-    let group_values = group.downcast_dict::<StringArray>().unwrap();
-    assert_eq!(group_values.value(0), "roundStarted");
-    assert_eq!(group_values.value(1), "characterDeath");
-
-    // An event with no metadata carries an empty string, not a null.
-    let metadata = col(&batch, "metadata").as_string::<i32>();
-    assert!(!metadata.is_null(1));
-    assert_eq!(metadata.value(0), "0");
-    assert_eq!(metadata.value(1), "");
-
-    let time1 = col(&batch, "time1").as_primitive::<UInt32Type>();
-    let time2 = col(&batch, "time2").as_primitive::<UInt32Type>();
-    assert_eq!(time1.value(1), 50402);
-    assert_eq!(time2.value(1), 50402);
-
-    let payload_size = col(&batch, "payload_size").as_primitive::<Int32Type>();
-    assert_eq!(payload_size.value(0), 46);
-    assert_eq!(payload_size.value(1), 3);
-
-    // Every byte in order, the embedded 0x00 and the non-text tail included.
+    let strings = |name| {
+        col(&batch, name)
+            .as_string::<i32>()
+            .iter()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(strings("id"), [Some(ROUND), Some(DEATH)]);
+    dictionary(
+        &batch,
+        "group",
+        [Some("roundStarted"), Some("characterDeath")],
+    );
+    assert_eq!(strings("metadata"), [Some("0"), Some("")]);
+    for name in ["time1", "time2"] {
+        values::<UInt32Type>(&batch, name, [Some(62), Some(50402)]);
+    }
+    values::<Int32Type>(&batch, "payload_size", [Some(46), Some(3)]);
     let raw = col(&batch, "raw_payload").as_binary::<i32>();
     assert_eq!(raw.value(0), REFERENCE_EVENT_PAYLOAD);
     assert_eq!(raw.value(1), [0x00, 0xFF, 0x80]);
-    // The declared size and the stored blob must agree row for row.
-    for i in 0..batch.num_rows() {
-        assert_eq!(payload_size.value(i) as usize, raw.value(i).len());
-    }
-
-    let payload_tag = col(&batch, "payload_tag").as_primitive::<UInt32Type>();
-    let payload_name = col(&batch, "payload_name").as_string::<i32>();
-    let payload_seconds = col(&batch, "payload_seconds").as_primitive::<Float32Type>();
-    assert_eq!(payload_tag.value(0), 2);
-    assert_eq!(payload_name.value(0), "EReplayEventGroup::RoundStart");
-    assert_eq!(payload_seconds.value(0).to_bits(), 0x3D7F_C022);
-    assert!(payload_tag.is_null(1));
-    assert!(payload_name.is_null(1));
-    assert!(payload_seconds.is_null(1));
+    let sizes = raw
+        .iter()
+        .map(|payload| payload.map(|bytes| bytes.len() as i32));
+    values::<Int32Type>(&batch, "payload_size", sizes);
+    values::<UInt32Type>(&batch, "payload_tag", [Some(2), None]);
+    assert_eq!(
+        strings("payload_name"),
+        [Some("EReplayEventGroup::RoundStart"), None]
+    );
+    let seconds = col(&batch, "payload_seconds").as_primitive::<Float32Type>();
+    assert_eq!(
+        seconds
+            .iter()
+            .map(|v| v.map(f32::to_bits))
+            .collect::<Vec<_>>(),
+        [Some(0x3D7F_C022), None]
+    );
 }
 
-/// The replay's `compatible_checksum` survives the round trip, nulls
-/// included: null is a field the replay declares no checksum for.
 #[test]
 fn compatible_checksum_round_trips_with_its_nulls() {
     let rows = (0..8u32).map(|i| FieldRecord {
-        // Odd rows model a handle the replay declares no checksum for.
         compatible_checksum: (i % 2 == 0).then_some(1_000_000 + i),
         ..make_field_record(i)
     });
     let batch = roundtrip::<FieldsTable>("checksum_roundtrip", rows);
 
-    let checksum = col(&batch, "compatible_checksum").as_primitive::<UInt32Type>();
-    for i in 0..8usize {
-        if i % 2 == 0 {
-            assert_eq!(checksum.value(i), 1_000_000 + i as u32, "row {i}");
-        } else {
-            assert!(checksum.is_null(i), "row {i} should be null");
-        }
-    }
+    values::<UInt32Type>(
+        &batch,
+        "compatible_checksum",
+        (0..8).map(|i| (i % 2 == 0).then_some(1_000_000 + i)),
+    );
 }
 
-// --- one writer serves every table: row groups, empty files, push_batch ---
-
-/// An event row that varies with `i`, alternating between two groups.
 fn make_event_record(i: u32) -> EventRecord {
     EventRecord {
         id: format!("id_{i}"),
@@ -762,8 +679,6 @@ fn an_oversized_event_occupies_its_own_row_group_with_all_payload_bytes() {
     assert!(payload.iter().all(|&b| b == 0xa5));
 }
 
-/// Every row group's row count in file order, after checking that the whole
-/// file reads back with that many rows.
 fn row_groups(path: &Path) -> Vec<i64> {
     let reader = SerializedFileReader::new(fs::File::open(path).unwrap()).unwrap();
     let counts: Vec<i64> = reader
@@ -787,8 +702,6 @@ fn row_groups(path: &Path) -> Vec<i64> {
 
 #[test]
 fn row_groups_close_at_the_row_group_size_not_at_each_batch() {
-    // Closing a group at every 8,192-row batch would give 24 groups of 8,192
-    // and one of 3,392.
     const ROWS: u32 = 200_000;
     const _: () = assert!(vrf_export::writer::MAX_BUFFERED_ROWS < 65_536);
     let expected = vec![65_536, 65_536, 65_536, 3_392];
@@ -817,9 +730,6 @@ fn a_writer_finished_with_no_rows_writes_a_readable_empty_file() {
     assert_eq!(rows_in_empty_file::<EventsTable>("empty_events"), 0);
 }
 
-/// Write rows `0..count` through `push_batch` and through one `push` per row,
-/// at 128 rows per group so flushes fall inside the batch; assert the files
-/// are byte-identical and return the row groups.
 fn push_batch_against_push<T: Table>(name: &str, count: u32, make: fn(u32) -> T::Row) -> Vec<i64> {
     let batched = write_rows::<T>(&format!("{name}_batched"), 128, (0..count).map(make), true);
     let pushed = write_rows::<T>(&format!("{name}_pushed"), 128, (0..count).map(make), false);
@@ -842,8 +752,6 @@ fn push_batch_writes_the_same_file_as_one_push_per_row() {
     );
 }
 
-// --- dictionary encoding is per column -------------------------------------
-
 /// Each table's file has a dictionary for exactly its
 /// `Table::DICTIONARY_COLUMNS`, read from the footer. Gated on the two features
 /// the file-level gate lacks.
@@ -865,9 +773,7 @@ mod dictionary_encoding {
 
     const ROWS: u32 = 8;
 
-    /// Every listed name must be a real non-boolean column, listed once
-    /// (parquet-rs silently ignores an unknown or BOOLEAN name), and every
-    /// string column must be listed, as the docs promise.
+    // parquet-rs silently ignores unknown names and Boolean columns.
     fn list_problems<T: Table>(table: &str) -> Vec<String> {
         let schema = T::schema();
         let mut problems = Vec::new();
@@ -902,11 +808,7 @@ mod dictionary_encoding {
         problems
     }
 
-    /// Write `rows` through the real writer and return every column whose
-    /// footer disagrees with `T::DICTIONARY_COLUMNS`. BOOLEAN columns are
-    /// skipped (parquet-rs never gives them a dictionary, and the list check
-    /// rejects one); an all-null column is reported rather than checked, so
-    /// the result cannot depend on how an all-null chunk is written.
+    // All-null chunks cannot establish whether dictionary pages were written.
     fn footer_disagreements<T: Table>(table: &str, rows: Vec<T::Row>) -> Vec<String> {
         let name = format!("dictionary_encoding_{table}");
         let path = write_rows::<T>(&name, T::DEFAULT_ROW_GROUP_SIZE, rows, true);
@@ -986,7 +888,6 @@ mod dictionary_encoding {
         problems
     }
 
-    /// Both checks for one table: its list, then the file written from `rows`.
     fn check<T: Table>(table: &str, rows: Vec<T::Row>) -> Vec<String> {
         [
             list_problems::<T>(table),
@@ -1155,6 +1056,13 @@ mod dictionary_encoding {
             .collect()
     }
 
+    fn snapshots<T, U>(rows: Vec<T>, wrap: fn(CheckpointIdentity, T) -> U) -> Vec<U> {
+        rows.into_iter()
+            .zip(0..)
+            .map(|(row, i)| wrap(identity(i), row))
+            .collect()
+    }
+
     #[test]
     fn every_table_lists_real_columns_and_writes_a_dictionary_for_exactly_them() {
         let fields = field_rows();
@@ -1169,36 +1077,24 @@ mod dictionary_encoding {
             check::<PartialsTable>("partials", partial_rows()),
             check::<CheckpointFieldsTable>(
                 "checkpoint_fields",
-                fields
-                    .into_iter()
-                    .zip(0..)
-                    .map(|(field, i)| CheckpointFieldRecord {
-                        checkpoint: identity(i),
-                        field,
-                    })
-                    .collect(),
+                snapshots(fields, |checkpoint, field| CheckpointFieldRecord {
+                    checkpoint,
+                    field,
+                }),
             ),
             check::<CheckpointActorsTable>(
                 "checkpoint_actors",
-                actors
-                    .into_iter()
-                    .zip(0..)
-                    .map(|(actor, i)| CheckpointActorRecord {
-                        checkpoint: identity(i),
-                        actor,
-                    })
-                    .collect(),
+                snapshots(actors, |checkpoint, actor| CheckpointActorRecord {
+                    checkpoint,
+                    actor,
+                }),
             ),
             check::<CheckpointNetGuidsTable>(
                 "checkpoint_net_guids",
-                net_guids
-                    .into_iter()
-                    .zip(0..)
-                    .map(|(net_guid, i)| CheckpointNetGuidRecord {
-                        checkpoint: identity(i),
-                        net_guid,
-                    })
-                    .collect(),
+                snapshots(net_guids, |checkpoint, net_guid| CheckpointNetGuidRecord {
+                    checkpoint,
+                    net_guid,
+                }),
             ),
             check::<CheckpointBlocksTable>("checkpoint_blocks", checkpoint_block_rows()),
             check::<CheckpointGuidEntriesTable>(

@@ -108,7 +108,7 @@ PROFILES = {
     ),
     MARKER: (
         _bind(TRIGGER, _asset("BountyHunter/S0/Ability_E/Projectile_E_BountyHunter_Divebomb"),
-              "12.04 13.01 13.02 13.04 13.05 13.06 13.10"),
+              "12.04 13.01 13.02 13.04 13.05 13.06 13.10 13.11"),
         _bind(TRIGGER, _asset("BountyHunter/S0/Ability_Q/Projectile_Q_BountyHunter_TetherGrenade_SphereExpansion"),
               "11.09 11.10 12.00 12.03 12.04 12.05 12.06 12.07 12.08 13.01 13.02 13.04 13.05 13.06 13.09 "
               "13.10 13.11 china-13.11"),
@@ -171,7 +171,7 @@ PROFILES = {
     "State_Dashing": _only(MODULE, _asset("Wushu/S0/Ability_E/Ability_Wushu_E_Dash"), "12.09 13.01"),
     "WaitForDisarm": _only(
         RESPOND, _asset("Pandemic/S0/Ability_X/Ability_Pandemic_X_SmokeSite_New"),
-        "13.01 13.02 13.04 13.05 china-13.11"),
+        "13.01 13.02 13.04 13.05 13.11 china-13.11"),
     "WaitForPossessedDeath": (
         _bind(RESPOND, _asset("Cashew/S0/Ability_4/Ability_Cashew_4_Spider_LockOn"),
               "12.05 12.08 13.01 13.02 13.04 13.05 13.10 13.11"),
@@ -184,7 +184,7 @@ PROFILES = {
         "11.06 11.07 12.00 12.02 12.03 12.04 12.09 13.01 13.02 13.04 13.05 13.06 13.10 13.11 china-13.11"),
     "WaitForReactivateState": _only(
         RESPOND, _asset("Clay/S0/Ability_Q/Ability_Clay_Q_Satchel"),
-        "11.06 11.07 11.08 11.09 12.00 12.08 12.09 13.01 13.02 13.04 13.05 13.10"),
+        "11.06 11.07 11.08 11.09 12.00 12.08 12.09 13.01 13.02 13.04 13.05 13.10 13.11"),
     "WallLingerState": _only(COUNTDOWN, WAVE, "13.01 13.02 13.04 13.05 13.10 13.11 china-13.11"),
 }
 TRAIL = (

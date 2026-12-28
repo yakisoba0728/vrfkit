@@ -1,34 +1,19 @@
 #!/usr/bin/env python3
-"""Derive damage_events.parquet from an export: one row per
-`MulticastNotifyDamage_{Point,Base}` invocation (hit lines, the kill feed).
+"""Derive one damage row per consecutive Point or Base invocation.
 
-An invocation is a run of consecutive parameter rows sharing packet, channel,
-actor, subobject and function; a parameter repeating inside the run starts the
-next one, since the export carries no invocation id. The victim is the row's
-actor -- the damaged component's owner -- never the `Character` parameter,
-which is 0 on a killing blow against utility; `victim_subject` is set only for
-a `SpawnedCharacter` pawn one player claims (player_identity.py). `NetTimestamp`
--3.4028e38 and `RespawnNumber` -1 are sentinels and become null (210 of 632
-records on 13.01).
+The damaged component's actor is the victim. Character may be zero for
+utility. A unique player-body claim supplies victim_subject. Player-body
+lethals require a mutually unique characterDeath victim and clock match.
 
-The weapon is `EquippableUsed`'s class (actors.parquet, then net_guids.parquet
-for a GUID the actor table never opened). When the RPC names none, an
-agent-ability object that `DamageCauser` names (a class path holding `/Ability_`:
-Tejo's missile explosion) stands in for it -- never a pawn or a kill volume --
-and `weapon_source` says which route resolved the row. `weapon_name` is the
-equippable table's name, else `ABILITY_NAMES`' (the equippable table prices
-weapons by name, so its entries are not extended here). `damage_type` is the
-DamageType class's NetGUID and `damage_type_name` its net_guids.parquet path.
-
-A SpawnedCharacter write proves a player body even when the manifest omits
-the player's subject. Killing blows and characterDeath events (victim = word1)
-on these bodies must pair one to one in time order. Non-body victims are
-counted separately. Missing event keys still fail the pairing check.
+weapon_source distinguishes an equippable from a fallback DamageCauser.
+The latter can be a deployed ability or a summon. A reference name labels
+its class without implying a player, cast, or equipped weapon.
 """
 
 from __future__ import annotations
 
 import math
+from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
 from contextlib import closing
 from pathlib import Path
@@ -36,10 +21,12 @@ from pathlib import Path
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from ability_classes import ABILITY_CLASSES, ability_segment
+from atomic_io import load_manifest, parquet_cli
 from damage_calls import CNC, read_value
 from equippable_table import EQUIPPABLE_BY_PATH
-from atomic_io import load_manifest, parquet_cli
-from export_scan import character_asset, is_u32
+from export_scan import is_u32
+from extract_kill_ledger import MAX_REPLICATION_LAG_MS
 from player_identity import COUNT_KEYS as IDENTITY_KEYS, load_player_bodies, manifest_subjects, pending_bodies
 from wire_bits import (FIELD_LABELS, OBJECT_COORDINATES, VALUE_COLUMNS, InputError, actor_class_names, character_deaths,
                        check_typed_column, finite_vector_text, iter_selected, load_net_guids, require_field_keys,
@@ -59,8 +46,6 @@ SCALARS = {
 _TYPES = {"value_i64": pa.int64(), "value_f64": pa.float64(), "value_str": pa.string(),
           "value_bool": pa.bool_()}
 VECTORS = {"DamageOrigin": "origin", "DamageImpactLocation": "impact", "DamageDirection": "direction"}
-#: Columns appended after the vectors: already typed by the overlay, on _Point
-#: and (but the normal) _Base alike.
 EXTRA_SCALARS = {
     "KillCreditPlayerState": ("kill_credit_player_state", "value_i64"),
     "DamageType": ("damage_type", "value_i64"),
@@ -75,34 +60,12 @@ _PARAMETER_COLUMNS = {
     **dict.fromkeys(_VECTOR_PREFIXES, "value_str"),
     "DamageCauser": "value_i64",
 }
-#: A GUID of 0 is the null reference in these columns.
 GUID_COLUMNS = ("weapon_net_guid", "damager_player_state", "kill_credit_player_state", "damage_type")
-#: Agent ability class -> display name, for the weapons equippable_table.py does
-#: not list. Chosen from the class names, not the wire: every class here was
-#: seen as `EquippableUsed` or `DamageCauser` in a 13.01-13.11 export.
-ABILITY_NAMES = {
-    character_asset("Cashew/S0/Ability_E/Ability_Cashew_E_Airstrike"): "Guided Salvo",
-    character_asset("Cashew/S0/Ability_E/GameObject_Cashew_E_Explosion"): "Guided Salvo",
-    character_asset("Cashew/S0/Ability_Q/GameObject_Cashew_Q_ShellShockGrenade"): "Special Delivery",
-    character_asset("Cashew/S0/Ability_X/Ability_Cashew_X_Airstrike"): "Armageddon",
-    character_asset("Sprinter/S0/Ability_X/Gun_Sprinter_X_HeavyLightningGun_Production"): "Overdrive",
-    character_asset("Grenadier/S0/Ability_Q/Ability_Grenadier_Q_BasicSemtex"): "FRAG/ment",
-    character_asset("Wushu/S0/Ability_X/Ability_Wushu_X_Dagger_Production"): "Blade Storm",
-    character_asset("Clay/S0/Ability_4/Ability_Clay_4_ClusterGrenade"): "Paint Shells",
-    character_asset("Clay/S0/Ability_4/Projectile_Clay_4_Projectile_Secondary"): "Paint Shells",
-    character_asset("Clay/S0/Ability_X/Ability_Clay_X_RocketLauncher"): "Showstopper",
-    character_asset("Hunter/S0/Ability_X/Ability_Hunter_X_LaserMulti"): "Hunter's Fury",
-    character_asset("Hunter/S0/Ability_4/GameObject_Hunter_4_ExplosiveBolt_Explosion"): "Shock Bolt",
-    character_asset("Phoenix/S0/Ability_4/Production/Ability_Phoenix_4_Molotov_Production"): "Hot Hands",
-    character_asset("AggroBot/S0/Ability_4/Ability_Aggrobot_C_ExplodeyPatch"): "Mosh Pit",
-}
-#: A `DamageCauser` class standing in for a missing `EquippableUsed` is an
-#: agent ability object; a pawn, controller or kill volume is not a weapon.
-ABILITY_CAUSER_MARK = "/Ability_"
+ABILITY_NAMES = {path: label.ability_name for path, label in ABILITY_CLASSES.items()
+                 if path not in EQUIPPABLE_BY_PATH}
 WEAPON_SOURCES = ("equippable", "net_guid", "damage_causer")
 SENTINELS = {"net_timestamp": -3.4028234663852886e38, "respawn_number": -1}
-#: A killing blow lands 8-31 ms after its characterDeath (3,148 pairs, 22 exports).
-KILL_FEED_SLACK_MS = 100
+KILL_FEED_SLACK_MS = MAX_REPLICATION_LAG_MS
 
 SCHEMA = pa.schema([
     ("time_ms", pa.int64()), ("packet_id", pa.int64()), ("function", pa.string()),
@@ -125,7 +88,8 @@ COUNT_KEYS = (*FUNCTIONS, "repeated-parameter splits", "sentinels nulled",
               "weapon classes from DamageCauser", "weapon classes without a display name",
               "damage types without a name", "killing blows on a player body",
               "characterDeath events", "kill feed pairs", "killing blows without a death",
-              "deaths without a killing blow", *(f"player_identity {k}" for k in IDENTITY_KEYS))
+              "deaths without a killing blow", "ambiguous killing blows", "multiply claimed deaths",
+              *(f"player_identity {k}" for k in IDENTITY_KEYS))
 
 
 def net_guid_paths(export: Path) -> dict:
@@ -150,7 +114,7 @@ def resolve_weapon(guid, causer, classes: dict, net_paths: dict, counts: Counter
     path = classes.get(causer) if causer else None
     if not path:
         path = net_paths.get(causer) if causer else None
-    if path and ABILITY_CAUSER_MARK in path:
+    if path and ability_segment(path) and not path.endswith(("_PC_C", "_ClassNetCache")):
         counts["weapon classes from DamageCauser"] += 1
         return path, "damage_causer"
     return None, None
@@ -307,14 +271,17 @@ def _pair_feed(export, rows, counts, identity):
         blow_all, death_all = blows[victim], deaths[victim]
         blow_times = sorted(t for t in blow_all if type(t) is int)
         death_times = sorted(t for t in death_all if type(t) is int)
-        # Skip expired deaths without shifting every later match by one.
-        paired = cursor = 0
+        # Keep all candidates until both ends have been checked. A greedy
+        # walk can consume a shared death and make the next match look unique.
+        claims = [bisect_right(blow_times, t + KILL_FEED_SLACK_MS) - bisect_left(blow_times, t)
+                  for t in death_times]
+        counts["multiply claimed deaths"] += sum(n > 1 for n in claims)
+        paired = 0
         for blow in blow_times:
-            while cursor < len(death_times) and death_times[cursor] < blow - KILL_FEED_SLACK_MS:
-                cursor += 1
-            if cursor < len(death_times) and death_times[cursor] <= blow:
-                paired += 1
-                cursor += 1
+            lo = bisect_left(death_times, blow - KILL_FEED_SLACK_MS)
+            hi = bisect_right(death_times, blow)
+            counts["ambiguous killing blows"] += hi - lo > 1
+            paired += hi - lo == 1 and claims[lo] == 1
         counts["killing blows on a player body"] += len(blow_all)
         counts["kill feed pairs"] += paired
         counts["killing blows without a death"] += len(blow_all) - paired

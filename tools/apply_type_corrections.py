@@ -46,16 +46,11 @@ COMP_BOMB_EVENTS = "/Game/GameModes/Components/Comp_BombEvents.Comp_BombEvents_C
 DAMAGE = "/Script/ShooterGame.DamageableComponent:MulticastNotifyDamage_"
 DAMAGE_CALLS = (DAMAGE + "Base", DAMAGE + "Point")
 
-#: Gekko's Wingman, the table's one two-decimal ReplicatedMovement (the other
-#: pawns are scoped): its first update is 100x the actors.parquet spawn on all
-#: 932 actors (1,018 replays, 15 builds), every component within 0.0502 after /100.
+# Wingman's first update agrees with spawn only at hundredth-unit scale.
 SEEKER_NADE_GROUP = character_asset("AggroBot/S0/Ability_Q/Pawn_Aggrobot_SeekerNade")
 
-#: Five AGameObject classes read with byte rotator components. None ever sends
-#: a rotation, so the wire cannot choose: the prior is the native class
-#: (AGameObject rotations decode Byte 4/4, AShooterCharacter Short 7/7), and all
-#: 903 replays declaring them export byte-identically either way. A rotation
-#: seen on the wire overrules it.
+# No observed rotation distinguishes the layouts. Use native AGameObject
+# byte components until a transmitted rotation provides direct evidence.
 GAME_OBJECT_BYTE_ROTATOR_GROUPS = (
     character_asset("Mage/S0/Ability_E/GameObject_Mage_E_WorldSmoke"),
     character_asset("Smonk/S0/Ability_E/MapTargetSmoke/GameObject_Smonk_NewSmoke"),
@@ -64,10 +59,7 @@ GAME_OBJECT_BYTE_ROTATOR_GROUPS = (
     character_asset("Wraith/S0/Ability_4/Zone_Wraith_4_Smoke"),
 )
 
-#: The four `EffectID`s, `FEffectID.EffectID: int64`: each checksum reproduces
-#: with int64, not uint64 (test_compatible_checksum_facts.py), and every row over
-#: the 1,018 replays is 64 bits with bit 63 clear, so no value changes.
-#: checksum_table.rs learns 2340855891 from them (`extract_checksum_types.py --retype`).
+# The checksum distinguishes int64 from uint64 despite a clear sign bit.
 EFFECT_ID_INT64 = (
     "/Script/ShooterGame.EffectManagerComponent",
     "/Script/ShooterGame.EffectManagerComponent:MulticastPlayContinuousEffect",
@@ -104,10 +96,8 @@ CORRECTIONS = pins([
     # FNames "Red" and "Blue", which an independent reader consumes exactly on
     # all 748,381 rows. The team name as sent, mapped to no side.
     ("/Script/ShooterGame.AresEquippableDataTracker", "FName", "OriginalBuyerTeam"),
-    # The damage RPCs' payload types. EquippableUsed: all 632 values on 02d4d478
-    # are 8/16/24 bits and even (dynamic NetGUIDs), 114 of 115 resolving to a
-    # weapon. Scales: impact location whole units, origin two decimals,
-    # direction and normal unit vectors.
+    # EquippableUsed resolves to dynamic weapon references. Impact locations
+    # use whole units, origins use hundredths and directions use unit vectors.
     (DAMAGE_CALLS, "ObjectNetGuid", "EquippableUsed"),
     (DAMAGE_CALLS, "VectorNetQuantize { scale: 100 }", "DamageOrigin"),
     (DAMAGE + "Point", "VectorNetQuantize { scale: 1 }",
@@ -159,27 +149,10 @@ ABILITY_STATS = character_asset("_Core/Comp_AbilityStatisticsReplicator")
 HAWK_FLASH = character_asset("Guide/S0/Ability_E/Projectile_Guide_E_HawkFlash")
 INTERACTABLE_USER = "/Script/ShooterGame.InteractableUserComponent"
 
-#: Fields no declaration types, typed anyway. The bar is higher than for a
-#: correction: complete, self-checking wire evidence -- one bit width on every
-#: row and a value distribution a wrong type cannot produce -- or a checksum or
-#: sibling that fixes the type. Never widen this list by eye. Keys are group +
-#: name, not checksum: decode_byte fails only at 0 or >8 bits, so a reused name
-#: of <=8 bits would decode silently wrong. Swiftplay's game state reaches the
-#: Bomb class through GROUP_ALIASES.
-#:
-#: DELIBERATELY NOT ADDED -- each failed the bar and keeps its raw bits:
-#: * BaseTeamState Wins, Points, InitialRole, TeamRole, TeamPlayerStates,
-#:   TeamComponent: no source for a type.
-#: * AbilityCastsThisRound as a scalar: 16 to 6712 bits, a struct array (its
-#:   members are typed below).
-#: * Comp_AbilityFuelSystem FuelFull/FuelEmpty: 0-bit payloads.
-#: * BlindManagerComponent.ActiveBlinds, DamageableComponent LifeChangeBySection
-#:   and FiniteSpeedMovementComponent.RequestedIgnoreActors: variable-width arrays.
-#: * ZoomMultiplierComponent CooldownOption/TransitionState: 2 bits, where
-#:   width cannot tell an enum from a SerializedInt.
-#: * FiniteSpeedMovementComponent bIsActive: all 574 rows 0x01.
 CLAY_SATCHEL = character_asset("Clay/S0/Ability_Q/Projectile_Clay_Q_Satchel_Arming")
 
+# Scope additions by group and name. Width alone cannot distinguish narrow
+# integers or enums, and the same name can have different layouts elsewhere.
 ADDITIONS = pins([
     # Attachment offsets: all 27,506 vectors (111823753) and 23,389 short
     # rotators (1473289183) consumed exactly across 1,073 exports. Recorded
@@ -270,8 +243,7 @@ ADDITIONS = pins([
     # StartOfRoundMoney 800 for active players, else 0; TotalMoneyGranted cumulative.
     ("/Script/ShooterGame.MoneyManagementComponent", "Int32",
      ("Money", "StartOfRoundMoney", "TotalMoneyGranted")),
-    # Ping: always 16 bits, a LE u16 latency in ms (02d4d478: p50 15, max 473);
-    # SerializedInt{65536} reads exactly those bits.
+    # An unsigned 16-bit latency uses all 65,536 possible values.
     (BOMB_PLAYER_STATE, "SerializedInt { max: 65536 }", "Ping"),
     # The scoreboard K/D/A: all 407 updates on a 13.02 replay are 32 bits, and
     # the final Int32 counters match the in-game scoreboard for all ten players.
@@ -309,11 +281,8 @@ ADDITIONS = pins([
     # bIsActive occupies one bit. The user array identifies the interaction.
     ("/Script/ShooterGame.UsableComponent", "Float", "HighestProgress"),
     ("/Script/ShooterGame.UsableComponent", "Bool", "bIsActive"),
-    # The user side of a hold-to-interact (plant, defuse, orb), one struct per
-    # character. Its members' checksums imply one parent under int32 ChangeId,
-    # float CurrentUsingStartTime and UUsableComponent* CurrentUsingComponent;
-    # no non-enum spelling reproduces UseFinishType there.
-    # ChangeId: 32 bits, LE i32 2..161, strictly increasing per actor 9,207/9,207.
+    # Hold interactions share a struct parent. ChangeId is a per-actor i32
+    # that increased on all 9,207 measured updates.
     (INTERACTABLE_USER, "Int32", "ChangeId"),
     # CurrentUsingStartTime: equals the pawn's ReplayLastTransformUpdateTimeStamp
     # on 2,060 of 2,137 starts, the other 77 resumed defuses 3.5 s earlier; -1.0 cleared.
@@ -337,18 +306,12 @@ ADDITIONS = pins([
     # CorrectionIndex at the same point. The handle moved at 12.04; the name did not.
     ("/Script/ShooterGame.AresInventory", "Int32",
      ("CorrectionIndex", "LastSeenClientCorrectionIndex")),
-    # The 16 (17 from 13.09) slots of a static array: each slot is its own
-    # declaration, handles 2..17 (2..18) with one checksum each, identical on
-    # every build. All 143,766 rows (41 exports, 29 builds, main and checkpoint)
-    # consume exactly as one IntPacked NetGUID, none null, all even (dynamic);
-    # 113,635 name an object the same export carries fields for.
+    # Each static slot has its own checksum at handles 2..17, plus 18 from
+    # 13.09. All 143,766 sampled rows held one nonzero dynamic NetGUID.
     ("/Script/ShooterGame.AresInventory", "ObjectNetGuid", "ItemSlots"),
-    # An FTransform parameter arrives as three double vectors, none declared:
-    # as 3 x f64 Scale3D is exactly (1, 1, 1) on every row, and `248` is a map
-    # location. `249` is the Rotation FQuat's X/Y/Z (747197698 reproduces
-    # `Transform: FTransform -> Rotation: FQuat`); W is not sent, sqrt(1 - |xyz|^2):
-    # all 12,698,371 rows are 192 bits with |xyz| <= 1. Its value_str is the
-    # quaternion's (x,y,z), not Euler angles.
+    # FTransform stores scale, translation (248) and quaternion XYZ (249)
+    # as double triples. W is omitted. All 12,698,371 measured rotations
+    # had 192 bits and squared length <= 1.
     ((LOCAL_EFFECT, *REPLAY_EFFECTS), "VectorDouble", "248"),
     (("/Script/ShooterGame.EffectManagerComponent:MulticastPlayContinuousEffect", CLIENT_CONTINUOUS,
       "/Script/ShooterGame.EffectManagerComponent:MulticastPlayOneShotEffect", CLIENT_ONE_SHOT),
@@ -368,11 +331,9 @@ ADDITIONS = pins([
     ("/Game/GameModes/Bomb/BombDestination.BombDestination_C:MulticastActivateBombSiteEffects",
      "VectorDouble", "BombLocation"),
     (COMP_BOMB_EVENTS + ":BombPlantedRPC", "VectorDouble", "PlantLocation"),
-    # 873 plants over 76 replays, 11.06-13.06. BombPlanter: 16/24-bit IntPacked,
-    # the spike's BombEquippable_C.Owner at the RPC on 873/873 (Gekko's Wingman
-    # when it plants). PlantSite: 2 bits when sent, equal to PlantedAtSite of the
-    # TimedBomb opened at the same time_ms on 873/873; both absent together is
-    # the default site 0, so it takes PlantedAtSite's type.
+    # In 873 measured plants the planter matched the spike owner, including
+    # Wingman. The optional two-bit site matched the TimedBomb site. Keep
+    # an omitted site distinct from an explicit zero.
     (COMP_BOMB_EVENTS + ":BombPlantedRPC", "ObjectNetGuid", "BombPlanter"),
     (COMP_BOMB_EVENTS + ":BombPlantedRPC", "EnumByte", "PlantSite"),
     # The latest non-null TimedBomb.CurrentDefuser at the RPC on 224/224.
@@ -392,12 +353,9 @@ ADDITIONS = pins([
     # A dense id, 1..765 on 3,741 rows; 3336285386 reproduces only as
     # `HandleNumber: uint32`, and bit 31 is never set.
     (FORCE_MODULE, "UInt32", "HandleNumber"),
-    # The other NetMulticastApplyForceModule parameters (665,519 calls), each
-    # checksum this parameter's alone at one width. A row's `handle` is the
-    # function slot, 1 for Apply.
-    # RespawnNumber: i32 0..38, equal to the character's AresInventory.RespawnNumber
-    # on 665,363 of 665,370 rows. Not ForceModuleManagerComponent.RespawnNumber
-    # (3044239005): do not merge them.
+    # Apply uses function slot 1. RespawnNumber matches inventory on
+    # 665,363 of 665,370 comparisons. The manager field has a distinct
+    # checksum (3044239005).
     (FORCE_MODULE, "Int32", "RespawnNumber"),
     # NetTimestamp: finite f32 0.0..252.7 agreeing with the character's typed
     # clocks; its epoch is per actor and life, NOT replay time.
@@ -444,11 +402,8 @@ ADDITIONS = pins([
     # bits zero (a widened f32), wrapping like an angle. Its handle moved from
     # 17 to 18, so only the name keys it.
     (HAWK_FLASH, "Double", "Banking"),
-    # Cypher's trapwire and cage, moved in 13.01 from Ability_E/TripWire and
-    # Ability_4/CageTrap (whose entries stay for 11.06-13.00) with identical
-    # fields, handles and checksums; no replay declares both. Only Deployed's
-    # checksum is donated (these are its only carriers).
-    # Deployed: 1 bit, always true; false is the default and never sent.
+    # The 13.01 Cypher paths retain the old declarations. Deployed is a
+    # one-bit true write, omitted for the default false value.
     (character_asset("Gumshoe/S0/Ability_4/GameObject_Gumshoe_4_TripWire"), "Bool", "Deployed"),
     (character_asset("Gumshoe/S0/Ability_4/GameObject_Gumshoe_4_TripWire_SecondWire"), "Bool", "Deployed"),
     # CreatedByCharacter: 16-bit IntPacked or the 8-bit null, every non-null
@@ -458,14 +413,8 @@ ADDITIONS = pins([
     # RelativeScale3D: 31 bits, (1, 1, 1) on every row, the old cage's type.
     (character_asset("Gumshoe/S0/Ability_Q/Ability_Gumshoe_Q_CageTrap"),
      "VectorNetQuantize { scale: 100 }", "RelativeScale3D"),
-    # Cypher's cage projectile and its 13.01 successor, typed together so the
-    # move check_entry_survival.py follows stays covered. The rotator is
-    # measured, not assumed: ByteComponents alone consumes 981 of the old
-    # class's 1,822 rows and 15,927 of the successor's 33,224 exactly, where
-    # Short fails on those rows, and every row of both consumes under byte.
-    # Whole units: the first update lies within 0.5 of the actors.parquet spawn
-    # on 266 / 5,704 joined actors, speed ratio 1.00 / 1.01 over 1,553 /
-    # 27,025 pairs (tools/check_rep_movement_levels.py).
+    # Both cage classes carry rotations that only byte components consume.
+    # Spawn and speed joins in check_rep_movement_levels confirm whole units.
     (character_asset("Gumshoe/S0/Ability_4/Projectile_Gumshoe_4_CageTrap"), BYTE_WHOLE, "ReplicatedMovement"),
     (character_asset("Gumshoe/S0/Ability_Q/Projectile_Gumshoe_Q_CageTrap"), BYTE_WHOLE, "ReplicatedMovement"),
     # bInPersistentData: checksum 4104327948 reproduces as bool; 4,416,215 rows

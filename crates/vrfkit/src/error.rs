@@ -59,11 +59,19 @@ pub enum CliError {
     #[error("gameplay evidence error: {0}")]
     Gameplay(#[from] crate::gameplay::MatchError),
 
+    #[cfg(feature = "export")]
+    #[error("vrfview error: {0}")]
+    Viewer(#[from] crate::vrfview::Error),
+
     #[error("export error: {0}")]
     Export(#[from] vrf_export::ExportError),
 
     #[error("{0}")]
     Usage(String),
+
+    /// Fixed CLI diagnostic without the input name or replay-derived text.
+    #[error("{0}")]
+    Redacted(&'static str),
 }
 
 /// The wire id, or the zero-based chunk index when the id never parsed.
@@ -72,6 +80,44 @@ fn checkpoint_label(index: u32, id: Option<&str>) -> String {
 }
 
 impl CliError {
+    pub(crate) fn from_read<E>(error: crate::ReadError<E>) -> Self
+    where
+        E: Into<Self> + std::error::Error + Send + Sync + 'static,
+    {
+        match error {
+            crate::ReadError::Replay(e) => e,
+            crate::ReadError::Consumer(e) => e.into(),
+            crate::ReadError::InputLimit { .. } => io::Error::other(error).into(),
+        }
+    }
+
+    pub(crate) fn redacted(self) -> Self {
+        let category = match self {
+            Self::Io(e) => {
+                return Self::Io(io::Error::new(e.kind(), "replay or output unavailable"));
+            }
+            Self::Container(vrf_container::ContainerError::OodleDecompression(_)) => {
+                "Oodle decompression error: invalid compressed replay data"
+            }
+            Self::Container(_) => "invalid replay container",
+            Self::Frame(_) => "invalid replay frame",
+            Self::UnsupportedBranch { .. } => "unsupported replay build",
+            Self::Gameplay(_) => "gameplay evidence error",
+            #[cfg(feature = "export")]
+            Self::Viewer(crate::vrfview::Error::Roster) => {
+                "no players with verified roster identities"
+            }
+            #[cfg(feature = "export")]
+            Self::Viewer(crate::vrfview::Error::Movement) => {
+                "no movement with verified player identities"
+            }
+            #[cfg(feature = "export")]
+            Self::Viewer(_) => "viewer evidence error",
+            _ => "replay processing failed",
+        };
+        Self::Redacted(category)
+    }
+
     /// Attach a snapshot's identity to a container or frame failure raised
     /// inside it. Other errors (consumer stops, export writes, schema errors
     /// that already name the checkpoint) pass through unchanged.

@@ -1,8 +1,6 @@
 use super::*;
-use crate::{
-    CheckpointEvent, CheckpointIdentity, CheckpointMetadata, FieldValue, ReadOptions, ReplayReader,
-    ReplayRecords,
-};
+use crate::gameplay::tests::{batch, checkpoint};
+use crate::{CheckpointEvent, FieldValue, ReadOptions, ReplayReader, ReplayRecords};
 use vrf_bitio::BitReader;
 use vrf_testkit::{BitWrite, BitWriter, replay_preamble};
 
@@ -152,16 +150,10 @@ impl Batch {
 
     fn records(&self) -> ReplayRecords<'_> {
         ReplayRecords {
-            schema: crate::PacketSchema::empty(),
             fields: &self.fields,
             wire_routes: crate::wire::Routes::ALL,
             wire_values: Some(&self.values),
-            actors: &[],
-            partials: &[],
-            movement_count: 0,
-            movement: &[],
-            movement_provenance: &[],
-            movement_wire: None,
+            ..batch(&[], &[])
         }
     }
 
@@ -367,15 +359,7 @@ fn no_silent_recovery_after_invalid_state_data_or_missing_sparse_base() {
 fn checkpoint_callbacks_and_old_state_layouts_cannot_supply_inputs() {
     let mut b = Batch::default();
     b.fields.extend([id(20, 1), spawn(20, 36), slot()]);
-    let checkpoint = CheckpointMetadata {
-        identity: CheckpointIdentity::new(0, "test"),
-        group: String::new(),
-        metadata: String::new(),
-        time1: 0,
-        time2: 0,
-        archive_size_bytes: 0,
-        trailing_bytes: 0,
-    };
+    let checkpoint = checkpoint();
     let mut timeline = tracker(BUILD);
     timeline
         .observe(&ReplayEvent::Checkpoint(CheckpointEvent::Records {

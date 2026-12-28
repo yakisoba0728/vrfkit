@@ -1,7 +1,4 @@
-//! Strict structural decoder for the measured FText histories used by overlays.
-//!
-//! It preserves wire identifiers and argument trees; it makes no localization
-//! or gameplay-meaning inference.
+//! Measured FText histories, preserving identifiers and ordered arguments.
 
 use crate::format::WriteNumbers;
 use core::fmt::{self, Write};
@@ -19,10 +16,7 @@ const MAX_FORMAT_ARGUMENTS: i32 = 128;
 /// A complete measured FText history tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FTextTree {
-    /// History 4 (`AsNumber`): a number the game formats when it displays the
-    /// text. `BombGameState_C.OverrideMatchTimerText` sends it whenever the
-    /// match timer is overridden; a double source (argument type 3) is the
-    /// only one observed, and the only one read.
+    /// History 4 (`AsNumber`) with a double source, as in `OverrideMatchTimerText`.
     AsNumber {
         flags: u32,
         /// The source double's bits: exact and comparable (`f64` is not
@@ -45,10 +39,7 @@ pub enum FTextTree {
         source: Box<FTextTree>,
         arguments: Vec<FTextArgument>,
     },
-    /// The observed empty form: history 255 with zero flags and a zero i32
-    /// after the history byte. That i32 is most likely Unreal's
-    /// `bHasCultureInvariantString` archive bool rather than a length; a 1
-    /// would be followed by a string, and is refused as `InvalidEmptyForm`.
+    /// History 255 with zero flags and a trailing zero archive word.
     Empty { flags: u32 },
 }
 /// `FNumberFormattingOptions` in wire order: two archive bools (whole u32s,
@@ -238,8 +229,7 @@ impl FTextTree {
     }
 }
 
-/// Charge one node (each tree and each format argument) against the budget;
-/// the first charge past `MAX_NODES` (256) returns, so `+= 1` cannot overflow.
+/// Count each tree and each format argument once.
 fn charge_node_budget(nodes: &mut u16) -> Result<(), FTextTreeError> {
     *nodes += 1;
     if *nodes > MAX_NODES {
@@ -399,8 +389,6 @@ fn format_history<T: TextOutput>(
 /// optional formatting options and the target culture.
 #[inline]
 fn as_number<T: TextOutput>(r: &mut BitReader<'_>, flags: u32) -> Result<T, FTextTreeError> {
-    // Only a double (3) has been observed; any other type is refused rather
-    // than read with a guessed width.
     let tag = r.read_u8()?;
     if tag != 3 {
         return Err(FTextTreeError::UnsupportedArgumentTag { tag });
@@ -440,63 +428,36 @@ fn read_archive_bool(r: &mut BitReader<'_>) -> Result<bool, FTextTreeError> {
     }
 }
 
-/// A length past the payload is `InvalidLength`, as `read_fstring` reports it.
 #[inline]
 fn read_string(r: &mut BitReader<'_>, retain: bool) -> Result<String, FTextTreeError> {
-    if !retain {
-        // Revisit rejected strings only, to distinguish the FText-specific
-        // size and terminator errors from encoding failures.
-        let mut probe = r.clone();
-        if probe
-            .validate_terminated_fstring(MAX_STRING_BYTES as i64)
-            .is_ok()
-        {
-            *r = probe;
-            return Ok(String::new());
+    let mut start = r.clone();
+    match crate::decode::scalar::read_terminated_fstring(r, MAX_STRING_BYTES as i64, retain) {
+        Ok(text) => Ok(text),
+        Err(err @ BitError::InvalidLength { length, .. }) => {
+            // Lengths are signed i32 counts of UTF-8 bytes or UTF-16 units.
+            let bytes = length.unsigned_abs() * if length < 0 { 2 } else { 1 };
+            if bytes > MAX_STRING_BYTES {
+                return Err(FTextTreeError::StringTooLong {
+                    bytes,
+                    max_bytes: MAX_STRING_BYTES,
+                });
+            }
+            Err(err.into())
         }
+        Err(err @ BitError::InvalidString { .. }) => {
+            // FText distinguishes a missing terminator from bad text.
+            let units = start.read_i32()?;
+            let width = if units < 0 { 16 } else { 8 };
+            if let Some(last) = units.unsigned_abs().checked_sub(1) {
+                start.skip_bits(u64::from(last) * u64::from(width))?;
+                if start.read_bits(width)? != 0 {
+                    return Err(FTextTreeError::MissingStringTerminator);
+                }
+            }
+            Err(err.into())
+        }
+        Err(err) => Err(err.into()),
     }
-    let start = r.position();
-    let length = r.read_i32()?;
-    if length == 0 {
-        return Ok(String::new());
-    };
-    // A positive length counts UTF-8 bytes, a negative one UTF-16 units.
-    let wide = length < 0;
-    let units = u64::from(length.unsigned_abs());
-    let bytes = units.saturating_mul(if wide { 2 } else { 1 });
-    if bytes > MAX_STRING_BYTES {
-        return Err(FTextTreeError::StringTooLong {
-            bytes,
-            max_bytes: MAX_STRING_BYTES,
-        });
-    };
-    if bytes * 8 > r.bits_remaining() {
-        let length = i64::from(length);
-        return Err(BitError::InvalidLength {
-            position: start,
-            length,
-        }
-        .into());
-    }
-    let text = if wide {
-        let mut v = Vec::with_capacity(units as usize);
-        for _ in 0..units {
-            v.push(r.read_bits(16)? as u16);
-        }
-        if v.pop() != Some(0) {
-            return Err(FTextTreeError::MissingStringTerminator);
-        };
-        String::from_utf16(&v).ok()
-    } else {
-        // `bytes <= bits_remaining / 8` above, so the copy cannot run short.
-        let mut v = vec![0u8; units as usize];
-        r.copy_bits_to(&mut v, units * 8)?;
-        if v.pop() != Some(0) {
-            return Err(FTextTreeError::MissingStringTerminator);
-        };
-        String::from_utf8(v).ok()
-    };
-    text.ok_or_else(|| BitError::InvalidString { position: start }.into())
 }
 
 pub(crate) fn json_string(s: &mut String, value: &str) -> fmt::Result {
@@ -528,30 +489,23 @@ mod tests {
     use super::*;
     use vrf_testkit::{BitWrite, BitWriter};
 
-    /// The FText pieces these tests assemble, on the shared writer.
     trait FTextBits {
-        fn string(&mut self, value: &str) -> &mut Self;
-        /// Flags and history 11, then the inline-name bit: a string table's head.
         fn table_head(&mut self, flags: u32) -> &mut Self;
         fn table(&mut self, flags: u32, name: &str, number: i32, key: &str) -> &mut Self;
-        /// Flags, history 3 and an empty source: a format history up to its count.
         fn format_head(&mut self, flags: u32) -> &mut Self;
-        /// Flags and history 4, then a double source: an `AsNumber` up to its options.
         fn number_head(&mut self, flags: u32, value: f64) -> &mut Self;
         fn empty(&mut self) -> &mut Self;
     }
 
     impl FTextBits for BitWriter {
-        fn string(&mut self, value: &str) -> &mut Self {
-            self.i32((value.len() + 1) as i32)
-                .bytes(value.as_bytes())
-                .u8(0)
-        }
         fn table_head(&mut self, flags: u32) -> &mut Self {
             self.u32(flags).u8(11).bit(false)
         }
         fn table(&mut self, flags: u32, name: &str, number: i32, key: &str) -> &mut Self {
-            self.table_head(flags).string(name).i32(number).string(key)
+            self.table_head(flags)
+                .fstring(name)
+                .i32(number)
+                .fstring(key)
         }
         fn format_head(&mut self, flags: u32) -> &mut Self {
             self.u32(flags).u8(3).empty()
@@ -582,8 +536,8 @@ mod tests {
     fn format_keeps_duplicate_names_and_unsigned_bits() {
         let mut bits = BitWriter::new();
         bits.u32(9).u8(3).table(0, "T", 0, "Source").i32(2);
-        bits.string("same").u8(0).bits(u64::MAX, 64);
-        bits.string("same").u8(4).empty();
+        bits.fstring("same").u8(0).bits(u64::MAX, 64);
+        bits.fstring("same").u8(4).empty();
         let json = decode(&bits).unwrap().to_json();
         assert!(json.contains(r#""bits_u64":"18446744073709551615""#));
         assert_eq!(json.matches(r#""name":"same""#).count(), 2);
@@ -595,7 +549,7 @@ mod tests {
             let mut bits = BitWriter::new();
             bits.format_head(0).i32(count);
             for index in 0..count {
-                bits.string("arg").u8(0).bits(index as u64, 64);
+                bits.fstring("arg").u8(0).bits(index as u64, 64);
             }
             let FTextTree::Format { arguments, .. } = decode(&bits).unwrap() else {
                 panic!("format history");
@@ -617,8 +571,8 @@ mod tests {
             ));
         }
         let mut tag = BitWriter::new();
-        tag.format_head(0).i32(2).string("first").u8(0).bits(1, 64);
-        tag.string("second").u8(99);
+        tag.format_head(0).i32(2).fstring("first").u8(0).bits(1, 64);
+        tag.fstring("second").u8(99);
         assert!(matches!(
             decode(&tag),
             Err(FTextTreeError::UnsupportedArgumentTag { tag: 99 })
@@ -707,16 +661,14 @@ mod tests {
     #[test]
     fn as_number_reads_the_no_options_branch_and_a_culture() {
         let mut bits = BitWriter::new();
-        bits.number_head(0, -2.5).u32(0).string("ko-KR");
+        bits.number_head(0, -2.5).u32(0).fstring("ko-KR");
         assert_eq!(
             decode(&bits).unwrap().to_json(),
             r#"{"flags":0,"history":4,"kind":"as_number","source":{"tag":3,"double":-2.5},"format":null,"culture":"ko-KR"}"#
         );
     }
 
-    /// The option members in Unreal's `FNumberFormattingOptions` order. The
-    /// corpus cannot pin it -- every observed digit limit is 2 -- so distinct
-    /// values do, and a negative rounding byte stays signed.
+    // The captured timer uses four identical digit limits. Vary them to check order.
     #[test]
     fn as_number_format_options_keep_their_wire_order() {
         let mut bits = BitWriter::new();
@@ -778,7 +730,7 @@ mod tests {
     fn unicode_strings_are_strict_and_byte_bounded() {
         let mut valid = BitWriter::new();
         valid.table_head(0).i32(-3).u16(0xd83d).u16(0xde00).u16(0);
-        valid.i32(0).string("Key");
+        valid.i32(0).fstring("Key");
         let FTextTree::StringTable { table, .. } = decode(&valid).unwrap() else {
             panic!("string table");
         };
@@ -814,6 +766,38 @@ mod tests {
     }
 
     #[test]
+    fn missing_terminators_take_precedence_over_invalid_text_at_every_alignment() {
+        for (units, width, invalid) in [(2, 8, 0xff), (-2, 16, 0xd800)] {
+            for offset in 0..8 {
+                for terminal in [0, 1] {
+                    let (bytes, bits) = BitWriter::new()
+                        .repeat(true, offset)
+                        .i32(units)
+                        .bits(invalid, width)
+                        .bits(terminal, width)
+                        .u8(255)
+                        .finish();
+                    for retain in [true, false] {
+                        let mut r = BitReader::with_bit_len(&bytes, bits.into()).unwrap();
+                        r.skip_bits(offset as u64).unwrap();
+                        let expected = if terminal == 0 {
+                            BitError::InvalidString {
+                                position: offset as u64,
+                            }
+                            .into()
+                        } else {
+                            FTextTreeError::MissingStringTerminator
+                        };
+                        assert_eq!(read_string(&mut r, retain), Err(expected));
+                        assert_eq!(r.read_u8().unwrap(), 255);
+                        assert!(r.at_end());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn depth_and_total_node_budgets_reject_otherwise_complete_trees() {
         for levels in [MAX_DEPTH - 1, MAX_DEPTH] {
             let mut nested = BitWriter::new();
@@ -839,7 +823,7 @@ mod tests {
             let mut wide = BitWriter::new();
             wide.format_head(0).i32(arguments);
             for _ in 0..arguments {
-                wide.string("arg").u8(4).empty();
+                wide.fstring("arg").u8(4).empty();
             }
             if arguments == 127 {
                 assert!(decode(&wide).is_ok());
@@ -866,7 +850,7 @@ mod tests {
     fn validate_nested_text_at_every_cut_and_alignment() {
         let mut bits = BitWriter::new();
         bits.u32(1).u8(3);
-        bits.format_head(2).i32(1).string("arg").u8(4);
+        bits.format_head(2).i32(1).fstring("arg").u8(4);
         bits.table(3, "\u{1f600}", 4, "K\u{e9}y");
         bits.i32(0);
         assert!(matches!(decode(&bits), Ok(FTextTree::Format { .. })));

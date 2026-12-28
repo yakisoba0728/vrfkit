@@ -29,7 +29,7 @@ derives analytical views.
 
 | I want to... | Read |
 |---|---|
-| Browse every document (active and archived) | [`docs/README.md`](docs/README.md) |
+| Browse the guides by task | [`docs/README.md`](docs/README.md) |
 | Build from source, pin a revision, run a first Rust or Python recipe | [`docs/ADOPTION.md`](docs/ADOPTION.md) |
 | Run the CLI and read every tool and output column | [`docs/USAGE.md`](docs/USAGE.md) |
 | See what is extractable and whether it is typed | [`docs/DATA.md`](docs/DATA.md) |
@@ -39,42 +39,39 @@ derives analytical views.
 | See which optimizations were kept and rejected | [`docs/PERFORMANCE_NOTES.md`](docs/PERFORMANCE_NOTES.md) |
 | Build, test and open a PR | [`CONTRIBUTING.md`](CONTRIBUTING.md) (agents: [`CLAUDE.md`](CLAUDE.md)) |
 
-**Upgrading:** release notes are in [`CHANGELOG.md`](CHANGELOG.md). From 0.8.2,
-read the [0.9.0 Rust API migration](docs/RUST_API.md#migrating-from-082-to-090)
-(`FieldRecord.value` is now a `FieldValue`, several wire types changed). From
-0.5.x or earlier (0.6.0 changed manifest counters, summary lines and the Rust
-API) also read the [output counter and Reader API migration](docs/archive/PHASE_C_MIGRATION.md)
-and the [error, network and publication changes](docs/archive/FINAL_CONSOLIDATION_MIGRATION.md).
+For compatibility changes, see the [changelog](CHANGELOG.md) and the
+[Rust migration notes](docs/RUST_API.md#additions-after-090).
 
 ## Quick start
 
-These examples target [**0.9.0**](https://github.com/yakisoba0728/vrfkit/releases/tag/v0.9.0).
-Build from the tag below for global and China 13.11 support. Record the full source revision
-when reproducing a result or embedding the library. Tools listed under
-[Unreleased](CHANGELOG.md#unreleased) need a `main` checkout.
+The current release is [**0.9.0**](https://github.com/yakisoba0728/vrfkit/releases/tag/v0.9.0).
+Use the tagged Windows CLI for inspection, validation, diagnostics and export.
+Build from `main` for [changes since the tag](CHANGELOG.md#unreleased), including
+`gameplay`, indexed checkpoint reads and the tactical reports. Both revisions
+print `vrfkit 0.9.0`. Record the commit when sharing results.
 
 ### Download
 
-Tagged releases attach a Windows x64 CLI: `vrfkit-<tag>-windows-x64.zip` and its
-`.zip.sha256` checksum. The ZIP holds `vrfkit.exe`, `LICENSE`, `NOTICE.md` and
-`build-info.json` (tag, source commit, target and binary hash). Verify the
-checksum before running anything from the archive:
+Download both the Windows x64 ZIP and its `.zip.sha256` file from the
+[release](https://github.com/yakisoba0728/vrfkit/releases/tag/v0.9.0).
+In PowerShell, check the digest before extracting the CLI.
 
 ```powershell
-(Get-FileHash .\vrfkit-<tag>-windows-x64.zip -Algorithm SHA256).Hash.ToLower()
-Get-Content .\vrfkit-<tag>-windows-x64.zip.sha256   # the two hashes must match
-Expand-Archive .\vrfkit-<tag>-windows-x64.zip -DestinationPath .\vrfkit
+$zip = "vrfkit-v0.9.0-windows-x64.zip"
+$expected = ((Get-Content "$zip.sha256" -Raw) -split '\s+')[0]
+if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $expected) { throw "Checksum mismatch" }
+Expand-Archive $zip -DestinationPath .\vrfkit
 .\vrfkit\vrfkit.exe --version
 ```
 
-The ZIP is the CLI only. The Rust API and the Python tooling come from a
-source checkout, and a packaged version carries the features of its own tag;
-see [release maintenance](CONTRIBUTING.md#tagged-windows-releases).
+The ZIP also contains `LICENSE`, `NOTICE.md` and `build-info.json` with the tag,
+commit, target and executable hash. The Rust library and Python tools ship as
+source. See [release maintenance](CONTRIBUTING.md#tagged-windows-releases).
 
 ### Build from source
 
 ```bash
-git clone --branch v0.9.0 --single-branch https://github.com/yakisoba0728/vrfkit.git
+git clone --branch main https://github.com/yakisoba0728/vrfkit.git
 cd vrfkit
 git rev-parse HEAD
 
@@ -82,9 +79,10 @@ git rev-parse HEAD
 rustup toolchain install 1.86.0 --profile minimal
 cargo +1.86.0 build --release -p vrfkit --locked
 
-./target/release/vrfkit inspect match.vrf          # add --json for machine-readable output
+./target/release/vrfkit inspect match.vrf --json --redact-identifiers
 ./target/release/vrfkit validate match.vrf --diagnostics
-./target/release/vrfkit gameplay match.vrf --json  # source-branch match summary without export
+./target/release/vrfkit gameplay match.vrf --json > match.json
+./target/release/vrfkit diag match.vrf --json diagnostics.json
 ./target/release/vrfkit export match.vrf --out match-export --checkpoints
 ```
 
@@ -93,67 +91,61 @@ not add the binary to `PATH`. The workspace crates are not published to
 crates.io: the [adoption guide](docs/ADOPTION.md) is the canonical place for an
 exact source pin, dependency flags and a first projected Python read.
 
-`inspect` parses container metadata and lists chunks without decoding packets;
-`inspect --json` prints the same facts as one JSON document (`--redact-identifiers`
-hides the friendly name, session GUID and timestamp). `validate` walks
-ReplayData content blocks and reports
-a structural verdict; it writes no files and does not establish checkpoint or
-semantic correctness. `export` writes the Parquet tables and manifest described
-under [Output](#output) into `--out`, which must be new, empty or a previous
-export: anything else in it is refused, never deleted. Options and the replay
-path may come in any order. Column schemas, the `tools/` scripts, the full
-validation suite and per-crate usage are in [`docs/USAGE.md`](docs/USAGE.md).
+Replace `match.vrf` with a replay you can use. Keep it unchanged during the
+read. Use a new directory for `--out` and write analysis files beside it.
+A later export can replace the whole directory. Check the
+[publication rules](docs/USAGE.md#if-an-export-is-interrupted) before reusing it.
+
+| Command | What to check |
+|---|---|
+| [`inspect`](docs/USAGE.md#inspect) | Header, branch and chunk inventory. On `main`, redaction hides the friendly name, session GUID and timestamp. On `v0.9.0` it hides only the friendly name. |
+| [`validate`](docs/USAGE.md#validate) | ReplayData framing. Exit 0 means the scored blocks passed, 1 indicates failure and 2 indicates no blocks to score. Checkpoints and value accuracy need separate checks. |
+| [`gameplay`](docs/USAGE.md#gameplay) | Main-stream roster, rounds, spike custody, deaths and rewards. Check `coverage.block_verdict`, decode errors and support flags even on exit 0. JSON retains replay-local references and omits account IDs and player names. |
+| [`diag`](docs/USAGE.md#diag) | Main and checkpoint diagnostics. `--json` takes an output path here. Without it the command prints JSON to stdout. |
+| [`export`](docs/USAGE.md#export) | Parquet tables and a manifest. Use `--checkpoints` for independent snapshots and `--low-resource` for serial processing. |
+
+Keep replays, exports and diagnostics private. Redacting an inspection report
+does not change other commands' output. Paths, account identifiers and raw
+payloads can occur in those files.
 
 ### Rust applications
 
-Use `ReplayReader` for main-stream records and native Event payloads without
-writing Parquet. It borrows callback batches, preserves available raw windows
-and returns quality counters. `read_path` reads container chunks from a
-read-only, seekable file; it does not retain the complete replay. Checkpoint
-snapshots are skipped by default; `ReadOptions` can opt into separate
-checkpoint callbacks. `read_bounded` accepts finite nonseekable input with an
-explicit encoded-byte cap. The [Rust API guide](docs/RUST_API.md) covers
-ownership, errors, buffering and quality checks. Aggregate-only examples:
+[`ReplayReader`](docs/RUST_API.md) lends record batches to callbacks.
+`read_path` streams a seekable file, `read` borrows bytes, and `read_bounded`
+buffers a finite stream through EOF under a byte cap. Callbacks are provisional
+until the read succeeds. Enable checkpoints explicitly or use
+[`CheckpointReader`](docs/RUST_API.md#direct-checkpoint-reads) to read one by index.
 
 ```bash
 cargo +1.86.0 run --release -p vrfkit --no-default-features --locked --example stream_replay -- match.vrf
-cargo +1.86.0 run --release -p vrfkit --no-default-features --locked --example gameplay_events -- match.vrf
-cargo +1.86.0 run --release -p vrfkit --no-default-features --locked --example stream_checkpoints -- match.vrf
-cargo +1.86.0 run --release -p vrfkit --no-default-features --locked --example gameplay_identity -- match.vrf
 cargo +1.86.0 run --release -p vrfkit --no-default-features --locked --example gameplay_inputs -- match.vrf
 ```
 
-The optional [gameplay helpers](docs/GAMEPLAY_API.md) project validated native
-round starts, deaths and spike events, plus observed round-phase fields, and run
-only when called. A separate `MainIdentityTimeline` resolves proven body
-relationships while retaining missing and ambiguous evidence. Native Event actor
-GUIDs are not automatically joined to accounts or kill credit. Lifecycle rules
-and the explicit-cap stdin example are in the
-[migration guide](docs/archive/PHASE_C_MIGRATION.md).
+The core build includes `inspect`, `validate`, `diag` and `gameplay` without
+Arrow, Parquet or Zstd. The [adoption guide](docs/ADOPTION.md) covers an exact
+source pin, stdin, checkpoints and body identity. The
+[gameplay guide](docs/GAMEPLAY_API.md) shows how to read a match, follow
+individual histories and keep unresolved identities visible.
 
-## Why this exists
+## What vrfkit preserves
 
-vrfkit preserves raw replicated-property windows alongside decoded values. In
-framed RepLayout streams a field carries a handle and bit length before its
-value, so a known field boundary can be preserved without knowing its type; the
-replay's `NetFieldExportGroup` declarations resolve handles to names where that
-schema is available. Unknown properties and unresolved RPCs keep their raw
-payloads, and typed values are an additive overlay.
+A framed RepLayout property carries a handle and a bit length. Even when the
+replay lacks a name or type, the reader can keep the raw window. Where
+available, `NetFieldExportGroup` declarations supply names and the type
+overlay adds values. The reader also preserves unresolved RPCs.
 
-This is a preservation strategy with explicit accounting, not a lossless replay
-archive: framing failures, missing schema attribution and semantic coverage are
-separate measurements, successful movement decodes can be represented by their
-rows instead of a duplicate raw RPC, and synthesized child rows may have no
-independent raw window. See the
-[adoption limits](docs/ADOPTION.md#support-and-preservation-limits).
+Check the [limits](docs/ADOPTION.md#support-and-preservation-limits) before
+using those rows. Framing can fail, a decoded movement RPC can yield samples
+in place of a duplicate raw window, and synthesized children may have no
+raw bytes of their own.
 
 ## Supported VALORANT builds
 
-The table retains the historical, revision-specific audits linked in
-[build verification](docs/BUILD_VERIFICATION.md). The 0.6.0 source was run on
-1,011 archived private replays of 24 builds, all strictly clean
-([0.6.0 revalidation](docs/BUILD_VERIFICATION.md#060-revalidation)); public-replay
-runs at their recorded revisions are listed in the same document.
+Each row names a registered branch, with the common `++Ares-Core+` prefix
+omitted. Gaps such as 13.03 and 13.07 have no entry. The [recorded
+audits](docs/BUILD_VERIFICATION.md) cover **1,063 distinct replays** across
+several source revisions. A clean result includes validation, checkpoint
+export and independent comparisons of the observed evidence fields.
 
 | 🎮 Build | 🌿 Branch | ✅ Clean/checked | 🔎 Verified by |
 |---|---|---:|---|
@@ -187,91 +179,48 @@ runs at their recorded revisions are listed in the same document.
 | **11.07** | `release-11.07` | 3/3 | Validation + checkpoints + typed/raw |
 | **11.06** | `release-11.06` | 3/3 | Validation + checkpoints + typed/raw |
 
-Measured on all **1,018 unique available replays** across the 24
-branches through 13.06, plus 3 13.08, 5 13.09, 28 13.10, 4 13.11 and 5 china-13.11 replays in separate runs, every row by the
-[same acceptance rule](docs/BUILD_VERIFICATION.md):
-ReplayData validation, checkpoint-enabled export, the independent comparisons on
-observed evidence fields, and the strict array and array-leaf error counters.
-✅ **1,018/1,018** through 13.06 are clean -- not a claim that every field is
-understood. The 13.08 replay that is not clean fails the checkpoint GUID
-cross-check on a name that differs only in case, and the audit stops there for
-it ([details](docs/BUILD_VERIFICATION.md#1308)). The 13.10 transform passes the
-block oracle, and the CombatReport and damage RPC array layouts decode with zero
-main and checkpoint array leaf errors ([details](docs/BUILD_VERIFICATION.md#1310)).
-A [separate 13.11 integration run](docs/BUILD_VERIFICATION.md#1311-integration-run)
-exported 49 more replays; two failed the strict checkpoint GUID comparison.
+The [13.08 exception](docs/BUILD_VERIFICATION.md#1308) was a case-only
+checkpoint path difference. A [separate 13.11
+comparison](docs/BUILD_VERIFICATION.md#1311-integration-run) exported 49 more
+replays. Two had similar differences. The current verifier counts
+[corroborated aliases](docs/CHECKPOINT_PATH_RESOLUTION.md#cross-check-against-the-main-stream)
+separately. Use `--strict-guid-case` to require exact spellings.
 
-Structured-array child rows are admitted per build and per route, only where a
-replay verified them. There are 18 measured routes: all 18 run on 13.01--13.06,
-13.09--13.11 and china-13.11, 17 on 13.08 (no projectile path) and a subset on
-11.06--13.00 ([routes](docs/DATA.md#structured-array-children),
-[per build](docs/LEGACY_BUILD_SUPPORT.md#measured-array-routes)). Check
-`totals.blind_coverage_counts` in the player effects output for verified,
-empty, incomplete and unknown deltas; re-export if `missing_or_partial` or
-`blind_orphan_child_rows` is nonzero.
+### Structured values
 
-All branches are `++Ares-Core+release-<build>`. Adding a build is one
-`transforms!` line; see [Adding a new build](#supported-builds-and-the-cost-of-a-new-build).
+The exporter has [18 measured routes](docs/DATA.md#structured-array-children).
+All 18 are enabled on registered builds from 13.01 through 13.06 and from
+13.09 through 13.11, including China 13.11. The 13.08 reader excludes
+projectile paths. Earlier builds enable [smaller sets](docs/LEGACY_BUILD_SUPPORT.md#measured-array-routes).
+A route also requires the matching layout in the input. For instance, an
+`ActiveBlinds` parent without children can be an empty delta or an
+unexpanded array. Check [blind coverage](docs/BLINDS.md) before counting
+observations.
 
-## Highlights
-
-- **Preservation with explicit accounting** -- unknown property payloads and
-  unresolved whole RPCs remain raw; stream failures remain visible. Typed
-  values are an *additive* overlay, and the nullable `compatible_checksum`
-  column separates untyped fields from fields lacking a descriptor.
-- **Self-describing stream** -- field names come from the replay's
-  `NetFieldExportGroup`; no hardcoded agent or map names in the parser.
-- **Main and checkpoint Parquet output** -- six main tables, plus seven
-  checkpoint tables with `--checkpoints`, ready for polars, pandas or DuckDB.
-  Output is byte-for-byte identical run to run.
-- **Machine-readable inspection** -- `vrfkit inspect --json` (optionally
-  `--redact-identifiers`) reports the header, custom versions and chunk list;
-  the manifest also records the network versions and the VALORANT header
-  extension.
-- **Gameplay views** -- spike plant/defuse/custody, per-player economy, ammo and
-  equipped weapon, absolute health from the damage log, status effects,
-  persistent ability effects and ability statistics, each with explicit gaps
-  rather than invented durations ([analysis helpers](docs/USAGE.md#analysis-helpers)).
-  0.9.0 adds streaming `extract_economy.py`, `extract_ability_stats.py` and
-  `extract_player_profiles.py`, and upgrades `extract_rounds.py` (plant site and
-  position, planter, defuser) and `extract_damage_events.py` (weapon source,
-  damage type, kill credit).
-- **Tactical analysis on main**. [Run `match_report.py`](docs/USAGE.md#tactical-engagements-and-match-reports)
-  for played rounds, player and team totals, opening kills, trades, assists,
-  retakes and [ultimate activity](docs/DATA.md#ultimate-activity).
-  It includes the `extract_engagements.py` evidence files.
-  `extract_round_participants.py` checks penalty lists and
-  [`extract_respawn_counts.py`](docs/LIVES.md#compare-the-character-counter-at-a-checkpoint)
-  compares character and inventory counters against reset calls.
-- **Typed identities and events** -- `manifest.players` (account UUID -> actor
-  -> character) and event `word0`/`word1` (killer/killed NetGUID, round index);
-  the server-written Event chunk independently confirms the kill log (132/132
-  in order on one 13.01 replay, 9,677/9,677 over 71 replays on 13.02).
-- **Rust reader API** -- synchronous borrowed record batches, native Event
-  payloads, opt-in isolated checkpoint snapshots, indexed `CheckpointReader`,
-  opt-in `ReadOptions::with_wire_values(true)` wire observations, and explicit
-  quality counters ([library guide](docs/RUST_API.md)); encoded chunk sizes,
-  schema declarations and bunch headers are capped before allocation
-  ([schema limits](docs/SCHEMA_LIMITS.md)). Source-branch
-  [gameplay helpers](docs/GAMEPLAY_API.md) add `vrfkit::gameplay::read_path`,
-  `MatchBuilder`, `InputTimeline`, `economy`, `connections`, `targets`,
-  `abilities`, `effects` and `health` directly on the main stream without an
-  export directory.
-- **Workspace unsafe-code policy** -- `#![forbid(unsafe_code)]` in every crate;
-  the core-only Reader excludes Arrow, Parquet and Zstd.
-- **1677 Rust tests (Linux)**, **1658 Rust tests (Windows)** and
-  **1671 Rust tests (other Unix)** plus validation of framing, byte counts,
-  decode errors and semantics.
+The Rust reader separately offers [31 opt-in wire routes](docs/RUST_API.md#declaration-checked-wire-values)
+through `ReadOptions::with_wire_routes` or `with_wire_values(true)`. These
+observations accompany field rows and have their own counters.
 
 ## Output
 
-The main export writes six Parquet tables plus `manifest.json`; `--checkpoints`
-adds seven checkpoint tables. The tables, their columns, the join rules and
-the traps (a per-round tick, `open` / `close` / `dormant`, an `FDateTime`
-timestamp) are in [`docs/USAGE.md` section 3](docs/USAGE.md#3-output); the
-catalogue of what is extractable and typed is [`docs/DATA.md`](docs/DATA.md).
+The main export writes six Parquet tables and `manifest.json`.
+`--checkpoints` adds seven tables. See the [schemas and join rules](docs/USAGE.md#3-output)
+and the [data catalogue](docs/DATA.md).
+
+### Analyze a match
+
+For [tactical reports](docs/USAGE.md#tactical-engagements-and-match-reports),
+run `match_report.py` on an export. It includes the engagement evidence,
+team and player totals, opening kills, trade windows and retake denominators.
+Use [`extract_round_participants.py`](docs/DATA.md#round-participation-evidence)
+to inspect penalty lists and [`extract_respawn_counts.py`](docs/LIVES.md#compare-the-character-counter-at-a-checkpoint)
+to compare checkpoint counters with reset calls. The
+[analysis helpers](docs/USAGE.md#analysis-helpers) cover economy, damage,
+abilities, movement, status effects and spike custody.
 
 ### JSONL for Python and other consumers
+
+Use Python 3.11 or newer in an isolated environment.
 
 ```bash
 python -m pip install -r requirements.txt
@@ -287,104 +236,64 @@ preserves selected values and row order. It does not infer gameplay events.
 
 ## Status
 
-The current release is **0.9.0**: see its [changelog](CHANGELOG.md#090---2026-12-18),
-[measurements](docs/PERFORMANCE_NOTES.md#090-performance-and-peak-rss-pass) and
-[Rust API migration](docs/RUST_API.md#migrating-from-082-to-090). Work merged since
-then is under [Unreleased](CHANGELOG.md#unreleased).
+**Test suites.** On 64-bit targets, a local
+`cargo +1.86.0 test --workspace --locked` run passed
+**1956 Rust tests (Linux)** with zero failures or ignored tests. Platform
+gates select **1936 Rust tests (Windows)** and **1950 Rust tests (other Unix)**.
+The full Python suite has **5430 Python tests**. The
+[documentation guard](tools/check_docs.py) measures the suites on the
+current platform. Run [the example tests](CONTRIBUTING.md) separately.
 
-**Test suites.** A local `cargo +1.86.0 test --workspace --locked` run passed
-**1677 Rust tests (Linux)** with zero failures or ignored tests. Platform gates
-select **1658 Rust tests (Windows)** and **1671 Rust tests (other Unix)**.
-The full Python suite has **5168 Python tests**. The documentation guard
-measures the executing platform's suites. The [common build audit](docs/BUILD_VERIFICATION.md) records replay
-validation, checkpoint export and independent value checks for each supported
-build. The [native movement component correction](docs/NATIVE_MOVEMENT_COMPONENTS.md)
-has its own validation; its [private-corpus revalidation](docs/BUILD_VERIFICATION.md#060-revalidation)
-found 0 component errors in 1,011 replays.
+Tagged Windows releases run CI, check the packaged CLI on a public replay
+and publish that same ZIP. See [CI](CONTRIBUTING.md#what-ci-runs),
+[release maintenance](CONTRIBUTING.md#tagged-windows-releases) and the
+[validation suite](docs/USAGE.md#6-validation-suite) for coverage and limits.
 
-Tagged Windows releases provide a ZIP and SHA-256 checksum (see
-[Download](#download)); the release workflow runs the complete CI on the tagged
-commit, checks the packaged binary against a public replay, and publishes the
-verified ZIP without rebuilding it ([release maintenance](CONTRIBUTING.md#tagged-windows-releases)).
-What CI runs is in [CONTRIBUTING.md](CONTRIBUTING.md#what-ci-runs); the
-private-corpus checks stay local.
-
-The crates, their layers and feature flags are in
-[`docs/USAGE.md` section 4](docs/USAGE.md#4-using-it-as-a-library), and the
-layered validation suite and what each layer misses in
-[section 6](docs/USAGE.md#6-validation-suite). Timing is `tools/bench_export.py`;
-paired CPU, memory and exact-output comparisons are in
-[resource benchmarks](docs/RESOURCE_BENCHMARKS.md), and the optimizations kept
-and rejected in [`docs/PERFORMANCE_NOTES.md`](docs/PERFORMANCE_NOTES.md).
-Same-input comparisons with the pinned C# reference
-([scope](docs/REFERENCE_COMPARISON.md)) treat neither parser as ground truth and
-claim no equal-work speed ratio.
+Use `tools/bench_export.py` for wall time and the [resource harness](docs/RESOURCE_BENCHMARKS.md)
+for paired CPU, memory and exact-output comparisons. [Performance notes](docs/PERFORMANCE_NOTES.md)
+record the measured changes and rejected experiments. The [C# comparison](docs/REFERENCE_COMPARISON.md)
+checks shared observations. Work differs between the two parsers.
 
 ## The Event chunk -- the server's own timeline
 
-The `.vrf` Event chunk is the event list the server labeled and wrote itself,
-stored elsewhere in the file under a different encoding. vrfkit reads it.
+Native Event chunks give an independent comparison for RPC-derived
+observations. On the 13.01 reference replay, all 132 `characterDeath`
+killer/victim pairs matched `MulticastNotifyKilledEnemy` in order. None
+matched in reverse. A separate layout check consumed 109,126 Event chunks
+from 527 replays of 13.01, 13.02 and 13.04 with no residual bytes or
+unknown groups.
 
-```
-characterDeath 132 | characterUltimateUsed 34 | roundStarted 18
-spikePlanted 9 | spikeDefused 1 | switchTeams 1          (02d4d478, 195 events)
-```
-
-The 132 `characterDeath` events exactly match the 132 `MulticastNotifyKilledEnemy`
-events we extracted from RPCs. The two payload words are the killer/killed
-NetGUIDs, and **132/132 match in order** (0/132 matched reversed).
-
-Scope, to be precise: the killer/killed pair diff is for **one replay**. A
-separate Event-only sweep covered **527 files and 109,126 chunks** across
-releases 13.01, 13.02 and 13.04. Every outer chunk and known inner payload was
-consumed exactly, with zero unknown groups and zero residual bytes.
-
-The payload layout is `[u32 group tag][N x u32 words][FString
-"EReplayEventGroup::<Name>"][f32 seconds]`, and `N` is the residual-zero count
-per group (CharacterDeath = 2, CharacterUltimateUsed / RoundStart / SwitchTeams
-= 1, SpikePlanted / Defused / Exploded = 0), with one stable tag per group
-(8, 11, 2, 3, 4, 5 and 6). vrfkit exports `word0`/`word1`, `payload_tag`,
-`payload_name` and `payload_seconds` only when the arity, tag, name string
-(at most 40 bytes) and `payload_seconds * 1000 - time1` (measured maximum
-0.999878 ms, tolerance 1.001 ms) all agree; on any mismatch those nullable
-columns stay empty and `raw_payload` keeps the original.
+The [seven known groups](crates/vrf-container/src/event.rs) use a tag,
+group-specific words, an enum name and a time in seconds. The exporter
+checks those fields, including agreement with `time1` within 1.001 ms.
+On a mismatch, the derived columns remain null and `raw_payload` keeps
+the original. [Event validation](docs/USAGE.md#eventsparquet) describes
+the additional checks in the gameplay API.
 
 ## Whole-corpus robustness
 
-The [common audit](docs/BUILD_VERIFICATION.md) checks 1,018 unique replays
-across 24 builds: every ReplayData validation and checkpoint export succeeds,
-independent typed/raw comparisons match 13,387,751 observed values, and all
-1,018 pass the strict quality gate.
-
-A 100% block pass rate means every measured block reached an ordinary
-field/RPC row or an explicit preservation row; partial reassembly rejections
-are outside that score, and `malformed framing 0` does not prove that earlier
-transport stages kept every payload. It is **not** a typing claim either: a
-block that cannot be assigned a `_ClassNetCache` group has inner handles
-nothing can name, so it becomes one reserved row (`handle = u32::MAX`, the
-complete decoded payload in `raw_bits`) counted under `RPC unresolved/raw` --
-uninterpreted, not lost.
+A 100% score in `validate` covers the scored main blocks. The score
+includes explicitly preserved payloads and excludes partial reassembly
+rejections. For example, an unresolved ClassNetCache payload can become
+one reserved row with handle `u32::MAX`. Its raw bits are available for
+[further analysis](docs/RECOVERED_RPCS.md). Check the [loss counters](docs/USAGE.md#quality----the-completeness-accounting)
+and [per-build evidence](docs/BUILD_VERIFICATION.md) separately.
 
 ## Type overlay
 
-For any field whose inner stream can be walked, the raw bits are always
-exported; when the type is known, the `value_*` columns are filled **as an
-overlay.** If the type is unknown, or decoding fails, the row's `raw_bits`
-remains. The only exception is a ClassNetCache block whose group cannot be
-identified: it emits one preservation row (`handle` = `u32::MAX`, full payload
-in `raw_bits`) and an explicit unresolved/raw diagnostic rather than pretending
-the properties were decoded.
+The `value_*` columns add an interpretation to a raw field window. An unknown
+type or a failed value decode leaves the raw window available. Distinguish
+these rows from synthesized children, zero-bit markers, whole preserved RPCs
+and movement samples. See [field storage](docs/USAGE.md#fieldsparquet).
 
-The overlay table (`crates/vrf-decode/src/table.rs`) -- 284 groups, 1,219
-entries, 96 handles -- is maintained in the repository, and
-`tools/apply_type_corrections.py --check` keeps every measured type in it.
-Four names resolve without a table entry: `Owner`, `Instigator`,
-`AttachParent` and `Controller` are object references the engine replicates
-on every actor, always as a NetGUID, so they resolve by name after the table
-and the scoped types miss -- a claim about Unreal, not about one Blueprint.
+The [overlay table](crates/vrf-decode/src/table.rs) has 1,219 entries in
+284 groups and 96 handle mappings. Resolution tries the group and its
+alias, scoped declarations, four engine object-reference names and finally
+a [checksum lookup](docs/CHECKSUM_TYPES.md). See [overlay resolution](docs/OVERLAY_RESOLUTION.md)
+for the order within a group and the rules for conflicting names.
 
-`02d4d478` (`02d4d478-1dfb-4412-9a77-29ca29105a9d.vrf`), as recorded by the
-committed export baseline `tools/baselines/export_02d4d478.json`:
+The [committed reference export](tools/baselines/export_02d4d478.json)
+records these counters for a 13.01 replay.
 
 ```
 Decoded OK:   843,283      Decode errors:      0
@@ -393,75 +302,38 @@ No field name:  1,249      Typed:          85.3%
 Effect blobs:  61,617
 ```
 
-The five buckets (with `Decode errors: 0`) partition `Rows offered` exactly
-(843,283 + 0 + 22,409 + 122,054 + 1,249 = 988,995), and `Typed` is
-`Decoded OK / Rows offered`. `check_docs.py`
-compares these counters and USAGE's Parquet row/byte table with that baseline.
+The five buckets sum to 988,995 properties and RPC parameters offered
+to the overlay. `Typed` divides `Decoded OK` by that total. The later
+effect pass keeps its own count, so adding `Effect blobs` to the numerator
+would change the meaning of the ratio.
 
-**Effect decoding is additive and does not move these buckets.** The overlay
-buckets are settled before the effect pass, so rows that gained a value from an
-effect are still counted under `Not in table`; merging them into `Decoded OK`
-would double-count and move the baseline for unrelated reasons. `Effect blobs`
-is reported separately -- without it, 61,617 rows gain a value yet the summary
-prints identically.
-
-Physical value coverage -- `fields.parquet` rows with a non-null `value_*` --
-is a different population from the overlay's input rows: the reference
-export has 966,560 typed rows out of 1,299,168 (74.40%), measured from its
-columns, and it is not a fraction of all game information understood.
-`Typed`, the overlay counter, the `compatible_checksum` buckets that separate
-"nobody described this" from "we missed this", and
-`tools/summarize_value_coverage.py` for your own exports are in
-[`docs/USAGE.md`](docs/USAGE.md#fieldsparquet). Decode errors are checked
-separately by `tools/check_decode_errors_corpus.py`, because `vrfkit validate`
-prints no overlay counters.
+To measure the share of physical rows with a non-null `value_*`, use
+`tools/summarize_value_coverage.py`. This includes a different mix of rows,
+such as expanded children. For decode errors use
+`tools/check_decode_errors_corpus.py`. The `validate` command checks
+framing without running the value overlay.
 
 ## Supported builds and the cost of a new build
 
-The payload transform changes per game build, but far more is **constant**
-across the 29 registered releases 11.06 through 13.11 (including
-china-13.11): the PRNG and its multipliers, the seed-mix skeleton, the
-64 -> 32 -> 8 -> tail staging, the tail-XOR handling, and even the S-box table
-itself. Each build supplies its own `word64` / `word32` / `byte` operation
-sequence (order, rotations, complements, and whether the S-box stage is used)
-plus three constants: `SEED_ADDEND`, a signed `INIT_A_OFFSET`, and the S-box
-flag. They are the `transforms!` entries in
-`crates/vrf-transform/src/lib.rs`, the single source of truth.
-
-In all twenty-nine registered builds the **tail-XOR byte equals the low byte of the seed
-addend.** It is a derived value, not an independent constant: `SeededTransform`
-defaults `TAIL_XOR` to `SEED_ADDEND as u8`, and a build that broke the pattern
-would fail its 1- and 7-bit vectors, which `vectors_cover_the_staging_boundaries`
-in `crates/vrf-transform/tests/golden.rs` requires for every registered build.
-So adding a build is one `transforms!` line: its branch, `SEED_ADDEND`, signed
-`INIT_A_OFFSET` and the step list; everything else is shared.
-
-Every registered build has been tried on a live replay. A machine-local corpus
-can rotate; the reproducible oracle is
-88 mechanically extracted golden vectors (11 staging boundaries per
-build, eight builds) plus 1,422 native-machine-code vectors: 1,264 for the
-sixteen recovered 11.06--12.09 builds, with a full 48-sample main/checkpoint
-validation ([build support validation report](docs/LEGACY_BUILD_SUPPORT.md)),
-and 79 each for 13.08 and 13.09. The 13.10 transform has eleven fixed boundary
-vectors, five checked against its native reader, plus a full-replay block oracle;
-the 13.10 array layout has a pinned replay payload regression. The 768-byte
-S-box is shared across builds, which makes it usable as a **signature for
-locating the transform function in a binary.**
+Each supported branch has an exact entry in the
+[transform registry](crates/vrf-transform/src/lib.rs). An unregistered region
+or build cannot borrow a neighboring entry. Adding support also requires
+boundary vectors, layout decisions, per-route checks, corpus baselines and
+[replay evidence](CONTRIBUTING.md#replay-evidence-for-parser-changes).
+See [arithmetic evidence](docs/BUILD_VERIFICATION.md#arithmetic-evidence) for
+the vector sets and [array admission](docs/LEGACY_BUILD_SUPPORT.md#measured-array-routes)
+for what remains disabled when a sample lacks a route.
 
 ## Design
 
-**Parallel across replays, sequential within one.** The content-block header and
-declared bit-length are plaintext, and only the payload transform is a pure
-function of `(bits, seed)`. Decode is not: it reads the GUID cache and channel
-state earlier blocks mutate, and a stale group sets the wrong handle width, so a
-replay decodes in order and parallelism is per replay
-([why](docs/PERFORMANCE_NOTES.md#decode-stays-sequential-within-a-replay)).
+Within each pass, decoding depends on earlier changes to the GUID cache
+and channel state. Blocks therefore [decode in order](docs/PERFORMANCE_NOTES.md#decode-stays-sequential-within-a-replay).
+The default exporter can overlap decompression, table writing and the
+independent checkpoint pass. `--low-resource` runs them serially.
 
-**Output is Parquet.** Columnar storage collapses the repeated path and name
-strings via dictionary encoding, zstd compresses it well, and it reads directly
-in `pyarrow` / `polars` / `pandas` / `duckdb`. NDJSON is reader-bound: on a
-1.8-million-row movement stream, JSON parsing was measured at 84% of processing
-time.
+The Parquet writers choose dictionary encoding per column and use Zstd by
+default. See [writer measurements](docs/PERFORMANCE_NOTES.md#dictionary-encoding-is-chosen-per-column)
+for the workloads behind these choices.
 
 ## Generated files
 
@@ -478,21 +350,10 @@ The overlay table (`crates/vrf-decode/src/table.rs`) and
 vrfkit is derived from [ValorantReplayParser](https://github.com/michel-giehl/ValorantReplayParser)
 (MIT), with the original reference at
 [`2e4d3ad`](https://github.com/michel-giehl/ValorantReplayParser/commit/2e4d3aded2e892cda21e0a66c4b55c73b3b7a07f)
-(2026-09-30). Later upstream changes are inventoried in dated audits, kept in
-[`docs/archive/`](docs/archive/):
-
-| Upstream through | Audit |
-|---|---|
-| [`09a8e1e`](https://github.com/michel-giehl/ValorantReplayParser/commit/09a8e1e1d81c48840b8810f523f1595e539b7d55) (2026-10-27) | [`docs/archive/UPSTREAM_AUDIT_2026_10.md`](docs/archive/UPSTREAM_AUDIT_2026_10.md) |
-| [`400f729`](https://github.com/michel-giehl/ValorantReplayParser/commit/400f7295964a7f6486378eac6decda3cefe42acb) (2026-11-07) | [`docs/archive/UPSTREAM_AUDIT_2026_11.md`](docs/archive/UPSTREAM_AUDIT_2026_11.md) |
-| [`fbf24b6`](https://github.com/michel-giehl/ValorantReplayParser/commit/fbf24b62c5a8b8b7a64df71b4cbaaf0a651ce5b8) (2026-11-11) | [`docs/archive/UPSTREAM_AUDIT_2026_11_16.md`](docs/archive/UPSTREAM_AUDIT_2026_11_16.md) |
-| [`3e46cfa`](https://github.com/michel-giehl/ValorantReplayParser/commit/3e46cfa12c4bb811c1517c462293e08c3e07c186) (through 2026-12-13) | [`docs/archive/UPSTREAM_AUDIT_2026_12.md`](docs/archive/UPSTREAM_AUDIT_2026_12.md) |
-
-The [13.11 integration](docs/BUILD_VERIFICATION.md#1311-integration-run)
-covers the global transform and five published test cases through `3e46cfa`,
-and [China 13.11 support](docs/BUILD_VERIFICATION.md#china-1311) covers the
-China 13.11 transform and six published test cases through
-[`c125de3`](https://github.com/michel-giehl/ValorantReplayParser/commit/c125de3).
+(2026-09-30). The [reference comparison](docs/REFERENCE_COMPARISON.md#upstream-revisions)
+records the later revisions and their evidence, including
+[global](docs/BUILD_VERIFICATION.md#1311-integration-run) and
+[China 13.11](docs/BUILD_VERIFICATION.md#china-1311).
 See [`NOTICE.md`](NOTICE.md) for attribution.
 
 ## License

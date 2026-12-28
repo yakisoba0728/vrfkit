@@ -289,5 +289,38 @@ class SequenceTests(TempDirTestCase):
         self.assertEqual(list(root.iterdir()), [export])
 
 
+class FollowupEvidenceTests(TempDirTestCase):
+    def sequence(self, rows):
+        source = fixture(self.tmp(), rows)
+        out = source.parent / "items"
+        receipt = app.extract(source, out)
+        groups = [json.loads(line) for line in (out / "runs.ndjson").read_bytes().splitlines()]
+        return receipt["runs"]["item"], [r["following"]["confirmation"] for r in groups]
+
+    def test_exclusive_body_evidence_prefers_between_then_same_time_then_unchanged(self):
+        rows = [*state(), write(ITEM), *capture(ITEM), write(ITEM), *capture(ITEM, 0),
+                *capture(ITEM), *capture(ITEM, 0), write(ITEM), *capture(ITEM), *capture(ITEM, 0)]
+        counters, matches = self.sequence(rows)
+        self.assertEqual([m["mode"] for m in matches], ["body_between", "body_same_ms", "body_unchanged"])
+        self.assertEqual([m["equipment_row_ordinal"] for m in matches], [5, 12, 12])
+        self.assertEqual(counters["same_item0"], 3)
+        self.assertTrue(all(counters[m["mode"]] == 1 for m in matches))
+
+    def test_later_same_item_is_only_a_control_and_other_trailers_are_out_of_scope(self):
+        rows = [*state(), *capture(ITEM), *capture(ITEM, 0), write(ITEM, time=101, packet=11),
+                *capture(ITEM, time=102, packet=12), *capture(OTHER, 0, time=103, packet=13),
+                *capture(0, time=104, packet=14), *capture(ITEM, 0, time=105, packet=15)]
+        counters, matches = self.sequence(rows)
+        self.assertEqual(matches, [dict(mode="unconfirmed", equipment_row_ordinal=None), None, None])
+        self.assertEqual(counters["unconfirmed"], 1)
+        self.assertEqual(counters["item0_new_after_follow"], 1)
+
+    def test_intervening_clear_precludes_unchanged_equipment(self):
+        rows = [*state(), write(ITEM), *capture(ITEM), write(0), *capture(ITEM, 0)]
+        counters, matches = self.sequence(rows)
+        self.assertEqual(matches[0]["mode"], "unconfirmed")
+        self.assertEqual(counters["body_unchanged"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()

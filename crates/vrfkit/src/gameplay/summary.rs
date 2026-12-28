@@ -23,16 +23,18 @@ pub use ledger::{
 };
 pub use rewards::{RewardEnd, RewardLedger, RewardLife, RewardPosition};
 pub use rounds::{
-    AresRoundOutcome, AresTeamRole, PlayedRound, RoundCounts, RoundStart, RoundTable, RoundWin,
-    Team,
+    AresRoundOutcome, AresTeamRole, PhaseTransition, PlayedRound, RoundCounts, RoundStart,
+    RoundTable, RoundWin, Team,
 };
-pub use spike::{PlantSite, SiteSource, Spike};
+pub use spike::{DefuseEvidence, PlantSite, SiteSource, Spike};
 
 /// Contradictory, incomplete or malformed evidence. No account identifiers,
 /// field payloads or file names are retained in these errors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub enum MatchError {
+    #[error("non-finite replay frame time")]
+    Clock,
     #[error(transparent)]
     Roster(#[from] RosterError),
     #[error(transparent)]
@@ -103,8 +105,18 @@ pub struct MatchBuilder {
 }
 
 impl MatchBuilder {
-    /// Companion routes required for a complete summary, including rewards.
-    pub const WIRE_ROUTES: &'static [Route] = &[Route::TrackedRewards];
+    /// Companion routes for rewards and explicit eliminated-team lists.
+    pub const WIRE_ROUTES: &'static [Route] = &[Route::TrackedRewards, Route::RoundResults];
+
+    /// Treat matching Spike and proxy opens after dormancy as wakes.
+    /// A wake can change channel and retains the prior proxy instigator.
+    /// The default v1 behavior resets proxies on every open and requires
+    /// exactly one physical Spike open. A real close always ends that life.
+    #[must_use]
+    pub fn with_custody_wakes(mut self, enabled: bool) -> Self {
+        self.custody.fold_wakes = enabled;
+        self
+    }
 
     /// Observe every Reader callback in file order, including metadata.
     ///
@@ -112,12 +124,7 @@ impl MatchBuilder {
     ///
     /// A refusal makes the result unusable even if the caller keeps reading.
     pub fn observe(&mut self, event: &ReplayEvent<'_>) -> Result<(), MatchError> {
-        if let Some(error) = self.error {
-            return Err(error);
-        }
-        let result = self.record(event);
-        self.error = result.err();
-        result
+        checked_observation!(self, self.record(event))
     }
 
     fn record(&mut self, event: &ReplayEvent<'_>) -> Result<(), MatchError> {
@@ -169,12 +176,17 @@ impl MatchBuilder {
                         "KillData" => self
                             .ledger
                             .kills(parent(records.fields, index, name), ordinal)?,
-                        "RoundResults" => {
-                            self.rounds.results(parent(records.fields, index, name))?
-                        }
-                        _ => self
-                            .rounds
-                            .field(field, name, records.fields[..index].last())?,
+                        "RoundResults" => self.rounds.results(
+                            field,
+                            super::round_result_update(*records, index)
+                                .ok_or(MatchError::Result)?,
+                        )?,
+                        _ => self.rounds.field(
+                            field,
+                            name,
+                            records.fields[..index].last(),
+                            ordinal,
+                        )?,
                     }
                 }
                 self.fields += records.fields.len() as u64;
@@ -222,9 +234,7 @@ impl MatchBuilder {
     ///
     /// Rejects an earlier refusal, missing input or inconsistent joins.
     pub fn finish(self, replay: &ReplaySummary) -> Result<MatchSummary, MatchError> {
-        if let Some(error) = self.error {
-            return Err(error);
-        }
+        super::check_clock(self.error, replay.non_finite_frame_times, MatchError::Clock)?;
         let branch = &replay.metadata.header.replay_version.branch;
         if self.branch.as_ref() != Some(branch)
             || self.events != replay.event_chunks

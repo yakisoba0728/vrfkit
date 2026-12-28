@@ -28,11 +28,12 @@ PAWNS = {
 }
 # Both forms replicate PlayerState like a character. SpawnedCharacter
 # still points at the separate body named by their Instigator.
-PAWNS.update({
+FORMS = {
     ROOT + "Smonk/Smonk_PostDeath_PC.Smonk_PostDeath_PC_C": ROOT + "Smonk/Smonk_PC.Smonk_PC_C",
     ROOT + "Rift/S0/Ability_X/WorldTargeting/Rift_TargetingForm_PC.Rift_TargetingForm_PC_C":
         ROOT + "Rift/Rift_PC.Rift_PC_C",
-})
+}
+PAWNS.update(FORMS)
 OWNERS = set(PAWNS.values()).union(PLAYER_STATE_GROUPS)
 STATE = "PlayerState", 3964024390
 
@@ -103,7 +104,7 @@ class Possession:
         if not link or link["player_state_net_guid"] != state["value"]:
             return None
         owner, body, player = (prior(a, "Owner") for a in (pawn, who, state["value"]))
-        if (not owner or not owner["value"] or not body or not player
+        if (not owner or owner["value"] in (0, pawn, who, state["value"]) or not body or not player
                 or body["value"] != owner["value"] or player["value"] != owner["value"]):
             return None
         return {"pawn_net_guid": pawn, "pawn_class": opened["class_path"],

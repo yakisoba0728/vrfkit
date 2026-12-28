@@ -1,5 +1,4 @@
-"""Guards for the doc guard: nothing else catches a wrong number in prose, so
-its detection logic must not rot into something that passes everything."""
+"""Exercise link resolution, measured claims and documentation CLI failures."""
 import json
 import os
 import re
@@ -207,6 +206,27 @@ class CrateRowTests(unittest.TestCase):
         self.assertEqual(guard.check_crates(usage, {"vrf-bitio", "vrfkit"}),
                          ["crate vrf-bitio has no row in the docs/USAGE.md layer table"])
 
+    def test_only_the_unfenced_crate_column_counts(self):
+        title = "| Layer | Crate | Flags |\n| :--- | ---: | --- |\n"
+        good = "| CLI | `vrfkit` | none |"
+        for text in ("| Tool | Description |\n|---|---|\n| main | `vrfkit` |",
+                     title + "| `vrfkit` | `vrf-bitio` | `vrfkit` |",
+                     title + "| CLI | `vrfkit-tools` | none |",
+                     title + "Outside the table\n" + good,
+                     title + "\n" + good,
+                     title + "```md\n" + good + "\n```\n" + good,
+                     "~~~\n" + title + good + "\n~~~",
+                     "| Layer | Crate | Flags |\n" + good):
+            with self.subTest(text=text):
+                self.assertEqual(len(guard.check_crates(text, ["vrfkit"])), 1)
+        self.assertEqual(guard.check_crates(title + good, ["vrfkit"]), [])
+
+    def test_the_header_identifies_the_column_including_when_the_order_changes(self):
+        usage = "Crate | Layer\n:---: | ---\n`vrfkit` | CLI"
+        self.assertEqual(guard.check_crates(usage, ["vrfkit"]), [])
+        escaped = "| Layer | Crate |\n|---|---|\n| CLI \\| Reader | `vrfkit` |"
+        self.assertEqual(guard.check_crates(escaped, ["vrfkit"]), [])
+
 
 class RouteCountTests(unittest.TestCase):
     def test_each_doc_states_the_live_route_count(self):
@@ -221,8 +241,7 @@ class RouteCountTests(unittest.TestCase):
 
 
 class AnchorTests(TempDirTestCase):
-    """`check_links` checks only that a linked file exists; these check that a
-    linked or cited heading exists by GitHub's slug rules."""
+    """Check heading targets after resolving document links."""
 
     TARGET = guard.REPO / "docs" / "TARGET.md"
     SOURCE = guard.REPO / "docs" / "SOURCE.md"
@@ -306,26 +325,23 @@ class AnchorTests(TempDirTestCase):
         problems = guard.broken_markdown_anchors(self.SOURCE, bad, lookup)
         self.assertEqual(len(problems), 2, problems)
 
-    def test_links_in_inline_code_spans_are_not_anchor_links(self):
-        lookup = self.lookup("## Only\n")
-        text = "`[a](TARGET.md#missing)` ``[b](TARGET.md#missing)``"
+    def assert_no_anchor_links(self, text):
         checked = []
-        self.assertEqual(
-            guard.broken_markdown_anchors(self.SOURCE, text, lookup, checked), [])
+        lookup = self.lookup("## Only\n")
+        self.assertEqual(guard.broken_markdown_anchors(self.SOURCE, text, lookup, checked), [])
         self.assertEqual(checked, [])
+
+    def test_links_in_inline_code_spans_are_not_anchor_links(self):
+        text = "`[a](TARGET.md#missing)` ``[b](TARGET.md#missing)``"
+        self.assert_no_anchor_links(text)
 
     def test_links_in_fenced_code_and_line_anchors_are_not_heading_links(self):
-        lookup = self.lookup("## Only\n")
         text = ("```\n[a](TARGET.md#nothing)\n```\n"
                 "[b](../tools/check_docs.py#L10)\n[c](https://example.com/x.md#y)\n")
-        checked = []
-        self.assertEqual(
-            guard.broken_markdown_anchors(self.SOURCE, text, lookup, checked), [])
-        self.assertEqual(checked, [])
+        self.assert_no_anchor_links(text)
 
     def test_a_code_reference_to_a_missing_heading_or_doc_is_reported(self):
-        # Two literals, so the repository scan does not read this file as
-        # citing the headings it tests.
+        # Avoid treating these synthetic anchors as repository references.
         lookup = self.lookup("## Name interning\n")
         target = "docs/TARGET" ".md"
         text = (f"//! {target}#name-interning.\n"
@@ -779,13 +795,10 @@ class TestCountTests(unittest.TestCase):
         self.assertEqual(guard.stale_test_counts("387 passing\n120 tests", self.LIVE), [])
 
     def test_a_number_that_is_not_a_count_claim_is_ignored(self):
-        """Only "N tests" / "N passing" is a claim about the suites; README's
-        "2,387 intermediate moves" is not."""
         self.assertEqual(
             guard.stale_test_counts("we recover 2,387 intermediate moves", self.LIVE), [])
 
     def test_a_count_that_names_its_suite_is_read(self):
-        """README's highlight puts the suite between the number and the noun."""
         text = "- **355 Rust tests** plus a layered validation suite"
         self.assertEqual(guard.stale_test_counts(text, self.LIVE), [(1, "355")])
         self.assertEqual(guard.stale_test_counts("**387 Rust tests**", self.LIVE), [])
@@ -824,18 +837,53 @@ class PlatformTestCountTests(unittest.TestCase):
         "USAGE.md": "387 passing (Windows)\n386 passing (non-Windows)\n120 passing",
     }
 
+    @staticmethod
+    def cfg(name, width):
+        family = "windows" if name == "windows" else "unix"
+        return f'target_os="{name}"\ntarget_family="{family}"\ntarget_pointer_width="{width}"\n'
+
     def test_linux_devices_add_cases_beyond_other_unix_suites(self):
         text = ("387 Rust tests (Windows)\n398 Rust tests (Linux)\n"
                 "396 Rust tests (other Unix)\n120 Python tests")
         self.assertEqual(guard.contradicting_test_counts({"a": text}), [])
-        for name, platform, rust in (("win32", "Windows", 387), ("linux", "Linux", 398),
-                                     ("darwin", "other Unix", 396), ("freebsd14", "other Unix", 396)):
+        for name, platform, rust in (("windows", "Windows", 387), ("linux", "Linux", 398),
+                                     ("macos", "other Unix", 396), ("freebsd", "other Unix", 396)):
             with self.subTest(name=name):
-                self.assertEqual(guard.suite_platform(name), platform)
+                self.assertEqual(guard.suite_platform(self.cfg(name, 64)), platform)
                 self.assertEqual(guard.stale_test_counts(
                     text, {str(rust), "120"}, platform=platform), [])
                 self.assertEqual(guard.unquoted_test_counts(
                     {"a": text}, {"rust": rust, "tools": 120}, platform=platform), [])
+
+    def test_32_bit_targets_still_check_both_results_and_the_python_total(self):
+        for name, rust in (("windows", 1659), ("freebsd", 1672), ("linux", 1677)):
+            with (self.subTest(name=name), patch.object(guard, "_run", return_value=(0, self.cfg(name, 32))),
+                  patch.object(guard, "measure_tests", return_value=(rust, 120, ["suite failed"])) as measure):
+                self.assertEqual(guard._suite_problems(self.DOCS, self.DOCS), ["suite failed"])
+                measure.assert_called_once_with()
+                measure.return_value = (rust, 120, [])
+                stale = {"a": "119 Python tests"}
+                self.assertEqual(len(guard._suite_problems(stale, stale)), 2)
+
+    def test_configured_target_controls_the_count_even_on_a_different_python_host(self):
+        with (patch.dict(os.environ, {"CARGO_BUILD_TARGET": "x86_64-pc-windows-msvc",
+                                      "VRFKIT_CARGO_TOOLCHAIN": "+stable"}),
+              patch.object(sys, "platform", "linux"), patch.object(sys, "maxsize", 2**31 - 1),
+              patch.object(guard, "_run", return_value=(0, self.cfg("windows", 64))) as run,
+              patch.object(guard, "measure_tests", return_value=(387, 120, []))):
+            self.assertEqual(guard._suite_problems(self.DOCS, self.DOCS), [])
+            command = run.call_args.args[0]
+            self.assertEqual(command[:3], ["cargo", "+stable", "rustc"])
+            self.assertEqual(command[-3:], ["--", "--print", "cfg"])
+            self.assertNotIn("--target", command)
+
+    def test_missing_target_is_an_error_and_multiple_targets_have_no_single_total(self):
+        for result in ((1, ""), (0, ""), (0, 'target_os="linux"\n')):
+            with (patch.object(guard, "_run", return_value=result),
+                  patch.object(guard, "measure_tests", return_value=(386, 120, []))):
+                [problem] = guard._suite_problems(self.DOCS, self.DOCS)
+                self.assertIn("Cargo test target", problem)
+        self.assertIsNone(guard.suite_platform(self.cfg("linux", 64) + self.cfg("windows", 64)))
 
     def test_non_windows_claim_still_applies_to_each_unix_suite(self):
         text = "386 Rust tests (non-Windows)\n388 Rust tests (Linux)\n120 Python tests"
@@ -881,9 +929,6 @@ class PlatformTestCountTests(unittest.TestCase):
 
 
 class TableSizeClaimTests(unittest.TestCase):
-    """Every number that claims to BE a table size must be the live one, even
-    one line from the correct one."""
-
     LENGTHS = ("1255", "84")
 
     def test_bad_grouping_cannot_match_and_build_ranges_are_prose(self):
@@ -924,8 +969,7 @@ class TableSizeClaimTests(unittest.TestCase):
 
 
 class MeasurementFailureTests(unittest.TestCase):
-    """A measurement that could not be taken is reported, not left to skip
-    every claim that depends on it."""
+    """Unavailable measurements must surface as failures."""
 
     def test_a_working_measurement_covers_every_measured_phrase(self):
         problems = []
@@ -950,8 +994,7 @@ class MeasurementFailureTests(unittest.TestCase):
 
 
 class ContradictingCountTests(unittest.TestCase):
-    """The half of the count check that survives `--fast`: with exactly two
-    suites, a third distinct value is a contradiction."""
+    """Fast mode can still reject mutually inconsistent suite counts."""
 
     def test_a_third_distinct_count_is_reported(self):
         docs = {"README.md": "- **394 tests**\nverified: **355 passing**",
@@ -1205,8 +1248,7 @@ class ReleaseVersionTests(unittest.TestCase):
 
 
 class MojibakeTests(unittest.TestCase):
-    """A CP949 byte read as something else leaves Hangul or U+FFFD in a doc
-    written in English; the check names the line and always runs."""
+    """Catch Hangul and replacement characters in English documentation."""
 
     BAD = "ok\ninside [0,1]\uc9fc here\nalso \ufffd\n"
 
@@ -1227,16 +1269,22 @@ class MojibakeTests(unittest.TestCase):
         self.assertEqual(guard.check_mojibake({"a.md": clean, "b.md": ""}), [])
 
     def test_a_mis_decoded_byte_in_a_checked_doc_fails_every_run(self):
-        # The check runs over every link-checked doc without any flag; the
-        # legacy flag changes nothing.
-        broken = any(guard.mojibake_lines(guard.read(path)) for path in guard.link_checked_docs())
+        read = guard.read
+
+        def damaged(path):
+            return ("\ufffd\n" if path == guard.README else "") + read(path)
+
         with patch.object(guard, "anchor_problems", return_value=[]):
             for argv in (("--fast",), ("--fast", "--check-mojibake")):
-                code, _, err = run_cli(guard.main, *argv, prog="check_docs.py")
-                self.assertEqual("mis-decoded byte" in err, broken, err)
-                if broken:
+                with self.subTest(argv=argv):
+                    _, _, clean = run_cli(guard.main, *argv, prog="check_docs.py")
+                    self.assertNotIn("mis-decoded byte", clean)
+                    with patch.object(guard, "read", damaged):
+                        code, _, err = run_cli(guard.main, *argv, prog="check_docs.py")
                     self.assertEqual(code, 1, err)
-        self.assertFalse(broken, "a checked doc holds Hangul or U+FFFD")
+                    self.assertIn("README.md:1: contains '\ufffd', likely a mis-decoded byte", err)
+        for path in guard.link_checked_docs():
+            self.assertEqual(guard.mojibake_lines(read(path)), [], path.name)
 
     def test_the_check_is_wired_into_main_without_a_flag(self):
         with patch.object(guard, "link_checked_docs", return_value=[]), \
@@ -1349,6 +1397,7 @@ class CheckCountTests(unittest.TestCase):
                         stack.enter_context(patch.object(guard, name, return_value=[f"missing/{name}"]))
                 suite = stack.enter_context(patch.object(
                     guard, "measure_tests", return_value=(1, 1, ["missing/measure_tests"])))
+                stack.enter_context(patch.object(guard, "_test_platform", return_value="Linux"))
                 code, out, err = run_cli(guard.main, *args, prog="check_docs.py")
                 self.assertEqual(code, 1, out + err)
                 self.assertIn(f"{19 if args else 20} checks\n", out)
@@ -1363,6 +1412,7 @@ class CheckCountTests(unittest.TestCase):
 
     def test_full_mode_rejects_successful_suites_with_stale_quoted_counts(self):
         with patch.object(guard, "measure_tests", return_value=(1, 1, [])), \
+                patch.object(guard, "_test_platform", return_value="Linux"), \
                 patch.object(guard, "anchor_problems", return_value=[]):
             code, out, err = run_cli(guard.main, prog="check_docs.py")
         self.assertEqual(code, 1, out + err)

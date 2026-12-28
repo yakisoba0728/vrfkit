@@ -5,18 +5,16 @@ borrowed main records and optional snapshots in Rust, and the Python tools for d
 analysis or JSONL conversion. These paths share the existing decoder and
 preservation policy; they expose different output and ownership contracts.
 
-This guide describes release 0.9.0. For changes since 0.7.0, and for what only
-a `main` checkout has, read the [changelog](../CHANGELOG.md). Upgrading from 0.5.x or earlier, read
-the [output counter and Reader API migration](archive/PHASE_C_MIGRATION.md) and the
-[error, network and publication changes](archive/FINAL_CONSOLIDATION_MIGRATION.md).
-The crates are not published to crates.io, so a dependency is always an exact
-source revision: [Select and record the source](#select-and-record-the-source)
-and [Rust without Parquet](#rust-without-parquet) below are the canonical
-instructions for pinning.
+The current release is **0.9.0**. The examples below use `main`, including
+[changes since the tag](../CHANGELOG.md#unreleased). The crates are available
+from source. [Record a revision](#select-and-record-the-source) before you
+[add a dependency](#rust-without-parquet).
 
 | Need | Entry point | Read next |
 | --- | --- | --- |
 | Inspect metadata or check ReplayData framing | `vrfkit inspect` / `validate` | [CLI and verdict scope](USAGE.md#2-cli) |
+| Summarize a match without Parquet (`main`) | `vrfkit gameplay --json` | [Match summary](GAMEPLAY_API.md#read-a-match) |
+| Read a specific checkpoint (`main`) | `CheckpointReader` | [Checkpoint index](RUST_API.md#direct-checkpoint-reads) |
 | Analyze main and checkpoint tables | `vrfkit export --checkpoints` | [Output schemas](USAGE.md#3-output) |
 | Receive optional snapshot callbacks | `ReplayReader` with `ReadOptions` | [Rust API](RUST_API.md) |
 | Read a finite pipe with a byte cap | `ReplayReader::read_bounded` | [Bounded input](RUST_API.md#nonseekable-input-with-an-explicit-byte-cap) |
@@ -27,12 +25,13 @@ instructions for pinning.
 
 ## Select and record the source
 
-This guide describes the source tree it ships in. Select the `v0.9.0` tag for the
-last release and then read that tag's own copy of the docs: anything under
-[Unreleased](../CHANGELOG.md#unreleased) is only on `main`.
+Use `main` to follow this guide. For the packaged release, select the
+`v0.9.0` tag instead and follow the documentation at that tag. Both
+revisions report the same package version. Check `vrfkit --help` for the
+available commands.
 
 ```bash
-git clone --branch v0.9.0 --single-branch https://github.com/yakisoba0728/vrfkit.git
+git clone --branch main https://github.com/yakisoba0728/vrfkit.git
 cd vrfkit
 git rev-parse HEAD
 rustup toolchain install 1.86.0 --profile minimal
@@ -49,6 +48,7 @@ From the repository root, run the freshly built executable:
 ```bash
 ./target/release/vrfkit inspect match.vrf --redact-identifiers
 ./target/release/vrfkit validate match.vrf --diagnostics
+./target/release/vrfkit gameplay match.vrf --json > match.json
 ./target/release/vrfkit export match.vrf --out match-export --checkpoints
 ```
 
@@ -150,16 +150,15 @@ decode errors, stream failures, rejected partials and lost-block counters as
 separate evidence. The [Rust contract](RUST_API.md#scope-and-quality) explains
 those distinctions and [schema budgets](RUST_API.md#resource-limits).
 
-Before adopting a new source revision, review the
-[0.6.0 migration guide](archive/PHASE_C_MIGRATION.md). It covers
-checkpoint opt-in behavior, identity ordering, explicit input caps and the
-required counter/output changes.
+To update a pin, check the [Rust API changes](RUST_API.md#additions-after-090)
+and [changelog](../CHANGELOG.md). Regenerate exports before relying on a new
+typed value or counter.
 
 ## Python, Parquet and JSONL
 
 The Python tools consume an existing export; there is no Python binding for
-the Rust Reader in this repository. The tools need Python 3.11 or newer (CI
-tests 3.12 and 3.13). Install the two declared dependencies with
+the Rust Reader in this repository. The tools need Python 3.11 or newer (see the
+[CI matrix](../CONTRIBUTING.md#what-ci-runs)). Install the two declared dependencies with
 `python -m pip install -r requirements.txt`.
 
 For a direct, projected read, run the
@@ -235,13 +234,12 @@ That does not make the output a lossless replay archive:
 - A later GUID/path snapshot is not proof that the mapping was known at an
   earlier callback. Zero GUIDs are null references, and unknown identities
   must stay unknown until evidence supports a join.
-- The optional gameplay projections cover their listed observations. They do
-  not infer missing events, full rounds, damage details, site/planter/defuser
-  identities from spike Event payloads, or complete ability semantics.
-- The `.vrf` format carries no checksum, so a corrupted file can pass
-  validation with `Decode errors: 0` and still yield different values: in one
-  hands-on check a single flipped bit changed the yaw of two movement rows by
-  exactly 180 degrees, with exit 0.
+- The match summary combines round, spike and player evidence from several
+  sources. A spike Event alone has no site, planter or defuser. Keep missing
+  and ambiguous joins distinct from observed values.
+- Structural validation does not guarantee file integrity. In one recorded
+  check, changing a single bit changed the yaw of two movement rows by
+  180 degrees, yet validation still exited 0.
 
 Before selecting a parser, compare the required input/output contracts in the
 [pinned ValorantReplayParser comparison](REFERENCE_COMPARISON.md#integration-contracts-at-the-pinned-revision).

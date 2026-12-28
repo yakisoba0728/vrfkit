@@ -1,5 +1,7 @@
 """Synthetic inventory layouts with independently generated nested declarations."""
+import csv
 import json
+from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -170,6 +172,26 @@ class SlotTests(TempDirTestCase):
             with self.subTest(handle=handle), self.assertRaises(WireError):
                 state.observe(9, dict(fixture(OLD)[0], handle=handle), OLD)
             self.assertEqual(state.lookup(62, 0, 0)["status"], "unknown_slot")
+
+    def test_shared_inventory_slot_cases(self):
+        path = Path(__file__).resolve().parents[1] / "fixtures" / "inventory_slots.csv"
+        with path.open(encoding="ascii", newline="") as source:
+            cases = list(csv.DictReader(source))
+        self.assertEqual(len(cases), 10)
+        for case in cases:
+            build, expected = PREFIX + case["build"], case["slot"]
+            row = dict(fixture(OLD)[0], handle=int(case["handle"]),
+                       compatible_checksum=int(case["checksum"]))
+            state = slots.InventoryState()
+            with self.subTest(**case):
+                if expected == "reject":
+                    with self.assertRaisesRegex(WireError, "slot_identity"):
+                        state.observe(0, row, build)
+                    self.assertEqual(state.slots, {})
+                else:
+                    state.observe(0, row, build)
+                    self.assertEqual(list(state.slots), [(62, int(expected))])
+                    self.assertEqual(state.lookup(62, int(expected), 0)["slot_net_guid"], 600)
 
     def test_component_and_item_declarations_reproduce(self):
         self.assertEqual(layout(OLD)[1][26], ("SlotModifiers", 92768346))

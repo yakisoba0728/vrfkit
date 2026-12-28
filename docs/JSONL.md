@@ -8,11 +8,12 @@ contains one row.
 
 ## Quick start
 
-Install the existing Python dependencies and export a replay with the Rust CLI:
+Use a [source build](ADOPTION.md) from the repository root with Python
+3.11 or newer and a private input. Choose a new export directory.
 
 ```sh
 python -m pip install -r requirements.txt
-vrfkit export match.vrf --out match-export
+./target/release/vrfkit export match.vrf --out match-export
 python tools/export_jsonl.py --export match-export --out fields.jsonl
 ```
 
@@ -32,13 +33,13 @@ can be selected after a CLI export with
 `--checkpoints`. Column names are exact and must be unique. Their output order
 matches `--columns`; when omitted, all columns retain the table's order.
 
-The command prints only the exported row and column counts. It does not print
+On success the command prints only the exported row and column counts. It does not print
 row contents, player identifiers or the manifest's replay path. Keep resulting
 files private when their source export contains private information.
 
 ## File format, version 1
 
-This is a small synthetic example, not replay data:
+This synthetic example shows an explicit null and a seven-bit payload.
 
 ```jsonl
 {"type":"schema","format":"vrfkit.parquet-jsonl","version":1,"table":"fields.parquet","rows":2,"columns":[{"name":"bit_count","arrow_type":"uint32","nullable":false,"encoding":"json_integer"},{"name":"raw_bits","arrow_type":"binary","nullable":true,"encoding":"hex"}]}
@@ -181,21 +182,20 @@ implementation that first collects all batches fails the test.
 python -W error -m unittest discover -s tools/tests -p test_export_jsonl.py -v
 ```
 
-The public-fixture check converted all main and checkpoint tables from baseline
-exports at `67c0a2d94fbcbeeefa56761f1bc13d9f6c829fb0`, using batches of 257 rows.
-An independent PyArrow read supplied the expected values; each JSONL binary
-value was hex-decoded before comparison, and finite floats were also compared
-by their packed value to include signed zero. Input SHA-256 values were
-unchanged before and after conversion.
+At `cb96bd5b`, all 13 tables from each of the three public CI replays
+were converted twice, in batches of 257 rows and at the default of 4,096.
+The two outputs for each table were byte-identical. An independent PyArrow
+read in batches of 503 checked header metadata, column order and each
+logical value, including binary bytes and the sign of floating-point zero.
+Source hashes stayed unchanged.
 
-| Public build | Tables | Rows compared | Binary bytes compared |
-| --- | ---: | ---: | ---: |
-| 12.10 | 13 | 59,180 | 123,895 |
-| 12.11 | 13 | 40,710 | 97,616 |
-| 13.00 | 13 | 38,837 | 76,622 |
+| Public build | Tables | Rows | Binary bytes | Cells |
+|---|---:|---:|---:|---:|
+| 12.10 | 13 | 59,258 | 124,028 | 833,687 |
+| 12.11 | 13 | 40,778 | 97,746 | 565,473 |
+| 13.00 | 13 | 38,849 | 76,640 | 522,662 |
+| **Total** | **39** | **138,885** | **298,414** | **1,921,822** |
 
-All selected values matched across these 138,727 rows. This verifies conversion
-of the existing raw and typed tables; it does not independently validate the
-game interpretation that produced those tables. Replacing streaming iteration
-with collection of every batch made the streaming regression fail; the original
-implementation passed the same test.
+The comparison passed on Linux with PyArrow 15.0.2 and 27.0.0. It checks
+the conversion of the selected table values. Field interpretation needs
+[separate replay evidence](REPLAY_EVIDENCE.md).

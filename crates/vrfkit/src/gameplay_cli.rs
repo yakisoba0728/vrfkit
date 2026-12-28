@@ -9,14 +9,10 @@ use crate::gameplay::{
     RoundWin, SiteSource, SpikeHolder, Team,
 };
 use crate::json::{Object, Optional, ascii};
-use crate::{ReadError, ReplayError, ReplaySummary, ValidationVerdict};
+use crate::{ReplayError, ReplaySummary, ValidationVerdict};
 
 pub(crate) fn run(file: &str, json: bool) -> Result<(), ReplayError> {
-    let (game, replay) = gameplay::read_path(file).map_err(|e| match e {
-        ReadError::Replay(e) => e,
-        ReadError::Consumer(e) => e.into(),
-        ReadError::InputLimit { .. } => io::Error::other(e).into(),
-    })?;
+    let (game, replay) = gameplay::read_path(file).map_err(ReplayError::from_read)?;
     let rewards = game
         .rewards
         .as_ref()
@@ -31,8 +27,8 @@ pub(crate) fn run(file: &str, json: bool) -> Result<(), ReplayError> {
         writeln!(out, "Players            {}", game.roster.players().count())?;
         writeln!(
             out,
-            "Teams observed     {}",
-            game.roster.players().filter(|p| p.team().is_some()).count()
+            "Players with team  {}",
+            game.roster.players_with_team().count()
         )?;
         writeln!(out, "Played rounds      {}", rounds.played.len())?;
         writeln!(out, "Unplayed awards    {}", rounds.awarded.len())?;

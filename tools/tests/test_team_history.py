@@ -49,6 +49,20 @@ def earlier():
 
 
 class HistoryTests(unittest.TestCase):
+    def test_score_code_needs_an_earlier_consistent_team_on_both_clocks(self):
+        history = modern()
+        hit = {**clock(13), "first_row_ordinal": 13}
+        self.assertEqual(history.player_code(20, hit), {"code": 0, "row_ordinal": 12})
+        self.assertIsNone(history.player_code(24, hit))
+        for key, value in (("first_row_ordinal", 12), ("time_ms", 11), ("packet_id", 11)):
+            self.assertIsNone(history.player_code(20, hit | {key: value}))
+        history.observe(30, f.code(0) | clock(30) | {"object_net_guid": 38})
+        later = {**clock(32), "first_row_ordinal": 32}
+        self.assertIsNone(history.player_code(20, later))
+        history.observe(31, f.code(1) | clock(31))
+        self.assertIsNone(history.player_code(20, later))
+        self.assertIsNone(history.player_code(20, hit))
+
     def test_null_growth_preserves_prior_membership_but_cannot_fill_a_hole(self):
         ledger = History(f.reader(f.TRANSITION))
         ledger.observe(12, f.code(0, build=f.TRANSITION) | clock(12))

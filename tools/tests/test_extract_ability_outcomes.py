@@ -7,9 +7,9 @@ import struct
 from types import SimpleNamespace
 
 import pyarrow as pa
-import pyarrow.parquet as pq
 
-from support import TempDirTestCase, expected_source_hashes, run_cli
+from support import (TempDirTestCase, declaration_groups, expected_source_hashes, run_cli,
+                     write_manifest, write_rows)
 import test_ability_bindings as inv
 import test_ability_updates as casts
 import test_combat_actors as players
@@ -76,11 +76,9 @@ def fixture(root, rows, *, events=None, extra=(), declared=None, registry=None):
     entries = {g["path"]: {f["handle"]: (f["name"], f["compatible_checksum"]) for f in g["fields"]}
                for g in doc["net_field_export_groups"]}
     groups = merge(entries, roster.declared, inv.DECL, casts.declaration(), declared or {})
-    doc["net_field_export_groups"] = [
-        dict(path=k, fields=[dict(handle=h, name=n, compatible_checksum=v) for h, (n, v) in g.items()])
-        for k, g in groups.items()]
-    path.write_text(json.dumps(doc), encoding="utf-8")
-    pq.write_table(pa.Table.from_pylist(events or [inv.event(125)]), src / "events.parquet")
+    doc["net_field_export_groups"] = declaration_groups(groups)
+    write_manifest(src, doc)
+    write_rows(src / "events.parquet", events or [inv.event(125)])
     return src
 
 
@@ -127,9 +125,8 @@ class OutcomeTests(TempDirTestCase):
         ret, out, err = run_cli(tool.main, "--export-dir", src, "--out-dir", dst)
         self.assertEqual((ret, err), (code, ""))
         doc = json.loads((dst / "receipt.json").read_bytes())
-        self.assertEqual(doc["schema_version"], 1)
-        self.assertEqual(doc["replay_build"], players.BUILD)
-        self.assertEqual(doc["input_sha256_before"], doc["input_sha256_after"])
+        self.assert_fields(doc, schema_version=1, replay_build=players.BUILD,
+                           input_sha256_before=doc["input_sha256_after"])
         self.assertEqual(set(doc["input_sha256_before"]),
                          {"fields.parquet", "actors.parquet", "events.parquet", "net_guids.parquet", "manifest.json"})
         self.assertEqual(doc["source_sha256"], expected_source_hashes(tool.__file__))
@@ -173,15 +170,14 @@ class OutcomeTests(TempDirTestCase):
         self.assertEqual([c[k] for k in ("rounds", "phases", "transitions", "repeats", "clocks",
                                          "inventory", "updates", "frames", "casts", "changes", "heals")],
                          [1, 10, 3, 0, 2, 2, 2, 2, 1, 2, 3])
-        self.assertEqual((c["cast_rows"], c["verified_frames"], c["controlled_updates"], c["extra_zero_arrays"]),
-                         (19, 2, 0, 0))
+        self.assert_fields(c, cast_rows=19, verified_frames=2, controlled_updates=0,
+                           extra_zero_arrays=0)
         self.assertEqual([c[k] for k in ("bound_heals", "matched_heals", "unmatched_bound_heals", "healing_targets",
                                          "exact_prefixes", "first_heal_clocks", "sampled_effect_times",
                                          "equal_effect_times")],
                          [3, 3, 0, 2, 2, 1, 1, 1])
-        self.assertEqual((c["health_rejected"], c["rejected"]), (0, 0))
-        self.assertEqual(report.doc["heal_results"], {"unique_sum": 2})
-        self.assertEqual(report.doc["heal_bindings"], {"bound": 3})
+        self.assert_fields(c, health_rejected=0, rejected=0)
+        self.assert_fields(report.doc, heal_results={"unique_sum": 2}, heal_bindings={"bound": 3})
         self.assertEqual([r["value"] for r in report.phases], [1, 1, 2, 2, 2, 3, 3, 3, 4, 4])
         self.assertEqual([r["old_phase"] for r in report.transitions], [1, 2, 3])
         self.assertEqual([r["value"] for r in report.clocks], [1.5, 80.000001])
@@ -198,11 +194,17 @@ class OutcomeTests(TempDirTestCase):
         self.assertEqual([s["path"] for s in u["shapes"]], [[], [0, 9], [0, 13], [0, 13, 0, 18]])
         self.assertEqual([s["path"] for s in v["shapes"]], [[], [0, 13], [0, 13, 0, 18]])
         summary, = report.casts
-        self.assertEqual(summary["source_player_state_net_guid"], 30)
-        self.assertEqual(summary["source_character_net_guid"], 20)
+        self.assert_fields(summary, source_player_state_net_guid=30, source_character_net_guid=20)
         self.assertEqual(summary["clock"]["reported_phase"]["projected_ms"], 1750.)
-        self.assertEqual(summary["first_round_phase"], 4)
-        self.assertEqual(summary["values"], report.frames[1]["values"])
+        observation = summary["clock"]["observation"]
+        self.assertTrue(observation["round_event_agrees"])
+        self.assert_fields(observation, prior_phase=4, through_ms_phase=4)
+        self.assertEqual(summary["first_row_ordinal"], u["first_row_ordinal"])
+        self.assertEqual(report.doc["reported_observed_pair"]["4/4"], 1)
+        self.assertEqual(report.doc["reported_observed_pair"]["5/2"], 0)
+        self.assertEqual([c[k] for k in ("first_effect", "repeated_effect", "effect_time_change", "statistic_change",
+                                         "round_event_agreement", "projection_close_32")], [1, 1, 0, 0, 1, 0])
+        self.assert_fields(summary, first_round_phase=4, values=report.frames[1]["values"])
         self.assertEqual([f["values"]["effects"][0]["value"] for f in report.frames], [5., 6.])
         self.assertEqual([f["source_player_state_net_guid"] for f in report.frames], [30]*2)
         self.assertEqual([h["counter"]["value_row_ordinal"] for h in report.heals],
@@ -213,8 +215,8 @@ class OutcomeTests(TempDirTestCase):
         self.assertEqual([z["targets"][0]["heal_prefix"]["calls"] for z in (first, second)], [2, 1])
         self.assertEqual((first["previous_value"], second["previous_value"], second["difference"]), (None, 5., 1.))
         timing = first["first_heal"]
-        self.assertEqual((timing["phase"], timing["time_ms"], timing["difference_ms"]), (4, 2000, 0.))
-        self.assertEqual(timing["first_call_ordinal"], report.heals[0]["first_row_ordinal"])
+        self.assert_fields(timing, phase=4, time_ms=2000, difference_ms=0.,
+                           first_call_ordinal=report.heals[0]["first_row_ordinal"])
         self.assertTrue(timing["sample"]["elapsed"]["equal"])
         self.assertTrue(timing["sample"]["world"]["transform_equal_f32"])
         self.assertIsNone(second["first_heal"])
@@ -223,12 +225,10 @@ class OutcomeTests(TempDirTestCase):
         rows = sequence(follow=False, amount=2.)
         rows.insert(14, field_row())
         report = self.report(rows)
-        self.assertEqual(report.counts["matched_heals"], 1)
-        self.assertEqual(report.counts["unmatched_bound_heals"], 1)
+        self.assert_fields(report.counts, matched_heals=1, unmatched_bound_heals=1)
         self.assertIsNone(report.heals[-1]["counter"])
         only = report.changes[0]["targets"][0]["heal_prefix"]
-        self.assertEqual((only["all_preceding"], only["one_more"], only["first_minus_observation_ms"]),
-                         (5., 5., -100))
+        self.assert_fields(only, all_preceding=5., one_more=5., first_minus_observation_ms=-100)
         self.assertEqual(sum(x.get("redacted", False) for x in report.references), 2)
         self.assertTrue(all(x["raw_bits_hex"] is None for x in report.references if x["field_name"] == "UniqueId"))
         for name in ("phases", "clocks", "references", "inventory"):
@@ -243,14 +243,13 @@ class OutcomeTests(TempDirTestCase):
         self.assertIsNone(report.casts[0]["source_character_net_guid"])
         self.assertEqual(report.casts[0]["values"]["player"]["player_state_net_guid"], 90)
         orphan = self.report([r for r in sequence() if r["field_name"] != "Contents"])
-        self.assertEqual(orphan.doc["heal_bindings"], {"no_inventory": 3})
-        self.assertEqual(orphan.doc["heal_results"], {"no_preceding_call": 1, "prior_unresolved": 1})
+        self.assert_fields(orphan.doc, heal_bindings={"no_inventory": 3},
+                           heal_results={"no_preceding_call": 1, "prior_unresolved": 1})
         self.assertEqual(orphan.counts["matched_heals"], 0)
         self.assertFalse(orphan.counts["first_heal_clocks"])
         empty = self.report(sequence(follow=False, target=False))
         self.assertIsNone(empty.changes[0]["first_heal"])
-        self.assertEqual(empty.counts["healing_targets"], 0)
-        self.assertEqual(empty.counts["unmatched_bound_heals"], 2)
+        self.assert_fields(empty.counts, healing_targets=0, unmatched_bound_heals=2)
 
     def test_wrong_stat_or_broken_later_source_does_not_receive_credit(self):
         report = self.report(sequence(key="DamageDealt", stat=1))
@@ -262,8 +261,7 @@ class OutcomeTests(TempDirTestCase):
         last = max(i for i, r in enumerate(rows) if r["field_name"].endswith(".HealTaken"))
         rows[last]["raw_bits"] = bytes(4)
         bad = self.report(rows, code=1)
-        self.assertEqual(bad.counts["health_rejected"], 1)
-        self.assertEqual(bad.counts["heals"], 2)
+        self.assert_fields(bad.counts, health_rejected=1, heals=2)
         self.assertEqual(bad.doc["heal_results"], {"rejected_input": 2})
         self.assertEqual(bad.counts["matched_heals"], 0)
         self.assertTrue(next(iter(bad.doc["rejection_reasons"])).startswith("health."))
@@ -274,16 +272,14 @@ class OutcomeTests(TempDirTestCase):
         report = self.report([*sequence(follow=False), *patch, *more(8.)], code=1)
         self.assertEqual([r["status"] for r in report.updates],
                          ["decoded", "effect_scalar_value", "cast_incomplete_item"])
-        self.assertEqual(report.counts["rejected"], 2)
-        self.assertEqual((report.counts["updates"], report.counts["frames"], report.counts["casts"]), (3, 1, 1))
+        self.assert_fields(report.counts, rejected=2, updates=3, frames=1, casts=1)
         self.assertIsNone(report.updates[1]["shapes"])
         self.assertEqual(report.doc["heal_results"], {"rejected_input": 1})
         for change in ({"field_name": "Renamed"}, {"group_path": "OutOfPlace"}):
             rows = sequence(follow=False)
             rows[-1].update(change)
             miss = self.report(rows, code=1)
-            self.assertEqual(miss.counts["cast_rows"], 16)
-            self.assertEqual(miss.counts["frames"], 0)
+            self.assert_fields(miss.counts, cast_rows=16, frames=0)
             self.assertTrue(miss.updates[0]["redacted"])
         rows = sequence(follow=False)
         rows[4]["field_name"] = "Renamed"
@@ -296,8 +292,7 @@ class OutcomeTests(TempDirTestCase):
         rows = sequence()
         del rows[3]
         bad = self.report(rows, code=1)
-        self.assertEqual(bad.counts["transitions"], 0)
-        self.assertEqual(bad.counts["matched_heals"], 0)
+        self.assert_fields(bad.counts, transitions=0, matched_heals=0)
         self.assertIsNone(bad.casts[0]["clock"])
         for name in ("GamePhaseElapsedTime", "ClientGamePhaseBegin.NewPhase", "ItemSlots", "Contents"):
             rows = sequence(follow=False)
@@ -327,16 +322,15 @@ class OutcomeTests(TempDirTestCase):
                                               transition_row_ordinal=pos-2)])
         self.assertEqual(report.counts["transitions"], 3)
         check = report.changes[0]["first_heal"]["sample"]["elapsed"]
-        self.assertEqual((check["row_ordinal"], check["difference"], check["equal"]), (i, -.25, False))
-        self.assertEqual((report.counts["sampled_effect_times"], report.counts["equal_effect_times"]), (1, 0))
-        self.assertEqual(report.counts["matched_heals"], 2)
+        self.assert_fields(check, row_ordinal=i, difference=-.25, equal=False)
+        self.assert_fields(report.counts, sampled_effect_times=1, equal_effect_times=0,
+                           matched_heals=2)
 
     def test_no_cast_is_a_valid_absence(self):
         report = self.report(game_rows())
         self.assertEqual([report.counts[k] for k in ("updates", "casts", "heals", "changes", "frames", "rejected")],
                          [0]*6)
-        self.assertEqual(report.doc["heal_bindings"], {})
-        self.assertEqual(report.doc["heal_results"], {})
+        self.assert_fields(report.doc, heal_bindings={}, heal_results={})
 
     def test_invalid_event_prevents_publication_and_identifiers_stay_private(self):
         root = self.tmp()
@@ -381,18 +375,18 @@ class OutcomeTests(TempDirTestCase):
         start = [*phases[:4], *players.records()[:2]]
         end = [*phases[4:], *[dict(r, actor_net_guid=252, channel_index=126) for r in cast(stat=1, key="DamageDealt")]]
         result = self.report([*start, *writes, *end], **opts)
-        self.assertEqual((result.counts["controlled_updates"], result.counts["verified_frames"]), (1, 1))
+        self.assert_fields(result.counts, controlled_updates=1, verified_frames=1)
         update, = result.updates
         evidence = update["possession"]
-        self.assertEqual((evidence["source_body"], evidence["shared_owner_net_guid"]), (update["body"], 150))
+        self.assert_fields(evidence, source_body=update["body"], shared_owner_net_guid=150)
         self.assertEqual(evidence["pawn_player_state_row_ordinal"], len(start)+6)
         self.assertEqual(update["body"]["spawned_row_ordinal"], len(start))
         self.assertEqual(result.casts[0]["actor_net_guid"], 252)
         for record in (result.frames[0], result.casts[0], result.changes[0]):
-            self.assertEqual((record["source_character_net_guid"], record["source_player_state_net_guid"]), (250, 30))
+            self.assert_fields(record, source_character_net_guid=250, source_player_state_net_guid=30)
         for n in (0, 2, 4, 5, 6):
             later = self.report([*start, *writes[:n], *writes[n+1:], *end, writes[n]], **opts)
-            self.assertEqual((later.counts["controlled_updates"], later.counts["verified_frames"]), (0, 0))
+            self.assert_fields(later.counts, controlled_updates=0, verified_frames=0)
             self.assertIsNone(later.updates[0]["body"])
             self.assertIsNone(later.casts[0]["source_player_state_net_guid"])
 

@@ -24,16 +24,24 @@ mod casts;
 pub mod contexts;
 mod healing;
 mod loadout;
+mod matching;
 mod snapshot;
 mod sources;
+mod statistic;
 #[cfg(test)]
 mod tests;
+#[cfg(all(test, feature = "export"))]
+pub(crate) use tests::example_cast;
+mod timing;
 mod window;
 
 pub use healing::{Binding, Comparison, Counter, Heal, Prefix, Proof, Reason};
 pub use loadout::Slot;
-pub use snapshot::{SavedFrame, SavedUpdate, Snapshot, read_checkpoint};
+pub use matching::{Differences, PositionMatch, SavedComparison};
+pub use snapshot::{SavedFrame, SavedUpdate, Snapshot, SnapshotBuilder, read_checkpoint};
 pub use sources::Possession;
+pub use statistic::Statistic;
+pub use timing::{CastClock, TimeEstimate};
 pub use vrf_decode::FVector;
 
 use std::{ops::Range, sync::Arc};
@@ -101,6 +109,27 @@ pub enum Array {
     Locations { cast: u8 },
     Effects { cast: u8 },
     Targets { cast: u8, effect: u8 },
+}
+
+const MAX_EFFECTS: usize = 3;
+
+/// Array members present after applying one cast position. An explicit
+/// empty list remains present until a replacement drops the member.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ArrayPresence {
+    pub locations: bool,
+    pub effects: bool,
+    targets: [bool; MAX_EFFECTS],
+}
+
+impl ArrayPresence {
+    /// Presence of AffectedTargetsArray for this zero-based effect slot.
+    /// An absent effect has no target array.
+    #[must_use]
+    pub fn targets(&self, effect: usize) -> bool {
+        self.targets.get(effect).copied().unwrap_or(false)
+    }
 }
 
 /// One transmitted array, including an unchanged or cleared one.
@@ -222,7 +251,9 @@ pub struct History {
     pub coverage: Coverage,
     rounds: Vec<RoundStart>,
     updates: Vec<Update>,
+    components: std::collections::BTreeMap<(u32, u32), Vec<usize>>,
     frames: Vec<Frame>,
+    presence: Vec<ArrayPresence>,
     casts: Vec<Cast>,
     changes: Vec<Change>,
     health: health::History,
@@ -248,6 +279,12 @@ impl History {
         &self.frames
     }
 
+    /// Distinguish an omitted list from an explicitly empty list in this frame.
+    #[must_use]
+    pub fn presence(&self, frame: usize) -> Option<ArrayPresence> {
+        self.presence.get(frame).copied()
+    }
+
     /// Continuous cast identities in order of first observation.
     #[must_use]
     pub fn casts(&self) -> &[Cast] {
@@ -264,7 +301,8 @@ impl History {
             .filter(move |f| f.cast == index)
     }
 
-    /// New and changed effect values, in observation order.
+    /// New and changed effects in observation order, including changes
+    /// in target array presence with an unchanged numeric value.
     #[must_use]
     pub fn changes(&self) -> &[Change] {
         &self.changes
@@ -306,6 +344,8 @@ impl History {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
+    #[error("non-finite replay frame time")]
+    Clock,
     #[error(transparent)]
     Health(#[from] health::Error),
     #[error("missing or inconsistent ability callbacks")]
@@ -341,7 +381,6 @@ pub struct Builder {
     accounts: sources::Accounts,
     extra: Vec<health::Evidence>,
     loadout: loadout::Loadout,
-    active: casts::Active,
     history: History,
     error: Option<Error>,
 }
@@ -362,12 +401,7 @@ impl Builder {
     ///
     /// A refusal invalidates further observations and completion.
     pub fn observe(&mut self, event: &ReplayEvent<'_>) -> Result<()> {
-        if let Some(error) = self.error {
-            return Err(error);
-        }
-        let result = self.add(event);
-        self.error = result.err();
-        result
+        checked_observation!(self, self.add(event))
     }
 
     fn add(&mut self, event: &ReplayEvent<'_>) -> Result<()> {
@@ -420,10 +454,13 @@ impl Builder {
         rows: &[crate::FieldRecord],
     ) -> Result<()> {
         let mut update = Update::new(first, rows)?;
-        let previous = self.active.previous(&update, &self.history)?;
+        let previous = self.history.previous(&update)?;
         let old = previous
             .clone()
-            .map(|j| Arc::clone(&self.history.frames[j].values))
+            .map(|j| window::State {
+                values: Arc::clone(&self.history.frames[j].values),
+                presence: self.history.presence[j],
+            })
             .collect();
         let decoder = window::Decoder {
             schema: batch.schema,
@@ -502,9 +539,7 @@ impl Builder {
         mut self,
         replay: &ReplaySummary,
     ) -> Result<(History, super::actors::Actors, loadout::Loadout)> {
-        if let Some(error) = self.error {
-            return Err(error);
-        }
+        super::check_clock(self.error, replay.non_finite_frame_times, Error::Clock)?;
         let wire = replay.wire_counts.as_ref().ok_or(Error::Incomplete)?;
         if self.events != replay.event_chunks
             || !wire.routes.contains(Route::MultiContents)

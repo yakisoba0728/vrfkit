@@ -1,10 +1,6 @@
-//! ClassNetCache framing for groups the replay never declares.
-//!
-//! Without the group, `function_count` -- the RPC stream's handle width -- is
-//! unknown, and `vrf_net` keeps the payload as one
-//! `__vrfkit_unresolved_class_net_cache_payload__` raw row. A caller that
-//! knows the count for a bare instance name (e.g. `AbilitiesAndBuffsComponent`)
-//! walks that payload here.
+//! ClassNetCache framing for preserved blocks. Supply the declared slot
+//! count, including sparse holes. A clean walk alone cannot identify a
+//! missing declaration or distinguish calls from custom deltas.
 //!
 //! ```text
 //! loop, to the end of the stream (no checksum bit, no handle-0 terminator):
@@ -13,11 +9,8 @@
 //!   payload      = payload_bits bits
 //! ```
 //!
-//! `SerializedInt(max)` spends `floor(log2(max))` bits plus one conditional
-//! bit. Counts 34..=65 all read handle 1 in 6 bits; vrfkit's
-//! `ABILITIES_AND_BUFFS_FC` is the minimum of that band. The framing also
-//! carries custom-delta properties, so a `CncRpc` does not prove a function
-//! call.
+//! Different counts can yield the same width. For example, every count
+//! in `34..=65` reads handle 1 in six bits.
 
 use smallvec::SmallVec;
 use vrf_bitio::BitReader;
@@ -33,10 +26,27 @@ pub struct CncRpc {
     pub payload_offset: u64,
 }
 
-/// Walk a ClassNetCache stream with a known `function_count` and return its
-/// RPCs, as `parse_class_net_cache` in `vrf-net` walks it. `None`
-/// when the walk is not clean -- a malformed read or no RPC -- never partial
-/// results; the caller keeps the preservation row.
+/// Require one entry with a minimally packed width that consumes the entire
+/// remaining window. The returned reader starts at position zero in its body.
+/// A parameterless entry has a zero-bit body and still carries a header.
+#[must_use]
+pub fn decode_single(
+    mut reader: BitReader<'_>,
+    function_count: u32,
+) -> Option<(u32, BitReader<'_>)> {
+    let handle = reader.read_serialized_int(function_count.max(2)).ok()?;
+    if handle >= function_count {
+        return None;
+    }
+    let bits = u64::from(reader.read_minimal_int_packed().ok()??);
+    if bits != reader.bits_remaining() {
+        return None;
+    }
+    Some((handle, reader.sub_reader(bits).ok()?))
+}
+
+/// Walk a complete ClassNetCache stream. Return `None` for an empty
+/// stream, an invalid handle or a truncated entry.
 #[must_use]
 pub fn decode_cnc_payload(
     payload: &[u8],
@@ -70,9 +80,6 @@ fn walk(
     if reader.at_end() {
         return None;
     }
-    // Every read fails rather than run past the window, so the loop leaves
-    // only with the window consumed exactly (a sub-byte tail fails the next
-    // read): what separates a decode from another format that merely parses.
     while !reader.at_end() {
         let handle = reader.read_serialized_int(function_count.max(2)).ok()?;
         // A single declared function still spends one wire bit.
@@ -131,6 +138,47 @@ mod tests {
         assert_eq!(decode_cnc_payload(&zero, bits, 0), None);
     }
 
+    #[test]
+    fn one_entry_requires_a_minimal_width_and_an_exact_end() {
+        for (count, handle) in [
+            (1, 0),
+            (6, 2),
+            (12, 3),
+            (12, 5),
+            (37, 1),
+            (u32::MAX, u32::MAX - 1),
+        ] {
+            for offset in 0..8 {
+                for width in [0, 1, 192, 513] {
+                    let (bytes, end) = BitWriter::new()
+                        .repeat(false, offset)
+                        .serialized_int(handle, count.max(2))
+                        .int_packed(width)
+                        .repeat(true, width as usize)
+                        .bit(true)
+                        .finish();
+                    let read = |n: u32| {
+                        let mut r = BitReader::with_bit_len(&bytes, n.into()).unwrap();
+                        r.skip_bits(offset as u64).unwrap();
+                        decode_single(r, count)
+                    };
+                    assert!(read(end).is_none());
+                    assert!(read(end - 2).is_none());
+                    let (h, mut body) = read(end - 1).unwrap();
+                    assert_eq!(
+                        (h, body.position(), body.bits_remaining()),
+                        (handle, 0, width.into())
+                    );
+                    assert!((0..width).all(|_| body.read_bit().unwrap()));
+                    assert!(body.at_end());
+                }
+            }
+        }
+        let (bytes, n) = BitWriter::new().serialized_int(1, 2).bits(1, 16).finish();
+        let r = BitReader::with_bit_len(&bytes, n.into()).unwrap();
+        assert!(decode_single(r, 2).is_none());
+    }
+
     /// Multiple RPCs in one stream should all be recovered.
     #[test]
     fn multiple_rpcs() {
@@ -145,6 +193,13 @@ mod tests {
             .repeat(true, 8)
             .finish();
         let rpcs = decode_cnc_payload(&data, bit_count, 10).expect("a clean walk");
+        assert!(
+            decode_single(
+                BitReader::with_bit_len(&data, bit_count.into()).unwrap(),
+                10
+            )
+            .is_none()
+        );
         assert_eq!(rpcs.len(), 2);
         assert_eq!(rpcs[0].handle, 3);
         assert_eq!(rpcs[0].payload_bits, 16);

@@ -974,9 +974,40 @@ def _strict_options(error=ValueError, duplicate="duplicate JSON key", constant="
                 parse_int=_signed_integer if preserve_negative_zero else None)
 
 
+_MAX_JSON_DEPTH = 512
+_JSON_STRUCT = re.compile(r'"(?:\\.|[^"\\])*"|[\[\]{}]')
+
+
+def _check_json_depth(data, error=ValueError):
+    """Reject deeply nested JSON deterministically even on iterative decoders."""
+    if isinstance(data, (bytes, bytearray)):
+        if data.count(b"[") + data.count(b"{") <= _MAX_JSON_DEPTH:
+            return
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            return
+    elif isinstance(data, str):
+        if data.count("[") + data.count("{") <= _MAX_JSON_DEPTH:
+            return
+        text = data
+    else:
+        return
+    depth = 0
+    for match in _JSON_STRUCT.finditer(text):
+        token = match.group(0)
+        if token in ("[", "{"):
+            depth += 1
+            if depth > _MAX_JSON_DEPTH:
+                raise error("JSON nesting is too deep")
+        elif token in ("]", "}"):
+            depth = max(0, depth - 1)
+
+
 def strict_json_loads(data, error=ValueError, duplicate="duplicate JSON key",
                       constant="nonfinite JSON value", *, preserve_negative_zero=False):
     """Decode JSON, raising `error(message)` on duplicates and nonfinite floats."""
+    _check_json_depth(data, error)
     try:
         return json.loads(data, **_strict_options(error, duplicate, constant, preserve_negative_zero))
     except RecursionError as exc:
@@ -1018,6 +1049,7 @@ def iter_json_objects(path: Path, contains: str | tuple[str, ...] = ""):
                     continue
             if not line.strip():
                 continue
+            _check_json_depth(line, ValueError)
             try:
                 obj = decode(line)
             except RecursionError as exc:

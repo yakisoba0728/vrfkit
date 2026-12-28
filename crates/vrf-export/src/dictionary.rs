@@ -27,7 +27,7 @@ use arrow_array::{DictionaryArray, Int32Array};
 use arrow_buffer::{BooleanBuffer, NullBuffer};
 
 use crate::ExportError;
-use crate::schema::offset_overflow;
+use crate::schema::buffers::offset_overflow;
 
 /// `rustc_hash`'s multiplier (2^64 / pi, rounded), the mixing rustc exercises.
 const SEED: u64 = 0x51_7c_c1_b7_27_22_0a_95;
