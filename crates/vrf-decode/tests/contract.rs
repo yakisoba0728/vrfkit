@@ -1,5 +1,11 @@
 #![forbid(unsafe_code)]
 //! Independent checks of the public decoding and interop surface.
 
+#[path = "contract/arrays.rs"]
+mod arrays;
 #[path = "contract/catalog.rs"]
 mod catalog;
+#[path = "contract/fields.rs"]
+mod fields;
+#[path = "contract/movement.rs"]
+mod movement;

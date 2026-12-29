@@ -1,1 +1,37 @@
 #![forbid(unsafe_code)]
+
+//! Decoding of bounded replay payloads and optional, declaration-checked
+//! observations. Raw evidence and typed companion values remain independent.
+
+pub mod movement;
+mod routes;
+pub use movement::{MovementMode, RpcDecodeReport, RpcDecodeResult};
+pub use routes::Routes;
+pub use vrf_data::{BuildId, Catalog, Route, Scope, measured_version};
+
+mod ftext;
+mod geometry;
+mod scalar;
+pub use ftext::{
+    FTextArgument, FTextArgumentValue, FTextName, FTextNumberFormat, FTextTree, FTextTreeError,
+    decode_ftext_tree,
+};
+pub use geometry::{FQuat, FRepMovement, FRotator, FTransform, FVector};
+pub use scalar::{DecodeError, DecodedValue, decode_field, decode_span, validate_field_reader};
+pub use vrf_data::{FieldType, RotatorQuantization, VectorQuantization};
+
+pub mod overlay;
+pub use overlay::{
+    DecodeErrorKind, MAX_OVERLAY_ERROR_BUCKETS, OverlayErrorReport, OverlayErrorRow,
+    OverlayResolution, OverlayStats, apply_overlay_resolved, canonical_group, lookup_checksum,
+    resolve_field_type_with_checksum, resolve_overlay, validate_overlay_resolved,
+};
+
+pub mod array;
+pub use array::*;
+/// True only for exact storage with all unused high bits clear.
+pub fn is_zero_padded(raw: &[u8], bits: u32) -> bool {
+    raw.len() == bits.div_ceil(8) as usize
+        && (bits % 8 == 0 || raw.last().is_some_and(|b| b >> (bits % 8) == 0))
+}
+pub mod cnc;
