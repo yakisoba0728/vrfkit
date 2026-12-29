@@ -1,8 +1,6 @@
-from __future__ import annotations
+"""Command entry point shared with the installed vrfkit-tools script."""
 
-import sys
-
-from vrfkit_tools.cli import main
+from .cli import main
 
 if __name__ == "__main__":
-    raise SystemExit(main(sys.argv[1:]))
+    raise SystemExit(main())
