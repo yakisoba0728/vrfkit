@@ -26,7 +26,7 @@ COMMANDS = {
     "gameplay": ["gameplay", "--json"],
     "viewer": ["vrfview", "--sample-hz", "12"],
     "gzip": ["vrfview", "--sample-hz", "12", "--gzip"],
-    "validate": ["validate"],
+    "validate": ["validate", "--redact-identifiers"],
 }
 BACKENDS = ["cli", "path", "bytes"]
 

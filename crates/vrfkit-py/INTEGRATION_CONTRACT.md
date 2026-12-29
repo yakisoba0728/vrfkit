@@ -1,22 +1,11 @@
 # Native Python integration contract
 
-## Merge order and Cargo discovery
+## Cargo discovery
 
-The parent uses `members = ["crates/*", ...]`. Cargo 1.86 reports multiple
-workspace roots when a second `[workspace]` appears under that glob. The
-integration owner must make the following change to the parent Cargo.toml
-in the same integration change as this lane. The worker did not edit it.
-
-```diff
--exclude = ["vendor/oozextract"]
-+exclude = ["vendor/oozextract", "crates/vrfkit-py"]
-```
-
-Preserve other exclusions added by concurrent lanes. Keep the nested
-`[workspace]`, resolver 3, its own lock and release profile. Do not add a
-PyO3 dependency to the parent or regenerate the parent lock for this lane.
-A scratch integration copy at the reviewed revision resolved 12 parent
-members without PyO3 and one binding member with PyO3, both locked.
+The parent workspace excludes `crates/vrfkit-py` from its `crates/*` glob.
+Keep the nested workspace, resolver 3, lockfile and release profile.
+PyO3 belongs only to the binding workspace. Run its checks independently
+with the matched interpreter available to Cargo.
 
 ```sh
 cargo +1.86.0 metadata --locked --format-version 1 > "$RUNNER_TEMP/core.json"
@@ -24,7 +13,7 @@ cargo +1.86.0 metadata --locked --manifest-path crates/vrfkit-py/Cargo.toml \
   --format-version 1 > "$RUNNER_TEMP/binding.json"
 git diff --exit-code -- Cargo.lock crates/vrfkit-py/Cargo.lock
 cargo +1.86.0 fmt --manifest-path crates/vrfkit-py/Cargo.toml --check
-cargo +1.86.0 clippy --manifest-path crates/vrfkit-py/Cargo.toml --all-targets -- -D warnings
+cargo +1.86.0 clippy --locked --manifest-path crates/vrfkit-py/Cargo.toml --all-targets -- -D warnings
 ```
 
 For Rust unwind and nested-error regression tests run
@@ -33,11 +22,10 @@ with the interpreter development library available to the dynamic loader.
 On Linux with a standalone Python build, set PYO3_PYTHON to the interpreter
 and add its sysconfig LIBDIR to LD_LIBRARY_PATH for this test only.
 
-The current native viewer requires the core export feature. If a concurrent
-lane exposes `vrfview-gzip`, replace the binding dependency's `features =
-["export"]` with `features = ["vrfview-gzip"]`, leave defaults disabled,
-update only the nested lock and rerun the parity matrix. Compare shared
-versions in the two metadata files by package name and source. The sibling
+The binding requests `vrfview-gzip` with core defaults disabled. Check that
+the locked graph excludes Arrow, Parquet and Zstd while retaining the native
+JSON and gzip projections. Compare shared versions in the two metadata
+files by package name and source. The sibling
 CLI owns a private gameplay formatter. Replace the binding's adapted
 gameplay and JSON formatting code with the terminal-free public formatter
 once available. Keep the exact byte and privacy checks. For inspection,
@@ -120,7 +108,7 @@ wheel only after the explicit native projection is requested. Require
 `--vrf`, reject `--export`, private labels, `--no-redact`, an explicit CLI
 override and effective trusted tools including environment defaults.
 Validate output conflicts, reserved names and input aliases before work.
-Accept integer rates 0–1000, selecting gzip by the final destination suffix.
+Accept integer rates 0-1000, selecting gzip by the final destination suffix.
 
 ```python
 import vrfkit
