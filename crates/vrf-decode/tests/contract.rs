@@ -17,6 +17,8 @@ mod doors;
 mod effects;
 #[path = "contract/fields.rs"]
 mod fields;
+#[path = "contract/grouped.rs"]
+mod grouped;
 #[path = "contract/instances.rs"]
 mod instances;
 #[path = "contract/movement.rs"]

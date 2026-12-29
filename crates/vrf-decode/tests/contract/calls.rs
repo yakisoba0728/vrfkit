@@ -13,7 +13,7 @@ use vrf_testkit::{
     schema::Name,
 };
 
-fn invoke(
+pub(super) fn invoke(
     plan: &Plan,
     fields: &[FieldRecord],
     bits: &BitBuf,
@@ -60,7 +60,7 @@ fn invoke(
     obs.value.clone()
 }
 
-fn args(plan: &Plan, values: &Members, obj: Option<u32>) -> Vec<FieldRecord> {
+pub(super) fn args(plan: &Plan, values: &Members, obj: Option<u32>) -> Vec<FieldRecord> {
     values
         .iter()
         .map(|(h, b)| {
@@ -317,6 +317,210 @@ fn expanded_health_children_match_exactly_and_are_not_counted_twice() {
     fields.remove(1);
     assert_eq!(
         invoke(&plan, &fields, &payload, Some("Actor")),
+        Err(Error::Declaration)
+    );
+}
+
+fn damage_arguments(
+    plan: &Plan,
+    with_life: bool,
+    with_assists: bool,
+) -> (Members, Vec<FieldRecord>) {
+    use vrf_data::DeclarationKind;
+    let mut params = plan
+        .declarations
+        .iter()
+        .copied()
+        .filter(|f| f.kind == DeclarationKind::Parameter)
+        .collect::<Vec<_>>();
+    params.sort_by_key(|r| r.handle);
+    let mut values = Members::new();
+    let mut rows = Vec::new();
+    for p in params {
+        let h = p.handle;
+        let bits = match p.name {
+            "DamageTaken" => float(if with_life { 25. } else { 0. }),
+            "DamageDealt" => float(25.),
+            "bDamageKilledTarget"
+            | "bEquippableUsedZoomed"
+            | "bIsWallPenetration"
+            | "DeathMontageEffectOverrideIsQueued" => vec![false],
+            "bAliveAfterDamage" | "bEquippableUsedInFocusMode" => vec![true],
+            "DamageIconOverride" => uint(0, 8),
+            "RegionalDamage" => uint(5, 8),
+            "DamageOrigin" | "DamageImpactLocation" | "DamageImpactBoneRelativeLocation" => {
+                let mut vector = Vec::new();
+                vector.vector_with_width([225, 50, -90], 9, true);
+                vector
+            }
+            "DamageDirection" | "DamageImpactNormal" => {
+                [uint(65535, 16), uint(32768, 16), uint(32768, 16)].concat()
+            }
+            "DamagedBone" => {
+                let mut name = vec![];
+                Name::Text("bone".into(), 3).write_bits(&mut name);
+                name
+            }
+            "FalloffMultiplier" => float(0.75),
+            "NetTimestamp" => float(1.25),
+            "Character" => guid(66),
+            "EventInstigator" | "EventInstigatorPawn" => guid(72),
+            "DamagerPlayerState" | "KillCreditPlayerState" => guid(84),
+            "DamagedComponent"
+            | "DamageCauser"
+            | "EquippableUsed"
+            | "DamageType"
+            | "DeathAnimMontage"
+            | "DeathMontageEffectOverride"
+            | "DeathMontageEffectOverrideContext" => guid(0),
+            "RespawnNumber"
+            | "LifeChangeEventIndex"
+            | "VictimRespawnNumber"
+            | "KillsForKiller"
+            | "KillsForVictim" => uint(3, 32),
+            "LifeChangeEvents" if !with_life => continue,
+            "LifeChangeEvents" => {
+                let children = vec![
+                    (h + 1, guid(300)),
+                    (h + 2, float(75.)),
+                    (h + 3, float(-25.)),
+                    (h + 4, vec![true]),
+                ];
+                for ((_, wire), label) in children.iter().zip([
+                    "ChangedComponent",
+                    "LifeResult",
+                    "DeltaLife",
+                    "bAliveAfterChange",
+                ]) {
+                    let mut field = plan.arg(h, wire);
+                    field.field_name =
+                        Some(format!("{}.LifeChangeEvents[0].{label}", plan.root.name).into());
+                    field.compatible_checksum = None;
+                    field.object_net_guid = Some(68);
+                    rows.push(field);
+                }
+                dense(&[children])
+            }
+            "AssistsList" if !with_assists => continue,
+            "AssistsList" => {
+                let mut members = vec![(h + 1, uint(5, 5)), (h + 2, guid(86))];
+                if let Some(d) = plan.declarations.iter().find(|d| d.handle == h + 3) {
+                    let id = if d.name == "AssistingEquippable" {
+                        304
+                    } else {
+                        501
+                    };
+                    members.push((h + 3, guid(id)));
+                }
+                if plan.declarations.iter().any(|d| d.name == "AssistTag") {
+                    members.push((h + 4, guid(3)));
+                }
+                dense(&[members])
+            }
+            unexpected => panic!("unhandled damage parameter {unexpected}"),
+        };
+        let mut row = plan.arg(h, &bits);
+        row.object_net_guid = Some(68);
+        rows.push(row);
+        values.push((h, bits));
+    }
+    (values, rows)
+}
+
+fn damage_plan(version: &str, route: Route) -> Plan {
+    let mut plan = Plan::for_version(version, route);
+    plan.bound(68, 66, "DamageHandlerComponent");
+    plan.bound(501, 503, "Ability_C");
+    plan.bound(503, 0, "/Game/Test/Ability");
+    plan.snapshot.groups.push(
+        vrf_testkit::schema::Group::new(3, "NetworkGameplayTagNodeIndex", 4).field(
+            3,
+            "Assist.Flash",
+            0,
+        ),
+    );
+    plan
+}
+
+#[test]
+fn all_measured_damage_layouts_preserve_offsets_and_optional_assists() {
+    use vrf_decode::BuildId;
+    let mut profiles = std::collections::BTreeSet::new();
+    for version in BuildId::ALL {
+        for route in [Route::DamageBase, Route::DamagePoint] {
+            let selected = route.admission(version, Scope::Main);
+            if !selected.enabled {
+                continue;
+            }
+            profiles.insert((route as u8, selected.profile));
+            let plan = damage_plan(version.version(), route);
+            let assists = route == Route::DamagePoint
+                || !matches!(version.version(), "11.09" | "12.05" | "13.08" | "13.09");
+            let (values, rows) = damage_arguments(&plan, true, assists);
+            let answer = invoke(&plan, &rows, &layout(&values), Some("Actor"));
+            let Value::Health(c) = answer.unwrap_or_else(|e| panic!("{version:?} {route:?} {e:?}"))
+            else {
+                panic!()
+            };
+            assert_eq!(usize::from(c.parameter_count), values.len());
+            assert_eq!(
+                c.parameter_bits,
+                values.iter().map(|(_, v)| v.len() as u32).sum::<u32>()
+            );
+            let health::Update::Damage(hit) = c.update else {
+                panic!()
+            };
+            assert_eq!(hit.kills_for_victim, 3);
+            assert_eq!(hit.damage_origin.to_array(), [2.25, 0.5, -0.9]);
+            assert_eq!(hit.life_changes.as_ref().unwrap()[0].delta_life, -25.);
+            assert_eq!(
+                hit.damage_icon_override,
+                (version.version() >= "13.10").then_some(0)
+            );
+            assert_eq!(
+                hit.kill_credit_player_state,
+                (version.version() >= "13.01").then_some(84)
+            );
+            assert_eq!(hit.point.is_some(), route == Route::DamagePoint);
+            if let Some(point) = &hit.point {
+                assert_eq!(point.damaged_bone.as_deref(), Some("bone_2"));
+                assert_eq!(point.impact_location.to_array(), [225., 50., -90.]);
+                assert_eq!(point.direction.to_array(), [1., 0., 0.]);
+            }
+            assert_eq!(hit.assists.is_some(), assists);
+            if let Some(assist) = hit.assists.as_ref().and_then(|a| a.first()) {
+                assert_eq!(assist.values.assist_type, 5);
+                let tag = (version.version() >= "12.08").then_some("Assist.Flash");
+                assert_eq!(assist.tag_name.as_deref(), tag);
+                let class = (version.version() >= "12.04").then_some("Ability_C");
+                assert_eq!(assist.equippable_class.as_deref(), class);
+            }
+        }
+    }
+    assert_eq!(profiles.len(), 12);
+}
+
+#[test]
+fn absent_life_requires_the_specific_actor_and_zero_damage() {
+    let plan = damage_plan("13.11", Route::DamageBase);
+    let (mut values, mut rows) = damage_arguments(&plan, false, false);
+    let class = "/Game/Characters/Smonk/Smonk_PostDeath_PC.Smonk_PostDeath_PC_C";
+    assert_eq!(
+        invoke(&plan, &rows, &layout(&values), Some("Actor")),
+        Err(Error::Declaration)
+    );
+    let Value::Health(c) = invoke(&plan, &rows, &layout(&values), Some(class)).unwrap() else {
+        panic!()
+    };
+    assert!(c.update.changes().is_empty());
+    let health::Update::Damage(hit) = c.update else {
+        panic!()
+    };
+    assert!(hit.life_changes.is_none() && hit.assists.is_none());
+    values[0].1 = float(1.);
+    rows[0].raw_bits = Some(1_f32.to_le_bytes().as_slice().into());
+    assert_eq!(
+        invoke(&plan, &rows, &layout(&values), Some(class)),
         Err(Error::Declaration)
     );
 }
