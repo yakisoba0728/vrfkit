@@ -5,7 +5,7 @@ use std::io::{self, Cursor, Read, Seek, SeekFrom};
 use vrf_base::Fault;
 use vrf_container::{
     ChunkType, ContainerError as Error, ContainerReadError, FILE_MAGIC, MAX_HEADER_CHUNK_BYTES,
-    NETWORK_MAGIC, parse_replay_header, parse_replay_info, preamble, read_preamble,
+    NETWORK_MAGIC, Preamble, parse_replay_header, parse_replay_info, preamble, read_preamble,
     read_preamble_seek,
 };
 
@@ -57,7 +57,7 @@ fn all_declared_values_and_consumption_are_retained() {
     let mut wire = front();
     let n = wire.len();
     wire.extend(chunk(1, b"data"));
-    let parsed = preamble(&wire).unwrap();
+    let parsed: Preamble = preamble(&wire).unwrap();
     let mut one = Short(&wire, 1);
     assert_eq!(read_preamble(&mut one).unwrap(), parsed);
     assert_eq!(one.0, &wire[n..]);
