@@ -207,7 +207,43 @@ def gameplay_events(doc):
     for row in doc["deaths"]:
         yield dict(kind="kill", t=row["time_ms"], p=gameplay_actor(row.get("killer")),
                    target=gameplay_actor(row.get("victim")),
+                   at=row.get("impact_location"), origin=row.get("damage_origin"),
                    ambiguous=row.get("round_status", "resolved") != "resolved")
+
+
+def spatial_input(doc, report):
+    """Keep only round boundaries, teams and events for subsequent pooling.
+
+    Report coordinates describe fatal damage origins and impacts, never
+    inferred player poses. Do not assign someone else's damage to a killer.
+    """
+    key = "player_state_net_guid" if report else "actor_net_guid"
+    players = [dict(actor_net_guid=p[key], team=p.get("team")) for p in doc["players"]]
+    fields = ("open_ms", "next_open_ms", "buy_end_ms", "post_round_ms", "attacker_team",
+              "plant_ms", "plant_site", "plant_x", "plant_y", "plant_z")
+    rounds = []
+    for row in doc["rounds"]:
+        r = {name: row.get(name) for name in fields}
+        if r["open_ms"] is None:
+            r["open_ms"] = row.get("reset_ms") if row.get("reset_ms") is not None else row.get("start_ms")
+        rounds.append(r)
+    deaths = doc.get("deaths", [])
+    if report:
+        deaths = []
+        for hit in doc.get("contacts", []):
+            if not hit.get("fatal") or hit.get("death_ms") is None:
+                continue
+            killer = hit.get("killer")
+            origin = hit.get("damage_origin") if killer and hit.get("damager") == killer else None
+            deaths.append(dict(time_ms=hit["death_ms"], damage_origin=origin,
+                               impact_location=hit.get("impact_location"),
+                               killer=dict(player_state_ref=killer),
+                               victim=dict(player_state_ref=hit.get("victim")),
+                               round_status="resolved" if hit.get("round_number") is not None else "unplaced"))
+    if not (any(r["plant_ms"] is not None and point([r["plant_x"], r["plant_y"]]) for r in rounds)
+            or any(point(d.get("damage_origin")) or point(d.get("impact_location")) for d in deaths)):
+        return None
+    return dict(schema_version=1, map=doc.get("map"), rounds=rounds, players=players, deaths=deaths)
 
 
 def rounds_for(rows, bundle):
@@ -334,7 +370,7 @@ def accumulate(doc, layers, sites, index, size, side, phase):
                    and (r.live is None or t >= r.live) and (r.post is None or t < r.post))
         if opening:
             r.opened = True
-        origin = recent(poses, p, t)
+        origin = recent(poses, p, t) if bundle else point(event.get("origin"))
         death = point(event["at"]) if event.get("at") is not None else recent(poses, target, t)
         for name, first, actor_side, xy in (
                 ("kills", "first_blood", role, origin), ("deaths", "first_death", victim, death)):

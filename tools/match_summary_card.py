@@ -41,23 +41,23 @@ LABELS = {
         "player": "Player", "Blue": "Blue", "Red": "Red", "attacker": "Attack", "defender": "Defense",
         "confirmed": "Confirmed", "awarded": "Awarded", "unknown": "Unknown",
         "phases": ["Half 1", "Half 2", "Overtime"],
-        "legend": "Blue perspective · W win / L loss · E elimination · D defuse · P detonation · T time expired · + award · ? unknown",
-        "note": "Published totals where available, otherwise observed counts. — means unavailable or undefined.",
+        "legend": "Blue perspective \u00b7 W win / L loss \u00b7 E elimination \u00b7 D defuse \u00b7 P detonation \u00b7 T time expired \u00b7 + award \u00b7 ? unknown",
+        "note": "Published totals where available, otherwise observed counts. \u2014 means unavailable or undefined.",
         "feed": "Killfeed & key events", "plant": "Plant", "defuse": "Defuse", "detonate": "Detonation",
         "trade": "Trade", "headshot": "Headshot", "economy": "Economy", "credits": "Credits",
         "equipment": "Equipment", "missing": "unavailable", "unplaced": "Unassigned",
     },
     "ko": {
-        "title": "경기 요약", "scoreboard": "점수판", "rounds": "라운드",
-        "headers": "플레이어|팀|첫 진영|요원|킬|데스|도움|K/D|설치|해체|선취 킬|피해량",
-        "player": "플레이어", "Blue": "블루", "Red": "레드", "attacker": "공격", "defender": "수비",
-        "confirmed": "확정", "awarded": "부여", "unknown": "미확인",
-        "phases": ["전반", "후반", "연장전"],
-        "legend": "블루 기준 · W 승 / L 패 · E 섬멸 · D 해체 · P 폭발 · T 시간 초과 · + 부여 · ? 미확인",
-        "note": "공식 집계가 없으면 관측 횟수를 표시합니다. — 표시는 정보가 없거나 계산할 수 없는 값입니다.",
-        "feed": "처치 기록 및 주요 이벤트", "plant": "설치", "defuse": "해체", "detonate": "폭발",
-        "trade": "트레이드", "headshot": "헤드샷", "economy": "경제", "credits": "크레드",
-        "equipment": "장비", "missing": "정보 없음", "unplaced": "라운드 미확인",
+        "title": "\uacbd\uae30 \uc694\uc57d", "scoreboard": "\uc810\uc218\ud310", "rounds": "\ub77c\uc6b4\ub4dc",
+        "headers": "\ud50c\ub808\uc774\uc5b4|\ud300|\uccab \uc9c4\uc601|\uc694\uc6d0|\ud0ac|\ub370\uc2a4|\ub3c4\uc6c0|K/D|\uc124\uce58|\ud574\uccb4|\uc120\ucde8 \ud0ac|\ud53c\ud574\ub7c9",
+        "player": "\ud50c\ub808\uc774\uc5b4", "Blue": "\ube14\ub8e8", "Red": "\ub808\ub4dc", "attacker": "\uacf5\uaca9", "defender": "\uc218\ube44",
+        "confirmed": "\ud655\uc815", "awarded": "\ubd80\uc5ec", "unknown": "\ubbf8\ud655\uc778",
+        "phases": ["\uc804\ubc18", "\ud6c4\ubc18", "\uc5f0\uc7a5\uc804"],
+        "legend": "\ube14\ub8e8 \uae30\uc900 \u00b7 W \uc2b9 / L \ud328 \u00b7 E \uc12c\uba78 \u00b7 D \ud574\uccb4 \u00b7 P \ud3ed\ubc1c \u00b7 T \uc2dc\uac04 \ucd08\uacfc \u00b7 + \ubd80\uc5ec \u00b7 ? \ubbf8\ud655\uc778",
+        "note": "\uacf5\uc2dd \uc9d1\uacc4\uac00 \uc5c6\uc73c\uba74 \uad00\uce21 \ud69f\uc218\ub97c \ud45c\uc2dc\ud569\ub2c8\ub2e4. \u2014 \ud45c\uc2dc\ub294 \uc815\ubcf4\uac00 \uc5c6\uac70\ub098 \uacc4\uc0b0\ud560 \uc218 \uc5c6\ub294 \uac12\uc785\ub2c8\ub2e4.",
+        "feed": "\ucc98\uce58 \uae30\ub85d \ubc0f \uc8fc\uc694 \uc774\ubca4\ud2b8", "plant": "\uc124\uce58", "defuse": "\ud574\uccb4", "detonate": "\ud3ed\ubc1c",
+        "trade": "\ud2b8\ub808\uc774\ub4dc", "headshot": "\ud5e4\ub4dc\uc0f7", "economy": "\uacbd\uc81c", "credits": "\ud06c\ub808\ub4dc",
+        "equipment": "\uc7a5\ube44", "missing": "\uc815\ubcf4 \uc5c6\uc74c", "unplaced": "\ub77c\uc6b4\ub4dc \ubbf8\ud655\uc778",
     },
 }
 
@@ -84,6 +84,8 @@ def _rows(doc, key):
 
 def _ref(value):
     if isinstance(value, dict):
+        if value.get("status", "resolved") != "resolved":
+            return None
         for key in ("player_state_ref", "player_state_net_guid", "actor_net_guid", "player_id", "id"):
             if key in value:
                 return _ref(value[key])
@@ -127,24 +129,34 @@ def _economy(row, records):
     return result
 
 
-def _kills(doc, states, stats):
+def _linked(row, ordinal, index, updates):
+    return (row.get("kill_data_status") == "matched" and index is not None and index < len(updates)
+            and _int(updates[index].get("matched_death", ordinal)) == ordinal)
+
+
+def _kills(doc, states, teams, stats):
     """Use the death ledger as the spine. Unmatched KillData is never a second kill."""
     updates = _rows(doc, "kill_data")
     replies = {_int(t.get("reply_damage_row_ordinal")) for t in _rows(doc, "trades")}
     replies.discard(None)
     contacts = "contacts" in doc
     stream = "contacts" if contacts else "deaths" if "deaths" in doc else "kills"
-    for row in _rows(doc, stream):
+    for ordinal, row in enumerate(_rows(doc, stream)):
         if contacts and (row.get("fatal") is not True or row.get("live_kill") is False):
             continue
         update = {}
         index = _int(row.get("observation_index"))
-        if row.get("kill_data_status") == "matched" and index is not None and index < len(updates):
+        if _linked(row, ordinal, index, updates):
             update = updates[index]
+        killer, victim = (states.get(_ref(row.get(k))) for k in ("killer", "victim"))
+        if victim:
+            stats[victim]["deaths"] += 1
+        if killer != victim and not (teams.get(killer) and teams[killer] == teams.get(victim)):
+            if killer:
+                stats[killer]["kills"] += 1
             for ref in {_ref(a) for a in update.get("assisting_players") or ()}:
                 if slot := states.get(ref):
                     stats[slot]["assists"] += 1
-        killer, victim = (states.get(_ref(row.get(k))) for k in ("killer", "victim"))
         number = _int(row.get("round_number"), 999)
         if row.get("round_status", "resolved") != "resolved":
             number = None
@@ -213,8 +225,16 @@ def _opening(row, group, states, teams):
     if "opening_killer" in row:
         return states.get(_ref(row["opening_killer"]))
     start, stop = _int(row.get("buy_end_ms")), _int(row.get("post_round_ms"))
-    timed = [e for e in group if e["time_ms"] is not None
-             and (start is None or start <= e["time_ms"]) and (stop is None or e["time_ms"] <= stop)]
+    # An earlier self or team death cannot consume the first enemy kill.
+    # An unresolved earlier death can, so retain it when checking ambiguity.
+    timed = []
+    for event in group:
+        t, killer, victim = event["time_ms"], event["killer"], event["victim"]
+        if t is None or (start is not None and t < start) or (stop is not None and t > stop):
+            continue
+        if killer and (killer == victim or (teams[killer] and teams[killer] == teams.get(victim))):
+            continue
+        timed.append(event)
     if not timed:
         return None
     first = min(timed, key=_clock)
@@ -232,15 +252,16 @@ def build_card(doc, lang="en"):
     stats, events = defaultdict(Counter), defaultdict(list)
     teams = {i: _label(p.get("team"), TEAMS) for i, p in enumerate(players, 1)}
     if any(isinstance(doc.get(key), list) for key in ("deaths", "kills", "contacts")):
+        linked = (isinstance(doc.get("kill_data"), list) and isinstance(doc.get("deaths"), list)
+                  and (doc.get("coverage") or {}).get("kill_data_supported", True)
+                  and all(_linked(d, i, _int(d.get("observation_index")), doc["kill_data"])
+                          for i, d in enumerate(doc["deaths"])))
         for slot in teams:
             stats[slot].update(kills=0, deaths=0)
-    for number, event in _kills(doc, states, stats):
+            if linked:
+                stats[slot]["assists"] = 0
+    for number, event in _kills(doc, states, teams, stats):
         events[number].append(event)
-        killer, victim = event["killer"], event["victim"]
-        if victim:
-            stats[victim]["deaths"] += 1
-        if killer and killer != victim and not (teams[killer] and teams[killer] == teams.get(victim)):
-            stats[killer]["kills"] += 1
 
     confirmed = dict.fromkeys(TEAMS, 0)
     awards = _rows(doc, "awarded")
@@ -352,8 +373,8 @@ def _describe(event, labels):
     if event["kind"] == "kill":
         markers = [event["weapon"]] if event["weapon"] else []
         markers.extend(labels[k] for k in ("headshot", "trade") if event[k])
-        tail = " [" + " · ".join(markers) + "]" if markers else ""
-        return prefix + who(event["killer"]) + " → " + who(event["victim"]) + tail
+        tail = " [" + " \u00b7 ".join(markers) + "]" if markers else ""
+        return prefix + who(event["killer"]) + " \u2192 " + who(event["victim"]) + tail
     parts = [labels[event["kind"]], event["site"], who(event["player"]) if event["player"] else None]
     return prefix + " ".join(filter(None, parts))
 
@@ -366,7 +387,7 @@ def _token(row, labels):
     return ("W" if row["winner"] == "Blue" else "L") + "(" + RESULTS.get(row["result"], "?") + ")"
 
 
-def render(card, fmt="markdown"):
+def render(card, fmt="markdown", *, first=True, last=True):
     if fmt == "json":
         return json.dumps(card, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
     lang = card["lang"]
@@ -385,7 +406,7 @@ def render(card, fmt="markdown"):
     def paragraph(text):
         lines.append(f"<p>{html.escape(text)}</p>" if web else text)
 
-    if web:
+    if web and first:
         lines.append(f'<!doctype html><html lang="{html.escape(lang)}"><meta charset="utf-8">'
                      '<meta name="viewport" content="width=device-width, initial-scale=1">'
                      f'<title>{html.escape(card["title"])}</title>' + """
@@ -397,14 +418,14 @@ table{width:100%;white-space:nowrap;border-collapse:collapse}td,th{padding:.45re
 td:first-child,th:first-child{text-align:left}th,tr:nth-child(even){background:#1d2b40}
 svg{fill:#72e6cf;vertical-align:middle;max-width:100%}p{margin:.45rem 0}
 </style><body>""")
-    heading(labels["title"], 1)
+    heading(card["title"], 1)
     for key in ("confirmed", "awarded"):
         score = card[key]
-        text = f"{labels[key]} · {labels['Blue']} {score['Blue']} – {score['Red']} {labels['Red']}"
+        text = f"{labels[key]} \u00b7 {labels['Blue']} {score['Blue']} \u2013 {score['Red']} {labels['Red']}"
         if score.get("unknown"):
-            text += f" · {labels['unknown']} {score['unknown']}"
+            text += f" \u00b7 {labels['unknown']} {score['unknown']}"
         paragraph(text)
-    paragraph(f"{labels['unknown']} · {card['unknown']}")
+    paragraph(f"{labels['unknown']} \u00b7 {card['unknown']}")
     heading(labels["scoreboard"])
     rows = []
     for player in card["players"]:
@@ -412,7 +433,7 @@ svg{fill:#72e6cf;vertical-align:middle;max-width:100%}p{margin:.45rem 0}
         for key in COLUMNS:
             value = player[key]
             if value is None:
-                cells.append("—")
+                cells.append("\u2014")
             elif key == "kd":
                 cells.append(f"{value:.2f}")
             else:
@@ -427,7 +448,7 @@ svg{fill:#72e6cf;vertical-align:middle;max-width:100%}p{margin:.45rem 0}
     heading(labels["rounds"])
     rounds = card["rounds"]
     for name, tokens in card["strips"].items():
-        paragraph(name + " · " + " ".join(tokens))
+        paragraph(name + " \u00b7 " + " ".join(tokens))
     paragraph(card["legend"] if rounds else labels["missing"])
 
     heading(labels["feed"])
@@ -450,7 +471,7 @@ svg{fill:#72e6cf;vertical-align:middle;max-width:100%}p{margin:.45rem 0}
     heading(labels["economy"])
     for metric, trend in card["trends"].items():
         if isinstance(trend, str):
-            paragraph(labels[metric] + " · " + trend)
+            paragraph(labels[metric] + " \u00b7 " + trend)
             continue
         heading(labels[metric], 3)
         for team in TEAMS:
@@ -458,12 +479,12 @@ svg{fill:#72e6cf;vertical-align:middle;max-width:100%}p{margin:.45rem 0}
             numbers = " ".join("?" if v is None else str(v) for v in values)
             if web:
                 spark = _sparkline(values, trend["peak"] or 1, True)
-                lines.append(f"<p>{html.escape(labels[team])} {spark} · {html.escape(numbers)}</p>")
+                lines.append(f"<p>{html.escape(labels[team])} {spark} \u00b7 {html.escape(numbers)}</p>")
             else:
                 spark = trend["sparklines"][team]
                 chart = f"`{spark}`" if fmt == "markdown" else spark
-                paragraph(f"{labels[team]} {chart} · {numbers}")
-    if web:
+                paragraph(f"{labels[team]} {chart} \u00b7 {numbers}")
+    if web and last:
         lines.append("</body></html>")
     return "\n\n".join(lines) + "\n"
 

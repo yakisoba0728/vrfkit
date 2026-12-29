@@ -85,6 +85,21 @@ class LedgerTests(TempDirTestCase):
         self.assert_fields(m["rounds"], observed=0, eligible=0, unknown=0, excluded=0)
         self.assertIsNone(m["players"][0]["kast"]["pct"])
 
+    def test_player_ids_follow_source_slots_even_if_unsorted(self):
+        doc = game((1, 6, 500))
+        doc["players"].reverse()
+        match = tool.gameplay(doc)
+        self.assert_fields(match["players"][0], id="P1", team="T2")
+        self.assert_fields(match["players"][-1]["opening"]["all"], fk=1)
+
+    def test_compact_report_does_not_infer_kast_or_adr(self):
+        report = dict(players=[dict(player_state_net_guid=1, team="Blue")],
+                      rounds=[base(has_played_result=True)], awarded_unplayed=0)
+        out = tool.report_metrics(report)
+        self.assert_fields(out["teams"][0]["sides"]["attack"], eligible=1, observed=1)
+        self.assert_fields(out["players"][0]["kast"], eligible=0, pct=None)
+        self.assert_fields(out["players"][0]["adr"], eligible=0, value=None)
+
     def test_unknown_and_awarded(self):
         d = game(rounds=[base(), base(1, result=None), base(2, result="surrendered")])
         d["awarded"] = [dict(round_number=3, result="surrendered")]
