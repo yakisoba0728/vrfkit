@@ -1420,6 +1420,18 @@ fn match_readers_keep_independent_clocks_and_ignore_snapshots() {
     assert_eq!(file.skipped_checkpoint_chunks, 1);
     assert_eq!(game.unknown_events, 1);
     assert_eq!(game.rewards, Some(Default::default()));
+    assert_eq!(game.public_text().reward_names, Some(Vec::new()));
+    assert_eq!(game.public_text().ceremonies, [None]);
+    let mut private = game.clone();
+    private.rounds.played[0].ceremony = Some("ClutchCeremony_C".into());
+    let published = private.public_text();
+    private.rounds.played[0].ceremony = Some("UnknownCeremony_C".into());
+    assert_eq!(published.ceremonies, [Some("ClutchCeremony_C")]);
+    assert_eq!(private.public_text().ceremonies, [None]);
+    assert_eq!(
+        private.rounds.played[0].ceremony.as_deref(),
+        Some("UnknownCeremony_C")
+    );
     assert_eq!(game.custody, Default::default());
     let mut builder = MatchBuilder::default();
     let replay = ReplayReader
@@ -1435,7 +1447,9 @@ fn match_readers_keep_independent_clocks_and_ignore_snapshots() {
     assert_eq!(builder.finish(&replay).unwrap(), game);
     let mut minimal = MatchBuilder::default();
     let replay = ReplayReader.read(&bytes, |e| minimal.observe(&e)).unwrap();
-    assert!(minimal.finish(&replay).unwrap().rewards.is_none());
+    let minimal = minimal.finish(&replay).unwrap();
+    assert!(minimal.rewards.is_none());
+    assert_eq!(minimal.public_text().reward_names, None);
     assert_eq!(game.rounds.played.len(), 1);
     let round = game.rounds.at(1250).unwrap();
     assert_eq!(round.round_number(), Some(17));
