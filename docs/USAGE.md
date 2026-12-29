@@ -43,9 +43,9 @@ Parquet, Zstd and the gzip writer.
 
 ```
 vrfkit inspect  <file.vrf> [--redact-identifiers] [--json]
-vrfkit validate <file.vrf> [--diagnostics]
+vrfkit validate <file.vrf> [--diagnostics | --redact-identifiers]
 vrfkit gameplay <file.vrf> [--json]
-vrfkit diag     <file.vrf> [--json <path>] [--include-payloads]
+vrfkit diag     <file.vrf> [--json <path>] [--include-payloads | --redact-identifiers]
 vrfkit vrfview  <file.vrf> [--sample-hz <rate>] [--gzip] [--out <file> [--force]]
 vrfkit export   <file.vrf> --out <dir> [--checkpoints] [--low-resource] [--progress] [--cancel-file <path>]
 vrfkit --help | -h       # also `vrfkit <subcommand> --help`
@@ -1618,6 +1618,8 @@ python tools/minimap.py --export match-export --maps maps.json
 | `reflection_properties.py` | Scalar writes, static indices, scores, streaks and object references. |
 | `reflection_schema.py` | Branch, stream, receiver, owner and declaration guards. |
 | `reflection_values.py` | Exact primitive replication windows and bounded sparse update deltas. |
+| `reflection_diagnostics.py` | Aggregate live role checks, Plummet Wires matches and per-axis nonfinite Patch Locations counts. |
+| `reflection_labels.py` | Optional Top-15 numeric views with unsigned codes, sparse paths, bit ranges and evidence-based labels. |
 | `ability_lineage.py` | Ability ownership, two-hop `Instigator` chains and split roles. |
 | `combat_damage.py` | Ability-causer damage broadcasts separated from projectile cues. |
 | `combat_evidence.py` | Opt-in combat claims, attribution, sparse reports and checked notifications. |
@@ -1635,6 +1637,7 @@ python tools/minimap.py --export match-export --maps maps.json
 | `export_formats.py` | Export anonymous normalized match tables (`matches`, `rounds`, `players`, `kills`, etc.) to CSV, NDJSON or SQLite with SQL views. |
 | `replay_diff.py` | Anonymous structural regression comparator for `gameplay`, `vrfview` (plain/gzip) and `match-report` outputs. |
 | `map_analytics.py` | 2D spatial heatmap grid binning, opening-duel hotspots, plant distributions and standalone colorblind-safe SVG renderer. |
+| `session_analytics.py` | Stage one anonymous coaching pack (tactical metrics, EN/KO summary card, SQLite/CSV/NDJSON, per-map SVG heatmaps and session diff) atomically with stdlib only. |
 
 The section observations, section timeline, healing, player effects and
 `extract_input_events.py --include-events` commands stage large JSON arrays as
@@ -1675,6 +1678,8 @@ place. Calls to the Python library functions still return lists in memory.
 | `gun_requests.py` | Compare ordered requests with purchase, ownership and money evidence. |
 | `match_results.py` | Check result layouts, score awards, resends and optional saved comparisons. |
 | `match_votes.py` | Compare surrender awards, draw thresholds and timed pauses to vote histories. |
+| `mode_intake.py` | [Mode intake](MODE_INTAKE.md) checks Bomb and Swiftplay exports with `inspect` and compares discovery, holdout and control traces with `verify`. Candidate profiles stay disabled. |
+| `review_v1_contract.py` | [Review v1](REVIEW_V1_CONTRACT.md) checks JSON or gzip, family links and coverage. Use `--check-exports` for independent producer controls or `--gameplay-text` for allowlisted labels only. |
 | `player_info.py` | Join RoundInfos to preceding PlayerState.PlayerInfo writes. |
 | `spike_clock.py` | Summarize bomb clocks and corroborate explicit terminal calls. |
 | `ultimate_points.py` | Compare counter pairs under two origins and follow active-flag spans. |
@@ -1818,8 +1823,8 @@ counters match ([resource comparisons](RESOURCE_BENCHMARKS.md)).
 
 See [CONTRIBUTING.md](../CONTRIBUTING.md#before-you-open-a-pr) for local
 and CI checks. On 64-bit targets the default workspace suite includes
-2280 Rust tests (Linux), 2261 Rust tests (Windows) or 2274 Rust tests (other Unix).
-The tools suite has 6076 Python tests. Run the example tests separately with
+2314 Rust tests (Linux), 2295 Rust tests (Windows) or 2308 Rust tests (other Unix).
+The tools suite has 6238 Python tests. Run the example tests separately with
 `cargo +1.86.0 test -p vrfkit --examples --locked`.
 
 Keep Rust source and comments ASCII for compatibility with Windows
