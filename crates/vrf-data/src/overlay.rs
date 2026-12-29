@@ -1,7 +1,10 @@
 //! Name, handle and checksum overlays. All lookup paths are exact and
 //! allocation-free, including a possible leading boolean 'b'.
 
-use crate::{FIELD_TYPES, FieldType};
+use crate::{
+    FIELD_TYPES, FieldType,
+    pool::{StrRef, expanded, packed},
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct OverlayEntry {
@@ -25,7 +28,28 @@ pub struct ScopedType {
     pub field_type: FieldType,
 }
 
+packed!(PackedEntry => OverlayEntry {
+    group_path: StrRef => StrRef::get,
+    field_name: StrRef => StrRef::get,
+    field_type: FieldType,
+});
+packed!(PackedHandle => OverlayHandleEntry {
+    group_path: StrRef => StrRef::get,
+    handle: u32,
+    field_name: StrRef => StrRef::get,
+});
+packed!(PackedScoped => ScopedType {
+    group_path: StrRef => StrRef::get,
+    field_name: StrRef => StrRef::get,
+    compatible_checksum: u32,
+    field_type: FieldType,
+});
+
 include!(concat!(env!("OUT_DIR"), "/overlay.rs"));
+
+pub static ENTRIES: &[OverlayEntry] = &expanded!(ENTRIES_DATA);
+pub static HANDLES: &[OverlayHandleEntry] = &expanded!(HANDLES_DATA);
+pub static SCOPED: &[ScopedType] = &expanded!(SCOPED_DATA);
 
 pub const GROUP_ALIASES: &[(&str, &str)] = &[
     (
@@ -48,40 +72,43 @@ pub fn canonical_group(group: &str) -> &str {
 }
 
 pub fn lookup(group: &str, name: &str) -> Option<FieldType> {
-    let i = ENTRIES
-        .binary_search_by_key(&(group, name), |e| (e.group_path, e.field_name))
+    let i = ENTRIES_DATA
+        .binary_search_by(|e| e.group_path.cmp(group).then_with(|| e.field_name.cmp(name)))
         .ok()?;
-    Some(ENTRIES[i].field_type)
+    Some(ENTRIES_DATA[i].field_type)
 }
 
 fn lookup_prefixed(group: &str, name: &str) -> Option<FieldType> {
-    let i = ENTRIES
+    let i = ENTRIES_DATA
         .binary_search_by(|e| {
             e.group_path.cmp(group).then_with(|| {
-                let bytes = e.field_name.as_bytes();
+                let bytes = e.field_name.bytes();
                 bytes[0]
                     .cmp(&b'b')
                     .then_with(|| bytes[1..].cmp(name.as_bytes()))
             })
         })
         .ok()?;
-    Some(ENTRIES[i].field_type)
+    Some(ENTRIES_DATA[i].field_type)
 }
 
 pub fn lookup_handle(group: &str, handle: u32) -> Option<&'static str> {
-    let i = HANDLES
-        .binary_search_by_key(&(group, handle), |e| (e.group_path, e.handle))
+    let i = HANDLES_DATA
+        .binary_search_by(|e| e.group_path.cmp(group).then_with(|| e.handle.cmp(&handle)))
         .ok()?;
-    Some(HANDLES[i].field_name)
+    Some(HANDLES_DATA[i].field_name.get())
 }
 
 pub fn lookup_scoped(group: &str, name: &str, crc: u32) -> Option<FieldType> {
-    let i = SCOPED
-        .binary_search_by_key(&(name, group, crc), |e| {
-            (e.field_name, e.group_path, e.compatible_checksum)
+    let i = SCOPED_DATA
+        .binary_search_by(|e| {
+            e.field_name
+                .cmp(name)
+                .then_with(|| e.group_path.cmp(group))
+                .then_with(|| e.compatible_checksum.cmp(&crc))
         })
         .ok()?;
-    Some(SCOPED[i].field_type)
+    Some(SCOPED_DATA[i].field_type)
 }
 
 pub fn lookup_checksum(crc: u32) -> Option<FieldType> {

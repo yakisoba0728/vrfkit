@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
-//! Measured build, class and reflection data. All indexes are made by the build
-//! script. No allocation, initialization pass or filesystem access is required.
+//! Measured build, class and reflection data. The build script makes all indexes.
+//! Lookups need no heap allocation, filesystem access or catalog initialization pass.
 
 pub mod aliases;
 pub mod arrays;
@@ -10,6 +10,7 @@ pub mod enums;
 mod field;
 mod key;
 pub mod overlay;
+mod pool;
 pub mod reflection;
 pub mod routes;
 mod versions;

@@ -3,6 +3,32 @@ use std::collections::BTreeSet;
 use vrf_data::reflection::*;
 use vrf_data::{DeclarationKey as Key, DeclarationKind as KindOf, Route, TABLES};
 
+#[test]
+fn concurrent_indexes_share_stable_rows() {
+    use std::{ptr, sync::Barrier, thread};
+
+    let first = &ARRAYS[0];
+    let crc = first.compatible_checksum;
+    let start = Barrier::new(4);
+    thread::scope(|scope| {
+        let readers = std::array::from_fn::<_, 4, _>(|i| {
+            let start = &start;
+            scope.spawn(move || {
+                start.wait();
+                let arrays = Bindings::Arrays;
+                if i % 2 == 0 {
+                    arrays.by_checksum(crc).next().unwrap()
+                } else {
+                    arrays.by_receiver(crc, first.receiver).next().unwrap()
+                }
+            })
+        });
+        let rows = readers.map(|thread| thread.join().unwrap());
+        assert_eq!(rows[0], first);
+        assert!(rows.into_iter().all(|row| ptr::eq(row, rows[0])));
+    });
+}
+
 fn evidence(b: &Binding) -> LiveBinding<'static> {
     let crc = b.compatible_checksum;
     let (receiver, parameter) = match b.argument {

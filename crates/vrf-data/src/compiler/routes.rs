@@ -7,6 +7,7 @@ mod equipment;
 mod events;
 mod world;
 
+use super::{Strings, intern_slice};
 use crate::key::{DeclarationKey, DeclarationKind, DeclarationKind::*};
 use crate::route_facts::{Group, Group::*, Route, Route::*};
 use crate::versions::{BuildId, Scope, VERSIONS};
@@ -248,7 +249,7 @@ fn plan(route: Route, ctx: Context) -> Option<Plan> {
     }
 }
 
-pub(super) fn emit() -> String {
+pub(super) fn emit(strings: &mut Strings) -> String {
     let mut profiles = vec![Plan::named("disabled")];
     let mut masks = Vec::new();
     let mut rows = Vec::new();
@@ -281,19 +282,15 @@ pub(super) fn emit() -> String {
     }
     let columns = 2 * VERSIONS.len();
     let mut out = format!(
-        "const COVERAGE: &[BuildMask] = &[{}];\nstatic PLANS: &[[u16;{columns}]] = &{rows:?};\nstatic PROFILES: &[Admission] = &[\n",
-        masks.join(",")
+        "pub(super) const COVERAGE: &[BuildMask] = &[{}];\nstatic PLANS: &[[u16;{columns}]] = &{rows:?};\nstatic PROFILES: [PackedAdmission;{}] = [\n",
+        masks.join(","),
+        profiles.len()
     );
-    for (index, p) in profiles.into_iter().enumerate() {
-        writeln!(
-            out,
-            "Admission {{enabled:{},profile:{:?},",
-            index != 0,
-            p.profile
-        )
-        .unwrap();
-        out.push_str("groups:&[\n");
-        for (path, slots, holes) in p.groups {
+    let mut rules = Vec::new();
+    let mut requirements = Vec::new();
+    let mut longest = 0;
+    for p in profiles {
+        for &(path, slots, holes) in &p.groups {
             for field in p
                 .required
                 .iter()
@@ -303,30 +300,53 @@ pub(super) fn emit() -> String {
                 assert!(slots.is_none_or(|n| field.handle < n));
                 assert!(!holes.contains(&field.handle));
             }
-            writeln!(
-                out,
-                "GroupRule {{ path:{path:?}, slots:{slots:?}, holes:&{holes:?} }},"
-            )
-            .unwrap();
         }
-        out.push_str("],\n");
-        for (list, fields) in [("required", p.required), ("watch", p.watch)] {
-            writeln!(out, "{list}:&[").unwrap();
-            for Evidence {
-                group,
-                kind,
-                handle,
-                signature: (name, crc),
-                alternative,
-                spelling,
-            } in fields
-            {
-                assert_eq!(name.ends_with('*'), spelling.is_some());
-                writeln!(out, "Requirement {{alternative:{alternative},group:Group::{group:?},kind:DeclarationKind::{kind:?},handle:{handle},name:{name:?},crc:{crc},spelling:{spelling:?}}},").unwrap();
-            }
-            out.push_str("],\n");
-        }
-        out.push_str("},\n");
+        let profile = strings.intern(p.profile);
+        let groups = intern_slice(&mut rules, p.groups);
+        longest = longest.max(p.required.len()).max(p.watch.len());
+        let required = intern_slice(&mut requirements, p.required);
+        let watch = intern_slice(&mut requirements, p.watch);
+        writeln!(out, "PackedAdmission {{profile:{profile}, groups:{groups}, required:{required}, watch:{watch}}},").unwrap();
+    }
+    let mut reserved = Vec::new();
+    writeln!(out, "];\nstatic RULES: [PackedRule;{}] = [", rules.len()).unwrap();
+    for (path, slots, holes) in rules {
+        let path = strings.intern(path);
+        let holes = intern_slice(&mut reserved, holes.to_vec());
+        writeln!(
+            out,
+            "PackedRule {{path:{path}, slots:{slots:?}, holes:{holes}}},"
+        )
+        .unwrap();
+    }
+    writeln!(out, "];\nstatic HOLES: &[u32] = &{reserved:?};").unwrap();
+    writeln!(out, "const LONGEST_RUN: usize = {longest};").unwrap();
+    writeln!(
+        out,
+        "static FIELDS: [PackedField;{}] = [",
+        requirements.len()
+    )
+    .unwrap();
+    for Evidence {
+        group,
+        kind,
+        handle,
+        signature: (name, crc),
+        alternative,
+        spelling,
+    } in requirements
+    {
+        assert_eq!(name.ends_with('*'), spelling.is_some());
+        let group = match group {
+            Exact(path) => format!("Exact({})", strings.intern(path)),
+            family => format!("{family:?}"),
+        };
+        let name = strings.intern(name);
+        let spelling = match spelling {
+            Some((ty, checksum)) => format!("Some(({}, {checksum}))", strings.intern(ty)),
+            None => "None".into(),
+        };
+        writeln!(out, "PackedField {{alternative:{alternative},group:PackedGroup::{group},kind:DeclarationKind::{kind:?},handle:{handle},name:{name},crc:{crc},spelling:{spelling}}},").unwrap();
     }
     out.push_str("];\n");
     out

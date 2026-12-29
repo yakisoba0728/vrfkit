@@ -11,6 +11,16 @@ fn role(handle: u32) -> Option<(&'static str, u32)> {
 }
 
 #[test]
+fn client_lookups_match_every_exported_row_in_source_order() {
+    assert_eq!(specs(), CLASSES);
+    assert_eq!(tuning(), TUNING);
+    assert!(specs().iter().flat_map(Spec::measurements).eq(MEASUREMENTS));
+    for row in BODIES {
+        assert_eq!(body(row.path), Some(row));
+    }
+}
+
+#[test]
 fn live_actor_links_and_ui_metadata_are_independent() {
     let mut links = String::new();
     let mut totals = [0; 4];

@@ -1,12 +1,12 @@
-use super::{Row, Tables, emit_rows, export, mask, package};
+use super::{Row, Strings, Tables, emit_packed, export, intern_slice, mask, package};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
 mod live;
 
-fn groups(r: &Row<'_>, opens: usize, sizes: usize) -> String {
+fn groups(r: &Row<'_>, opens: usize, sizes: usize, pool: &mut Vec<(u32, u64)>) -> String {
     let opened = r.streams(r.text(opens), true);
-    let mut sizes_out = String::new();
+    let mut sizes_out = Vec::new();
     let mut seen = BTreeSet::new();
     let mut occupied = 0;
     if r.text(sizes) != "-" {
@@ -22,14 +22,18 @@ fn groups(r: &Row<'_>, opens: usize, sizes: usize) -> String {
             );
             r.require(bits & occupied == 0, "multiple sizes in a stream");
             occupied |= bits;
-            write!(sizes_out, "({size},{}),", mask(bits)).unwrap();
+            sizes_out.push((size, bits));
         }
     }
     r.require(
         opened & !occupied == 0,
         "open without a class group in this stream",
     );
-    format!("Groups {{ opens:{}, sizes:&[{sizes_out}] }}", mask(opened))
+    format!(
+        "PackedGroups {{ opens:{}, sizes:{} }}",
+        mask(opened),
+        intern_slice(pool, sizes_out)
+    )
 }
 
 fn quantity(r: &Row<'_>) -> String {
@@ -52,7 +56,7 @@ fn quantity(r: &Row<'_>) -> String {
     format!("unit:Unit::{unit},value:{value:?}")
 }
 
-fn metric(r: &Row<'_>) -> String {
+fn metric(r: &Row<'_>, strings: &mut Strings) -> String {
     let label = r.text(1);
     let kind = match label {
         "radiusCm" => "Radius",
@@ -69,14 +73,14 @@ fn metric(r: &Row<'_>) -> String {
                 .strip_prefix('+')
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| panic!("{}:{}: unknown measurement", r.path, r.line));
-            return format!("Metric::Additional({name:?})");
+            return format!("PackedMetric::Additional({})", strings.intern(name));
         }
     };
     r.require(
         label.ends_with("Cm") == (r.text(2) == "cm"),
         "wrong metric unit",
     );
-    format!("Metric::{kind}")
+    format!("PackedMetric::{kind}")
 }
 
 fn directory<'a>(r: &Row<'a>) -> &'a str {
@@ -99,8 +103,9 @@ fn directory<'a>(r: &Row<'a>) -> &'a str {
     path.split('/').nth(3).unwrap()
 }
 
-pub(super) fn emit(t: &Tables<'_>) -> String {
+pub(super) fn emit(t: &Tables<'_>, strings: &mut Strings) -> String {
     let mut out = String::new();
+    let mut sizes = Vec::new();
     let mut agents = BTreeMap::new();
     let bodies = &t["bodies"];
     let classes = &t["classes"];
@@ -131,18 +136,19 @@ pub(super) fn emit(t: &Tables<'_>) -> String {
         writeln!(out, "{code},").unwrap();
     }
     out.push_str("}\n");
-    emit_rows(&mut out, "BODIES", "Body", bodies, |r| {
+    emit_packed(&mut out, "BODIES", "Body", bodies, |r| {
         let code = agents[directory(r)];
         r.require(r.text(2) != "-", "body without slots");
         format!(
-            "path:{:?}, agent:Agent::{code}, codename:{code:?}, groups:{}",
-            r.text(0),
-            groups(r, 1, 2)
+            "path:{}, agent:Agent::{code}, codename:{}, groups:{}",
+            strings.intern(r.text(0)),
+            strings.intern(code),
+            groups(r, 1, 2, &mut sizes)
         )
     });
 
     let mut primary = BTreeSet::new();
-    emit_rows(&mut out, "MEASUREMENTS", "Measurement", measures, |r| {
+    emit_packed(&mut out, "MEASUREMENTS", "Measurement", measures, |r| {
         let path = r.required(0);
         let owner = classes
             .binary_search_by_key(&path, |c| c.text(0))
@@ -167,10 +173,12 @@ pub(super) fn emit(t: &Tables<'_>) -> String {
             );
         }
         format!(
-            "path:{path:?},metric:{},{},source_asset:{source:?},field:{:?}",
-            metric(r),
+            "path:{},metric:{},{},source_asset:{},field:{}",
+            strings.intern(path),
+            metric(r, strings),
             quantity(r),
-            r.required(5)
+            strings.intern(source),
+            strings.intern(r.required(5))
         )
     });
     let mut actors = BTreeMap::new();
@@ -180,7 +188,7 @@ pub(super) fn emit(t: &Tables<'_>) -> String {
             "duplicate actor {path}"
         );
     }
-    emit_rows(&mut out, "CLASSES", "Spec", classes, |r| {
+    emit_packed(&mut out, "CLASSES", "Spec", classes, |r| {
         let path = r.text(0);
         let code = r.required(1);
         r.require(
@@ -222,9 +230,11 @@ pub(super) fn emit(t: &Tables<'_>) -> String {
         let first = measures.partition_point(|m| m.text(0) < path);
         let end = measures.partition_point(|m| m.text(0) <= path);
         format!(
-            "path:{path:?},agent:Agent::{code},live:{live},ui_slot:{slot},client_category:{category},client_ability:{ability:?},blueprint:{},groups:{},references:{},first:{first},end:{end}",
+            "path:{},agent:Agent::{code},live:{live},ui_slot:{slot},client_category:{category},client_ability:{},blueprint:{},groups:{},references:{},first:{first},end:{end}",
+            strings.intern(path),
+            strings.optional(ability),
             r.text(5) == "1",
-            groups(r, 6, 8),
+            groups(r, 6, 8, &mut sizes),
             mask(r.streams(r.text(7), true))
         )
     });
@@ -232,13 +242,23 @@ pub(super) fn emit(t: &Tables<'_>) -> String {
         actors.is_empty(),
         "replay actor missing from client snapshot"
     );
-    emit_rows(&mut out, "TUNING", "Tuning", &t["tuning"], |r| {
+    emit_packed(&mut out, "TUNING", "Tuning", &t["tuning"], |r| {
         let table = r.required(0);
         r.require(
             table.starts_with("/Game/") && package(table),
             "invalid tuning table",
         );
-        format!("table:{table:?},key:{:?},{}", r.required(1), quantity(r))
+        format!(
+            "table:{},key:{},{}",
+            strings.intern(table),
+            strings.intern(r.required(1)),
+            quantity(r)
+        )
     });
+    writeln!(out, "static SIZES: [(u32, BuildMask);{}] = [", sizes.len()).unwrap();
+    for (size, bits) in sizes {
+        writeln!(out, "({size},{}),", mask(bits)).unwrap();
+    }
+    out.push_str("];\n");
     out
 }

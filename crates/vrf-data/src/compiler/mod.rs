@@ -247,7 +247,80 @@ fn parse<'a>(input: &Input, text: &'a str) -> Vec<Row<'a>> {
 
 type Tables<'a> = BTreeMap<&'static str, Vec<Row<'a>>>;
 
-pub fn compile() -> [(&'static str, String); 5] {
+/// Assign byte ranges in first-use order, preserving significant whitespace.
+#[derive(Default)]
+struct Strings {
+    bytes: String,
+    ranges: BTreeMap<String, u32>,
+}
+
+impl Strings {
+    // One word per spelling, allowing a 4 MiB pool and 1023-byte strings.
+    const LENGTH_BITS: u32 = 10;
+
+    fn intern(&mut self, text: &str) -> String {
+        let range = if let Some(&range) = self.ranges.get(text) {
+            range
+        } else {
+            assert!(text.is_ascii(), "non-ASCII catalog string");
+            let start = u32::try_from(self.bytes.len()).expect("catalog pool length");
+            let len = u32::try_from(text.len()).expect("catalog string length");
+            assert!(
+                start <= u32::MAX >> Self::LENGTH_BITS,
+                "catalog pool too large"
+            );
+            assert!(len < 1 << Self::LENGTH_BITS, "catalog string too long");
+            let range = (start << Self::LENGTH_BITS) | len;
+            self.ranges.insert(text.to_owned(), range);
+            self.bytes.push_str(text);
+            range
+        };
+        format!("StrRef({range})")
+    }
+
+    fn optional(&mut self, text: Option<&str>) -> String {
+        text.map_or_else(|| "None".into(), |s| format!("Some({})", self.intern(s)))
+    }
+}
+
+/// Reuse identical runs, including a prefix or suffix of an earlier list.
+/// A list is never reordered. An out-of-range offset fails at build time.
+fn intern_slice<T: PartialEq>(pool: &mut Vec<T>, values: Vec<T>) -> String {
+    let len = values.len();
+    let start = if len == 0 {
+        0
+    } else if let Some(i) = pool.windows(len).position(|s| s == values) {
+        i
+    } else {
+        let i = pool.len();
+        pool.extend(values);
+        i
+    };
+    let end = u16::try_from(start + len).expect("catalog slice range");
+    format!("SliceRef({start},{end})")
+}
+
+fn signatures(strings: &mut Strings) -> String {
+    let mut rows = crate::enum_facts::SIGNATURES.to_vec();
+    rows.sort_unstable_by_key(|s| s.compatible_checksum);
+    assert!(
+        rows.windows(2)
+            .all(|w| w[0].compatible_checksum != w[1].compatible_checksum)
+    );
+    let mut out = format!("static BY_CHECKSUM: [PackedSignature;{}] = [\n", rows.len());
+    let mut codes = Vec::new();
+    for row in rows {
+        let name = strings.intern(row.property);
+        let ty = strings.intern(row.cpp_type);
+        let observed = intern_slice(&mut codes, row.codes.to_vec());
+        writeln!(out, "PackedSignature {{compatible_checksum:{},property:{name},cpp_type:{ty},parent:{},width:{},generated:{},nested:{},codes:{observed}}},",
+            row.compatible_checksum, row.parent, row.width, row.generated, row.nested).unwrap();
+    }
+    writeln!(out, "];\nstatic CODES: [u8;{}] = {codes:?};", codes.len()).unwrap();
+    out
+}
+
+pub fn compile() -> [(&'static str, String); 7] {
     let mut metadata = String::from("pub static TABLES: &[Table] = &[\n");
     let mut tables = Tables::new();
     for input in INPUTS {
@@ -265,15 +338,47 @@ pub fn compile() -> [(&'static str, String); 5] {
         assert!(tables.insert(stem, rows).is_none());
     }
     metadata.push_str("];\n");
-    let mut wire = reflection::emit(&tables);
-    calls::emit(&tables, &mut wire);
+    let mut strings = Strings::default();
+    let mut wire = reflection::emit(&tables, &mut strings);
+    calls::emit(&tables, &mut wire, &mut strings);
     [
         ("metadata.rs", metadata),
-        ("client.rs", client::emit(&tables)),
+        ("client.rs", client::emit(&tables, &mut strings)),
         ("reflection.rs", wire),
-        ("overlay.rs", overlay::emit()),
-        ("routes.rs", routes::emit()),
+        ("overlay.rs", overlay::emit(&mut strings)),
+        ("routes.rs", routes::emit(&mut strings)),
+        ("signatures.rs", signatures(&mut strings)),
+        (
+            "strings.rs",
+            format!(
+                "const LENGTH_BITS: u32 = {};\nstatic BYTES: [u8; {}] = *b{:?};\n",
+                Strings::LENGTH_BITS,
+                strings.bytes.len(),
+                strings.bytes
+            ),
+        ),
     ]
+}
+
+/// The public slice and cached lookup rows share a single packed definition.
+fn emit_packed<'a>(
+    out: &mut String,
+    name: &str,
+    ty: &str,
+    rows: &[Row<'a>],
+    mut fields: impl FnMut(&Row<'a>) -> String,
+) {
+    writeln!(out, "static {name}_DATA: [Packed{ty};{}] = [", rows.len()).unwrap();
+    for row in rows {
+        writeln!(out, "Packed{ty} {{ {} }},", fields(row)).unwrap();
+    }
+    // A named backing allocation lets references into this array (e.g.
+    // instance bindings) reuse one symbol in compiler metadata.
+    writeln!(
+        out,
+        "];\nstatic {name}_PUBLIC: [{ty};{}] = crate::pool::expanded!({name}_DATA);\npub static {name}: &[{ty}] = &{name}_PUBLIC;", rows.len()
+    )
+    .unwrap();
 }
 
 /// Only indices are sorted. A row with multiple lookup paths is stored once.

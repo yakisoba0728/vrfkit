@@ -1,7 +1,9 @@
 #![forbid(unsafe_code)]
 //! Contract checks for the immutable catalog and the code generator.
 
-use vrf_data::{self as field, self as key, self as versions, routes as route_facts};
+use vrf_data::{
+    self as field, self as key, self as versions, enums as enum_facts, routes as route_facts,
+};
 #[path = "contract/admissions.rs"]
 mod admissions;
 #[path = "contract/catalog.rs"]

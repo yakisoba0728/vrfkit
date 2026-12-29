@@ -84,22 +84,32 @@ fn descriptor(ty: FieldType) -> usize {
         .expect("catalog field type")
 }
 
-pub(super) fn emit() -> String {
+pub(super) fn emit(strings: &mut super::Strings) -> String {
     let mut data = Overlay::default();
     blueprints::register(&mut data);
     components::register(&mut data);
     scoped::register(&mut data);
     checksums::register(&mut data);
-    let mut out = String::from("pub static ENTRIES: &[OverlayEntry] = &[\n");
+    let mut out = format!(
+        "static ENTRIES_DATA: [PackedEntry;{}] = [\n",
+        data.entries.len()
+    );
     for ((group, name), ty) in &data.entries {
         writeln!(
             out,
-            "OverlayEntry {{group_path:{group:?},field_name:{name:?},field_type:FIELD_TYPES[{}]}},",
+            "PackedEntry {{group_path:{},field_name:{},field_type:FIELD_TYPES[{}]}},",
+            strings.intern(group),
+            strings.intern(name),
             descriptor(*ty)
         )
         .unwrap();
     }
-    out.push_str("];\npub static HANDLES: &[OverlayHandleEntry] = &[\n");
+    writeln!(
+        out,
+        "];\nstatic HANDLES_DATA: [PackedHandle;{}] = [",
+        data.handles.len()
+    )
+    .unwrap();
     for ((group, handle), name) in data.handles {
         assert!(
             data.entries.contains_key(&(group.clone(), name)),
@@ -107,13 +117,20 @@ pub(super) fn emit() -> String {
         );
         writeln!(
             out,
-            "OverlayHandleEntry {{group_path:{group:?},handle:{handle},field_name:{name:?}}},"
+            "PackedHandle {{group_path:{},handle:{handle},field_name:{}}},",
+            strings.intern(&group),
+            strings.intern(name)
         )
         .unwrap();
     }
-    out.push_str("];\npub static SCOPED: &[ScopedType] = &[\n");
+    writeln!(
+        out,
+        "];\nstatic SCOPED_DATA: [PackedScoped;{}] = [",
+        data.scoped.len()
+    )
+    .unwrap();
     for ((name, group, crc), ty) in data.scoped {
-        writeln!(out,"ScopedType {{field_name:{name:?},group_path:{group:?},compatible_checksum:{crc},field_type:FIELD_TYPES[{}]}},",descriptor(ty)).unwrap();
+        writeln!(out,"PackedScoped {{field_name:{},group_path:{},compatible_checksum:{crc},field_type:FIELD_TYPES[{}]}},",strings.intern(name),strings.intern(&group),descriptor(ty)).unwrap();
     }
     out.push_str("];\npub static CHECKSUMS: &[(u32,FieldType)] = &[\n");
     for (crc, ty) in data.checksums {
