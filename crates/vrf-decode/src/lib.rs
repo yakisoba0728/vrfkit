@@ -22,9 +22,12 @@ pub use vrf_data::{FieldType, RotatorQuantization, VectorQuantization};
 
 pub mod overlay;
 pub use overlay::{
-    DecodeErrorKind, MAX_OVERLAY_ERROR_BUCKETS, OverlayErrorReport, OverlayErrorRow,
-    OverlayResolution, OverlayStats, apply_overlay_resolved, canonical_group, lookup_checksum,
-    resolve_field_type_with_checksum, resolve_overlay, validate_overlay_resolved,
+    CHECKSUM_TYPES, DecodeErrorKind, GroupHashState, MAX_OVERLAY_ERROR_BUCKETS,
+    OVERLAY_HANDLE_TABLE, OVERLAY_TABLE, OverlayEntry, OverlayErrorReport, OverlayErrorRow,
+    OverlayHandleEntry, OverlayResolution, OverlayResult, OverlayStats, OverlayTable,
+    apply_overlay_resolved, canonical_group, group_hash_state, lookup_checksum,
+    resolve_field_type_with_checksum, resolve_field_type_with_checksum_hashed, resolve_overlay,
+    validate_overlay_resolved,
 };
 
 pub mod array;

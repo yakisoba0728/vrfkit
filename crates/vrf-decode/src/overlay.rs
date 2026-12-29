@@ -9,11 +9,17 @@ use crate::{
 use std::{cmp::Reverse, collections::HashMap, fmt};
 use vrf_base::{BitSpan, Cursor, Fault};
 pub use vrf_data::overlay::{
-    CHECKSUMS as CHECKSUM_TYPES, ENTRIES as OVERLAY_TABLE, HANDLES as OVERLAY_HANDLE_TABLE, Origin,
-    OverlayEntry, OverlayHandleEntry, Resolution as OverlayResolution, canonical_group, lookup,
-    lookup_checksum, lookup_handle, lookup_scoped, resolve as resolve_overlay,
+    CHECKSUMS as CHECKSUM_TYPES, ENTRIES, HANDLES as OVERLAY_HANDLE_TABLE, Origin, OverlayEntry,
+    OverlayHandleEntry, Resolution as OverlayResolution, canonical_group, lookup, lookup_checksum,
+    lookup_handle, lookup_scoped, resolve as resolve_overlay,
 };
 use vrf_records::FieldValue;
+pub use vrf_records::FieldValue as OverlayResult;
+mod table;
+pub use table::{
+    GroupHashState, OVERLAY_TABLE, OverlayTable, group_hash_state,
+    resolve_field_type_with_checksum_hashed,
+};
 
 pub fn resolve_field_type_with_checksum(
     group: &str,

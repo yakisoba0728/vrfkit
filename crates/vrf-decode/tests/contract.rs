@@ -21,6 +21,8 @@ mod fields;
 mod instances;
 #[path = "contract/movement.rs"]
 mod movement;
+#[path = "contract/overlay.rs"]
+mod overlay;
 #[path = "contract/reflection.rs"]
 mod reflection;
 #[path = "contract/replicated.rs"]

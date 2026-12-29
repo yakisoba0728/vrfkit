@@ -161,3 +161,38 @@ fn malformed_controls_and_padding_fail_only_where_canonicality_is_required() {
     );
     assert_eq!(s.errors, 2);
 }
+
+#[test]
+fn output_limits_stop_emission_but_continue_checking_each_terminator() {
+    let mut decoder = StructArrayDecoder::default();
+    let edits = (MAX_TOTAL_LEAVES as u32 / MAX_FIELDS_PER_ELEMENT) + 1;
+    let mut stream = BitBuf::new();
+    stream.int_packed(edits);
+    for i in 1..=edits {
+        stream.int_packed(i);
+        for h in 0..MAX_FIELDS_PER_ELEMENT {
+            stream.field(h, &[]);
+        }
+        stream.int_packed(0);
+    }
+    let (bytes, bits) = stream.finish();
+    let mut stats = ArrayDecodeStats::default();
+    let out = decoder.decode_exact(&bytes, bits, &[], &mut stats);
+    assert_eq!(out.len(), MAX_TOTAL_LEAVES);
+    assert_eq!(stats.truncations, 1);
+    assert_eq!(stats.implicit_terminations, 1);
+    assert_eq!(stats.elements_decoded, u64::from(edits));
+    decoder.trim();
+
+    let huge = "a".repeat(MAX_TOTAL_PATH_BYTES);
+    let fields = vec![(0, vec![true]), (1, vec![]), (1, vec![]), (0, vec![])];
+    let (bytes, bits) = array(1, &[(0, fields)]).finish();
+    let mut stats = ArrayDecodeStats::default();
+    let out = decoder.decode_exact(&bytes, bits, &[None, Some(&huge)], &mut stats);
+    assert_eq!(out.len(), 1);
+    assert_eq!(stats.truncations, 1);
+    assert_eq!(stats.unconsumed_root_bits, 0);
+    let out = decoder.decode_exact(&bytes, bits, &[], &mut stats);
+    assert_eq!(out.len(), 4);
+    assert_eq!(stats.truncations, 1);
+}

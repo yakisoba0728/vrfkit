@@ -13,6 +13,25 @@ pub use vrf_data::arrays::{
     Schema as ArrayFieldSchema, life_changes as life_change_schema,
 };
 
+// The catalog owns the four member labels and their relative handles.
+// Keep named views for callers that already know the parent RPC.
+macro_rules! life_layouts {
+    ($($name:ident = $slot:literal),+ $(,)?) => {
+        $(
+            pub static $name: std::sync::LazyLock<ArrayFieldSchema> =
+                std::sync::LazyLock::new(|| *life_change_schema($slot).expect("measured life parent"));
+        )+
+    };
+}
+
+life_layouts! {
+    LIFE_CHANGE_SECTION_SCHEMA = 0,
+    LIFE_CHANGE_BY_SECTION_SCHEMA = 1,
+    LIFE_CHANGE_DAMAGE_SCHEMA = 9,
+    LIFE_CHANGE_DAMAGE_SCHEMA_1310 = 10,
+    LIFE_CHANGE_TEMPORARY_DEATH_POINT_SCHEMA_1310 = 12,
+}
+
 pub const MAX_ELEMENTS: u32 = 4096;
 pub const MAX_FIELDS_PER_ELEMENT: u32 = 128;
 pub const MAX_RECURSION_DEPTH: u32 = 12;
@@ -461,6 +480,17 @@ impl Walk<'_, '_> {
         if nested.is_some() && span.is_empty() {
             return;
         }
+        let child = nested.is_some() && depth + 1 < MAX_RECURSION_DEPTH;
+        // Continue parsing every field after the output limit. No later
+        // leaf may spend the exhausted label budget, even on scratch work.
+        if self.remaining.is_none() {
+            if child {
+                self.level::<UNIQUE>(span.cursor(), nested, depth + 1);
+            } else {
+                self.stats.truncations += u64::from(nested.is_some());
+            }
+            return;
+        }
         let label = if nested.is_some() {
             schema_name
         } else {
@@ -472,13 +502,22 @@ impl Walk<'_, '_> {
         };
         let path = &mut self.rows.path;
         let prefix = path.len();
+        let minimum = prefix
+            .saturating_add(1)
+            .saturating_add(label.map_or(0, str::len));
+        if !child && (self.used >= MAX_TOTAL_LEAVES || self.remaining.is_some_and(|n| minimum > n))
+        {
+            self.remaining = None;
+            self.stats.truncations += 1 + u64::from(nested.is_some());
+            return;
+        }
         path.push('.');
         if let Some(label) = label {
             path.push_str(label);
         } else {
             write!(path, "_h{handle}").expect("string output");
         }
-        if nested.is_some() && depth + 1 < MAX_RECURSION_DEPTH {
+        if child {
             self.level::<UNIQUE>(span.cursor(), nested, depth + 1);
         } else {
             self.stats.truncations += u64::from(nested.is_some());
