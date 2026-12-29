@@ -539,7 +539,7 @@ class StandaloneQueries(unittest.TestCase):
     def test_mask_includes_unreadable_names_on_the_measured_slots(self):
         state = rewards.PLAYER_STATE_GROUPS[0]
         game = orbs.GAME[0]
-        batch = pa.record_batch({
+        batch = pa.RecordBatch.from_pydict({
             "group_path": [state, rewards.OEPI, game, game, orbs.wire.USABLE, orbs.wire.USER,
                            game + "_ClassNetCache", game],
             "field_name": pa.array([None] * 8, type=pa.string()),
