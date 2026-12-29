@@ -1,0 +1,329 @@
+#![forbid(unsafe_code)]
+//! Exercise only a caller-selected executable. Each invocation has its own
+//! stdout, stderr and status. The temporary directory owns all replay data.
+mod benchmark;
+mod projections;
+mod tables;
+
+pub use benchmark::{Bench, benchmark};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::{Command, Output},
+};
+use vrf_synth_suite::{MARKER, evidence::Evidence, generate, inventory};
+use vrf_testkit::TestDir;
+
+pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+pub fn ensure(ok: bool, reason: &'static str) -> Result<()> {
+    if ok { Ok(()) } else { Err(reason.into()) }
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct Extensions {
+    pub gameplay: bool,
+    pub vrfview: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Route {
+    Inspect,
+    Validate,
+    Diag,
+    Main,
+    Saved,
+    Serial,
+    Gameplay,
+    Raw,
+    Sampled,
+    Gzip,
+}
+impl Route {
+    fn modes(extra: Extensions) -> Vec<Self> {
+        let mut modes = vec![
+            Self::Inspect,
+            Self::Validate,
+            Self::Diag,
+            Self::Main,
+            Self::Saved,
+            Self::Serial,
+        ];
+        if extra.gameplay {
+            modes.push(Self::Gameplay);
+        }
+        if extra.vrfview {
+            modes.extend([Self::Raw, Self::Sampled, Self::Gzip]);
+        }
+        modes
+    }
+    fn dir(self) -> Option<&'static str> {
+        match self {
+            Self::Main => Some("main"),
+            Self::Saved => Some("saved"),
+            Self::Serial => Some("serial"),
+            _ => None,
+        }
+    }
+    fn args(self) -> Vec<&'static str> {
+        let mut args = match self {
+            Self::Inspect => vec!["inspect", "--json", "--redact-identifiers"],
+            Self::Validate => vec!["validate", "--redact-identifiers"],
+            Self::Diag => vec!["diag", "--redact-identifiers"],
+            Self::Gameplay => vec!["gameplay", "--json"],
+            Self::Raw => vec!["vrfview", "--sample-hz", "0"],
+            Self::Sampled => vec!["vrfview", "--sample-hz", "12"],
+            Self::Gzip => vec!["vrfview", "--sample-hz", "12", "--gzip"],
+            _ => {
+                let mut args = vec!["export", "--out", self.dir().unwrap()];
+                if self != Self::Main {
+                    args.push("--checkpoints");
+                }
+                if self == Self::Serial {
+                    args.push("--low-resource");
+                }
+                args
+            }
+        };
+        args.extend(["--", INPUT]);
+        args
+    }
+}
+const INPUT: &str = "synthetic-private-marker input.vrf";
+
+struct Run<'a> {
+    id: &'a str,
+    path: &'a Path,
+    size: u64,
+    evidence: Option<Evidence>,
+}
+
+fn redacted(bytes: &[u8], evidence: Option<&Evidence>) -> Result<()> {
+    let text = std::str::from_utf8(bytes)?;
+    ensure(!text.contains(MARKER), "redaction marker disclosed")?;
+    if let Some(e) = evidence {
+        for (_, player) in &e.summary.players {
+            let token = player.subject.as_deref().ok_or("missing account marker")?;
+            ensure(!text.contains(token), "account marker disclosed")?;
+        }
+    }
+    Ok(())
+}
+
+impl Run<'_> {
+    fn stage<'a>(id: &'a str, path: &'a Path, bytes: &[u8]) -> Result<Run<'a>> {
+        fs::write(path.join(INPUT), bytes)?;
+        let evidence = if matches!(id, "truncated" | "bad-gzip" | "future") {
+            None
+        } else {
+            let e = Evidence::collect(bytes)?;
+            if id != "scale" {
+                e.check(id)?;
+            }
+            Some(e)
+        };
+        Ok(Run {
+            id,
+            path,
+            size: bytes.len() as u64,
+            evidence,
+        })
+    }
+    fn verify(&self, route: Route, output: Output) -> Result<()> {
+        let code = output.status.code().ok_or("CLI terminated by signal")?;
+        if route.dir().is_none() {
+            // The compressed payload is compared with the checked plain JSON.
+            if route != Route::Gzip {
+                redacted(&output.stdout, self.evidence.as_ref())?;
+            }
+            redacted(&output.stderr, self.evidence.as_ref())?;
+        }
+        let refused = match self.id {
+            "bad-gzip" | "truncated" => true,
+            "future" => route != Route::Inspect,
+            "packet-cut" => route == Route::Validate,
+            "clip" => matches!(route, Route::Raw | Route::Sampled | Route::Gzip),
+            "conflict" | "reopen" | "section-invalid" | "bad-phase" => matches!(
+                route,
+                Route::Gameplay | Route::Raw | Route::Sampled | Route::Gzip
+            ),
+            _ => false,
+        };
+        ensure(code == i32::from(refused), "unexpected CLI exit code")?;
+        if refused {
+            if let Some(dir) = route.dir() {
+                ensure(
+                    !self.path.join(dir).exists(),
+                    "failed export published tables",
+                )?;
+            }
+            if self.id != "packet-cut" {
+                ensure(
+                    output.stdout.is_empty() && !output.stderr.is_empty(),
+                    "refusal must have only an error",
+                )?;
+                if matches!(route, Route::Inspect | Route::Validate | Route::Diag) {
+                    let reason = if self.id == "future" {
+                        "unsupported replay build"
+                    } else {
+                        "invalid replay container"
+                    };
+                    ensure(
+                        std::str::from_utf8(&output.stderr)?.contains(reason),
+                        "wrong refusal category",
+                    )?;
+                }
+                return Ok(());
+            }
+        }
+        let bytes = &output.stdout;
+        if route == Route::Inspect {
+            let d: Value = serde_json::from_slice(bytes)?;
+            redacted(&serde_json::to_vec(&d)?, self.evidence.as_ref())?;
+            ensure(
+                d["file_size_bytes"] == self.size
+                    && d["replay_info"].get("friendly_name") == Some(&Value::Null)
+                    && d["replay_info"].get("timestamp_ticks") == Some(&Value::Null)
+                    && d["header"].get("guid") == Some(&Value::Null),
+                "inspection metadata mismatch",
+            )?;
+            let chunks = &d["chunks"];
+            let (data, events, saved) = self.evidence.as_ref().map_or((1, 1, 0), |e| {
+                (
+                    e.summary.replay_data_chunks,
+                    e.summary.event_chunks,
+                    e.summary.checkpoints.chunks,
+                )
+            });
+            return ensure(
+                chunks["replay_data"]["count"] == data
+                    && chunks["event"] == events
+                    && chunks["checkpoint"] == saved,
+                "inspection chunk mismatch",
+            );
+        }
+        let e = self.evidence.as_ref().ok_or("missing decoded evidence")?;
+        let s = &e.summary;
+        match route {
+            Route::Validate => {
+                let text = std::str::from_utf8(bytes)?;
+                let has_line = |expected: &str| text.lines().any(|line| line.trim() == expected);
+                let verdict = if refused {
+                    "FAIL - ReplayData validation found loss (exit 1)"
+                } else {
+                    "PASS - ReplayData block validation passed (exit 0)"
+                };
+                ensure(
+                    has_line(&format!("VERDICT: {verdict}"))
+                        && has_line(&format!(
+                            "Total content blocks: {}",
+                            s.network.content_blocks
+                        ))
+                        && has_line(&format!("RPCs emitted:         {}", s.network.rpcs)),
+                    "validation counts or verdict mismatch",
+                )
+            }
+            Route::Diag => {
+                let d: Value = serde_json::from_slice(bytes)?;
+                redacted(&serde_json::to_vec(&d)?, Some(e))?;
+                ensure(
+                    d["schema_version"] == 4
+                        && d["file"] == "[redacted]"
+                        && d["branch"] == "[redacted]"
+                        && d["file_size"] == self.size
+                        && d["chunks"]["event"] == s.event_chunks
+                        && d["chunks"]["replay_data_frames"] == s.frames
+                        && d["net_main"]["rpcs"] == s.network.rpcs
+                        && d["net_main"]["malformed_packets"] == s.network.malformed_packets
+                        && d["failures"]["main"]["preserved_unresolved"]
+                            == s.network.unresolved_rpc_payloads_preserved
+                        && d["failures"]["main"]["real_loss"] == 0
+                        && d["sink_main"]["movement_component_complete"] == s.movement_rows
+                        && d["checkpoint_meta"]["chunks"] == s.checkpoints.chunks
+                        && d["checkpoint_meta"]["field_rows_dropped"] == s.checkpoints.field_rows
+                        && d["checkpoint_meta"]["group_records"] == e.declarations[1]
+                        && d["net_checkpoint"]["unfinished_partials"] == s.checkpoints.partial_rows
+                        && d["net_main"]["unfinished_partials"] == s.partial_rows
+                        && d["checkpoint_meta"]["movement_rows_dropped"]
+                            == s.checkpoints.movement_rows,
+                    "diagnostic census mismatch",
+                )?;
+                for stream in ["main", "checkpoint"] {
+                    let f = &d["failures"][stream];
+                    ensure(
+                        f["reconciled"] == true
+                            && f["payloads_included"] == false
+                            && f["cells"].as_array().is_some_and(|cells| {
+                                cells.iter().all(|c| c["group_path"] == "[redacted]")
+                            }),
+                        "diagnostic redaction or accounting mismatch",
+                    )?;
+                }
+                Ok(())
+            }
+            Route::Main | Route::Saved | Route::Serial => {
+                let dir = self.path.join(route.dir().unwrap());
+                tables::verify(&dir, e, self.size, route != Route::Main)?;
+                if route == Route::Saved {
+                    tables::equal(
+                        &self.path.join("main"),
+                        &dir,
+                        false,
+                        s.checkpoints.partial_rows != 0,
+                    )?;
+                }
+                if route == Route::Serial {
+                    tables::equal(&self.path.join("saved"), &dir, true, false)?;
+                }
+                Ok(())
+            }
+            Route::Gameplay => projections::gameplay(bytes, e),
+            Route::Raw => projections::viewer(bytes, 0, e),
+            Route::Sampled => {
+                projections::viewer(bytes, 12, e)?;
+                fs::write(self.path.join("plain"), bytes)?;
+                Ok(())
+            }
+            Route::Gzip => {
+                vrf_synth_suite::check_gzip(bytes, &fs::read(self.path.join("plain"))?)?;
+                Ok(())
+            }
+            Route::Inspect => unreachable!(),
+        }
+    }
+}
+
+pub fn check(cli: &Path, extensions: Extensions, python: Option<PathBuf>) -> Result<Value> {
+    let cli = cli.canonicalize()?;
+    let root = TestDir::temp();
+    let modes = Route::modes(extensions);
+    let mut count = 0;
+    for id in inventory() {
+        let dir = root.join(id);
+        fs::create_dir(&dir)?;
+        let bytes = generate(id);
+        let run = Run::stage(id, &dir, &bytes).map_err(|e| format!("{id}: {e}"))?;
+        for &route in &modes {
+            let output = Command::new(&cli)
+                .current_dir(&dir)
+                .args(route.args())
+                .output()?;
+            run.verify(route, output)
+                .map_err(|e| format!("{id} {route:?}: {e}"))?;
+            count += 1;
+        }
+        ensure(fs::read(dir.join(INPUT))? == bytes, "CLI modified input")?;
+    }
+    if let Some(program) = python {
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/interop.py");
+        let status = Command::new(program)
+            .args(["-B", "-W", "error"])
+            .arg(script)
+            .arg(root.path())
+            .status()?;
+        ensure(status.success(), "Python interoperability failed")?;
+    }
+    Ok(
+        json!({"cases":inventory().count(),"invocations":count,"gameplay":extensions.gameplay,"vrfview":extensions.vrfview,"verdict":"passed"}),
+    )
+}

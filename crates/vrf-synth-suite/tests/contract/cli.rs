@@ -1,0 +1,219 @@
+#![forbid(unsafe_code)]
+use serde_json::Value;
+use std::{env, fs, path::Path, process::Command};
+use vrf_synth_suite::{MARKER, generate, inventory};
+use vrf_testkit::{
+    Replay, TestDir, frame::actor_frame, packet::unresolved_packet, schema::checkpoint_tables,
+};
+
+fn driver() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_vrf-synth"))
+}
+
+#[test]
+fn separate_processes_generate_exactly_the_inventory() {
+    let dir = TestDir::temp();
+    let identity = driver().arg("identity").output().unwrap();
+    assert!(identity.status.success());
+    let doc: Value = serde_json::from_slice(&identity.stdout).unwrap();
+    assert_eq!(
+        doc["cases"],
+        serde_json::json!(inventory().collect::<Vec<_>>())
+    );
+    for dest in ["first", "second path \u{d55c}"] {
+        let path = dir.join(dest);
+        assert!(
+            driver()
+                .args(["generate", "all"])
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert_eq!(fs::read_dir(&path).unwrap().count(), 31);
+        for id in inventory() {
+            assert!(
+                fs::read(path.join(format!("{id}.vrf"))).unwrap() == generate(id),
+                "{id}"
+            );
+        }
+        let prior = path.join(format!("{}.vrf", inventory().next().unwrap()));
+        fs::write(&prior, b"keep").unwrap();
+        let retry = driver()
+            .args(["generate", "s1"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert_eq!(retry.status.code(), Some(1));
+        assert_eq!(fs::read(prior).unwrap(), b"keep");
+    }
+}
+
+#[test]
+fn invalid_requests_never_discover_a_consumer_or_publish_a_fixture() {
+    let dir = TestDir::temp();
+    for args in [
+        &["check"][..],
+        &["benchmark"],
+        &["check", "--cli", "missing"],
+        &["check", "--cli", "missing", "--cli", "other"],
+        &["generate", "../x", "out"],
+        &["generate", "all", "out", "extra"],
+        &["scale", "0", "out"],
+        &["scale", "21", "out"],
+        &["scale", "-1", "out"],
+        &[
+            "benchmark",
+            "--cli",
+            "absent",
+            "--repeats",
+            "0",
+            "--out",
+            "out",
+        ],
+    ] {
+        let result = driver()
+            .current_dir(dir.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(1));
+        assert!(result.stdout.is_empty() && !result.stderr.is_empty());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+}
+
+fn probe_refusals_and_redaction(cli: &Path) {
+    let dir = TestDir::temp();
+    let path = dir.join(MARKER);
+    let run = |args: &[&str]| {
+        Command::new(cli)
+            .args(args)
+            .arg("--")
+            .arg(&path)
+            .output()
+            .unwrap()
+    };
+    fs::write(&path, Replay::default().finish()).unwrap();
+    let empty = run(&["validate", "--redact-identifiers"]);
+    assert_eq!(empty.status.code(), Some(2));
+    assert!(
+        String::from_utf8(empty.stdout)
+            .unwrap()
+            .contains("CANNOT VALIDATE")
+    );
+
+    let frame = actor_frame(1., &[], 3, MARKER, &[&unresolved_packet()]);
+    let mut input = Replay::default();
+    input
+        .data(0, 1000, &frame)
+        .checkpoint(0, 1000, &checkpoint_tables(&frame));
+    fs::write(&path, input.finish()).unwrap();
+    let diagnostic = run(&["diag", "--redact-identifiers"]);
+    assert!(diagnostic.status.success());
+    let doc: Value = serde_json::from_slice(&diagnostic.stdout).unwrap();
+    assert!(!doc.to_string().contains(MARKER));
+    assert!(
+        !String::from_utf8(diagnostic.stderr)
+            .unwrap()
+            .contains(MARKER)
+    );
+    for stream in ["main", "checkpoint"] {
+        let failures = &doc["failures"][stream];
+        assert_eq!(failures["preserved_unresolved"], 1);
+        assert_eq!(failures["real_loss"], 0);
+        assert_eq!(failures["cells"][0]["group_path"], "[redacted]");
+        assert_eq!(failures["cells"][0]["samples"], serde_json::json!([]));
+    }
+
+    // A broken checkpoint after valid main data must not publish partial output.
+    let mut broken = Replay::default();
+    broken.data(0, 1000, &frame).checkpoint(0, 1000, &[0]);
+    fs::write(&path, broken.finish()).unwrap();
+    let dest = dir.join("tables");
+    let export = run(&["export", "--checkpoints", "--out", dest.to_str().unwrap()]);
+    assert_eq!(export.status.code(), Some(1));
+    assert!(!dest.exists());
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn caller_supplied_cli_conformance_and_benchmark() {
+    let Some(cli) = env::var_os("VRFKIT_EXE") else {
+        // A library-only checkout has no authorized CLI. The hosted job must
+        // always exercise the external consumer and Python interoperability.
+        assert!(
+            env::var_os("GITHUB_ACTIONS").is_none(),
+            "CI requires VRFKIT_EXE"
+        );
+        eprintln!("library-only run: set VRFKIT_EXE to check a built CLI");
+        return;
+    };
+    probe_refusals_and_redaction(Path::new(&cli));
+    let mut flags = vec![];
+    let mut modes = 6;
+    for (key, flag, extra) in [
+        ("VRF_SYNTH_GAMEPLAY", "--gameplay", 1),
+        ("VRF_SYNTH_VRFVIEW", "--vrfview", 3),
+    ] {
+        if let Some(value) = env::var_os(key) {
+            assert_eq!(value, "1", "{key} should be unset or 1");
+            flags.push(flag);
+            modes += extra;
+        }
+    }
+    let mut check = driver();
+    check.args(["check", "--cli"]).arg(&cli).args(&flags);
+    if let Some(python) = env::var_os("PYTHON") {
+        check.arg("--python").arg(python);
+    } else {
+        assert!(
+            env::var_os("GITHUB_ACTIONS").is_none(),
+            "CI requires PYTHON"
+        );
+    }
+    let checked = check.output().unwrap();
+    assert!(
+        checked.status.success(),
+        "{}",
+        String::from_utf8_lossy(&checked.stderr)
+    );
+    let doc: Value = serde_json::from_slice(&checked.stdout).unwrap();
+    assert_eq!(doc["cases"], 31);
+    assert_eq!(doc["invocations"], 31 * modes);
+    assert_eq!(doc["verdict"], "passed");
+
+    let dir = TestDir::temp();
+    let report = dir.join("timing.json");
+    let timed = driver()
+        .args(["benchmark", "--cli"])
+        .arg(&cli)
+        .args(&flags)
+        .args(["--blocks", "1", "--out"])
+        .arg(&report)
+        .output()
+        .unwrap();
+    assert!(
+        timed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&timed.stderr)
+    );
+    let result: Value = serde_json::from_slice(&fs::read(report).unwrap()).unwrap();
+    assert_eq!(result["work"]["motion"], 10000);
+    let samples = result["samples"].as_array().unwrap();
+    assert_eq!(samples.len(), modes);
+    for sample in samples {
+        let seconds = sample["wall_seconds"].as_f64().unwrap();
+        assert!(seconds > 0.);
+        for (rate, n) in [
+            ("movement_rows_s", 10000.),
+            ("rpc_invocations_s", 17500.),
+            ("input_MB_s", result["input_bytes"].as_f64().unwrap() / 1e6),
+        ] {
+            assert!((sample[rate].as_f64().unwrap() * seconds - n).abs() < 1e-8);
+        }
+        if cfg!(target_os = "linux") && std::path::Path::new("/usr/bin/time").is_file() {
+            assert!(sample["peak_rss_bytes"].as_u64().unwrap() > 0);
+        }
+    }
+}
