@@ -44,7 +44,15 @@ pub mod unique_net_id;
 pub use effect::{
     EffectArrayKind, EffectBlobError, decode_effect_blob_json, validate_effect_blob_reader,
 };
+pub mod cellular_patch;
 pub mod continuous_effects;
+pub mod damage_assists;
 pub mod gameplay_effects;
+pub mod hit_result;
 pub mod input_event;
+pub mod life_changes;
+pub mod melee;
+pub mod notifications;
+pub mod reset_pose;
 mod strict;
+pub mod temporary_death;
