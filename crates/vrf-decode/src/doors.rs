@@ -131,7 +131,10 @@ pub fn decode(
         return (row.value.is_none() || row.value_i64() == Some(damage_causer.into()))
             .then_some(Value::OnDie { damage_causer });
     }
-    if row.field_name.as_deref() != Some(key.name) || row.compatible_checksum != Some(key.checksum)
+    // The packet walker emits zero-bit function markers without a row CRC.
+    let marker = matches!(key, TIMED_BEGIN | WINDOW_BEGIN) && row.compatible_checksum.is_none();
+    if row.field_name.as_deref() != Some(key.name)
+        || (!marker && row.compatible_checksum != Some(key.checksum))
     {
         return None;
     }

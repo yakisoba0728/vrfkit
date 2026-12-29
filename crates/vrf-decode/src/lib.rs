@@ -57,3 +57,5 @@ pub mod notifications;
 pub mod reset_pose;
 mod strict;
 pub mod temporary_death;
+pub mod wire;
+pub use wire::{LiveSchema, Packet, enums, reflection};

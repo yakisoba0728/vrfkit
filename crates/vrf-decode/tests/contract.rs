@@ -15,6 +15,8 @@ mod effects;
 mod fields;
 #[path = "contract/movement.rs"]
 mod movement;
+#[path = "contract/reflection.rs"]
+mod reflection;
 #[path = "contract/replicated.rs"]
 mod replicated;
 #[path = "contract/support.rs"]

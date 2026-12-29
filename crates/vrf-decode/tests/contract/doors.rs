@@ -31,6 +31,11 @@ fn opt_in_door_declarations_use_independent_function_handles() {
         assert_eq!(decode(other, Scope::Main, schema, &begin), None);
         assert_eq!(decode(build, Scope::Checkpoint, schema, &begin), None);
         assert_eq!(Route::property(declaration.path, declaration.name), None);
+        begin.raw_bits = None;
+        begin.compatible_checksum = Some(45);
+        assert_eq!(decode(build, Scope::Main, schema, &begin), None);
+        begin.compatible_checksum = None;
+        assert_eq!(decode(build, Scope::Main, schema, &begin), Some(expected));
         begin.handle = 1 - begin.handle;
         assert_eq!(decode(build, Scope::Main, schema, &begin), None);
     }
