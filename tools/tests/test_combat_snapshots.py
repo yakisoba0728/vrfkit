@@ -121,7 +121,8 @@ class SavedProperties(support.TempDirTestCase):
         blind.checkpoint(out, bad=bad)
         path = out / "manifest.json"
         manifest = json.loads(path.read_bytes())
-        rows = pq.read_metadata(out / "checkpoint_fields.parquet").num_rows
+        with pq.ParquetFile(out / "checkpoint_fields.parquet") as fields:
+            rows = fields.metadata.num_rows
         manifest["quality"] = {"checkpoints": dict(checkpoint_chunks=1, checkpoint_field_rows=rows,
                                                    checkpoint_actor_rows_written=1,
                                                    checkpoint_frame_non_finite_times=0)}
@@ -162,7 +163,7 @@ class SavedProperties(support.TempDirTestCase):
     def test_label_disagreement_across_tables_rejects_the_whole_join(self):
         out = self.export()
         path = out / "checkpoint_actors.parquet"
-        table = pq.read_table(path)
+        table = support.read_parquet(path)
         table = table.set_column(table.schema.get_field_index("checkpoint_id"), "checkpoint_id", [["other"]])
         pq.write_table(table, path)
         with self.assertRaises(InputError):
