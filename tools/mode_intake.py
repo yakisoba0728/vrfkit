@@ -26,6 +26,8 @@ import life_calls
 from match_results import COMPLETION
 from movement_evidence import Actors
 import phase_clocks
+from reflection_methods import method_bindings
+from reflection_schema import owned, rows as reflection_rows
 from replication_schema import (Declarations, main_declarations, population_table, read_declarations,
                                 snapshot_index)
 from resource_respawns import BodySignals, DIRECT, LIFE
@@ -61,14 +63,25 @@ STATE_SLOTS = {
     for build in release_builds(labels)
 }
 SCORE = "/Script/ShooterGame.PlayerScoreComponent"
+MANAGER = "/Game/GameModes/Bomb/BombModifierManager.BombModifierManager_C"
+MODIFIER_HEADS = {
+    "ClientNotifyValueChanged.CallingPlayer": "modifier_change_heads",
+    "ClientNotifyValueChanged._h0": "modifier_change_heads",
+    "ClientNotifyTriggered.CallingPlayer": "modifier_trigger_heads",
+}
+MODIFIER_PATHS = frozenset(
+    path for name, receiver, _handle, _crc, _slots, _owner, group, *_ in reflection_rows("methods")
+    if name + ".CallingPlayer" in MODIFIER_HEADS for path in (receiver, group)
+)
 PATHS = (*team_state.GAME, team_state.BASE, SCORE, *(s + phase_clocks.CNC for s in team_state.GAME),
-         phase_clocks.STATE + "MulticastSetPhase", INVENTORY_PATH, life_calls.ARGS[life_calls.RESET])
+         phase_clocks.STATE + "MulticastSetPhase", INVENTORY_PATH, life_calls.ARGS[life_calls.RESET],
+         *MODIFIER_PATHS)
 TABLES = ("actors", "net_guids", "fields", "export_groups", "export_fields")
 INVENTORY = {
     "PlayerArray": "roster_writes", "RespawnNumber": "respawn_writes",
-    "Score": "player_score_writes", "ClientNotifyValueChanged": "modifier_calls",
+    "Score": "player_score_writes",
 }
-SELECT = pa.array([*INVENTORY, "GameModeClass", "TeamComponents", "Wins", "Points",
+SELECT = pa.array([*INVENTORY, *MODIFIER_HEADS, "GameModeClass", "TeamComponents", "Wins", "Points",
                    "CompletionState", phase_clocks.PROPERTY, phase_clocks.SET,
                    "ClientResetRound", "bIsMatchTimerPaused"])
 CHARACTERS = pa.array(sorted(DIRECT))
@@ -138,7 +151,7 @@ def _histories(export, saved, labels, scopes):
     # Keep every close, dormant row and reopen for candidate actor numbers,
     # including rows with a null class and reopens under another class.
     state = text_mask(table, "class_path", pc.ends_with, "GameState_C")
-    team = text_mask(table, "class_path", pc.equal, team_state.BASE)
+    team = text_mask(table, "class_path", pc.is_in, pa.array([team_state.BASE, MANAGER]))
     body = text_mask(table, "class_path", pc.is_in, CHARACTERS)
     relevant = pc.or_kleene(pc.or_kleene(state, team), body)
     guids = pc.unique(table["actor_net_guid"].filter(relevant)).drop_null()
@@ -235,6 +248,35 @@ class _Stream:
         else:
             self.counts["body_life_other_changes"] += change != 0
 
+    def _modifier_head(self, row):
+        # Flat exports show individual arguments. Never infer a full call,
+        # a transmitted new value or the queue from the first argument.
+        head, path, handle = row["field_name"], row["group_path"], row["handle"]
+        name = head.partition(".")[0]
+        choices = {(m.checksum, m.parameters.path)
+                   for m in method_bindings(self.build, path, handle, saved=self.saved)
+                   if m.name == name and m.component and m.parameters and m.handles[:1] == (0,)}
+        _require(len(choices) == 1 and same_coordinates(row, row) and owned(row, True), "modifier_head")
+        checksum, group = choices.pop()
+        actor, obj = row["actor_net_guid"], row["object_net_guid"]
+        manager = self.actors.on_channel(row)
+        component = path.rsplit("/", 1)[-1].partition(".")[0]
+        _require(manager and manager["class_path"] == MANAGER
+                 and self.declared.get(path, {}).get(handle) == (name, checksum)
+                 and self.declared.get(group, {}).get(0) == ("CallingPlayer", 1044773357)
+                 and self.registry.get(obj) == (component, actor) and not (obj | actor) & 1, "modifier_head")
+        placeholder = (self.build == RELEASE_PREFIX + "13.01" and
+                       component in ("GhostInputModifier", "CharacterChangeModifier"))
+        _require(head.endswith("._h0") == placeholder and
+                 row["compatible_checksum"] == (None if placeholder else 1044773357), "modifier_head")
+        check_typed_column(row, None if placeholder else "value_i64", "modifier_head")
+        caller = row_reference(row)
+        _require(caller and not caller & 1 and row["bit_count"] in ((8,) if placeholder else (8, 16)),
+                 "modifier_head")
+        self.counts[MODIFIER_HEADS[head]] += 1
+        if placeholder:
+            self.counts["modifier_handle_only_heads"] += 1
+
     def _reset(self, i, row):
         # Count a complete call once. Never substitute a coincidence in a life
         # counter for a missing character argument or a missing transform.
@@ -292,9 +334,11 @@ class _Stream:
             self.counts["pause_writes"] += 1
             self.counts["paused_true"] += small(row, 1, "value_bool")
             return
+        if name in MODIFIER_HEADS:
+            self._modifier_head(row)
+            return
         if name in INVENTORY:
-            # These are search leads only. A score component is not a team
-            # result, and a modifier RPC cannot identify a custom queue.
+            # A score component alone cannot establish a team result.
             if name != "Score" or (path == SCORE and row["handle"] == 2
                                    and row["compatible_checksum"] == 2734335126):
                 self.counts[INVENTORY[name]] += 1

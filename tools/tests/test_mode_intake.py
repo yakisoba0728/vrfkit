@@ -123,7 +123,87 @@ def life_export(root):
                              value_i64=code, raw_bits=bytes([code])))
 
 
+def modifier_export(root):
+    manifest = export(root, checkpoints=0, build=m.RELEASE_PREFIX + "13.01")
+    prefix = "/Game/GameModes/Modifiers/"
+    change = "ClientNotifyValueChanged"
+    trigger = "ClientNotifyTriggered"
+    specs = [(8, "GhostInputModifier", "BaseBoolInputModifier", change, "_h0"),
+             (10, "InfiniteAbilitiesModifier", "BaseBoolModifier", change, "CallingPlayer"),
+             (12, "EndGamePhaseModifier", "BaseTriggerModifier", trigger, "CallingPlayer")]
+    with edit_rows(root / "actors.parquet") as actors:
+        actors.append(dict(actors[0], channel_index=5, actor_net_guid=6, class_path=m.MANAGER))
+    groups = {}
+    with edit_rows(root / "net_guids.parquet") as registry, edit_rows(root / "fields.parquet") as rows:
+        del rows[1:]  # This build predates the standalone team state.
+        for obj, component, parent, method, first in specs:
+            registry.append(dict(net_guid=obj, path=component, outer_net_guid=6))
+            cache = f"{prefix}{component}.{component}_C_ClassNetCache"
+            groups[cache] = {0: (method, 1213481835 if method == change else 1660444784)}
+            group = f"{prefix}{parent}.{parent}_C:{method}"
+            groups[group] = {0: ("CallingPlayer", 1044773357)}
+            rows.append(dict(rows[0], group_path=cache, channel_index=5, actor_net_guid=6, object_net_guid=obj,
+                             packet_id=3, time_ms=12, handle=0, raw_bits=b"\x1c", field_name=f"{method}.{first}",
+                             compatible_checksum=None if first == "_h0" else 1044773357))
+            if method == change:
+                groups[group][1] = "NewValue", 2686166430
+                if first != "_h0":
+                    rows.append(dict(rows[-1], field_name=method + ".NewValue", compatible_checksum=2686166430,
+                                     raw_bits=b"\x01", bit_count=1))
+    manifest["net_field_export_groups"].extend(declaration_groups(groups))
+    write_manifest(root, manifest)
+    return manifest
+
+
 class ExportTests(TempDirTestCase):
+    def test_modifier_heads_preserve_omissions_and_never_identify_a_queue(self):
+        root = self.tmp()
+        modifier_export(root)
+        result = m.inspect_export(root)
+        self.assertEqual(result["mode"], "Bomb")
+        self.assertNotIn("queue", result)
+        counts = result["main"]
+        self.assertEqual(counts["modifier_trigger_heads"], 1)
+        self.assertEqual(counts["modifier_change_heads"], 2)
+        self.assertEqual(counts["modifier_handle_only_heads"], 1)
+        with self.assertRaisesRegex(m.Refusal, "unverified_profile"):
+            m.inspect_export(root, expected="Custom")
+
+    def test_modifier_heads_require_local_component_live_manager_and_exact_first_argument(self):
+        for changes in ({"object_net_guid": 10}, {"channel_index": 4}, {"handle": 1},
+                        {"field_name": "ClientNotifyValueChanged.CallingPlayer", "compatible_checksum": 1044773357},
+                        {"compatible_checksum": 1044773357}, {"value_i64": 14}, {"raw_bits": b"\x00"},
+                        {"raw_bits": b"\x1e"}, {"bit_count": 7}):
+            root = self.tmp()
+            modifier_export(root)
+            with edit_rows(root / "fields.parquet") as rows:
+                rows[1].update(changes)
+            with self.subTest(changes=changes), self.assertRaises(m.Refusal):
+                m.inspect_export(root)
+        root = self.tmp()
+        modifier_export(root)
+        with edit_rows(root / "actors.parquet") as actors:
+            actors.append(dict(actors[-1], event="close", packet_id=2, time_ms=11))
+        with self.assertRaises(m.Refusal):
+            m.inspect_export(root)
+
+    def test_modifier_heads_do_not_cross_builds_or_borrow_missing_declarations(self):
+        for key in ("receiver", "argument", "build"):
+            root = self.tmp()
+            manifest = modifier_export(root)
+            if key == "build":
+                manifest["replay_build"] = m.RELEASE_PREFIX + "13.00"
+            else:
+                path = "GhostInputModifier." if key == "receiver" else "BaseBoolInputModifier."
+                group, = (g for g in manifest["net_field_export_groups"] if path in g["path"])
+                if key == "receiver":
+                    group["fields"][0]["compatible_checksum"] += 1
+                else:
+                    group["fields"].pop(0)
+            write_manifest(root, manifest)
+            with self.subTest(key=key), self.assertRaisesRegex(m.Refusal, "modifier_head"):
+                m.inspect_export(root)
+
     def test_physical_tables_must_identify_their_stream(self):
         for saved, names in ((False, ("actors", "net_guids", "fields")), (True, m.TABLES)):
             for name in names:

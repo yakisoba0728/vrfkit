@@ -63,9 +63,18 @@ does not authorize another branch.
    Report unpaired evidence separately. Distinguish a reset with no write
    from a reset with only an initial counter. A first value of one cannot
    establish a unit increment. Packet numbers can differ.
+6. Count the `CallingPlayer` heads of measured modifier notifications.
+   Require a live modifier manager, a matching component registry entry,
+   the receiver and argument declarations and an exact packed reference.
+   Count `ClientNotifyValueChanged` and `ClientNotifyTriggered` separately.
+   On Global 13.01 the GhostInput and CharacterChange receivers use `_h0`
+   without a checksum on the row. These are included in
+   `modifier_change_heads` and separately in `modifier_handle_only_heads`.
+   A second argument never adds another head. Flat rows cannot establish
+   the complete RPC boundary or a new modifier value.
 
 `main` and `checkpoints` are separate count maps. Inventory leads such as
-`PlayerArray` and modifier calls do not establish player identity, custom
+`PlayerArray` and modifier heads do not establish player identity, custom
 queue status, a scoring rule or a winner. Missing counts have no observations
 in the inspected scope. A successful inspection is a positive control for
 the measured routes only.
