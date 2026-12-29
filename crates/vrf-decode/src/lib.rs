@@ -58,6 +58,7 @@ pub mod reset_pose;
 mod strict;
 pub mod temporary_death;
 pub mod wire;
+pub use wire::aliases;
 pub use wire::{
     ArmorUpdate, Call, Capture, Counts, Error, FiringParameters, GameplayEffectSource,
     LocationPlay, Observation, Resurrection, RouteCounts, Value, WireInput, health,

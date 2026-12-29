@@ -25,3 +25,5 @@ mod reflection;
 mod replicated;
 #[path = "contract/support.rs"]
 mod support;
+#[path = "contract/views.rs"]
+mod views;
