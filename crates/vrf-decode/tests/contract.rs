@@ -7,6 +7,8 @@ mod arrays;
 mod catalog;
 #[path = "contract/combat.rs"]
 mod combat;
+#[path = "contract/doors.rs"]
+mod doors;
 #[path = "contract/effects.rs"]
 mod effects;
 #[path = "contract/fields.rs"]
@@ -15,3 +17,5 @@ mod fields;
 mod movement;
 #[path = "contract/replicated.rs"]
 mod replicated;
+#[path = "contract/support.rs"]
+mod support;

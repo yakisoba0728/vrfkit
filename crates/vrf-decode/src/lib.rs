@@ -47,6 +47,7 @@ pub use effect::{
 pub mod cellular_patch;
 pub mod continuous_effects;
 pub mod damage_assists;
+pub mod doors;
 pub mod gameplay_effects;
 pub mod hit_result;
 pub mod input_event;
