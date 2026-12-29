@@ -783,3 +783,6 @@ fn map_click_expansion_is_checked_but_never_counted_twice() {
     f.rows[0].value = FieldValue::Str("(0,1,0)".into());
     assert!(f.read().is_err());
 }
+
+#[path = "../tests/dormant.rs"]
+mod dormant;
