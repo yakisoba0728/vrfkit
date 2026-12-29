@@ -158,6 +158,22 @@ class CatalogTests(unittest.TestCase):
             with self.subTest(missing), self.assertRaises(InvalidInput):
                 load_catalog(doc)
 
+    def test_frozen_snapshot_preserves_scalar_types_and_checks_nested_values(self):
+        doc = snapshot()
+        doc["extra"] = [{"numbers": [None, False, 0, 1.5, "abc"]}]
+        catalog = load_catalog(doc)
+        doc["extra"][0]["numbers"].clear()
+        stored = catalog.snapshot["extra"][0]
+        self.assertEqual(stored["numbers"], (None, False, 0, 1.5, "abc"))
+        self.assertIs(stored["numbers"][1], False)
+        self.assertIs(type(stored["numbers"][2]), int)
+        with self.assertRaises(TypeError):
+            stored["numbers"] = ()
+        for invalid in (float("nan"), float("inf"), object(), {1: True}):
+            doc["extra"] = [invalid]
+            with self.assertRaises(InvalidInput):
+                load_catalog(doc)
+
 
 class TemporaryTest(unittest.TestCase):
     def setUp(self):

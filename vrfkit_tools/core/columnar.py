@@ -38,6 +38,50 @@ def table(source: PathArg, *, required: Sequence[str] = ()) -> Iterator[Any]:
         raise InvalidInput("unreadable columnar data") from None
 
 
+def _column_values(column: Any) -> list:
+    """Reuse immutable strings when the same dictionary entry occurs in many rows."""
+    import pyarrow as pa
+
+    size = len(column)
+    if column.null_count == size:
+        return [None] * size
+    kind = column.type
+    if pa.types.is_dictionary(kind):
+        if size - column.null_count >= 64 and kind.value_type in (pa.string(), pa.large_string()):
+            # A selection retains the whole source dictionary. Decode only the
+            # referenced words and share their immutable strings across rows.
+            active = column.indices.dictionary_encode()
+            words = column.dictionary.take(active.dictionary).to_pylist()
+            indices = active.indices
+            if indices.null_count:
+                words.append(None)
+                indices = indices.fill_null(-1)
+            return list(map(words.__getitem__, indices.to_pylist()))
+        return column.dictionary_decode().to_pylist()
+    return column.to_pylist()
+
+
+def batch_records(batch: Any) -> Iterator[dict]:
+    """Yield projected rows in physical order, including empty projections."""
+    columns = tuple(zip(batch.schema.names, map(_column_values, batch.columns), strict=True))
+    for index in range(len(batch)):
+        yield {name: values[index] for name, values in columns}
+
+
+def text_predicate(column: Any, predicate: Callable, *args: Any) -> Any:
+    """Evaluate a text mask once per local dictionary word, preserving null indices."""
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
+    if isinstance(column, pa.DictionaryArray):
+        return pc.take(predicate(column.dictionary, *args), column.indices)
+    if pa.types.is_dictionary(column.type):
+        column = column.cast(column.type.value_type)
+    if pa.types.is_null(column.type):
+        column = column.cast(pa.string())
+    return predicate(column, *args)
+
+
 def records(
     source: PathArg,
     columns: Sequence[str] | None = None,
@@ -51,7 +95,7 @@ def records(
         if columns is not None:
             projection = [*columns, *(key for key in optional if key in file.schema_arrow.names)]
         for batch in file.iter_batches(batch_size=batch_size, columns=projection, use_threads=False):
-            yield from batch.to_pylist()
+            yield from batch_records(batch)
 
 
 def selected_rows(
@@ -77,7 +121,7 @@ def selected_rows(
             mask = choose(batch, pa, pc)
             offsets = pc.indices_nonzero(mask)
             if len(offsets):
-                data = batch.take(offsets).to_pylist()
+                data = batch_records(batch.take(offsets))
                 for local, row in zip(offsets.to_pylist(), data, strict=True):
                     yield start + local, row
             start += len(batch)

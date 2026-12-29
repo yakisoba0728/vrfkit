@@ -131,12 +131,14 @@ class Catalog:
 
 
 def _freeze(value):
+    if value is None or type(value) in (str, bool, int):
+        return value
     if isinstance(value, Mapping):
         require(all(type(k) is str for k in value))
         return MappingProxyType({k: _freeze(v) for k, v in value.items()})
     if isinstance(value, list):
         return tuple(map(_freeze, value))
-    require(value is None or type(value) in (str, bool, int) or type(value) is float and math.isfinite(value))
+    require(type(value) is float and math.isfinite(value))
     return value
 
 

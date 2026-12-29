@@ -23,6 +23,7 @@ _GENERATED = re.compile(
     r"(?:\..+\.vrfkit-(?:staging|previous)-[0-9]+-[0-9]+|\.working-[a-z0-9_]{8})", re.DOTALL
 )
 _COORDS = {"checkpoint_index", "checkpoint_id"}
+_SURROGATE = re.compile(r"[\ud800-\udfff]")
 
 
 def generated(name: str) -> bool:
@@ -30,13 +31,13 @@ def generated(name: str) -> bool:
 
 
 def uint(value: object, maximum: int = 0xFFFFFFFF) -> int:
-    if type(value) is not int or not unsigned(value, maximum):
+    if not unsigned(value, maximum):
         raise InvalidInput("invalid unsigned integer")
     return value
 
 
 def word(value: object) -> str:
-    if type(value) is not str or not value or re.search(r"[\ud800-\udfff]", value):
+    if type(value) is not str or not value or (not value.isascii() and _SURROGATE.search(value)):
         raise InvalidInput("invalid declaration")
     return value
 
@@ -132,25 +133,24 @@ def checkpoint_groups(
         size = uint(group["declared_slots"]) if "declared_slots" in group else None
         by_key[key] = path, size, group.get("path_name_index")
     fields = defaultdict(list)
-    handles = set()
+    check_indices = all(indexed)
     for row in records(right, right_keys):
         key = checkpoint_index(row, labels), uint(row["group_ordinal"])
         require(key in by_key, "orphan checkpoint declaration")
         path, size, parent = by_key[key]
         if paths is not None and path not in paths:
             continue
-        if all(indexed) and (
+        if check_indices and (
             not unsigned(parent) or not unsigned(row["path_name_index"]) or parent != row["path_name_index"]
         ):
             issues.add("checkpoint_index_conflict")
-        item = _member(row, path=path, size=size, saved=True, issues=issues)
-        if (key, item.handle) in handles:
-            issues.add("duplicate_handle")
-        handles.add((key, item.handle))
-        fields[key].append(item)
+        fields[key].append(_member(row, path=path, size=size, saved=True, issues=issues))
     for key, (path, size, _) in by_key.items():
         if paths is None or path in paths:
-            yield Group(path, size, tuple(fields[key]), key[0])
+            members = fields.pop(key, ())
+            if len({member.handle for member in members}) != len(members):
+                issues.add("duplicate_handle")
+            yield Group(path, size, tuple(members), key[0])
 
 
 def declaration_pair(directory: Path, issues: set[str]) -> bool:

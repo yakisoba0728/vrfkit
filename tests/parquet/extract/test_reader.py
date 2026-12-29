@@ -9,6 +9,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from tests.support.evidence import export, field, write
+from vrfkit_tools.core.columnar import batch_records
 from vrfkit_tools.parquet import Export, discover_exports, match_labels, read_declarations, rows
 from vrfkit_tools.parquet._io import loads, staging
 from vrfkit_tools.parquet.reader import write_table
@@ -44,6 +45,19 @@ class ReaderTests(unittest.TestCase):
             list(rows(path, text=["field_name"]))
         with self.assertRaises(InputError):
             list(rows(path, ["group_path"]))
+
+    def test_dictionary_selection_preserves_nulls_offsets_and_integer_precision(self):
+        words = pa.array(["unused", "b", None, "a", "b"])
+        indices = pa.array([3, 1, None, 2, 4] * 40, type=pa.int8())
+        column = pa.DictionaryArray.from_arrays(indices, words)
+        batch = pa.RecordBatch.from_pydict({
+            "label": column,
+            "number": pa.array([2**64 - 1, None, 0, 2**53 + 1, 6] * 40, type=pa.uint64()),
+            "empty": pa.nulls(200, type=pa.string()),
+        })
+        selected = batch.slice(3, 185)
+        self.assertEqual(list(batch_records(selected)), selected.to_pylist())
+        self.assertEqual(list(batch_records(selected.slice(2, 19))), selected.slice(2, 19).to_pylist())
 
     def test_discovery_skips_unpublished_folders(self):
         for folder in ("case", ".case.vrfkit-staging-3-2", ".case.vrfkit-previous-5-4"):
