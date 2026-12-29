@@ -338,6 +338,29 @@ class History:
     def for_item(self, generation):
         return (r for r in self.receipts if r.item == generation)
 
+    def by_buyer(self, player):
+        """Return items recording this buyer, including starts with no proven monetary debit."""
+        return (s for s in self.items if s.purchase and s.purchase.buyer == player)
+
+    def by_request_payer(self, player):
+        """A teammate request must independently establish the payer."""
+        return (s for s in self.items if s.purchase and s.purchase.payer is not None
+                and s.purchase.payer == player)
+
+    def releases_by(self, player):
+        return (r for r in self.releases if r.sender.player == player)
+
+    def replacement_release(self, receipt):
+        """Find the outgoing item on a confirmed replacement in the recipient's slot."""
+        if (receipt.previous_item is None or receipt.replacement not in ("explicit", "unmarked")
+                or receipt not in self.receipts):
+            return None
+        holder = receipt.holder
+        return _one(r for r in self.releases_by(holder.player)
+                    if r.item.guid == receipt.previous_item and r.owner.time_ms == receipt.owner.time_ms
+                    and r.sender.body == holder.body and r.sender.slot.index == holder.slot.index
+                    and r.outgoing_slot.binding == holder.slot.binding)
+
     def held_at(self, player, time_ms):
         for item in self.items:
             interval = item.at(time_ms)
@@ -862,7 +885,8 @@ class _Book:
             return replace(holder, hand=self.hand(body, w.time_ms))
         return None
 
-    def departure(self, sender, actor, t):
+    def departure(self, sender, owner):
+        actor, t = owner.actor, owner.time_ms
         body = sender.body
         slot = sender.slot
         seq = self.contents.get((body, slot.binding.value), ())
@@ -871,11 +895,31 @@ class _Book:
             return None
         ms = seq[n].time_ms
         out = self.slot(body, slot.index, ms)
-        if (out and out.binding == slot.binding and out.contents.value != actor
-                and _one(self.departures.get((actor, ms), ())) == out
-                and not any(t < w.time_ms <= ms and _kind(self, w.value) not in ("flight", "ground")
-                            for w in self.seq(actor, OWNER))):
+        departure = _one(self.departures.get((actor, ms), ()))
+        if (not out or not departure or out.binding != slot.binding or out.contents.value == actor
+                or any(t < w.time_ms <= ms and _kind(self, w.value) not in ("flight", "ground")
+                       for w in self.seq(actor, OWNER))):
+            return None
+        if departure == out:
             return out
+        # A physical clear can precede a distinct reciprocal pickup within the same ms.
+        item = out.contents.value
+        if (ms != t or _kind(self, owner.value) != "flight" or item not in self.guns
+                or departure.binding != out.binding or departure.index != out.index
+                or departure.body != out.body or departure.contents.value != 0
+                or tuple(_during(seq, ms)) != (departure.contents, out.contents)):
+            return None
+        pickup = _one(self.picked.get((item, ms), ()))
+        receipt = self.single(item, OWNER, ms)
+        holder = self.holder(item, body, ms)
+        if (not pickup or pickup.first.actor != body or pickup.player != sender.player
+                or pickup.last_row >= out.contents.row or not holder or holder.player != sender.player
+                or holder.slot != out or not self.live(item, ms) or _value(receipt) != body
+                or any(_value(self.single(item, key, ms)) != body for key in (SOURCE, ATTACH))):
+            return None
+        order = (departure.contents, owner, pickup.first, out.contents, receipt)
+        if all(a.row < b.row and a.packet_id <= b.packet_id for a, b in zip(order, order[1:])):
+            return departure
         return None
 
     def purchase(self, item, first, origin):
@@ -1029,7 +1073,7 @@ def _kind(book, actor):
 def _release(book, item, w, sender, after):
     actor, t = item.guid, w.time_ms
     block = book.single(actor, RESTRICT, t)
-    slot = book.departure(sender, actor, t)
+    slot = book.departure(sender, w)
     if (not slot or not block
             or block.value != sender.body or block.packet_id != w.packet_id or block.row <= w.row):
         return None

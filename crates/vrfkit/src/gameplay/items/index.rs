@@ -471,15 +471,57 @@ impl View<'_> {
         let first = seq.get(seq.partition_point(|s| s.time_ms() < owner.time_ms()))?;
         let ms = first.time_ms();
         let out = b.slot(sender.body, sender.slot.index, ms)?;
-        (out.binding == sender.slot.binding
-            && out.contents.value != Some(actor)
-            && one(b.departures.get(&(actor, ms))?.iter().copied()) == Some(out)
-            && !b.seq(actor, Member::Owner).iter().any(|w| {
+        let departure = one(b.departures.get(&(actor, ms))?.iter().copied())?;
+        if out.binding != sender.slot.binding
+            || out.contents.value == Some(actor)
+            || b.seq(actor, Member::Owner).iter().any(|w| {
                 owner.time_ms() < w.time_ms()
                     && w.time_ms() <= ms
                     && !matches!(self.kind(w.value), Kind::Flight | Kind::Ground)
-            }))
-        .then_some(out)
+            })
+        {
+            return None;
+        }
+        if departure == out {
+            return Some(out);
+        }
+        // A slot can clear and refill across several packets at the same
+        // clock. Keep the physical clear on the outgoing release.
+        if ms != owner.time_ms()
+            || self.kind(owner.value) != Kind::Flight
+            || departure.binding != out.binding
+            || departure.index != out.index
+            || departure.body != out.body
+            || departure.contents.value != Some(0)
+            || during(seq, ms) != [departure.contents, out.contents]
+        {
+            return None;
+        }
+        let replacement = out.contents.value.filter(|&id| id != 0)?;
+        let pickup = one(b.picked.get(&(replacement, ms))?.iter().copied())?;
+        let receipt = b.single(replacement, Member::Owner, ms)?;
+        let holder = self.holder(replacement, sender.body, ms, true)?;
+        let order = [
+            departure.contents,
+            owner,
+            pickup.first,
+            out.contents,
+            receipt,
+        ];
+        (pickup.first.actor() == sender.body
+            && pickup.player == Some(sender.player)
+            && pickup.last_row < out.contents.row()
+            && order.windows(2).all(|pair| {
+                pair[0].row() < pair[1].row()
+                    && pair[0].position.source.packet_id <= pair[1].position.source.packet_id
+            })
+            && self.live(replacement, ms)
+            && holder.slot == out
+            && holder.player == sender.player
+            && receipt.value == Some(sender.body)
+            && value(b.single(replacement, Member::Instigator, ms)) == receipt.value
+            && value(b.single(replacement, Member::Attachment, ms)) == receipt.value)
+            .then_some(departure)
     }
 }
 

@@ -164,6 +164,109 @@ fn transfer(route: Route, collect: bool) -> (Context, Book) {
 }
 
 #[test]
+fn buyers_request_payers_and_outgoing_custodians_have_separate_queries() {
+    let (context, b) = transfer(Route::Ground, true);
+    let mut h = b.finish(&context, None, None);
+    h.items[0].purchase = Some(Purchase {
+        buyer: 12,
+        asset: 3,
+        component: 40,
+        registered: true,
+        buyer_row: 12,
+        asset_row: 13,
+        session: Some(true),
+        transaction_source: None,
+        payer: Some(16),
+        fulfillment: Some(write(10, 16, Member::Buyer, 12).position),
+        net: None,
+    });
+    assert_eq!(h.by_buyer(12).next(), Some(&h.items[0]));
+    assert_eq!(h.by_request_payer(16).next(), Some(&h.items[0]));
+    assert_eq!(h.releases_by(12).next(), Some(&h.releases[0]));
+    assert_eq!(h.for_player(14).count(), 1);
+    assert!(h.by_buyer(14).next().is_none());
+    assert!(h.by_request_payer(12).next().is_none());
+    assert!(h.releases_by(14).next().is_none());
+    assert!(h.replacement_release(&h.receipts[0]).is_none());
+}
+
+fn cleared_and_refilled(call_row: Option<u64>, source: u32, duplicate: bool) -> History {
+    let (mut context, mut b) = transfer(Route::Ground, false);
+    actor(&mut context, 32, GUN, "open", 1);
+    actor(&mut context, 34, FLIGHT, "open", 4);
+    b.guns.insert(32, ("Vandal", 0));
+    b.push(write(16, 4, Member::Contents, 32));
+    b.push(write(17, 32, Member::Attachment, 4));
+    b.push(write(18, 32, Member::Owner, 4));
+    b.push(write(19, 32, Member::Instigator, 4));
+    b.push(write(40, 4, Member::Contents, 0));
+    b.push(write(41, 32, Member::Attachment, 34));
+    b.push(write(42, 32, Member::Owner, 34));
+    b.push(write(43, 32, Member::Instigator, 0));
+    b.push(write(44, 32, Member::Restriction, 4));
+    b.push(write(45, 34, Member::FlightItem, 32));
+    if let Some(row) = call_row {
+        pickup(&mut b, row, 4);
+    }
+    b.push(write(47, 4, Member::Contents, 20));
+    b.push(write(48, 20, Member::Attachment, 4));
+    b.push(write(49, 20, Member::Owner, 4));
+    let mut w = write(50, 20, Member::Instigator, source);
+    w.position.source.time_ms = 4;
+    b.push(w);
+    if duplicate {
+        let mut w = write(51, 4, Member::Contents, 20);
+        w.position.source.time_ms = 4;
+        b.push(w);
+    }
+    b.finish(&context, None, None)
+}
+
+#[test]
+fn clear_before_refill_keeps_each_physical_slot_write() {
+    let h = cleared_and_refilled(Some(46), 4, false);
+    let [receipt] = h.receipts.as_slice() else {
+        panic!("missing receipt")
+    };
+    assert_eq!(receipt.replacement, Replacement::Unmarked);
+    assert_eq!(receipt.previous_item, Some(32));
+    let out = h.releases.iter().find(|r| r.item.guid == 32).unwrap();
+    assert_eq!(
+        (
+            out.outgoing_slot.contents.value,
+            out.outgoing_slot.contents.row()
+        ),
+        (Some(0), 40)
+    );
+    assert_eq!(
+        (
+            receipt.holder.slot.contents.value,
+            receipt.holder.slot.contents.row()
+        ),
+        (Some(20), 47)
+    );
+    assert_eq!(h.item(out.item).unwrap().terminal.kind, Kind::Flight);
+    assert_eq!(h.replacement_release(receipt), Some(out));
+    assert_ne!(out.item, h.releases[receipt.release].item);
+    let mut altered = receipt.clone();
+    altered.item.opening += 1;
+    assert!(h.replacement_release(&altered).is_none());
+}
+
+#[test]
+fn same_clock_refill_requires_one_ordered_call_and_reciprocal_slot_owner() {
+    for (row, source, duplicate) in [
+        (None, 4, false),
+        (Some(41), 4, false),
+        (Some(46), 2, false),
+        (Some(46), 4, true),
+    ] {
+        let h = cleared_and_refilled(row, source, duplicate);
+        assert!(!h.releases.iter().any(|r| r.item.guid == 32));
+    }
+}
+
+#[test]
 fn five_routes_preserve_the_same_generation_and_order() {
     for (route, count) in [
         (Route::Ground, 2),

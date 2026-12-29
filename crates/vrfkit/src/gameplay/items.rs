@@ -504,6 +504,50 @@ impl History {
         self.receipts.iter().filter(move |p| p.item == generation)
     }
 
+    /// Items recording this purchasing player. This includes starts and
+    /// grants where no monetary debit can be established.
+    pub fn by_buyer(&self, player: u32) -> impl Iterator<Item = &Item> {
+        self.items
+            .iter()
+            .filter(move |s| s.purchase.is_some_and(|p| p.buyer == player))
+    }
+
+    /// Only independently matched teammate requests name a payer.
+    pub fn by_request_payer(&self, player: u32) -> impl Iterator<Item = &Item> {
+        self.items
+            .iter()
+            .filter(move |s| s.purchase.is_some_and(|p| p.payer == Some(player)))
+    }
+
+    /// Includes releases followed by no verified pickup.
+    pub fn releases_by(&self, player: u32) -> impl Iterator<Item = &Release> {
+        self.releases
+            .iter()
+            .filter(move |r| r.sender.player == player)
+    }
+
+    /// Outgoing item from the recipient's slot. The incoming item's
+    /// release remains independently accessible through `receipt.release`.
+    #[must_use]
+    pub fn replacement_release(&self, receipt: &Receipt) -> Option<&Release> {
+        let old = receipt.previous_item?;
+        if !matches!(
+            receipt.replacement,
+            Replacement::Explicit | Replacement::Unmarked
+        ) || !self.receipts.contains(receipt)
+        {
+            return None;
+        }
+        let holder = receipt.holder;
+        index::one(self.releases_by(holder.player).filter(|r| {
+            r.item.guid == old
+                && r.owner.time_ms() == receipt.owner.time_ms()
+                && r.sender.body == holder.body
+                && r.sender.slot.index == holder.slot.index
+                && r.outgoing_slot.binding == holder.slot.binding
+        }))
+    }
+
     pub fn held_at(&self, player: u32, ms: u32) -> impl Iterator<Item = &Item> {
         self.items.iter().filter(move |s| {
             s.at(ms)

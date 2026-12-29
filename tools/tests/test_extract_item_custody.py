@@ -1,4 +1,5 @@
 """Synthetic transfer routes, failed corroboration, lifetime and time controls."""
+from dataclasses import replace
 from types import SimpleNamespace
 import unittest
 
@@ -123,7 +124,67 @@ def finish(b, deaths=None):
     return q._assemble(b, deaths)
 
 
+def cleared_and_refilled(*, call_row=46, source=4, duplicate=False):
+    b = setup("ground", collect=False)
+    for a, path, t in ((32, GUN, 1), (34, q.FLIGHT, 4)):
+        b.actors.add(100 + a, dict(actor_net_guid=a, event="open", time_ms=t, packet_id=t,
+                                   channel_index=a, class_path=path))
+        b.paths[a] = path
+    b.guns[32], b.slots[32] = b.guns[20], b.slots[20]
+    slot(b, 16, 4, 32)
+    for n, key in enumerate((q.ATTACH, q.OWNER, q.SOURCE), 17):
+        put(b, n, 32, key, 4)
+    slot(b, 40, 4, 0)
+    put(b, 41, 32, q.ATTACH, 34)
+    put(b, 42, 32, q.OWNER, 34)
+    put(b, 43, 32, q.SOURCE, 0)
+    put(b, 44, 32, q.RESTRICT, 4)
+    put(b, 45, 34, q.F_ITEM, 32)
+    if call_row is not None:
+        call(b, call_row, 4)
+    slot(b, 47, 4, 20)
+    put(b, 48, 20, q.ATTACH, 4)
+    put(b, 49, 20, q.OWNER, 4)
+    put(b, 50, 20, q.SOURCE, source, ms=4)
+    if duplicate:
+        put(b, 51, 4, "contents", 20, obj=104, ms=4)
+    return finish(b)
+
+
 class Custody(unittest.TestCase):
+    def test_clear_before_refill_keeps_each_physical_slot_write(self):
+        h = cleared_and_refilled()
+        receipt, = h.receipts
+        self.assertEqual((receipt.replacement, receipt.previous_item), ("unmarked", 32))
+        out, = (r for r in h.releases if r.item.guid == 32)
+        self.assertEqual((out.outgoing_slot.contents.value, out.outgoing_slot.contents.row), (0, 40))
+        self.assertEqual((receipt.holder.slot.contents.value, receipt.holder.slot.contents.row), (20, 47))
+        self.assertEqual(h.item(out.item).terminal.kind, "flight")
+        self.assertEqual(h.replacement_release(receipt), out)
+        self.assertNotEqual(out.item, receipt.release.item)
+        other = replace(receipt, item=q.Generation(receipt.item.guid, receipt.item.opening + 1))
+        self.assertIsNone(h.replacement_release(other))
+
+    def test_refill_requires_one_ordered_call_and_reciprocal_slot_owner(self):
+        for args in (dict(call_row=None), dict(call_row=41), dict(source=2), dict(duplicate=True)):
+            with self.subTest(args=args):
+                h = cleared_and_refilled(**args)
+                self.assertFalse(any(r.item.guid == 32 for r in h.releases))
+
+    def test_buyer_request_payer_and_recipient_queries_are_independent(self):
+        h = finish(setup())
+        purchase = q.Purchase(12, 3, 40, True, 12, 13, True, None, 16, 10, None)
+        item = replace(h.items[0], purchase=purchase)
+        h = replace(h, items=(item,))
+        self.assertEqual(list(h.by_buyer(12)), [item])
+        self.assertEqual(list(h.by_request_payer(16)), [item])
+        self.assertEqual(list(h.releases_by(12)), list(h.releases))
+        self.assertEqual(list(h.for_player(14)), list(h.receipts))
+        self.assertFalse(list(h.by_buyer(14)))
+        self.assertFalse(list(h.by_request_payer(12)))
+        self.assertFalse(list(h.releases_by(14)))
+        self.assertIsNone(h.replacement_release(h.receipts[0]))
+
     def test_ground_flight_and_direct_each_keep_one_item(self):
         for route, count in (("ground", 2), ("air", 1), ("direct", 0), ("reland", 4)):
             with self.subTest(route=route):
