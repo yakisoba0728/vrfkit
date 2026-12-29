@@ -13,8 +13,8 @@ import importlib.util
 from pathlib import Path
 import stat
 
-_PIN = "772695fe661e3cd90df9bebd37bd6c9114a5fc57052b796297a5141df4245d5a"
-_ADAPTER = "6d1b1f6820cf96864d8ee3d3fc95a961a2e6a3f07bec3fc88db6298bd4ac5632"
+_PIN = "4ac9c2f907e0cda6a050850675775b357d8431ebd525b09c532cb36b60f50a0f"
+_ADAPTER = "39fb1146697e05f20c65711657d606a055b6a412ab2acf91d0c017e6792c2bdc"
 _FILE = Path(__file__).absolute()
 _PACKAGE = _FILE.parents[1] / "vrfkit_tools"
 

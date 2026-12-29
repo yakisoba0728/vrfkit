@@ -66,13 +66,13 @@ def draw(report: MapReport, labels: dict, phases: tuple) -> str:
     )
     _text(svg, 649, 38, "Low")
     _text(svg, 970, 38, "Panel peak")
-    for index, color in enumerate(PALETTE):
-        _box(svg, 691 + index * 33, 25, 33, 14, color)
     SubElement(svg, "circle", cx="687", cy="60", r="6", stroke="#fff", fill="none")
     _text(svg, 702, 65, "Top cells")
     _text(svg, 970, 65, "+X right / +Y up")
     SubElement(svg, "path", _CENTROID, d="M795 60h12 M801 54v12")
     _text(svg, 815, 65, "Opening centroid")
+    for index, color in enumerate(PALETTE):
+        _box(svg, 691 + index * 33, 25, 33, 14, color)
     for index, (name, title) in enumerate(labels.items()):
         layer = layers[name]
         require(all(unsigned(layer[k]) for k in ("located", "unlocated", "excluded")))

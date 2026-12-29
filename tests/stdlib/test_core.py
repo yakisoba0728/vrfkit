@@ -261,6 +261,16 @@ class AtomicTests(TemporaryTest):
         with self.assertRaises(InvalidInput):
             strict_json_loads(json.dumps([text])[:-2], max_depth=1)
 
+    def test_depth_scan_counts_siblings_and_escaped_keys_independently(self):
+        key = '"]}' + chr(92) + "[{"
+        items = [{key: [None, 42, False, key]} for _ in range(1000)]
+        text = json.dumps(items)
+        self.assertEqual(strict_json_loads(text, max_depth=3), items)
+        items[-1][key].append({})
+        with self.assertRaisesRegex(InvalidInput, "nesting"):
+            strict_json_loads(json.dumps(items), max_depth=3)
+        self.assertEqual(strict_json_loads(json.dumps(key), max_depth=0), key)
+
     def test_failed_pair_restores_first_and_removes_stages(self):
         a, b = self.root / "a", self.root / "b"
         real_replace = os.replace

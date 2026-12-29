@@ -5,7 +5,6 @@ import hashlib
 import json
 import math
 import os
-import re
 import shutil
 import stat
 import tempfile
@@ -18,6 +17,7 @@ from pathlib import Path
 from typing import Any
 from unicodedata import normalize
 
+from ..core.json_io import exceeds_json_depth
 from ..wire import InputError
 
 MAIN = ("manifest.json", "actors.parquet", "fields.parquet", "events.parquet", "net_guids.parquet")
@@ -75,23 +75,8 @@ def _signed_int(token: str):
     return -0.0 if token == "-0" else int(token)
 
 
-_JSON_TOKENS = re.compile(r'"(?:[^"\\]++|\\.)*+"|[\[\]{}]')
 _NESTING_LIMIT = 512
 _COMPACT = json.JSONEncoder(allow_nan=False, ensure_ascii=True, separators=(",", ":"))
-
-
-def _check_depth(text: str) -> None:
-    # Newer CPython decoders can accept more nesting than downstream consumers.
-    if text.count("[") + text.count("{") <= _NESTING_LIMIT:
-        return
-    depth = 0
-    for token in _JSON_TOKENS.finditer(text):
-        symbol = text[token.start()]
-        if symbol == '"':
-            continue
-        depth += 1 if symbol in "[{" else -1
-        if depth > _NESTING_LIMIT:
-            raise InputError("excessive JSON nesting")
 
 
 def loads(raw: str | bytes, *, preserve_negative_zero=False) -> Any:
@@ -99,7 +84,8 @@ def loads(raw: str | bytes, *, preserve_negative_zero=False) -> Any:
         text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw
         if not isinstance(text, str):
             raise InputError("expected JSON text")
-        _check_depth(text)
+        if exceeds_json_depth(text, _NESTING_LIMIT):
+            raise InputError("excessive JSON nesting")
         return json.loads(text, object_pairs_hook=_object, parse_constant=_number, parse_float=_number,
                           parse_int=_signed_int if preserve_negative_zero else int)
     except (RecursionError, UnicodeError, json.JSONDecodeError) as exc:
