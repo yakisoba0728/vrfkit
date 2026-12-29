@@ -1,0 +1,160 @@
+"""Observed effect openings and their independently measured movement samples."""
+from __future__ import annotations
+
+import re
+import struct
+from collections import Counter, defaultdict
+
+from ..parquet import Export, match_labels
+from ..parquet._io import loads
+from ..parquet.ability_classes import ABILITY_CLASSES, ability_segment
+from ..parquet.movement_evidence import boundaries
+from ..wire import InputError, check_typed_column, finite_measurements, finite_vector_text, require_u32_keys
+from ._model import Table
+
+LAYOUT = ("actor_net_guid:l class_path:s effect_type:s actor_kind:s agent:s spawn_x:f spawn_y:f spawn_z:f "
+          "open_ms:l close_ms:l duration_ms:l ability_slot:s actor_category:s ability_name:s")
+TRACK_LAYOUT = "time_ms:l packet_id:l actor_net_guid:l class_name:s source:s x:d y:d z:d vx:d vy:d vz:d yaw:d"
+ULT_ORB = "/Game/GameObjects/CollectibleOrbs/UltPointOrb.UltPointOrb_C"
+TRACK_FIELDS = ("ReplicatedMovement", "MulticastAddSmokeScreenPoint.Translation")
+SPAWN = ("spawn_x", "spawn_y", "spawn_z")
+KEYWORDS = {
+    "smoke": ("smoke", "pandemic_x_circular"),
+    "wall": ("wall", "barrier", "toxicscreen"),
+    "slow": ("slow", "patch_cable_4_nettoss", "patch_nettoss"),
+    "trap": ("trap", "cage", "tripwire"),
+    "damage_zone": ("molotov", "fire", "decay", "nanoswarm", "orbitalstrike", "c_explodeypatch", "patch_nox_barbedwire"),
+    "orb": ("orb",),
+    "recon": ("drone", "scout", "recon", "alarmbot", "sonarbolt", "sonarping", "revealbolt"),
+}
+CANDIDATES = (set(k for terms in KEYWORDS.values() for k in terms) - {"decay"}) | {"decayexplosion", "decaynade"}
+
+
+def _tokens(path):
+    return path.rsplit("/", 1)[-1].lower().replace("throughwall", "").replace("tripwire_secondwire", "")
+
+
+def is_effect_class(path: str | None) -> bool:
+    if not path:
+        return False
+    if path == ULT_ORB:
+        return True
+    if path in ABILITY_CLASSES:
+        return ABILITY_CLASSES[path].effect_type is not None
+    leaf = _tokens(path)
+    return bool(ability_segment(path) and not leaf.startswith(("ability_", "gun_"))
+                and any(token in leaf for token in CANDIDATES))
+
+
+def classify(path):
+    if known := ABILITY_CLASSES.get(path):
+        return known.effect_type or "other"
+    leaf = _tokens(path)
+    return next((kind for kind, terms in KEYWORDS.items() if any(token in leaf for token in terms)), "other")
+
+
+def actor_kind(path):
+    head = path.rsplit("/", 1)[-1].split(".")[0].partition("_")[0].lower()
+    if head == "gameobject":
+        return "game_object"
+    return head if head in {"projectile", "zone", "patch", "pawn"} else "other"
+
+
+def _instance(opened, closed):
+    path, start = opened["class_path"], opened["time_ms"]
+    location = tuple(opened[k] for k in SPAWN)
+    if any(value is not None for value in location):
+        if not finite_measurements(location) or struct.unpack("<3f", struct.pack("<3f", *location)) != location:
+            raise InputError("invalid effect spawn")
+    character = re.search(r"/Game/Characters/(\w+)/", path)
+    label = ABILITY_CLASSES.get(path)
+    return dict(actor_net_guid=opened["actor_net_guid"], class_path=path, effect_type=classify(path),
+                actor_kind=actor_kind(path), agent=character[1] if character else "",
+                ability_slot=label and label.ability_slot, actor_category=label and label.actor_category,
+                ability_name=label and label.ability_name, open_ms=start, close_ms=closed,
+                duration_ms=None if closed is None else closed - start, **dict(zip(SPAWN, location, strict=True)))
+
+
+def build(source: Export) -> Table:
+    active = {}
+    dormant, endpoints = set(), set()
+    result, counts = [], Counter(went_dormant=0, closes_without_open=0)
+    skipped = defaultdict(set)
+    for guid, (time, _, _), edge in boundaries(source, *SPAWN):
+        event, path = edge["event"], edge["class_path"]
+        if event == "dormant":
+            if guid in active and guid not in dormant:
+                counts["went_dormant"] += 1
+                dormant.add(guid)
+            continue
+        dormant.discard(guid)
+        previous = active.pop(guid, None)
+        if previous:
+            result.append(_instance(previous, time if event == "close" else None))
+        if is_effect_class(path):
+            if event == "open":
+                active[guid] = edge
+            elif not previous:
+                counts["closes_without_open"] += 1
+        elif path:
+            leaf = path.rsplit("/", 1)[-1].split(".")[-1]
+            if "tripwire_secondwire" in leaf.lower():
+                endpoints.add(guid)
+            elif path not in ABILITY_CLASSES and leaf.startswith(("GameObject_", "Patch_", "Projectile_", "Zone_")):
+                skipped[leaf].add(guid)
+    result.extend(_instance(row, None) for row in active.values())
+    result.sort(key=lambda r: (r["open_ms"], r["actor_net_guid"]))
+    counts["companion_ends"] = len(endpoints)
+    counts["keyword_candidates"] = sum(r["actor_category"] is None and r["class_path"] != ULT_ORB for r in result)
+    return Table(LAYOUT, result, dict(counts, skipped={key: len(hits) for key, hits in skipped.items()}))
+
+
+def _measurements(record):
+    check_typed_column(record, "value_str", "invalid movement projection")
+    value = record.get("value_str")
+    if record.get("object_net_guid") is not None or not isinstance(value, str):
+        raise InputError("no actor track")
+    if record["field_name"] != TRACK_FIELDS[0]:
+        point = finite_vector_text(value)
+        if point is None:
+            raise InputError("no smoke point")
+        return dict(zip("xyz", point, strict=True))
+    data = loads(value, preserve_negative_zero=True)
+    if type(data) is not dict:
+        raise InputError("invalid movement")
+    out = {}
+    for key, names, prefix in (("location", "xyz", ""), ("linear_velocity", "xyz", "v"),
+                               ("rotation", ("pitch", "yaw", "roll"), "")):
+        component = data.get(key)
+        if component is not None:
+            if not isinstance(component, dict) or not finite_measurements([component.get(k) for k in names]):
+                raise InputError("incomplete movement")
+            for axis in names:
+                number = float(component[axis])
+                if number != component[axis]:
+                    raise InputError("movement loses precision")
+                if axis not in {"pitch", "roll"}:
+                    out[prefix + axis] = number
+    return out
+
+
+def tracks(source: Export) -> Table:
+    output, missing = [], Counter()
+    required = ("time_ms", "packet_id", "actor_net_guid", "group_path", "field_name", "value_str")
+    optional = ("value_f64", "value_bool", "value_i64", "object_net_guid")
+    selected = source.records("fields", (*required, *optional), required=required, text=("field_name", "group_path"),
+                              select=match_labels("field_name", TRACK_FIELDS))
+    for index, row in selected:
+        require_u32_keys(index, row, "fields", *required[:3])
+        if not isinstance(row["group_path"], str):
+            raise InputError("missing actor track group")
+        label = row["group_path"].split(".")[-1].removesuffix("_ClassNetCache")
+        record = dict.fromkeys(("x", "y", "z", "vx", "vy", "vz", "yaw"))
+        record.update((k, row[k]) for k in required[:3])
+        record.update(class_name=label, source=row["field_name"].partition(".")[0])
+        try:
+            record.update(_measurements(row))
+        except (ValueError, OverflowError):
+            missing[label] += 1
+        output.append(record)
+    return Table(TRACK_LAYOUT, output, missing)
