@@ -1,0 +1,26 @@
+[build-system]
+build-backend = "maturin"
+requires = ["maturin==1.17.1"]
+
+[project]
+name = "vrfkit-py"
+dynamic = ["version"]
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE.md"]
+requires-python = ">=3.11,<3.15"
+classifiers = [
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Rust",
+]
+
+[tool.maturin]
+python-source = "python"
+module-name = "vrfkit._native"
+bindings = "pyo3"
+# Cargo path dependencies would expose local URLs in the generated SBOM.
+sbom = { rust = false }
