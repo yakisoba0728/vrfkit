@@ -1,0 +1,37 @@
+[workspace]
+resolver = "3"
+
+[package]
+name = "vrf-synth-suite"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.86"
+license = "Apache-2.0"
+publish = false
+description = "Synthetic replay generation, conformance and fixed-work CLI measurements"
+
+[[bin]]
+name = "vrf-synth"
+path = "src/main.rs"
+test = false
+
+[dependencies]
+vrf-base = { path = "../vrf-base", default-features = false }
+vrf-container = { path = "../vrf-container", default-features = false, features = ["oodle"] }
+vrf-records = { path = "../vrf-records", default-features = false }
+vrf-net = { path = "../vrf-net", default-features = false }
+vrf-decode = { path = "../vrf-decode", default-features = false }
+vrf-engine = { path = "../vrf-engine", default-features = false, features = ["native"] }
+vrf-export = { path = "../vrf-export", default-features = false }
+vrf-testkit = { path = "../../dev/vrf-testkit", default-features = false }
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
+flate2 = { version = "=1.2.0", default-features = false, features = ["rust_backend"] }
+arrow-array = "=59.1.0"
+parquet = { version = "=59.1.0", default-features = false, features = ["arrow", "zstd"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+debug = 1
