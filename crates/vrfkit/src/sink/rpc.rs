@@ -62,6 +62,7 @@ impl EffectMemo {
 
     fn decode(
         &mut self,
+        payloads: &mut PayloadPool,
         kind: EffectArrayKind,
         raw: &[u8],
         bits: u32,
@@ -73,7 +74,9 @@ impl EffectMemo {
             .lookup(kind, raw, bits)
             .and_then(|hit| hit.json.as_ref())
         {
-            return Ok(json.clone());
+            let mut text = payloads.text.pop().unwrap_or_default();
+            text.clone_from(json);
+            return Ok(text);
         }
         let json = decode_effect_blob_json(kind, raw, bits)?;
         if json.len() <= Self::MAX_JSON_BYTES {
@@ -501,7 +504,7 @@ impl ExportSink<'_> {
             self.check_rpc_param(call, &param, bit_count, payload);
             return;
         }
-        let raw_bits = copy_raw_bits(payload, bit_count);
+        let raw_bits = self.records.payloads.copy(payload, bit_count);
         let value = self.decode_rpc_param(call, &param, raw_bits.as_deref(), bit_count);
         if let Some(raw) = raw_bits.as_deref() {
             self.emit_rpc_param_children(
@@ -612,7 +615,12 @@ impl ExportSink<'_> {
             if let (Some(kind), Some(raw)) = (param.info.route.effect, raw_bits) {
                 // `bit_count`, not `raw.len() * 8`: the padding is not data.
                 value_str = self.stats.record_effect(
-                    self.channel_state.effects.decode(kind, raw, bit_count),
+                    self.channel_state.effects.decode(
+                        &mut self.records.payloads,
+                        kind,
+                        raw,
+                        bit_count,
+                    ),
                     &call.group,
                     &param.info.qualified,
                     bit_count,
@@ -993,13 +1001,58 @@ fn exact_array_values(
     Some(values)
 }
 
+type RawBits = SmallVec<[u8; 16]>;
+
+/// Reuse short out-of-line payloads after a reader callback returns. Table
+/// writers move rows out of the packet, leaving nothing to recycle. Keep at
+/// most eight exact-size buffers at each length from 17 to 48 bytes.
+#[derive(Debug, Default)]
+pub(super) struct PayloadPool {
+    sizes: [Vec<RawBits>; 32],
+    // Cache hits still need owned JSON. Keep up to 16 short string buffers.
+    text: Vec<String>,
+}
+
+impl PayloadPool {
+    fn bucket(&mut self, len: usize) -> Option<&mut Vec<RawBits>> {
+        self.sizes.get_mut(len.checked_sub(17)?)
+    }
+
+    pub(super) fn recycle(&mut self, fields: &mut Vec<vrf_export::FieldRecord>) {
+        // Pop in reverse so a repeated packet shape gets its buffers back
+        // in wire order. Writers have already taken their rows.
+        while let Some(row) = fields.pop() {
+            if let FieldValue::Str(mut text) = row.value {
+                if self.text.len() < 16 && text.capacity() <= EffectMemo::MAX_JSON_BYTES {
+                    text.clear();
+                    self.text.push(text);
+                }
+            }
+            let Some(raw) = row.raw_bits else { continue };
+            let Some(bucket) = self.bucket(raw.len()) else {
+                continue;
+            };
+            if bucket.len() < 8 && raw.capacity() == raw.len() {
+                bucket.push(raw);
+            }
+        }
+    }
+
+    pub(super) fn copy(&mut self, mut reader: BitReader<'_>, bits: u32) -> Option<RawBits> {
+        let len = (bits as usize).div_ceil(8);
+        if let Some(mut raw) = self.bucket(len).and_then(Vec::pop) {
+            // A successful copy overwrites every byte and clears high padding.
+            reader.copy_bits_to(&mut raw, u64::from(bits)).ok()?;
+            return Some(raw);
+        }
+        copy_raw_bits(reader, bits)
+    }
+}
+
 /// Copy `bit_count` bits out of `reader` into a fresh byte buffer. `None` for a
 /// zero-bit field -- an empty blob is not "no payload" to the valplay adapter,
 /// whose capture predicate keys on `raw_bits` -- and for a short reader.
-pub(super) fn copy_raw_bits(
-    mut reader: BitReader<'_>,
-    bit_count: u32,
-) -> Option<SmallVec<[u8; 16]>> {
+pub(super) fn copy_raw_bits(mut reader: BitReader<'_>, bit_count: u32) -> Option<RawBits> {
     if bit_count == 0 {
         return None;
     }
@@ -1306,7 +1359,8 @@ mod tests {
 
     #[test]
     fn raw_copies_match_individual_bits_at_every_alignment() {
-        let mut data = [0u8; 33];
+        let mut pool = super::PayloadPool::default();
+        let mut data = [0u8; 50];
         for (i, byte) in data.iter_mut().enumerate() {
             *byte = (i as u8).wrapping_mul(157).wrapping_add(73);
         }
@@ -1325,6 +1379,16 @@ mod tests {
                 let raw = copy_raw_bits(source.clone(), width as u32).unwrap();
                 assert_eq!(raw.as_slice(), expected, "offset {offset}, width {width}");
                 assert_eq!(raw.spilled(), width > 128);
+                if let Some(bucket) = pool.bucket(raw.len()) {
+                    let mut stale = raw;
+                    stale.fill(0xff);
+                    bucket.push(stale);
+                    let reused = pool.copy(source.clone(), width as u32).unwrap();
+                    assert_eq!(reused.as_slice(), expected);
+                    pool.bucket(reused.len()).unwrap().push(reused);
+                    assert!(pool.copy(source.clone(), width as u32 + 1).is_none());
+                    pool.bucket(width.div_ceil(8)).unwrap().clear();
+                }
                 assert!(copy_raw_bits(source, width as u32 + 1).is_none());
             }
         }
@@ -1623,10 +1687,49 @@ mod tests {
     }
 
     #[test]
+    fn packet_pool_caps_each_size_and_reuses_text_only_for_a_cache_hit() {
+        let (raw, bits) = float_effect(1.5);
+        let mut body = vrf_testkit::unpack(&raw);
+        body.truncate(bits as usize);
+        let (mut rows, _, _) = parse_both("PlayEffect", "FloatValues", &body);
+        let mut field = rows.fields.pop().unwrap();
+        field.value = vrf_export::FieldValue::Str("old".repeat(20));
+        let pool = &mut rows.payloads;
+        let mut fields = vec![field.clone(); 24];
+        for row in &mut fields {
+            row.raw_bits = Some(smallvec::smallvec![0; 24]);
+        }
+        pool.recycle(&mut fields);
+        assert!(fields.is_empty());
+        assert_eq!(pool.bucket(24).unwrap().len(), 8);
+        assert_eq!(pool.text.len(), 16);
+        let spare = pool.text.last().unwrap().as_ptr();
+
+        let mut memo = EffectMemo::default();
+        let fresh = memo
+            .decode(pool, EffectArrayKind::Float, &raw, bits)
+            .unwrap();
+        assert_eq!(pool.text.len(), 16);
+        let hit = memo
+            .decode(pool, EffectArrayKind::Float, &raw, bits)
+            .unwrap();
+        assert_eq!(hit.as_ptr(), spare);
+        assert_eq!(hit, fresh);
+        assert_eq!(pool.text.len(), 15);
+
+        field.raw_bits = Some(smallvec::smallvec![0; 49]);
+        field.value = vrf_export::FieldValue::Str("x".repeat(EffectMemo::MAX_JSON_BYTES + 1));
+        pool.recycle(&mut vec![field]);
+        assert!(pool.bucket(49).is_none());
+        assert_eq!(pool.text.len(), 15);
+    }
+
+    #[test]
     fn an_effect_hit_requires_the_same_kind_bits_and_bytes() {
         use EffectArrayKind::{Float, Object};
         let (raw, bits) = float_effect(1.5);
         let mut memo = EffectMemo::default();
+        let mut payloads = super::PayloadPool::default();
         let expected = r#"[{"tag":1,"value":1.5}]"#;
         let window = || vrf_bitio::BitReader::new(&raw);
         memo.validate(Float, window()).unwrap();
@@ -1635,21 +1738,27 @@ mod tests {
             memo.validate(Float, window().sub_reader(u64::from(bits - 1)).unwrap())
                 .is_err()
         );
-        assert_eq!(memo.decode(Float, &raw, bits).unwrap(), expected);
+        assert_eq!(
+            memo.decode(&mut payloads, Float, &raw, bits).unwrap(),
+            expected
+        );
         assert_eq!(memo.0.len(), 1);
         // The same four bytes under the object grammar leave payload bits.
         assert!(matches!(
-            memo.decode(Object, &raw, bits),
+            memo.decode(&mut payloads, Object, &raw, bits),
             Err(EffectBlobError::PayloadUnderread { .. })
         ));
-        assert!(memo.decode(Float, &raw, bits - 1).is_err());
+        assert!(memo.decode(&mut payloads, Float, &raw, bits - 1).is_err());
         let (nan, _) = float_effect(f32::NAN);
         assert!(matches!(
-            memo.decode(Float, &nan, bits),
+            memo.decode(&mut payloads, Float, &nan, bits),
             Err(EffectBlobError::NonFiniteFloat { .. })
         ));
         assert_eq!(memo.0.len(), 1);
-        assert_eq!(memo.decode(Float, &raw, bits).unwrap(), expected);
+        assert_eq!(
+            memo.decode(&mut payloads, Float, &raw, bits).unwrap(),
+            expected
+        );
     }
 
     #[test]
@@ -1657,10 +1766,11 @@ mod tests {
         use EffectArrayKind::Float;
         let (mut raw, bits) = float_effect(2.0);
         let mut memo = EffectMemo::default();
+        let mut payloads = super::PayloadPool::default();
         for size in [64, 65, EffectMemo::MAX_PAYLOAD_BYTES] {
             raw.resize(size, 0);
             assert!(memo.lookup(Float, &raw, bits).is_none());
-            let json = memo.decode(Float, &raw, bits).unwrap();
+            let json = memo.decode(&mut payloads, Float, &raw, bits).unwrap();
             let cloned = memo.clone();
             let entry = cloned.lookup(Float, &raw, bits).unwrap();
             assert_eq!(entry.json.as_ref(), Some(&json));
@@ -1674,24 +1784,36 @@ mod tests {
     fn the_effect_memo_bounds_payload_result_and_entry_count() {
         use EffectArrayKind::{Float, Object, Vector};
         let mut memo = EffectMemo::default();
+        let mut payloads = super::PayloadPool::default();
         let (mut raw, bits) = float_effect(2.0);
         raw.resize(EffectMemo::MAX_PAYLOAD_BYTES + 1, 0);
         assert_eq!(
-            memo.decode(Float, &raw, bits).unwrap(),
+            memo.decode(&mut payloads, Float, &raw, bits).unwrap(),
             r#"[{"tag":1,"value":2}]"#
         );
         let (sparse, bits) = BitWriter::new().int_packed(8).int_packed(0).finish();
-        assert!(memo.decode(Object, &sparse, bits).unwrap().len() > EffectMemo::MAX_JSON_BYTES);
+        assert!(
+            memo.decode(&mut payloads, Object, &sparse, bits)
+                .unwrap()
+                .len()
+                > EffectMemo::MAX_JSON_BYTES
+        );
         let (empty, bits) = BitWriter::new().int_packed(0).int_packed(0).finish();
-        assert_eq!(memo.decode(Vector, &empty, bits).unwrap(), "[]");
+        assert_eq!(
+            memo.decode(&mut payloads, Vector, &empty, bits).unwrap(),
+            "[]"
+        );
         assert!(memo.0.is_empty());
         for n in 0..=EffectMemo::MAX_ENTRIES {
             let (raw, bits) = float_effect(n as f32);
-            let json = memo.decode(Float, &raw, bits).unwrap();
+            let json = memo.decode(&mut payloads, Float, &raw, bits).unwrap();
             assert_eq!(json, format!(r#"[{{"tag":1,"value":{n}}}]"#));
             assert!(memo.0.len() <= EffectMemo::MAX_ENTRIES);
         }
-        assert_eq!(memo.decode(Object, &empty, bits).unwrap(), "[]");
+        assert_eq!(
+            memo.decode(&mut payloads, Object, &empty, bits).unwrap(),
+            "[]"
+        );
         assert!(memo.0.contains_key(empty.as_slice()));
     }
 

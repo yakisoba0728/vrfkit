@@ -545,6 +545,7 @@ pub(crate) enum MovementCapture {
 #[derive(Debug, Default)]
 pub struct RecordBuffers {
     pub fields: Vec<FieldRecord>,
+    payloads: rpc::PayloadPool,
     pub wire: Option<Box<crate::wire::Capture>>,
     pub movement: Vec<MovementRecord>,
     /// Decoded without materializing rows in diagnostics and counts mode.
@@ -633,7 +634,7 @@ impl<'a> ExportSink<'a> {
         records: &'a mut RecordBuffers,
         stats: &'a mut ExportStats,
     ) -> Self {
-        records.fields.clear();
+        records.payloads.recycle(&mut records.fields);
         if let Some(wire) = &mut records.wire {
             wire.clear_packet();
         }
@@ -938,6 +939,24 @@ mod test_fixtures {
                 &mut self.stats,
             )
         }
+    }
+
+    #[test]
+    fn packet_reuse_overwrites_the_whole_payload_including_padding() {
+        let mut rig = Rig::default();
+        let mut sink = rig.sink();
+        sink.test_field(0, &[0xff; 24], 192);
+        let first = sink.records.fields[0].raw_bits.as_ref().unwrap().as_ptr();
+
+        let mut sink = rig.sink();
+        sink.test_field(0, &[0xff; 24], 185);
+        sink.test_field(0, &[0; 24], 192);
+        let fields = &sink.records.fields;
+        let reused = fields[0].raw_bits.as_ref().unwrap();
+        assert_eq!(reused.as_ptr(), first);
+        assert_eq!(&reused[..23], &[0xff; 23]);
+        assert_eq!(reused[23], 1);
+        assert_eq!(fields[1].raw_bits.as_deref(), Some(&[0; 24][..]));
     }
 
     #[test]

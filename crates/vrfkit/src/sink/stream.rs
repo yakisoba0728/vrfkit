@@ -183,7 +183,7 @@ impl FieldSink for ExportSink<'_> {
             );
             return;
         }
-        let raw_bits = copy_raw_bits(reader, bit_count);
+        let raw_bits = self.records.payloads.copy(reader, bit_count);
 
         // A routed parent still keeps its own row and original payload.
         if let (Some(expansion), Some(name), Some(raw)) =
