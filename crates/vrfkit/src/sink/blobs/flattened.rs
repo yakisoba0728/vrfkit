@@ -284,8 +284,7 @@ fn measured_array_bits(
         stats.array.errors += 1;
         return None;
     }
-    // The sole measured empty variant: capacity one, the index-zero terminator
-    // and an opaque zero byte. A literal, not a relaxation.
+    // The sole measured empty form has capacity 1, an index-0 terminator and an opaque zero byte.
     if route == MeasuredArrayRoute::TrackedRewards && bit_count == 24 && raw == [2, 0, 0] {
         stats.tracked_rewards_opaque_empty_variants += 1;
         return None;

@@ -1,5 +1,7 @@
 //! Slice and file chunk sources shared by the Reader and CLI decode passes.
 
+#[cfg(feature = "vrfview-browser")]
+pub(crate) mod bounded;
 pub mod index;
 
 use std::fs::File;
@@ -15,6 +17,22 @@ use vrf_container::{
 
 use crate::error::{CliError, io_at, open_input};
 use crate::pass::{Chunk, Replay};
+use crate::{
+    ReadError, ReadOptions, ReplayReader, ReplaySummary,
+    gameplay::{MatchBuilder, MatchError, MatchSummary},
+};
+
+/// Collect the same match and private replay summary as [`crate::gameplay::read_path`]
+/// from borrowed replay bytes. No filesystem access is needed.
+pub fn read_gameplay(data: &[u8]) -> Result<(MatchSummary, ReplaySummary), ReadError<MatchError>> {
+    let mut builder = MatchBuilder::default();
+    let options = ReadOptions::default()
+        .with_wire_routes(MatchBuilder::WIRE_ROUTES)
+        .with_movement_rows(false);
+    let replay = ReplayReader.read_with_options(data, options, |e| builder.observe(&e))?;
+    let game = builder.finish(&replay).map_err(ReadError::Consumer)?;
+    Ok((game, replay))
+}
 
 pub(crate) struct FileInput {
     path: PathBuf,
@@ -132,13 +150,35 @@ pub(crate) fn for_each_chunk(
     replay: &Replay<'_>,
     mut on_chunk: impl FnMut(Chunk<'_>) -> Result<(), CliError>,
 ) -> Result<u64, CliError> {
-    let cursor = || Cursor::Slice(ChunkIterator::new(data, replay.first_chunk), data);
-    cursor().walk(
-        Some(cursor()),
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    {
+        walk_slice_serial(data, replay, &mut on_chunk)
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    {
+        let cursor = || Cursor::Slice(ChunkIterator::new(data, replay.first_chunk), data);
+        cursor().walk(
+            Some(cursor()),
+            replay,
+            true,
+            &mut |_, _| Ok(()),
+            &mut on_chunk,
+        )
+    }
+}
+
+#[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown")))]
+fn walk_slice_serial(
+    data: &[u8],
+    replay: &Replay<'_>,
+    on_chunk: &mut dyn FnMut(Chunk<'_>) -> Result<(), CliError>,
+) -> Result<u64, CliError> {
+    Cursor::Slice(ChunkIterator::new(data, replay.first_chunk), data).deliver(
         replay,
         true,
         &mut |_, _| Ok(()),
-        &mut on_chunk,
+        on_chunk,
+        None,
     )
 }
 
@@ -226,61 +266,78 @@ impl Cursor<'_> {
     /// A rendezvous keeps the helper at most one decoded chunk ahead. The
     /// receiver must drop inside the scope even on consumer failure.
     fn walk(
-        mut self,
+        self,
         ahead: Option<Self>,
         replay: &Replay<'_>,
         checkpoints: bool,
         progress: &mut dyn FnMut(u64, u64) -> Result<(), CliError>,
         on_chunk: &mut dyn FnMut(Chunk<'_>) -> Result<(), CliError>,
     ) -> Result<u64, CliError> {
+        let Some(ahead) = ahead else {
+            return self.deliver(replay, checkpoints, progress, on_chunk, None);
+        };
         thread::scope(|scope| {
-            let rx = if let Some(ahead) = ahead {
-                let (tx, rx) = sync_channel(0);
-                thread::Builder::new().spawn_scoped(scope, move || {
-                    if let Err(error) = ahead.prefetch(replay, &tx) {
-                        let _ = tx.send(Err(error));
-                    }
-                })?;
-                Some(rx)
-            } else {
-                None
-            };
-            let mut unknown = 0;
-            let mut buf = Vec::new();
-            while let Some((kind, body)) = self.next()? {
-                match kind {
-                    ChunkType::ReplayData => {
-                        if let Some(chunks) = &rx {
-                            body.skip()?;
-                            let (plain, unused) = chunks.recv().map_err(|_| {
-                                CliError::Usage("the decompression thread stopped".into())
-                            })??;
-                            on_chunk(Chunk::ReplayData(&plain, unused))?;
-                        } else {
-                            let unused = body.inflate(replay, &mut buf)?;
-                            on_chunk(Chunk::ReplayData(&buf, unused))?;
-                        }
-                    }
-                    ChunkType::Event => on_chunk(Chunk::Event(body.read(&mut buf)?))?,
-                    ChunkType::Checkpoint if checkpoints => {
-                        on_chunk(Chunk::Checkpoint(body.read(&mut buf)?))?
-                    }
-                    ChunkType::Checkpoint => {
-                        body.skip()?;
-                        on_chunk(Chunk::Checkpoint(&[]))?;
-                    }
-                    ChunkType::Unknown(_) => {
-                        body.skip()?;
-                        unknown += 1;
-                    }
-                    ChunkType::Header => body.skip()?,
+            let (tx, rx) = sync_channel(0);
+            thread::Builder::new().spawn_scoped(scope, move || {
+                if let Err(error) = ahead.prefetch(replay, &tx) {
+                    let _ = tx.send(Err(error));
                 }
-                if let Self::File(file) = &self {
-                    progress(file.position, file.len)?;
-                }
-            }
-            Ok(unknown)
+            })?;
+            self.deliver(
+                replay,
+                checkpoints,
+                progress,
+                on_chunk,
+                Some(&|| {
+                    rx.recv().unwrap_or_else(|_| {
+                        Err(CliError::Usage("the decompression thread stopped".into()))
+                    })
+                }),
+            )
         })
+    }
+
+    fn deliver(
+        mut self,
+        replay: &Replay<'_>,
+        checkpoints: bool,
+        progress: &mut dyn FnMut(u64, u64) -> Result<(), CliError>,
+        on_chunk: &mut dyn FnMut(Chunk<'_>) -> Result<(), CliError>,
+        prefetched: Option<&dyn Fn() -> Decompressed>,
+    ) -> Result<u64, CliError> {
+        let mut unknown = 0;
+        let mut buf = Vec::new();
+        while let Some((kind, body)) = self.next()? {
+            match kind {
+                ChunkType::ReplayData => {
+                    if let Some(next) = prefetched {
+                        body.skip()?;
+                        let (plain, unused) = next()?;
+                        on_chunk(Chunk::ReplayData(&plain, unused))?;
+                    } else {
+                        let unused = body.inflate(replay, &mut buf)?;
+                        on_chunk(Chunk::ReplayData(&buf, unused))?;
+                    }
+                }
+                ChunkType::Event => on_chunk(Chunk::Event(body.read(&mut buf)?))?,
+                ChunkType::Checkpoint if checkpoints => {
+                    on_chunk(Chunk::Checkpoint(body.read(&mut buf)?))?
+                }
+                ChunkType::Checkpoint => {
+                    body.skip()?;
+                    on_chunk(Chunk::Checkpoint(&[]))?;
+                }
+                ChunkType::Unknown(_) => {
+                    body.skip()?;
+                    unknown += 1;
+                }
+                ChunkType::Header => body.skip()?,
+            }
+            if let Self::File(file) = &self {
+                progress(file.position, file.len)?;
+            }
+        }
+        Ok(unknown)
     }
 }
 
@@ -401,8 +458,8 @@ mod tests {
         data.extend(chunk(2, b"cp"));
         data.extend(chunk(3, b""));
         data.extend(data_chunk(b"short", 3));
-        std::fs::write(&path, data).unwrap();
-        for serial in [true, false] {
+        std::fs::write(&path, &data).unwrap();
+        for (slice, serial) in [(true, true), (true, false), (false, true), (false, false)] {
             let (preamble, input) = FileInput::open(&path).unwrap();
             let replay = Replay::new(&preamble);
             let mut index = 0;
@@ -418,9 +475,12 @@ mod tests {
                 index += 1;
                 Ok(())
             };
-            let unknown = input
-                .walk(&replay, true, serial, &mut |_, _| Ok(()), &mut check)
-                .unwrap();
+            let unknown = match (slice, serial) {
+                (true, true) => walk_slice_serial(&data, &replay, &mut check),
+                (true, false) => for_each_chunk(&data, &replay, &mut check),
+                (false, _) => input.walk(&replay, true, serial, &mut |_, _| Ok(()), &mut check),
+            }
+            .unwrap();
             assert_eq!((unknown, index), (0, 5));
         }
     }

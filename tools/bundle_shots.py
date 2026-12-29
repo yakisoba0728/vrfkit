@@ -122,7 +122,6 @@ def _parse_rotation(val, tally=None) -> dict:
     return {"pitch": 0, "yaw": 0, "roll": 0}
 
 
-# NetGUID outer-chain resolution (weapon identity and fire mode)
 def _has_alternate_marker(value) -> bool:
     if not isinstance(value, str) or not value:
         return False
@@ -425,7 +424,6 @@ def _shot_geometry(params, handle):
     return _decode_rotation_short(raw, bits)
 
 
-# Shot events
 class EffectBlob(NamedTuple):
     """One undecoded value array and the bit length the parser declared:
     len(data) * 8 would decode up to 7 padding bits as data."""
@@ -575,7 +573,6 @@ def build_shot_event(
         "time_ms": time_ms,
         "packet_id": packet_id,
         "actor_net_guid": actor_net_guid,
-        # fields.parquet's values, as the reference has them.
         "object_net_guid": object_net_guid,
         "channel": channel_index,
         "shot": shot,

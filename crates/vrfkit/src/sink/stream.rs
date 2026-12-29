@@ -1200,6 +1200,26 @@ mod tests {
         }
     }
 
+    #[track_caller]
+    fn assert_preserved_tail(sink: &mut ExportSink<'_>, actor: NetworkGuid, tail: &[bool]) {
+        let raw = pack(tail);
+        let reader = BitReader::with_bit_len(&raw, tail.len() as u64).unwrap();
+        let bits = tail.len() as u32;
+        assert_eq!(
+            sink.on_rep_layout_tail(actor, bits, reader),
+            RepLayoutTailOutcome::Preserved {
+                cause: StreamFailureCause::UnverifiedRepLayoutTail,
+            }
+        );
+        let row = sink.records.fields.last().unwrap();
+        assert_eq!(
+            row.field_name.as_deref(),
+            Some(UNPARSED_REP_LAYOUT_TAIL_FIELD_NAME)
+        );
+        assert_eq!(row.bit_count, bits);
+        assert_eq!(row.raw_bits.as_deref(), Some(raw.as_slice()));
+    }
+
     #[test]
     fn matching_tail_shape_without_raw_component_provenance_stays_whole_and_raw() {
         let body = [true, false, true, false, true, false, true, false, true];
@@ -1215,7 +1235,7 @@ mod tests {
         let bits = tail.len() as u32;
         sink.on_content_block(3, actor, &subobject_block(145, true));
         assert_eq!(
-            sink.on_rep_layout_tail(actor, bits, reader.clone()),
+            sink.on_rep_layout_tail(actor, bits, reader),
             RepLayoutTailOutcome::Decoded { rpc_count: 1 }
         );
 
@@ -1225,20 +1245,8 @@ mod tests {
         actor_header.object_net_guid = NetworkGuid(145);
         for header in [subobject_block(144, true), actor_header] {
             sink.on_content_block(3, actor, &header);
-            assert_eq!(
-                sink.on_rep_layout_tail(actor, bits, reader.clone()),
-                RepLayoutTailOutcome::Preserved {
-                    cause: StreamFailureCause::UnverifiedRepLayoutTail,
-                }
-            );
-            let row = sink.records.fields.last().unwrap();
-            assert_eq!(
-                row.field_name.as_deref(),
-                Some(UNPARSED_REP_LAYOUT_TAIL_FIELD_NAME)
-            );
-            assert_eq!(row.bit_count, bits);
-            assert_eq!(row.raw_bits.as_deref(), Some(tail_bytes.as_slice()));
-            assert_untyped(row);
+            assert_preserved_tail(&mut sink, actor, &tail);
+            assert_untyped(sink.records.fields.last().unwrap());
         }
         assert_eq!(sink.records.fields.len(), 3);
         assert_eq!(sink.stats.rep_layout_cnc_tails_decoded, 1);
@@ -1256,25 +1264,7 @@ mod tests {
         let mut sink = abilities_block(&mut rig, true);
 
         for tail in [&two_rpcs, &false_flag] {
-            let raw = pack(tail);
-            let outcome = sink.on_rep_layout_tail(
-                NetworkGuid(89),
-                tail.len() as u32,
-                BitReader::with_bit_len(&raw, tail.len() as u64).unwrap(),
-            );
-            assert_eq!(
-                outcome,
-                RepLayoutTailOutcome::Preserved {
-                    cause: StreamFailureCause::UnverifiedRepLayoutTail,
-                }
-            );
-            let row = sink.records.fields.last().unwrap();
-            assert_eq!(
-                row.field_name.as_deref(),
-                Some(UNPARSED_REP_LAYOUT_TAIL_FIELD_NAME)
-            );
-            assert_eq!(row.bit_count, tail.len() as u32);
-            assert_eq!(row.raw_bits.as_deref(), Some(raw.as_slice()));
+            assert_preserved_tail(&mut sink, NetworkGuid(89), tail);
         }
         assert_eq!(sink.stats.rep_layout_cnc_tails_decoded, 0);
         assert_eq!(sink.stats.rep_layout_cnc_tails_preserved, 2);

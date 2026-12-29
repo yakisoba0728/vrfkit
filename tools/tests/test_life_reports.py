@@ -1,9 +1,6 @@
 """Independent report and game-state evidence for resurrection."""
 from __future__ import annotations
 
-import pyarrow as pa
-import pyarrow.parquet as pq
-
 import support
 from life_fixtures import RAISE, roster
 import life_reports as rep
@@ -31,8 +28,7 @@ class ReportTests(support.TempDirTestCase):
     def read(self, r, rows, times=None):
         out = self.tmp()
         blank = field_row(group_path="other", field_name="unrelated", packet_id=17, time_ms=240)
-        pq.write_table(pa.Table.from_pylist([blank]*20+rows, schema=FIELD_SCHEMA), out/"fields.parquet",
-                       row_group_size=7)
+        support.write_rows(out / "fields.parquet", [blank] * 20 + rows, FIELD_SCHEMA, row_group_size=7)
         return list(rep.read(out, r, {250} if times is None else times))
 
     def test_null_report_clock_is_input_error(self):

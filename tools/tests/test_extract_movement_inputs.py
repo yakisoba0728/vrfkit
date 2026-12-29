@@ -1,16 +1,8 @@
 """Exercise movement reports through a byte stream, synthetic exports and staging."""
 from __future__ import annotations
 
-from contextlib import redirect_stderr, redirect_stdout
-import io
 import json
-from pathlib import Path
-import tempfile
-import unittest
 from unittest.mock import patch
-
-import pyarrow as pa
-import pyarrow.parquet as pq
 
 import support  # Puts tools/ on sys.path.
 from atomic_io import sha256_file
@@ -42,11 +34,9 @@ def report(root, name):
     return [json.loads(line) for line in (root / (name + ".ndjson")).read_text(encoding="utf-8").splitlines()]
 
 
-class InputReportTests(unittest.TestCase):
+class InputReportTests(support.TempDirTestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name)
+        self.root = self.tmp()
         self.export, self.out = self.root / "export", self.root / "out"
         self.reader, self.replay = self.root / "reader", self.root / "replay"
         self.reader.write_bytes(b"local reader")
@@ -54,9 +44,9 @@ class InputReportTests(unittest.TestCase):
         self.export.mkdir()
         pipe.table(self.export, MOVES)
         actors = [f.actor(34, f.OWNER, 22), f.actor()]
-        pq.write_table(pa.Table.from_pylist(actors), self.export / "actors.parquet")
+        support.write_rows(self.export / "actors.parquet", actors)
         guids = [dict(net_guid=g, path=path, outer_net_guid=o) for g, (path, o) in fx.REG.items()]
-        pq.write_table(pa.Table.from_pylist(guids), self.export / "net_guids.parquet")
+        support.write_rows(self.export / "net_guids.parquet", guids)
         self.decl = f.groups() | fx.DECL | {f.BODY: {58: ("bCrouchHeld", 1111509696),
                                                      30: ("ReplicatedMovementMode", 2666583754)}}
         self.fields = [field_row(f.write(), time_ms=75, packet_id=9), *fx.cue(),
@@ -66,24 +56,18 @@ class InputReportTests(unittest.TestCase):
 
     def save(self):
         meta = pipe.manifest(3)
-        meta["net_field_export_groups"] = [
-            {"path": group, "fields": [dict(handle=h, name=k, compatible_checksum=v) for h, (k, v) in slots.items()]}
-            for group, slots in self.decl.items()]
-        (self.export / "manifest.json").write_text(json.dumps(meta), encoding="utf-8")
-        pq.write_table(pa.Table.from_pylist(self.fields, schema=FIELD_SCHEMA),
-                       self.export / "fields.parquet", row_group_size=2)
+        meta["net_field_export_groups"] = support.declaration_groups(self.decl)
+        support.write_manifest(self.export, meta)
+        support.write_rows(self.export / "fields.parquet", self.fields, FIELD_SCHEMA, row_group_size=2)
 
     def extract(self):
         with patch("movement_wire.subprocess.Popen", return_value=pipe.Reader(self.source)):
             return app.extract(self.replay, self.reader, self.export, self.out)
 
     def cli(self):
-        stdout, stderr = io.StringIO(), io.StringIO()
-        with (redirect_stdout(stdout), redirect_stderr(stderr),
-              patch("movement_wire.subprocess.Popen", return_value=pipe.Reader(self.source))):
-            status = app.main(["--export-dir", str(self.export), "--replay", str(self.replay),
-                               "--reader", str(self.reader), "--out-dir", str(self.out)])
-        return status, stdout.getvalue(), stderr.getvalue()
+        with patch("movement_wire.subprocess.Popen", return_value=pipe.Reader(self.source)):
+            return support.run_cli(app.main, "--export-dir", self.export, "--replay", self.replay,
+                                   "--reader", self.reader, "--out-dir", self.out)
 
     def test_fields_projection_clocks_and_stationary_marker(self):
         r = self.extract()

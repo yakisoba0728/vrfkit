@@ -82,7 +82,8 @@ pub(in crate::wire) struct Layout {
 }
 
 impl Layout {
-    pub(super) fn new(version: &str, common: bool) -> Self {
+    pub(in crate::wire) fn new(version: &str) -> Self {
+        let common = super::character_build(version);
         Self {
             bare: common || version == "13.00",
             common,
@@ -134,9 +135,16 @@ impl Layout {
             return Err(Error::Unmeasured);
         }
         let (handle, name) = source.identity();
+        // The retained original is available independently of the opt-in
+        // child observation. It carries its own complete ClassNetCache header.
+        let original = source == AbilitiesAndBuffs
+            && row.group_path.as_ref() == ABILITIES_AND_BUFFS_COMPONENT
+            && row.field_name.as_deref() == Some(UNRESOLVED)
+            && row.handle == u32::MAX
+            && envelope.is_none();
         require(
-            GameplayEffectSource::identify(row) == Some(source)
-                && row.handle == handle
+            (original
+                || GameplayEffectSource::identify(row) == Some(source) && row.handle == handle)
                 && row.compatible_checksum.is_none()
                 && row.value.is_none()
                 && (!source.is_trap() || trap_class == Some(TRAP_CLASS))
@@ -159,6 +167,9 @@ impl Layout {
                 effects::decode(raw, row.bit_count, Window::Body)?
             }
             (Named, None) => effects::decode(raw, row.bit_count, Window::Body)?,
+            (AbilitiesAndBuffs, None) if original => {
+                effects::decode(raw, row.bit_count, Window::ClassNetCache)?
+            }
             (RepLayoutTail | WallTrap | WallTrapTail, None) => {
                 effects::decode(raw, row.bit_count, Window::ClassNetCache)?
             }

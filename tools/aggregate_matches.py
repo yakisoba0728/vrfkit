@@ -531,11 +531,11 @@ def gameplay(path, snapshot, secret):
 # match_report.py, confirmed-result schema 1. SHA-256 of the canonical,
 # closed source_sha256 map from domain_report.source_files("match_report.py").
 # Review the producer and its projections before registering any new digest.
-REPORT_SOURCE = "eb31097e4fd1e903d3c6579993a4c8b14c60853b2c9810eaf176a73744622fdd"
+REPORT_SOURCE = "849b2eefcd1d3cadf0737ea7a84e004a61abe772e593f74dbfe63d91a07dd355"
 REPORT_SOURCES = frozenset((
     REPORT_SOURCE,
     # Identical 70-module closure under Windows Git CRLF checkout.
-    "538958211bdb7fd07e676034716bc29f80f3fa3bdcdeb0fa4990074bd24947a1",
+    "01fd839d18a4e2f1c223a70a71fb87be76e1c9c6e07581cb73bb0f0985c1b5ff",
 ))
 INPUTS = ("manifest.json", "fields.parquet", "net_guids.parquet", "actors.parquet", "events.parquet")
 STREAMS = ("rounds", "contacts", "trades", "signals", "scoreboard", "ultimate_events", "rejections")

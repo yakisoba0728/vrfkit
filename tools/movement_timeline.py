@@ -177,8 +177,7 @@ class Timeline:
                 and previous["valid"] and current["valid"]):
             distance = math.dist(current["position_cm"], previous["position_cm"])
             if current["optional_byte"] is not None:
-                # For this difference only, use zero at an omitted start.
-                # Both original optional values remain visible to the caller.
+                # Only the difference uses zero for a missing start. Both inputs stay optional.
                 delta = current["optional_byte"] - (previous["optional_byte"] or 0)
         return dict(previous=previous, current=current, displacement_cm=distance, posture_step=delta)
 

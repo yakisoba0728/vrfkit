@@ -6,10 +6,7 @@ import math
 import struct
 import unittest
 
-import pyarrow as pa
-import pyarrow.parquet as pq
-
-from support import run_cli
+from support import declaration_groups, run_cli, write_manifest, write_rows
 import test_extract_spike_interactions as attempts
 from movement_evidence import Actors
 import spike_clock as clock
@@ -153,13 +150,10 @@ class TimelineTests(unittest.TestCase):
 class BeepCliTests(attempts.SpikeFixture):
     def source(self, rows):
         root = self.write([*self.base_rows(), *rows])
-        path = root / "manifest.json"
-        manifest = json.loads(path.read_bytes())
-        manifest["net_field_export_groups"] = [
-            dict(path=p, fields=[dict(handle=h, name=n, compatible_checksum=c) for h, (n, c) in group.items()])
-            for p, group in DECL.items()]
-        path.write_text(json.dumps(manifest), encoding="utf-8")
-        pq.write_table(pa.Table.from_pylist([ACTOR]), root / "actors.parquet")
+        manifest = json.loads((root / "manifest.json").read_bytes())
+        manifest["net_field_export_groups"] = declaration_groups(DECL)
+        write_manifest(root, manifest)
+        write_rows(root / "actors.parquet", [ACTOR])
         return root
 
     def test_include_state_and_bracket_on_request_only(self):

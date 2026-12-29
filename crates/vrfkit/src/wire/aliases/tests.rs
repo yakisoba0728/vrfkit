@@ -1,6 +1,7 @@
 use super::*;
 use crate::{
     FieldValue,
+    gameplay::tests::set_field,
     wire::tests::{declare, field},
 };
 use catalog::{GUN, LEGACY_GUN, SECTION};
@@ -83,6 +84,38 @@ fn alive_keeps_raw_zero_and_requires_local_component_and_declaration() {
     declare(&mut cache, 2, &r.group_path, 2, &[("Other", 1)]);
     assert_eq!(check(&cache, &r), Some(Err(Error::Declaration)));
     assert!(Decoder::for_branch("13.10").is_none());
+}
+
+#[test]
+fn global_1311_requires_the_exact_boolean_and_instance() {
+    let d = Decoder::for_branch("++Ares-Core+release-13.11").unwrap();
+    for (name, path, signature, expected) in [
+        (
+            "InternalBool_NeedsToConsumePoints",
+            "/Game/Characters/States/InternalBool_StateComponent.InternalBool_StateComponent_C",
+            ("InternalBool", 3345644790),
+            Value::InternalBool(false),
+        ),
+        (
+            "DamageHandlerComponent",
+            "/Script/ShooterGame.DamageableComponent",
+            ("bAlive", 622178691),
+            Value::Alive(false),
+        ),
+    ] {
+        let (mut cache, mut row) = fixture(name, 2, path, signature, &[0]);
+        row.bit_count = 1;
+        let read = |c: &NetGuidCache, r: &FieldRecord, s| {
+            d.decode(PacketSchema(c), r, s).unwrap().map(|c| c.value)
+        };
+        assert_eq!(read(&cache, &row, Scope::Main), Ok(expected));
+        assert_eq!(read(&cache, &row, Scope::Checkpoint), Ok(expected));
+        row.object_net_guid = Some(8);
+        assert_eq!(read(&cache, &row, Scope::Main), Err(Error::Component));
+        row.object_net_guid = Some(6);
+        set_field(&mut cache, 1, 2, signature.0, signature.1 + 1);
+        assert_eq!(read(&cache, &row, Scope::Main), Err(Error::Declaration));
+    }
 }
 
 #[test]

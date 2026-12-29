@@ -21,6 +21,12 @@ macro_rules! roots {
 }
 
 roots! {
+    94312920 => "SlotModifiers",
+    2128990497 => "Begin VFX Particle Info",
+    641767524 => "Duration VFX Particle Info",
+    1307891182 => "End Ground VFX Particle Info",
+    3082188509 => "End VFX Particle Info",
+    1006746728 => "Get Damage VFX Particle Info",
     3363157907 => "Rounds",
     1349268968 => "AllPlayersObfuscatedPlayerInformation",
     1493759848 => "KillData",
@@ -140,6 +146,15 @@ impl Walk<'_> {
         if expected.is_some_and(|n| n != crc) {
             return Err(Error::Declaration);
         }
+        // The generated container name participates twice, once for the
+        // array and once for its element. A matching prefix alone is weak.
+        if crc == 4212215710
+            && (vrf_schema::property_checksum(&field.name, "TArray", 580831892) != Some(crc)
+                || vrf_schema::property_checksum(&field.name, "FCharacterAbilityEffectInfo", crc)
+                    != Some(2611805390))
+        {
+            return Err(Error::Declaration);
+        }
         if let Some(sig) = signature(crc) {
             if expected != Some(crc) || !sig.nested || !sig.accepts(&field.name) {
                 return Err(Error::Declaration);
@@ -196,6 +211,8 @@ impl Decoder<'_> {
         let expanded = self.rounds.expanded();
         let result = slot + if expanded { 10 } else { 3 };
         Some(match (parent, h) {
+            (94312920, _) if h == slot + 1 => 117149320,
+            (94312920, _) if h == slot + 2 => 615017706,
             (3363157907, 4) => 385022507,
             (385022507, 9) => 115065496,
             (385022507, 10) => 1722537436,
@@ -223,22 +240,113 @@ impl Decoder<'_> {
             (576266545, 6) => 2267879547,
             (576266545, 9) => 4177120669,
             (576266545, 13) => 4212215710,
+            (4212215710, 14) => self.ability_statistic().compatible_checksum,
             (4212215710, 18) => 1657992962,
             (3301618856, 9) => 3597032544,
             (3301618856, 13) => 3133045507,
             (3301618856, 17) => 865691585,
             (3301618856, 34) => 4140995033,
+            (1690573007, _) if expanded && h == slot + 1 => 3386225255,
             (1690573007, _) if h == slot + 2 + u32::from(expanded) => 1956960439,
             (1690573007, _) if expanded && h == slot + 4 => 2407415955,
             (1690573007, _) if h == result => 933158172,
             (1690573007, _) if h == result + 1 => 2026293610,
             (2407415955, _) if h == slot + 3 => 2303278884,
+            (2407415955, _) if expanded && h == slot + 4 => 188413519,
             (303536822, 13) => 2922277532,
             (3644336026, 2) => 2697682273,
             (785905880, _) if h == slot + 1 => 3629164937,
             (3860219720, _) if h == slot + 2 => 3499119048,
             (3860219720, _) if h == slot + 3 => 1663795092,
+            (_, _) if h == slot + 26 => super::particle_variant(parent)?.compatible_checksum,
+            (_, _) if h == slot + 27 => super::particle_time_dilation(parent)?.compatible_checksum,
+
             _ => return None,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vrf_schema::NetFieldExport;
+
+    #[test]
+    fn statistic_checks_the_complete_generated_member_and_the_release_boundary() {
+        let name = vrf_decode::OVERLAY_TABLE
+            .iter()
+            .find(|entry| entry.field_name.starts_with("Statistic_2_"))
+            .unwrap()
+            .field_name;
+        for (version, crc) in [
+            ("11.06", 2902927578),
+            ("12.02", 2902927578),
+            ("12.03", 1046360960),
+            ("13.11", 1046360960),
+            ("china-13.11", 1046360960),
+        ] {
+            let branch = format!("++Ares-Core+release-{version}");
+            let decoder = Decoder::for_branch(&branch).unwrap();
+            assert_eq!(decoder.ability_statistic().compatible_checksum, crc);
+            for change in 0..5 {
+                let mut group = NetFieldExportGroup::new("Synthetic".into(), 1, 25);
+                let handle = if change == 3 { 15 } else { 14 };
+                group.set_field(NetFieldExport {
+                    handle,
+                    name: if change == 1 {
+                        format!("Statistic_2_{}", "A".repeat(32))
+                    } else {
+                        name.to_owned()
+                    },
+                    compatible_checksum: if change == 2 {
+                        crc ^ 2902927578 ^ 1046360960
+                    } else {
+                        crc
+                    },
+                });
+                let mut walk = Walk {
+                    decoder,
+                    group: &group,
+                    scope: Scope::Checkpoint,
+                    path: SmallVec::new(),
+                    values: Vec::new(),
+                    remaining: 1,
+                };
+                let width = if change == 4 { 8 } else { 7 };
+                let value = BitReader::with_bit_len(&[73], width).unwrap();
+                let outcome = walk.member(4212215710, 13, handle, value);
+                match change {
+                    0 => {
+                        outcome.unwrap();
+                        assert_eq!(walk.values[0].code.value, 73);
+                        assert_eq!(walk.values[0].code.observed(), crc == 1046360960);
+                    }
+                    4 => assert_eq!(outcome, Err(Error::Value)),
+                    _ => assert_eq!(outcome, Err(Error::Declaration)),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn generated_container_suffix_is_checked_even_for_an_empty_array() {
+        let mut group = NetFieldExportGroup::new("Synthetic".into(), 1, 25);
+        group.set_field(NetFieldExport {
+            handle: 13,
+            name: format!("Effects_16_{}", "2".repeat(32)),
+            compatible_checksum: 4212215710,
+        });
+        let mut walk = Walk {
+            decoder: Decoder::for_branch("++Ares-Core+release-12.02").unwrap(),
+            group: &group,
+            scope: Scope::Main,
+            path: SmallVec::new(),
+            values: Vec::new(),
+            remaining: 1,
+        };
+        assert_eq!(
+            walk.member(576266545, 2, 13, BitReader::new(&[0, 0])),
+            Err(Error::Declaration)
+        );
     }
 }

@@ -25,11 +25,12 @@ import blind_targets
 import combat_stream
 from effect_participants import Participants
 import extract_ability_outcomes as outcomes
+from extract_kill_ledger import read_candidates
 from inventory_slots import BUILDS
 from phase_clocks import Timeline
 from resource_respawns import BodySignals
 import team_state
-from wire_bits import PendingRows, PendingTuples, WireError, event_rows
+from wire_bits import PendingRows, PendingTuples, WireError
 
 PENDING_LIMIT = 16 << 20  # Per selection, with independent rereads on overflow.
 
@@ -50,8 +51,8 @@ class Report(StreamReport):
         super().__init__(files, COUNTS)
 
     def _context(self, export, stream, *collect):
-        events = list(event_rows(export))
-        starts = Rounds(events).starts
+        events = read_candidates(export, "roundStarted", "characterUltimateUsed", consume=dict)
+        starts = Rounds(events.items(), indexed=True).starts
         for start in starts:
             self.emit("rounds", start)
         signals = BodySignals(stream.roster)

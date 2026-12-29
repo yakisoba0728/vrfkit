@@ -1122,11 +1122,7 @@ fn damage_replay(calls: &[&[bool]]) -> Vec<u8> {
             .int_packed(rpc.len() as u32)
             .extend_bits(rpc);
     }
-    let mut opened = BitWriter::new();
-    opened
-        .int_packed(ACTOR)
-        .extend_bits(&actor_block(&plain, ACTOR));
-    let packet = reliable_packet(2, &opened, true, None);
+    let packet = actor_open_packet(2, ACTOR, &plain);
     let frames = actor_frame(
         1.25,
         &[
@@ -1301,14 +1297,7 @@ fn match_replay(phase_crc: u32, first_round: u32) -> Vec<u8> {
     while plain.len() % 64 != 0 {
         plain.serialized_int(0, 24).int_packed(0);
     }
-    let packet = reliable_packet(
-        2,
-        BitWriter::new()
-            .int_packed(3)
-            .extend_bits(&actor_block(&plain, 3)),
-        true,
-        None,
-    );
+    let packet = actor_open_packet(2, 3, &plain);
     let f = actor_frame(
         1.25,
         &[

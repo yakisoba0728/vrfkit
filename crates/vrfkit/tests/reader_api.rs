@@ -180,18 +180,27 @@ fn consumer_error_is_preserved_even_when_later_frame_data_is_malformed() {
     frames.push(0xff); // a later frame cannot read its header
     let mut data = replay_frames(&frames);
     data.extend(unknown_event_chunk());
+    assert_records_error(&data, None);
+}
+
+#[track_caller]
+fn assert_records_error(data: &[u8], limits: Option<SchemaLimits>) {
     let marker = Box::new(17);
     let marker_ptr = &*marker as *const i32;
     let mut marker = Some(marker);
     let mut calls = 0;
-    let result = ReplayReader::new().read(&data, |event| {
+    let reject = |event: ReplayEvent<'_>| {
         calls += 1;
         if matches!(event, ReplayEvent::Records(_)) {
             Err(marker.take().unwrap())
         } else {
             Ok(())
         }
-    });
+    };
+    let result = match limits {
+        Some(limits) => ReplayReader::new().read_with_schema_limits(data, limits, reject),
+        None => ReplayReader::new().read(data, reject),
+    };
     match result {
         Err(ReadError::Consumer(error)) => assert_eq!(&*error as *const i32, marker_ptr),
         other => panic!("original callback error was not preserved: {other:?}"),
@@ -465,24 +474,7 @@ fn consumer_error_outranks_a_later_schema_refusal_under_custom_limits() {
     let packet = unresolved_packet();
     let mut frames = declared_frame(1, "First", 4, &[&packet]);
     frames.extend(declared_frame(2, "Second", 4, &[]));
-    let data = replay_frames(&frames);
-    let marker = Box::new(17);
-    let marker_ptr = &*marker as *const i32;
-    let mut marker = Some(marker);
-    let mut calls = 0;
-    let result = ReplayReader::new().read_with_schema_limits(&data, schema_limits(1, 8), |event| {
-        calls += 1;
-        if matches!(event, ReplayEvent::Records(_)) {
-            Err(marker.take().unwrap())
-        } else {
-            Ok(())
-        }
-    });
-    match result {
-        Err(ReadError::Consumer(error)) => assert_eq!(&*error as *const i32, marker_ptr),
-        other => panic!("original callback error was not preserved: {other:?}"),
-    }
-    assert_eq!(calls, 2);
+    assert_records_error(&replay_frames(&frames), Some(schema_limits(1, 8)));
 }
 
 #[test]

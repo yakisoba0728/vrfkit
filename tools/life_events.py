@@ -5,7 +5,7 @@ from bisect import bisect_left, bisect_right
 from collections import defaultdict
 
 from ability_bindings import Rounds
-from extract_kill_ledger import MAX_REPLICATION_LAG_MS, event_candidate, event_issue
+from extract_kill_ledger import MAX_REPLICATION_LAG_MS, event_candidate, event_issue, read_candidates
 from wire_bits import WireError
 
 GROUPS = ("roundStarted", "switchTeams", "characterDeath", "characterUltimateUsed")
@@ -52,19 +52,23 @@ def _source_kills(call, key):
 class Events:
     """Validated event rows indexed by original event ordinal."""
 
-    def __init__(self, events):
+    @classmethod
+    def read(cls, export):
+        return cls(read_candidates(export, *GROUPS), indexed=True)
+
+    def __init__(self, events, *, indexed=False):
         try:
-            rows = list(events)
+            rows = events if indexed and isinstance(events, list) else list(events)
         except TypeError as exc:
             raise WireError("life_events") from exc
         try:
-            self._starts = Rounds(rows).starts
+            self._starts = Rounds(rows, indexed=indexed).starts
         except (KeyError, TypeError) as exc:
             raise WireError("life_event_row") from exc
         self._round_times = [start["time_ms"] for start in self._starts]
         self.records = []
         switches, deaths, ultimates = [], [], []
-        for ordinal, row in enumerate(rows):
+        for ordinal, row in (rows if indexed else enumerate(rows)):
             record = self._record(ordinal, row)
             if record is None:
                 continue

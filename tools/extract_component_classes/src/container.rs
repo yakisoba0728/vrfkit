@@ -311,7 +311,6 @@ mod tests {
         let spec = one_chunk_toc(1, (0, 12), 8, vec![], &[(0, 4, 4, 0), (4, 8, 8, 0)]);
         let c = container(&spec);
         let mut f = IoCursor::new((0u8..12).collect::<Vec<_>>());
-        // When reading the entire chunk.
         let result = c.read_chunk(&mut f, 0, u64::MAX);
         // Then the virtual gap is rejected, not filled by the next block.
         assert!(result.is_err(), "{result:?}");
@@ -323,7 +322,6 @@ mod tests {
         let spec = one_chunk_toc(1, (0, 12), 8, vec![], &[(0, 12, 12, 0), (12, 8, 8, 0)]);
         let c = container(&spec);
         let mut f = IoCursor::new((0u8..20).collect::<Vec<_>>());
-        // When the read crosses the first virtual block boundary.
         let result = c.read_chunk(&mut f, 0, u64::MAX);
         // Then excess bytes cannot replace the following block's bytes.
         assert!(result.is_err(), "{result:?}");
@@ -335,7 +333,6 @@ mod tests {
         let spec = one_chunk_toc(1, (2, 10), 8, vec![], &[(0, 4, 4, 0), (4, 8, 8, 0)]);
         let c = container(&spec);
         let mut f = IoCursor::new((0u8..12).collect::<Vec<_>>());
-        // When the prefix reaches into the next block.
         let result = c.read_chunk(&mut f, 0, 8);
         // Then the first block's missing virtual bytes remain an error.
         assert!(result.is_err(), "{result:?}");
@@ -347,7 +344,6 @@ mod tests {
         let spec = one_chunk_toc(1, (2, 10), 8, vec![], &[(0, 4, 4, 0), (4, 8, 8, 0)]);
         let c = container(&spec);
         let mut f = IoCursor::new((0u8..4).collect::<Vec<_>>());
-        // When the requested prefix ends at the available decoded boundary.
         let bytes = c.read_chunk(&mut f, 0, 2).unwrap();
         // Then only the requested bytes are returned; block 1 is never read.
         assert_eq!(bytes, [2, 3]);
@@ -359,7 +355,6 @@ mod tests {
         let spec = one_chunk_toc(1, (2, 10), 8, vec![], &[(0, 8, 8, 0), (8, 4, 4, 0)]);
         let c = container(&spec);
         let mut f = IoCursor::new((0u8..12).collect::<Vec<_>>());
-        // When reading through the short final block.
         let bytes = c.read_chunk(&mut f, 0, u64::MAX).unwrap();
         // Then the chunk has its exact virtual bytes.
         assert_eq!(bytes, (2u8..12).collect::<Vec<_>>());

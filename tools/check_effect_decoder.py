@@ -31,9 +31,8 @@ def _hex(text: str) -> bytes:
     return bytes.fromhex("".join(text.split()))
 
 
-# The exact f32 represented by the reference JSON number is the comparison
-# value. The bundle holds a shortest round-trippable decimal, which can differ
-# textually from Python's f32 promoted to f64 (for example, random seeds).
+# Compare the reference number rounded to f32. Its promotion to f64 can differ
+# textually from the bundle's shortest round-trippable decimal (e.g. random seeds).
 def _reference_f32(value: float) -> float:
     return struct.unpack("<f", struct.pack("<f", value))[0]
 

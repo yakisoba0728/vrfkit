@@ -110,11 +110,26 @@ pub struct Coverage {
     pub open_at_stream_end: u64,
 }
 
+/// One transmitted change, including repeated clocks and explicit context clears.
+/// `lifetime` indexes this history's generations, independent of replication-ID reuse.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct Change {
+    pub lifetime: usize,
+    pub at: Position,
+    pub context: wire::EffectContext,
+    pub start_server_world_time: f32,
+    pub duration: f32,
+    pub period: f32,
+    pub stack_count: i32,
+}
+
 /// Checked main-stream observations. Checkpoint snapshots never change a history.
 #[derive(Debug, Default, PartialEq)]
 pub struct History {
     pub coverage: Coverage,
     lifetimes: Vec<Lifetime>,
+    changes: Option<Vec<Change>>,
     refusals: Vec<Refusal>,
 }
 
@@ -123,6 +138,67 @@ impl History {
     #[must_use]
     pub fn lifetimes(&self) -> &[Lifetime] {
         &self.lifetimes
+    }
+
+    /// Every changed item in wire order if selected by [`Builder::with_changes`].
+    #[must_use]
+    pub fn changes(&self) -> Option<&[Change]> {
+        self.changes.as_deref()
+    }
+
+    /// Last transmitted value of each uninterrupted generation on this
+    /// recipient, strictly before a main field. Returns change indices and
+    /// changes in reverse physical order. Deletion and interruption close
+    /// a generation independently of its replicated duration.
+    ///
+    /// Returns `None` unless collected with [`Builder::with_changes`].
+    pub fn latest_before(
+        &self,
+        recipient: u32,
+        row: u64,
+    ) -> Option<impl Iterator<Item = (usize, &Change)>> {
+        let changes = self.changes()?;
+        let end = changes.partition_point(|c| c.at.row_ordinal < row);
+        let mut seen = std::collections::BTreeSet::new();
+        Some(
+            changes[..end]
+                .iter()
+                .enumerate()
+                .rev()
+                .filter(move |(_, c)| {
+                    let life = &self.lifetimes[c.lifetime];
+                    life.actor_net_guid == recipient
+                        && seen.insert(c.lifetime)
+                        && match life.end {
+                            End::StreamEnd => true,
+                            End::Deleted(at) | End::DefinitionConflict(at) | End::KeyGap(at) => {
+                                at.row_ordinal >= row
+                            }
+                            End::RejectedWindow(i) => {
+                                self.refusals.get(i).is_some_and(|r| r.fields.start >= row)
+                            }
+                        }
+                }),
+        )
+    }
+
+    /// All generations on this recipient, including interrupted histories.
+    pub fn for_recipient(&self, actor: u32) -> impl Iterator<Item = (usize, &Lifetime)> {
+        self.lifetimes
+            .iter()
+            .enumerate()
+            .filter(move |(_, item)| item.actor_net_guid == actor)
+    }
+
+    /// Explicit deletion positions. A key gap, refusal or changed definition is censored.
+    pub fn deletions(&self) -> impl Iterator<Item = (usize, Position)> + '_ {
+        self.lifetimes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, item)| match item.end {
+                End::Deleted(at) => Some((i, at)),
+                _ => None,
+            })
     }
 
     /// In physical field order. A single refusal can interrupt multiple IDs.
@@ -160,6 +236,18 @@ pub struct Builder {
 
 impl Builder {
     pub const WIRE_ROUTES: &'static [Route] = &[Route::GameplayEffects];
+
+    /// Retain per-write effect context and server clocks in addition to the lifetime fold.
+    #[must_use]
+    pub fn with_changes() -> Self {
+        Self {
+            history: History {
+                changes: Some(Vec::new()),
+                ..History::default()
+            },
+            ..Self::default()
+        }
+    }
 
     /// Pass unmodified reader events in file order, including metadata.
     ///

@@ -139,8 +139,7 @@ pub(super) fn decode_effect_locations<'a>(
         stats.ability_effect_locations_empty_trailers += 1;
         return Some(NestedMembers::new());
     }
-    // The child's suffix is just the canonical [index] prefix. No member
-    // name is needed once the caller has checked the declarations.
+    // After checking the declarations, the canonical [index] is the entire child suffix.
     let flattened = nested_fields(
         decoder,
         container,

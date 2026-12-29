@@ -21,12 +21,13 @@ import pyarrow.compute as pc
 from atomic_io import load_manifest, ndjson_reader, report_tool, write_line
 from domain_report import artifact_hashes
 from effect_links import REFERENCES, actor_ref, witness
+from export_scan import read_actor_rows
 import extract_gameplay_effects as gas
 import extract_ground_volumes as ground
 from inventory_slots import BUILDS, row_reference
 import patch_effects as patches
 from replication_schema import main_declarations, registries
-from wire_bits import VALUE_COLUMNS, PendingTuples, WireError, column_records, read_parquet, sorted_u32, text_mask
+from wire_bits import VALUE_COLUMNS, PendingTuples, WireError, sorted_u32, text_mask
 
 PENDING_LIMIT = 16 << 20
 
@@ -181,10 +182,7 @@ def write(export, stage):
     if manifest["replay_build"] not in BUILDS:
         raise WireError("unvalidated_build")
     a = gas.extract(export, stage / "effects")
-    records = read_parquet(export / "actors.parquet",
-                           columns=["event", "actor_net_guid", "time_ms", "class_path"])
-    actors = patches.actors(column_records(records))
-    del records
+    actors = read_actor_rows(export, ["event", "actor_net_guid", "time_ms", "class_path"], patches.actors)
     guids, _ = registries(export, False)
     links = Links(actors, main_declarations(manifest), guids[None])
     changes = list(effects(stage / "effects", actors))

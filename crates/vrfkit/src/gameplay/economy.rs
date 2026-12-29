@@ -10,6 +10,7 @@
 mod balances;
 mod owners;
 mod source;
+pub mod streaks;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -226,6 +227,14 @@ pub struct Builder {
 }
 
 impl Builder {
+    /// The caller observes the shared roster before dispatching each batch.
+    pub(crate) fn without_roster() -> Self {
+        Self {
+            source: source::Source::without_roster(),
+            error: None,
+        }
+    }
+
     /// Supply each unmodified notification, including metadata.
     ///
     /// # Errors
@@ -243,7 +252,17 @@ impl Builder {
     /// Returns the first evidence error or refuses incomplete input.
     pub fn finish(self, replay: &ReplaySummary) -> Result<History, Error> {
         super::check_clock(self.error, replay.non_finite_frame_times, Error::Clock)?;
-        self.source.finish(replay)
+        self.source.finish(replay, None)
+    }
+
+    /// The supplied roster must cover exactly the same callbacks.
+    pub(crate) fn finish_with_roster(
+        self,
+        replay: &ReplaySummary,
+        roster: &Roster,
+    ) -> Result<History, Error> {
+        super::check_clock(self.error, replay.non_finite_frame_times, Error::Clock)?;
+        self.source.finish(replay, Some(roster))
     }
 }
 

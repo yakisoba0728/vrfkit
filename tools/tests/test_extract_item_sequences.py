@@ -4,10 +4,7 @@ from __future__ import annotations
 import json
 import unittest
 
-import pyarrow as pa
-import pyarrow.parquet as pq
-
-from support import TempDirTestCase, expected_source_hashes, run_cli
+from support import TempDirTestCase, expected_source_hashes, run_cli, write_rows
 import extract_item_sequences as app
 from atomic_io import sha256_file
 from inventory_slots import INVENTORY
@@ -39,7 +36,7 @@ def fixture(root, rows, *, build=EARLY, events=None, declaration=True):
     manifest.write_text(json.dumps(value), encoding="utf-8")
 
     def table(name, records):
-        pq.write_table(pa.Table.from_pylist(records), export / (name + ".parquet"), row_group_size=2)
+        write_rows(export / (name + ".parquet"), records, row_group_size=2)
 
     table("actors", [open_row(BODY), open_row(ITEM, channel=4)])
     table("net_guids", [dict(net_guid=OBJ, path="InventoryComponent", outer_net_guid=BODY)])

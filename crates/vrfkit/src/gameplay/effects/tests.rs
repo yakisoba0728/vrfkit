@@ -41,7 +41,10 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let mut builder = Builder::default();
+        Self::using(Builder::default())
+    }
+
+    fn using(mut builder: Builder) -> Self {
         let mut replay = observed_replay(Builder::WIRE_ROUTES, |event| builder.observe(&event));
         let mut cache = NetGuidCache::new();
         for (net_guid, name) in [(301, "A"), (303, "B")] {
@@ -402,4 +405,85 @@ fn a_mixed_packet_batch_is_refused_even_without_wire_matches() {
         Err(Error::Incomplete)
     );
     assert_eq!(f.finish(), Err(Error::Incomplete));
+}
+
+#[test]
+fn context_changes_keep_generation_and_do_not_manufacture_deletions() {
+    let mut f = Fixture::using(Builder::with_changes());
+    let owner = (2, 4);
+    for (i, def, causer) in [(0, 301, Some(6)), (1, 301, Some(0)), (2, 303, None)] {
+        let mut update = delta(i, i + 1, &[(9, def, 4.)], &[]);
+        update.changed_items[0].context.causer_net_guid = causer;
+        f.write(owner, Chained, Ok(update));
+    }
+    f.write(owner, Chained, Ok(delta(3, 4, &[], &[9])));
+    let h = f.finish().unwrap();
+    let changes = h.changes().unwrap();
+    assert_eq!(
+        changes
+            .iter()
+            .map(|r| (r.lifetime, r.context.causer_net_guid))
+            .collect::<Vec<_>>(),
+        [(0, Some(6)), (0, Some(0)), (1, None)]
+    );
+    assert_eq!(h.for_recipient(2).count(), 2);
+    assert_eq!(h.for_recipient(4).count(), 0);
+    assert_eq!(
+        h.deletions()
+            .map(|(i, p)| (i, p.row_ordinal))
+            .collect::<Vec<_>>(),
+        [(1, 7)]
+    );
+    assert!(Fixture::new().finish().unwrap().changes().is_none());
+}
+
+#[test]
+fn latest_before_requires_selected_changes_and_strict_physical_order() {
+    let empty = Fixture::new().finish().unwrap();
+    assert!(empty.latest_before(2, 10).is_none());
+    let mut f = Fixture::using(Builder::with_changes());
+    f.write(
+        (2, 4),
+        Chained,
+        Ok(delta(0, 1, &[(8, 301, 0.), (9, 303, 0.)], &[])),
+    );
+    f.write((2, 4), Chained, Ok(delta(1, 2, &[(8, 301, 1.)], &[])));
+    f.write((2, 4), Chained, Ok(delta(2, 3, &[], &[8])));
+    let h = f.finish().unwrap();
+    let ids = |who, row| {
+        h.latest_before(who, row)
+            .unwrap()
+            .map(|(i, _)| i)
+            .collect::<Vec<_>>()
+    };
+    assert!(ids(2, 1).is_empty());
+    assert_eq!(ids(2, 3), [1, 0]);
+    assert_eq!(ids(2, 4), [2, 1]);
+    assert_eq!(ids(2, 5), [2, 1]);
+    assert_eq!(ids(2, 6), [1]);
+    assert!(ids(4, 6).is_empty());
+}
+
+#[test]
+fn all_three_interruption_kinds_cut_off_prior_changes_without_a_delete() {
+    let mut f = Fixture::using(Builder::with_changes());
+    let key = (2, 4);
+    f.write(key, Chained, Ok(delta(0, 1, &[(8, 301, 0.)], &[])));
+    f.write(key, Chained, Ok(delta(1, 2, &[(8, 303, 0.)], &[])));
+    f.write(key, Chained, Ok(delta(0, 3, &[(8, 303, 0.)], &[])));
+    f.write(key, Chained, Err(wire::Error::Declaration));
+    f.write(key, Chained, Ok(delta(0, 4, &[(8, 303, 0.)], &[])));
+    let h = f.finish().unwrap();
+    let generations = |row| {
+        h.latest_before(2, row)
+            .unwrap()
+            .map(|(_, v)| v.lifetime)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(generations(3), [0]);
+    assert_eq!(generations(5), [1]);
+    assert_eq!(generations(7), [2]);
+    assert!(generations(8).is_empty());
+    assert_eq!(generations(11), [3]);
+    assert_eq!(h.deletions().count(), 0);
 }

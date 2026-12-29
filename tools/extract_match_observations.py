@@ -26,14 +26,14 @@ import pyarrow.compute as pc
 
 from atomic_io import is_file, run_json_cli, sha256_file, source_hashes
 from domain_report import CHECKPOINTS, source_files
-from export_scan import is_u32
+from export_scan import is_u32, read_events
 import gun_requests
 import match_results
 import match_votes
 import player_info
 from player_identity import PLAYER_STATE_GROUPS
 from team_state import GAME
-from wire_bits import (InputError, column_rows, event_table, indexed_member, iter_selected, load_net_guids,
+from wire_bits import (InputError, indexed_member, iter_selected, load_net_guids,
                        optional_scalar, owner_reference, read_selected, remember_component, require_selected_keys,
                        text_mask, valid_window)
 
@@ -181,11 +181,14 @@ def _value_at(timeline, time_ms: int, packet_id: int):
 
 def _event_times(path):
     times = {"roundStarted": [], "spikeDefused": [], "switchTeams": []}
-    for ordinal, (group, time) in enumerate(column_rows(event_table(path))):
-        if group in times:
-            if not is_u32(time):
+
+    def collect(pairs):
+        for ordinal, row in pairs:
+            if not is_u32(row["time1"]):
                 raise InputError(f"events row {ordinal} has invalid time1")
-            times[group].append(time)
+            times[row["group"]].append(row["time1"])
+
+    read_events(path, times, consume=collect)
     for values in times.values():
         values.sort()
     return times

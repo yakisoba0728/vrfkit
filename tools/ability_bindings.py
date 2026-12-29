@@ -7,7 +7,7 @@ from collections import defaultdict
 from combat_reports import _typed
 from effect_links import witness
 from export_scan import is_u32
-from extract_kill_ledger import event_candidate, event_issue
+from extract_kill_ledger import event_candidate, event_issue, read_candidates
 from inventory_slots import INVENTORY, MULTI, InventoryState
 from reload_evidence import ORDER, _prior
 from wire_bits import WireError
@@ -16,9 +16,13 @@ from wire_bits import WireError
 class Rounds:
     """The round counter and the original event ordinal, without cross-stream tie breaking."""
 
-    def __init__(self, events):
+    @classmethod
+    def read(cls, export):
+        return read_candidates(export, "roundStarted", consume=lambda rows: cls(rows, indexed=True))
+
+    def __init__(self, events, *, indexed=False):
         self.starts = []
-        for i, row in enumerate(events):
+        for i, row in (events if indexed else enumerate(events)):
             if not event_candidate(row, "roundStarted"):
                 continue
             if (event_issue(row, "roundStarted") or row["word0"] != len(self.starts)

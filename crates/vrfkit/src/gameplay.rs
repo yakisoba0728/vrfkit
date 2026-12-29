@@ -83,6 +83,7 @@ pub mod firing;
 pub mod health;
 mod identity;
 mod inputs;
+pub mod items;
 pub mod lives;
 mod records;
 mod roster;
@@ -94,17 +95,20 @@ pub(crate) mod tests;
 pub mod ultimates;
 pub mod weapons;
 
+pub use crate::reader_input::read_gameplay as read;
 pub use inputs::{
     InputAssociation, InputSpawn, InputSummary, InputTimeline, InputTimelineError, Inventory,
     RecordedInput, SlotContents, SlotSelection,
 };
 
+pub use summary::spike_evidence as spike;
 pub use summary::{
-    AresRoundOutcome, AresTeamRole, CustodyInterval, CustodySource, Death, DeathIdentity,
-    DeathLedger, DeathRound, DefuseEvidence, IdentityStatus, KillMatch, KillObservation,
-    MatchBuilder, MatchError, MatchSummary, PhaseTransition, PlantSite, PlayedRound, RewardEnd,
-    RewardLedger, RewardLife, RewardPosition, RoundCounts, RoundStart, RoundTable, RoundWin,
-    SiteSource, Spike, SpikeCarrier, SpikeCustody, SpikeHolder, Team, read_path,
+    AresRoundOutcome, AresTeamRole, Association, Associations, CustodyInterval, CustodySource,
+    Death, DeathIdentity, DeathLedger, DeathRound, DefuseEvidence, IdentityStatus, KillMatch,
+    KillObservation, MatchBuilder, MatchError, MatchSummary, PhaseTransition, PlantSite,
+    PlayedRound, RewardEnd, RewardLedger, RewardLife, RewardPosition, RoundCounts, RoundStart,
+    RoundTable, RoundWin, SiteSource, Spike, SpikeCarrier, SpikeCustody, SpikeHolder, Team, combat,
+    read_path, review,
 };
 
 pub use roster::{

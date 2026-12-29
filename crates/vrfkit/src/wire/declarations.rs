@@ -103,6 +103,7 @@ pub(super) const REWARDS: &[Signature] = &[
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Plan {
+    pub(super) reflection: super::reflection::Decoder,
     modifiers: ModifierLayout,
     selection: decode::SelectionLayout,
     rounds: vrf_decode::structs::RoundResultLayout,
@@ -130,12 +131,17 @@ pub(super) struct Plan {
     voice: voice::Layout,
 }
 
+fn character_build(version: &str) -> bool {
+    !matches!(version, "12.10" | "12.11" | "13.00")
+}
+
 impl Plan {
     pub fn new(branch: &str) -> Option<Self> {
         let modifiers = ModifierLayout::for_branch(branch)?;
         let version = branch.strip_prefix("++Ares-Core+release-")?;
-        let characters = !matches!(version, "12.10" | "12.11" | "13.00");
+        let characters = character_build(version);
         Some(Self {
+            reflection: super::reflection::Decoder::for_branch(branch)?,
             modifiers,
             selection: decode::SelectionLayout::for_branch(branch)?,
             rounds: vrf_decode::structs::RoundResultLayout::for_branch(branch)?,
@@ -145,7 +151,7 @@ impl Plan {
             zoom: zoom::Layout::new(version),
             input: InputLayout::for_branch(branch),
             effects: EffectLayout::for_branch(branch)?,
-            gameplay: gameplay::Layout::new(version, characters),
+            gameplay: gameplay::Layout::new(version),
             health: health::Layout::new(branch, version),
             hits: hits::Layout::new(version),
             life: life::Layout::new(branch, version),
@@ -869,7 +875,7 @@ pub(crate) fn input_rows(
     Ok((player, data))
 }
 
-fn same_source(first: &FieldRecord, r: &FieldRecord) -> bool {
+pub(super) fn same_source(first: &FieldRecord, r: &FieldRecord) -> bool {
     r.group_path == first.group_path
         && r.actor_net_guid == first.actor_net_guid
         && r.object_net_guid == first.object_net_guid

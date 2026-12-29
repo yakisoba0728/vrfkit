@@ -109,6 +109,25 @@ pub struct Lifetime {
 }
 
 impl Lifetime {
+    /// Values after one physical field. A later removal in the same millisecond
+    /// cannot erase the earlier observation at this cutoff.
+    #[must_use]
+    pub fn values_at_row(&self, ordinal: u64) -> Option<Values> {
+        if self.first.field_row_ordinal > ordinal
+            || self.end.is_some_and(|p| p.field_row_ordinal <= ordinal)
+        {
+            return None;
+        }
+        let mut values = self.values;
+        if self
+            .causer_clear
+            .is_some_and(|p| p.field_row_ordinal <= ordinal)
+        {
+            values.causing_actor_net_guid = 0;
+        }
+        Some(values)
+    }
+
     /// Current values through the last update at this millisecond. A removal
     /// at the cutoff leaves no active value.
     #[must_use]
@@ -146,6 +165,21 @@ impl History {
     #[must_use]
     pub fn lifetimes(&self) -> &[Lifetime] {
         &self.lifetimes
+    }
+
+    /// Removals only, in lifetime order. Moves and causer clears have no end effect.
+    pub fn departures(&self) -> impl Iterator<Item = (usize, Position)> + '_ {
+        self.lifetimes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, l)| Some((i, l.end?)))
+    }
+
+    pub fn for_recipient(&self, actor: u32) -> impl Iterator<Item = (usize, &Lifetime)> {
+        self.lifetimes
+            .iter()
+            .enumerate()
+            .filter(move |(_, l)| l.first.source.actor_net_guid == actor)
     }
 
     /// Observed intervals are half-open at removal. An open interval has

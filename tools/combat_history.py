@@ -33,22 +33,25 @@ class Change:
     children: dict
 
 
-def _apply(earlier, array):
+_IDENTITY_HANDLES = (11, 35, 70, 45, 80)
+
+
+def _apply(earlier, array, identities=_IDENTITY_HANDLES):
     # Copy only touched items. Older dictionaries are also the evidence for
     # this update, including a missing prior versus an explicit zero.
     saved = {index: fields for index, fields in earlier.items() if index < array.size}
     changes = {}
     for index, patch in array.items.items():
         old = saved.get(index, {})
-        # Participant, damage type and region identify the corresponding
-        # items. A previously missing identity cannot prove continuity.
+        # Participants, damage types and regions identify the corresponding
+        # items. The opt-in evidence view also checks the enclosing round.
         if old and any(h in patch and (patch[h].value is None or _identity(old, h) != _identity(patch, h))
-                       for h in (11, 35, 70, 45, 80)):
+                       for h in identities):
             old = {}
         current, children = old.copy(), {}
         for h, entry in patch.items():
             if isinstance(entry, Patch):
-                current[h], children[h] = _apply(old.get(h, {}), entry)
+                current[h], children[h] = _apply(old.get(h, {}), entry, identities)
             else:
                 current[h] = entry
         changes[index] = Change(old, current, patch, children)
@@ -124,6 +127,8 @@ def _interaction(index, change):
 
 
 class History:
+    _identity_handles = _IDENTITY_HANDLES
+
     def __init__(self):
         self.reports = {}
 
@@ -132,7 +137,7 @@ class History:
 
     def apply(self, row, tree):
         key = row["actor_net_guid"], row["object_net_guid"]
-        self.reports[key], updates = _apply(self.reports.get(key, {}), tree)
+        self.reports[key], updates = _apply(self.reports.get(key, {}), tree, self._identity_handles)
         views = []
         for r, group in updates.items():
             for j, change in group.children.get(4, {}).items():

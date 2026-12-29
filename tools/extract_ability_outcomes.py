@@ -10,6 +10,7 @@ through the checkpoint frame. Saved differences never create new casts.
 from __future__ import annotations
 
 from collections import Counter
+from contextlib import closing
 
 from ability_bindings import Rounds
 import ability_checkpoints
@@ -22,7 +23,7 @@ import combat_stream
 import extract_health as health
 import health_calls
 from phase_clocks import Timeline
-from wire_bits import WireError, event_rows
+from wire_bits import WireError
 
 PENDING_LIMIT = 16 << 20
 INPUTS = (*health.INPUTS, "events.parquet")
@@ -103,7 +104,7 @@ class Outcomes(Report):
         change["first_heal"] = onset
 
     def run(self, export, stage, manifest=None):
-        rounds = Rounds(event_rows(export))
+        rounds = Rounds.read(export)
         for event in rounds.starts:
             self.emit("rounds", event)
         pending = health.pending_calls(self.stream.roster, PENDING_LIMIT)
@@ -132,8 +133,9 @@ class Outcomes(Report):
             self.counts["unmatched_bound_heals"] += bound and not matched
             self.emit("heals", heal)
         if self.snapshots:
-            for record in self.snapshots.records(export, manifest, self.counts):
-                self.emit("cast_snapshots", record)
+            with closing(self.snapshots.records(export, manifest, self.counts)) as snapshots:
+                for record in snapshots:
+                    self.emit("cast_snapshots", record)
 
 
 def write(export, stage, saved=False):

@@ -3,18 +3,19 @@ from __future__ import annotations
 
 import json
 import unittest
+from unittest import mock
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from support import TempDirTestCase, read_parquet, run_cli
+from support import TempDirTestCase, declaration_groups, read_parquet, run_cli, write_manifest, write_rows
 import check_connection_status as checker
 from test_connection_events import event, ROUND_GROUP, SWITCH_GROUP
 from test_connection_history import owned
 from test_connection_scope import (ARRAY, BUILD, ONE, OWNER, PLAYER, PLAYERS, TWO,
                                    actors, identities, parent, row, schema)
 from test_connection_windows import entry
-from wire_bits import WireError
+from wire_bits import InputError, WireError
 from wire_fixtures import CHECKPOINT_FIELD_SCHEMA, FIELD_SCHEMA, field_row, packed
 
 TEAM = "/Script/ShooterGame.BombTeamComponent"
@@ -42,11 +43,97 @@ def main_rows(controller=14):
 
 
 def write_table(root, name, rows, layout=None):
-    pq.write_table(pa.Table.from_pylist(rows, schema=layout), root / (name + ".parquet"),
-                   row_group_size=3)
+    write_rows(root / (name + ".parquet"), rows, layout, row_group_size=3)
 
 
 class CheckTests(TempDirTestCase):
+    def actor_source(self, root, rows):
+        schema = pa.schema([*(pa.field(k, pa.uint32()) for k in checker.COORDS),
+                            ("class_path", pa.string()), ("event", pa.string()),
+                            pa.field("checkpoint_index", pa.uint32(), nullable=False),
+                            ("checkpoint_id", pa.string())])
+        write_rows(root / "checkpoint_actors.parquet", rows, schema, row_group_size=2)
+
+    @mock.patch.object(checker, "ACTOR_BATCH_ROWS", 2)
+    def test_last_batch_identifies_an_earlier_close_in_its_own_snapshot(self):
+        root = self.tmp()
+        row = dict(actors()[0], checkpoint_index=1, checkpoint_id="shared")
+        other = dict(row, actor_net_guid=700, class_path="Other")
+        self.actor_source(root, [other, dict(row, event="close", class_path=None),
+                                 dict(other, checkpoint_index=3), dict(row, class_path="Other", checkpoint_index=2),
+                                 dict(row, checkpoint_index=2)])
+        labels = {}
+        buckets = checker._actors(root, True, labels)
+        self.assertEqual(labels, {1: "shared", 2: "shared", 3: "shared"})
+        self.assertEqual(list(buckets), [1, 2])
+        self.assertEqual(buckets[1].closes[8]["physical_row_ordinal"], 1)
+        self.assertEqual(buckets[2].opens[8]["physical_row_ordinal"], 4)
+        self.assertEqual(buckets[2].opens[8]["checkpoint_id"], "shared")
+        self.assertEqual(buckets[2].conflicts, {8})
+        self.assertNotIn(700, buckets[1].opens)
+
+    @mock.patch.object(checker, "ACTOR_BATCH_ROWS", 1)
+    def test_late_unselected_label_error_precedes_bad_actor_coordinates(self):
+        root = self.tmp()
+        row = dict(actors()[0], checkpoint_index=1, checkpoint_id="one")
+        bad = dict(row, packet_id=None)
+        other = dict(row, actor_net_guid=700, class_path="Other")
+        self.actor_source(root, [bad, other, dict(other, checkpoint_id="different")])
+        with self.assertRaisesRegex(InputError, "invalid or conflicting checkpoint_id"):
+            checker._actors(root, True)
+        self.actor_source(root, [other, bad, other])
+        with self.assertRaisesRegex(InputError, "actors row 1 has invalid packet_id"):
+            checker._actors(root, True)
+
+    @mock.patch.object(checker, "ACTOR_BATCH_ROWS", 2)
+    def test_label_order_matches_a_single_grouping_across_actor_batches(self):
+        root = self.tmp()
+        self.actor_source(root, [dict(actors()[0], class_path="Other", checkpoint_index=i,
+                                      checkpoint_id=f"test{i}") for i in range(20)])
+        columns = ["checkpoint_index", "checkpoint_id"]
+        with pq.ParquetFile(root / "checkpoint_actors.parquet") as source:
+            table = source.read(columns=columns, use_threads=False)
+        grouped = table.group_by(columns, use_threads=False).aggregate([])
+        expected = list(zip(*(grouped[key].to_pylist() for key in columns), strict=True))
+        labels = {}
+        self.assertEqual(checker._actors(root, True, labels), {})
+        self.assertEqual(list(labels.items()), expected)
+
+    @mock.patch.object(checker, "ACTOR_BATCH_ROWS", 1)
+    def test_unlabelled_checkpoint_actors_never_gain_an_id_from_another_table(self):
+        root = self.tmp()
+        row = dict(actors()[0], checkpoint_index=1, checkpoint_id="one")
+        self.actor_source(root, [row, dict(row, event="close", class_path=None)])
+        path = root / "checkpoint_actors.parquet"
+        with pq.ParquetFile(path) as source:
+            table = source.read(use_threads=False).drop(["checkpoint_id"])
+        pq.write_table(table, path, row_group_size=1)
+        labels = {1: "external"}
+        buckets = checker._actors(root, True, labels)
+        self.assertNotIn("checkpoint_id", buckets[1].opens[8])
+        self.assertNotIn("checkpoint_id", buckets[1].closes[8])
+        self.assertEqual(labels, {1: "external"})
+
+    @mock.patch.object(checker, "ACTOR_BATCH_ROWS", 1)
+    def test_late_actor_read_failure_leaves_the_shared_labels_untouched(self):
+        root = self.tmp()
+        row = dict(actors()[0], checkpoint_index=1, checkpoint_id="one")
+        self.actor_source(root, [dict(row, packet_id=None), dict(row, checkpoint_id="other"), row])
+        scan = pq.ParquetFile.iter_batches
+
+        def fail_last(reader, **options):
+            for index, batch in enumerate(scan(reader, **options)):
+                if index == 2 and "checkpoint_index" in options["columns"]:
+                    raise OSError("truncated actors")
+                yield batch
+
+        labels = {2: "original"}
+        with mock.patch.object(pq.ParquetFile, "iter_batches", fail_last):
+            with self.assertRaisesRegex(OSError, "truncated actors"):
+                checker._actors(root, True, labels)
+        self.assertEqual(labels, {2: "original"})
+        (root / "checkpoint_actors.parquet").unlink()
+
     def test_filtering_unrelated_actors_keeps_their_place_in_physical_order(self):
         root = self.tmp()
         opening = actors()[0]
@@ -61,10 +148,9 @@ class CheckTests(TempDirTestCase):
     def fixture(self, *, main=None, saved=None, build=BUILD, events=None, players=PLAYERS, invalid_decl=False):
         root = self.tmp()
         declared = {**schema(), TEAM: {2: ("241", 965928656)}}
-        groups = [dict(path=g, fields=[dict(handle=h, name=n, compatible_checksum=c)
-                                       for h, (n, c) in declared[g].items()]) for g in declared]
+        groups = declaration_groups(declared)
         manifest = dict(replay_build=build, players=players, net_field_export_groups=groups)
-        (root / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        write_manifest(root, manifest)
         write_table(root, "fields", main_rows() if main is None else main, FIELD_SCHEMA)
         write_table(root, "actors", actors())
         write_table(root, "net_guids", [dict(net_guid=obj, outer_net_guid=a, path="BombTeam")

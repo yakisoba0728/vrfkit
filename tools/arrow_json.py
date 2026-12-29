@@ -36,8 +36,7 @@ class LineTemplate:
         if rows and rows * (4 * width + sum(len(p.as_buffer()) for p in parts)) <= 1 << 20:
             self._literals = pa.array(parts, type=text_type)
             self._null = pa.scalar("null", type=text_type)
-            # Concatenate literals once, then column-major tokens. A single
-            # gather puts their UTF-8 bytes directly into the order on disk.
+            # One gather interleaves literals and column-major UTF-8 tokens in disk order.
             order = np.empty((rows, width), dtype=np.int32)
             order[:, ::2] = np.arange(len(parts))
             start = len(parts)

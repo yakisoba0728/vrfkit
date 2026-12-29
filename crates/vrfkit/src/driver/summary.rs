@@ -236,8 +236,7 @@ fn print_rows_and_movement(out: &mut dyn Write, totals: &RunTotals) {
         "  Event unread:     {} payload bytes",
         totals.event_trailing_bytes
     );
-    // Zero included: a moved struct handle (RoundResults 93 -> 81 in 13.02)
-    // shows only here.
+    // Include zero so a missed struct route stays visible.
     report_line!(out, "  Struct blobs:     {}", report::struct_blobs(sink));
     if let Some(err) = &sink.struct_blob_first_error {
         report_line!(out, "  Struct blob err:  {}", safe(err));
@@ -291,20 +290,23 @@ fn print_array_routes(out: &mut dyn Write, sink: &ExportStats) {
         "  Reward opaque:    {} empty variants",
         sink.tracked_rewards_opaque_empty_variants
     );
-    // Its sibling tolerance: empty deltas whose trailing zero byte was spared.
-    report_line!(out, "  {}", report::blinds_trailers(sink));
-    report_line!(out, "  {}", report::overrides_trailers(sink));
-    report_line!(out, "  {}", report::projectiles_trailers(sink));
-    report_line!(out, "  {}", report::locations_trailers(sink));
-    report_line!(out, "  {}", report::projectiles_refused(sink));
-    report_line!(out, "  {}", report::actors_trailers(sink));
-    report_line!(out, "  {}", report::playspaces_trailers(sink));
-    report_line!(out, "  {}", report::actors_refused(sink));
-    report_line!(out, "  {}", report::playspaces_refused(sink));
-    report_line!(out, "  {}", report::children_trailers(sink));
-    report_line!(out, "  {}", report::assets_trailers(sink));
-    report_line!(out, "  {}", report::children_refused(sink));
-    report_line!(out, "  {}", report::assets_refused(sink));
+    print_array_exceptions(out, sink, "  ");
+}
+
+fn print_array_exceptions(out: &mut dyn Write, sink: &ExportStats, prefix: &str) {
+    report_line!(out, "{prefix}{}", report::blinds_trailers(sink));
+    report_line!(out, "{prefix}{}", report::overrides_trailers(sink));
+    report_line!(out, "{prefix}{}", report::projectiles_trailers(sink));
+    report_line!(out, "{prefix}{}", report::locations_trailers(sink));
+    report_line!(out, "{prefix}{}", report::projectiles_refused(sink));
+    report_line!(out, "{prefix}{}", report::actors_trailers(sink));
+    report_line!(out, "{prefix}{}", report::playspaces_trailers(sink));
+    report_line!(out, "{prefix}{}", report::actors_refused(sink));
+    report_line!(out, "{prefix}{}", report::playspaces_refused(sink));
+    report_line!(out, "{prefix}{}", report::children_trailers(sink));
+    report_line!(out, "{prefix}{}", report::assets_trailers(sink));
+    report_line!(out, "{prefix}{}", report::children_refused(sink));
+    report_line!(out, "{prefix}{}", report::assets_refused(sink));
 }
 
 /// RPC parameter walks, Event payloads and the class-net-cache brute force.
@@ -344,7 +346,9 @@ fn print_rpcs_and_events(out: &mut dyn Write, totals: &RunTotals) {
 // Keep the checkpoint report together. The summary guard checks every
 // label and its corresponding counter expression in this section.
 mod checkpoint {
-    use super::{CheckpointStats, ExportStats, NetStats, Write, report, safe};
+    use super::{
+        CheckpointStats, ExportStats, NetStats, Write, print_array_exceptions, report, safe,
+    };
 
     pub(super) fn print_checkpoints(out: &mut dyn Write, cp: &CheckpointStats) {
         tables(out, cp);
@@ -547,19 +551,7 @@ mod checkpoint {
             "  Checkpoint reward opaque: {} empty variants",
             sink.tracked_rewards_opaque_empty_variants
         );
-        report_line!(out, "  Checkpoint {}", report::blinds_trailers(sink));
-        report_line!(out, "  Checkpoint {}", report::overrides_trailers(sink));
-        report_line!(out, "  Checkpoint {}", report::projectiles_trailers(sink));
-        report_line!(out, "  Checkpoint {}", report::locations_trailers(sink));
-        report_line!(out, "  Checkpoint {}", report::projectiles_refused(sink));
-        report_line!(out, "  Checkpoint {}", report::actors_trailers(sink));
-        report_line!(out, "  Checkpoint {}", report::playspaces_trailers(sink));
-        report_line!(out, "  Checkpoint {}", report::actors_refused(sink));
-        report_line!(out, "  Checkpoint {}", report::playspaces_refused(sink));
-        report_line!(out, "  Checkpoint {}", report::children_trailers(sink));
-        report_line!(out, "  Checkpoint {}", report::assets_trailers(sink));
-        report_line!(out, "  Checkpoint {}", report::children_refused(sink));
-        report_line!(out, "  Checkpoint {}", report::assets_refused(sink));
+        print_array_exceptions(out, sink, "  Checkpoint ");
     }
 
     fn movement_and_rpcs(out: &mut dyn Write, sink: &ExportStats) {

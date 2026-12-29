@@ -15,6 +15,7 @@
 //! ```
 
 mod compare;
+pub(super) use compare::{point, quantize};
 
 use super::{Possession, RecordProvenance, Slot, health, sources};
 use crate::gameplay::effects;

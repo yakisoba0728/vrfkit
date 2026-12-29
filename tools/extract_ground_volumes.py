@@ -37,10 +37,10 @@ import pyarrow.compute as pc
 
 from atomic_io import load_manifest, run_report_cli, staged_output, write_line
 from domain_report import stream_hashes
-from export_scan import SAMPLED_26, declaration_groups, declaration_members, release_builds
+from export_scan import SAMPLED_26, declaration_groups, declaration_members, read_actor_rows, release_builds
 from wire_bits import (RAW_FIELDS as COLUMNS, VALUE_COLUMNS, Bits, InputError, WireError, checkpoint_groups,
-                       column_records, fastarray_header, iter_selected, load_net_guids, raw_hex, read_parquet,
-                       require_text_columns, require_u32_keys, same_coordinates, text_mask)
+                       fastarray_header, iter_selected, load_net_guids, raw_hex, require_u32_keys, same_coordinates,
+                       text_mask)
 
 SCHEMA_VERSION = 2
 CLASS_GROUP = "/Script/DynamicVolume.GroundVolumeComponent"
@@ -357,14 +357,16 @@ def _selected_rows(path, checkpoint, collect):
 
 def owner_classes(export_dir: Path) -> dict:
     """actor GUID -> set of class paths on its `open` events."""
-    owners = {}
-    table = read_parquet(export_dir / "actors.parquet", columns=["actor_net_guid", "event", "class_path"])
-    require_text_columns(table.schema, "event", "class_path")
-    for i, row in enumerate(column_records(table)):
-        if row["event"] == "open":
-            require_u32_keys(i, row, "actors", "actor_net_guid")
-            owners.setdefault(row["actor_net_guid"], set()).add(row["class_path"] or None)
-    return owners
+    def collect(rows):
+        owners = {}
+        for i, row in enumerate(rows):
+            if row["event"] == "open":
+                require_u32_keys(i, row, "actors", "actor_net_guid")
+                owners.setdefault(row["actor_net_guid"], set()).add(row["class_path"] or None)
+        return owners
+
+    return read_actor_rows(export_dir, ["actor_net_guid", "event", "class_path"], collect,
+                           text_columns=("event", "class_path"))
 
 
 def window_record(row: dict, ordinal: int, population: str, build: str, schema: ReplaySchema):

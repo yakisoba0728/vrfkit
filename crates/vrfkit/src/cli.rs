@@ -19,7 +19,7 @@ USAGE:
     vrfkit diag     <file.vrf> [--json <path>] [--include-payloads]
 ",
     #[cfg(feature = "export")]
-    "    vrfkit vrfview  <file.vrf> [--sample-hz <rate>] [--gzip]
+    "    vrfkit vrfview  <file.vrf> [--sample-hz <rate>] [--gzip] [--out <file> [--force]]
     vrfkit export   <file.vrf> --out <dir> [--checkpoints] [--low-resource]
                     [--progress] [--cancel-file <path>]
 ",
@@ -48,8 +48,11 @@ SUBCOMMANDS:
     "    vrfview   Write a redacted vrfview v1 JSON bundle to stdout
               --sample-hz  Integer 1 to 1000 for movement sampling (default 12)
                            or 0 for all distinct timestamps
-              --gzip       Write reproducible gzip to a file or pipe
-                           (redirect stdout, terminal output is refused)
+              --gzip       Write reproducible gzip (terminal output is refused)
+              --out        Stage and publish a new file instead of using stdout.
+                           Only --gzip selects compression, regardless of suffix.
+              --force      Replace an existing regular file with --out.
+                           Replay files and symbolic links are refused.
     export    Write six Parquet tables (fields, movement, actors,
               net_guids, events, partials) + manifest.json into --out,
               which must be new, empty or hold only export output:
@@ -162,7 +165,7 @@ const SUBCOMMANDS: &[&str] = &[
 /// like. `--json` is one for `diag` (a path) and a flag for `inspect` and `gameplay`.
 fn valued_options(subcommand: &str) -> &'static [&'static str] {
     if subcommand == "vrfview" {
-        &["--sample-hz"]
+        &["--sample-hz", "--out"]
     } else if matches!(subcommand, "inspect" | "gameplay") {
         &["--out", "--cancel-file"]
     } else {
@@ -313,7 +316,14 @@ fn export(args: &[String]) -> Result<(), CliError> {
 #[cfg(feature = "export")]
 fn vrfview(args: &[String], terminal: bool) -> Result<(), CliError> {
     const RATE: &str = "--sample-hz requires an integer in 0..=1000";
-    let (file, [gzip], [rate]) = parse(args, ["--gzip"], [("--sample-hz", RATE)])?;
+    let (file, [gzip, force], [rate, path]) = parse(
+        args,
+        ["--gzip", "--force"],
+        [
+            ("--sample-hz", RATE),
+            ("--out", "--out requires a file path"),
+        ],
+    )?;
     let mut options = crate::vrfview::Options::default();
     if let Some(rate) = rate {
         options = rate
@@ -322,23 +332,186 @@ fn vrfview(args: &[String], terminal: bool) -> Result<(), CliError> {
             .and_then(|hz| options.with_sample_hz(hz).ok())
             .ok_or_else(|| CliError::Usage(RATE.to_owned()))?;
     }
-    if gzip && terminal {
+    if force && path.is_none() {
+        return Err(CliError::Usage("--force requires --out <file>".into()));
+    }
+    if gzip && terminal && path.is_none() {
         return Err(CliError::Usage(
             "refusing --gzip output to a terminal, redirect stdout to a file or pipe".into(),
         ));
     }
+    let destination = path
+        .map(|path| viewer_output::Destination::new(file, path, force))
+        .transpose()?;
     let (bundle, _) = options
         .read_path(file)
         .map_err(|e| CliError::from_read(e).redacted())?;
-    let mut out = io::BufWriter::new(io::stdout().lock());
-    if gzip {
-        bundle.write_gzip(out)?;
-    } else {
-        bundle.write_json(&mut out).map_err(io::Error::from)?;
-        writeln!(out)?;
-        out.flush()?;
+    let write = |sink: &mut dyn Write| -> io::Result<()> {
+        let mut out = io::BufWriter::new(sink);
+        if gzip {
+            bundle.write_gzip(out)
+        } else {
+            bundle.write_json(&mut out)?;
+            writeln!(out)?;
+            out.flush()
+        }
+    };
+    match destination {
+        Some(destination) => destination.publish(write),
+        None => Ok(write(&mut io::stdout().lock())?),
     }
-    Ok(())
+}
+
+#[cfg(feature = "export")]
+mod viewer_output {
+    use super::{CliError, Write, io};
+    use crate::diagnose::usable_parent;
+    use std::ffi::OsStr;
+    use std::fs::{self, File, OpenOptions};
+    use std::io::{ErrorKind, Read};
+    use std::path::{Path, PathBuf};
+
+    const UNAVAILABLE: CliError = CliError::Redacted("cannot access --out destination");
+    const EXISTS: CliError =
+        CliError::Redacted("--out already exists, use --force to replace a regular file");
+    const INVALID: CliError =
+        CliError::Redacted("--out must name a regular file, symbolic links are refused");
+    const REPLAY: CliError = CliError::Redacted("--out must not overwrite a replay");
+
+    // A canonical Windows parent can add a verbatim prefix. Reject DOS devices,
+    // streams and names which would change meaning without that prefix.
+    #[cfg(windows)]
+    fn reserved(name: &str) -> bool {
+        let base = name
+            .split('.')
+            .next()
+            .unwrap_or_default()
+            .trim_end_matches(' ');
+        let port = base
+            .strip_prefix("com")
+            .or_else(|| base.strip_prefix("lpt"));
+        name.ends_with([' ', '.'])
+            || name.chars().any(|c| c < ' ' || r#"<>:"|?*"#.contains(c))
+            || matches!(base, "con" | "prn" | "aux" | "nul" | "conin$" | "conout$")
+            || port.is_some_and(|s| {
+                s.chars().count() == 1 && "123456789\u{b9}\u{b2}\u{b3}".contains(s)
+            })
+    }
+
+    pub(super) struct Destination {
+        path: PathBuf,
+        force: bool,
+    }
+
+    struct Cleanup<'a>(Option<&'a Path>);
+
+    impl Drop for Cleanup<'_> {
+        fn drop(&mut self) {
+            if let Some(path) = self.0 {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+
+    impl Destination {
+        pub(super) fn new(input: &str, output: &str, force: bool) -> Result<Self, CliError> {
+            let path = Path::new(output);
+            let name = path.file_name().and_then(OsStr::to_str).ok_or(INVALID)?;
+            // Path::file_name silently strips a final slash or "/.".
+            if !output.ends_with(name) {
+                return Err(INVALID);
+            }
+            let lower = name.to_ascii_lowercase();
+            let trimmed = lower.trim_end_matches([' ', '.']);
+            if trimmed.ends_with(".vrf") || trimmed.ends_with(".replay") {
+                return Err(REPLAY);
+            }
+            #[cfg(windows)]
+            if reserved(&lower) {
+                return Err(INVALID);
+            }
+            let parent = fs::canonicalize(usable_parent(path)).map_err(|_| UNAVAILABLE)?;
+            let path = parent.join(name);
+            if fs::canonicalize(input).map_err(|e| CliError::Io(e).redacted())? == path {
+                return Err(REPLAY);
+            }
+            let destination = Self { path, force };
+            destination.check()?;
+            Ok(destination)
+        }
+
+        // Check both before processing the replay and immediately before publication.
+        fn check(&self) -> Result<(), CliError> {
+            let metadata = match fs::symlink_metadata(&self.path) {
+                Ok(metadata) => metadata,
+                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+                Err(_) => return Err(UNAVAILABLE),
+            };
+            if !metadata.is_file() {
+                return Err(INVALID);
+            }
+            if !self.force {
+                return Err(EXISTS);
+            }
+            // Also covers hard links or another replay with an unrelated name.
+            if metadata.len() >= 4 {
+                let mut prefix = [0; 4];
+                File::open(&self.path)
+                    .and_then(|mut file| file.read_exact(&mut prefix))
+                    .map_err(|_| UNAVAILABLE)?;
+                if u32::from_le_bytes(prefix) == vrf_container::FILE_MAGIC {
+                    return Err(REPLAY);
+                }
+            }
+            Ok(())
+        }
+
+        pub(super) fn publish(
+            self,
+            write: impl FnOnce(&mut dyn Write) -> io::Result<()>,
+        ) -> Result<(), CliError> {
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+            for attempt in 0..64 {
+                let name = format!(".vrfkit-view-{}-{attempt}.tmp", std::process::id());
+                if self
+                    .path
+                    .file_name()
+                    .is_some_and(|n| n.eq_ignore_ascii_case(OsStr::new(&name)))
+                {
+                    continue;
+                }
+                let temp = self.path.with_file_name(name);
+                // Declare cleanup first so an unwinding writer closes the file first on Windows.
+                let mut cleanup = Cleanup(None);
+                let mut file = match options.open(&temp) {
+                    Ok(file) => file,
+                    Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                    Err(_) => return Err(UNAVAILABLE),
+                };
+                cleanup.0 = Some(&temp);
+                let result = write(&mut file).and_then(|()| file.sync_all());
+                drop(file); // Close before either publication or cleanup on Windows.
+                result.map_err(|_| CliError::Redacted("cannot write --out file"))?;
+                self.check()?;
+                let failed = CliError::Redacted("cannot publish --out file");
+                if self.force {
+                    fs::rename(&temp, &self.path).map_err(|_| failed)?;
+                    cleanup.0 = None;
+                } else {
+                    // Atomic create-if-absent even if a competing writer won after check().
+                    fs::hard_link(&temp, &self.path).map_err(|e| match e.kind() {
+                        ErrorKind::AlreadyExists => EXISTS,
+                        _ => failed,
+                    })?;
+                }
+                return Ok(());
+            }
+            Err(UNAVAILABLE)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -401,6 +574,127 @@ mod tests {
         ));
         assert!(matches!(vrfview(&args, false), Err(CliError::Io(_))));
         assert!(matches!(vrfview(&args[..3], true), Err(CliError::Io(_))));
+        let file = argv(&["vrfview", "missing.vrf", "--gzip", "--out", "bundle"]);
+        assert!(matches!(vrfview(&file, true), Err(CliError::Io(_))));
+    }
+
+    #[cfg(feature = "export")]
+    #[test]
+    fn viewer_staging_cleans_partial_writes_and_rechecks_the_destination() {
+        use std::fs;
+        let dir = vrf_testkit::TestDir::temp();
+        let source = dir.join("source");
+        let output = dir.join("bundle");
+        let replay = vrf_testkit::replay_preamble();
+        fs::write(&source, &replay).unwrap();
+        let prepare = |force| {
+            viewer_output::Destination::new(
+                source.to_str().unwrap(),
+                output.to_str().unwrap(),
+                force,
+            )
+            .unwrap()
+        };
+        let destination = prepare(false);
+        let error = destination
+            .publish(|sink| {
+                sink.write_all(b"staged")?;
+                fs::write(&output, b"new owner")
+            })
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "--out already exists, use --force to replace a regular file"
+        );
+        assert_eq!(fs::read(&output).unwrap(), b"new owner");
+        let error = prepare(true)
+            .publish(|sink| {
+                sink.write_all(b"partial")?;
+                Err(io::Error::other("private-canary"))
+            })
+            .unwrap_err();
+        assert_eq!(error.to_string(), "cannot write --out file");
+        assert_eq!(fs::read(&output).unwrap(), b"new owner");
+        let interrupted = prepare(true);
+        let result = std::panic::catch_unwind(|| {
+            interrupted.publish(|sink| {
+                sink.write_all(b"partial")?;
+                panic!("interrupted writer")
+            })
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read(&output).unwrap(), b"new owner");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        let error = prepare(true)
+            .publish(|sink| {
+                sink.write_all(b"staged")?;
+                fs::write(&output, &replay)
+            })
+            .unwrap_err();
+        assert_eq!(error.to_string(), "--out must not overwrite a replay");
+        assert_eq!(fs::read(&output).unwrap(), replay);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+    }
+
+    #[cfg(feature = "export")]
+    #[test]
+    fn viewer_staging_leaves_preexisting_files_untouched() {
+        use std::fs;
+        let dir = vrf_testkit::TestDir::temp();
+        let source = dir.join("input");
+        let pid = std::process::id();
+        let reserved = dir.join(format!(".vrfkit-view-{pid}-0.tmp"));
+        let dest = dir.join(format!(".vrfkit-view-{pid}-1.tmp"));
+        fs::write(&source, b"source").unwrap();
+        fs::write(&reserved, b"keep").unwrap();
+        let output = viewer_output::Destination::new(
+            source.to_str().unwrap(),
+            dest.to_str().unwrap(),
+            false,
+        )
+        .unwrap();
+        output
+            .publish(|sink| {
+                assert!(!dest.exists());
+                sink.write_all(b"complete")
+            })
+            .unwrap();
+        assert_eq!(fs::read(&reserved).unwrap(), b"keep");
+        assert_eq!(fs::read(&dest).unwrap(), b"complete");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 3);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(dest).unwrap().permissions().mode() & 0o077, 0);
+        }
+    }
+
+    #[cfg(all(windows, feature = "export"))]
+    #[test]
+    fn viewer_closes_staging_file_when_windows_denies_replacement() {
+        use std::fs::{self, OpenOptions};
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = vrf_testkit::TestDir::temp();
+        let source = dir.join("input");
+        let dest = dir.join("private-canary");
+        fs::write(&source, b"source").unwrap();
+        fs::write(&dest, b"old").unwrap();
+        let destination =
+            viewer_output::Destination::new(source.to_str().unwrap(), dest.to_str().unwrap(), true)
+                .unwrap();
+        let locked = OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&dest)
+            .unwrap();
+        let err = destination
+            .publish(|sink| sink.write_all(b"staged"))
+            .unwrap_err();
+        assert_eq!(err.to_string(), "cannot publish --out file");
+        drop(locked);
+        assert_eq!(fs::read(dest).unwrap(), b"old");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
     }
 
     fn argv(args: &[&str]) -> Vec<String> {

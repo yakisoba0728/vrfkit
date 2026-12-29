@@ -29,8 +29,9 @@ use super::{ChannelState, ExportSink, ExportStats, FieldValues, MeasuredArrayRou
 /// for float and object parameters. Vectors are almost always distinct. A
 /// short sparse array can still produce a long JSON string, so cap the
 /// payload and result independently (68 KiB of key and value bytes total).
+/// Store common keys inline. Longer keys still use their complete byte slice.
 #[derive(Default, Debug, Clone)]
-pub(super) struct EffectMemo(vrf_schema::FxHashMap<Box<[u8]>, CachedEffect>);
+pub(super) struct EffectMemo(vrf_schema::FxHashMap<SmallVec<[u8; 64]>, CachedEffect>);
 
 #[derive(Debug, Clone)]
 struct CachedEffect {
@@ -56,7 +57,7 @@ impl EffectMemo {
         if self.0.len() >= Self::MAX_ENTRIES {
             self.0.clear();
         }
-        self.0.insert(raw.into(), value);
+        self.0.insert(SmallVec::from_slice(raw), value);
     }
 
     fn decode(
@@ -1649,6 +1650,24 @@ mod tests {
         ));
         assert_eq!(memo.0.len(), 1);
         assert_eq!(memo.decode(Float, &raw, bits).unwrap(), expected);
+    }
+
+    #[test]
+    fn inline_and_spilled_effect_keys_compare_the_whole_slice() {
+        use EffectArrayKind::Float;
+        let (mut raw, bits) = float_effect(2.0);
+        let mut memo = EffectMemo::default();
+        for size in [64, 65, EffectMemo::MAX_PAYLOAD_BYTES] {
+            raw.resize(size, 0);
+            assert!(memo.lookup(Float, &raw, bits).is_none());
+            let json = memo.decode(Float, &raw, bits).unwrap();
+            let cloned = memo.clone();
+            let entry = cloned.lookup(Float, &raw, bits).unwrap();
+            assert_eq!(entry.json.as_ref(), Some(&json));
+            raw[size - 1] = 1;
+            assert!(cloned.lookup(Float, &raw, bits).is_none());
+            raw[size - 1] = 0;
+        }
     }
 
     #[test]

@@ -1,9 +1,14 @@
 //! Whole-main-stream projections. All source ordinals are zero-based physical
 //! rows in the corresponding export table. No export files are needed.
 
+pub(in crate::gameplay) mod association;
+pub mod combat;
 mod custody;
+pub mod review;
+
+pub use association::{Association, Associations};
 mod ledger;
-mod rewards;
+pub(in crate::gameplay) mod rewards;
 mod rounds;
 mod spike;
 
@@ -26,6 +31,7 @@ pub use rounds::{
     AresRoundOutcome, AresTeamRole, PhaseTransition, PlayedRound, RoundCounts, RoundStart,
     RoundTable, RoundWin, Team,
 };
+pub use spike::evidence as spike_evidence;
 pub use spike::{DefuseEvidence, PlantSite, SiteSource, Spike};
 
 /// Contradictory, incomplete or malformed evidence. No account identifiers,
@@ -92,6 +98,7 @@ pub struct MatchSummary {
 #[derive(Default)]
 pub struct MatchBuilder {
     roster: RosterBuilder,
+    shared_roster: bool,
     rounds: rounds::Builder,
     custody: custody::Builder,
     ledger: ledger::Builder,
@@ -107,6 +114,15 @@ pub struct MatchBuilder {
 impl MatchBuilder {
     /// Companion routes for rewards and explicit eliminated-team lists.
     pub const WIRE_ROUTES: &'static [Route] = &[Route::TrackedRewards, Route::RoundResults];
+
+    /// The caller feeds one RosterBuilder first, including metadata, and
+    /// propagates its errors before passing records here.
+    pub(crate) fn without_roster() -> Self {
+        Self {
+            shared_roster: true,
+            ..Self::default()
+        }
+    }
 
     /// Treat matching Spike and proxy opens after dormancy as wakes.
     /// A wake can change channel and retains the prior proxy instigator.
@@ -132,7 +148,9 @@ impl MatchBuilder {
             if self.branch.is_some() {
                 return Err(MatchError::Incomplete);
             }
-            self.roster.observe(event)?;
+            if !self.shared_roster {
+                self.roster.observe(event)?;
+            }
             self.branch = Some(metadata.header.replay_version.branch.clone());
             return Ok(());
         }
@@ -145,7 +163,9 @@ impl MatchBuilder {
                 self.events += 1;
             }
             ReplayEvent::Records(records) => {
-                self.roster.observe(event)?;
+                if !self.shared_roster {
+                    self.roster.observe(event)?;
+                }
                 let rewards = records.wire_routes.contains(Route::TrackedRewards);
                 if rewards {
                     let values = records.wire_values.ok_or(MatchError::Incomplete)?;
@@ -234,9 +254,27 @@ impl MatchBuilder {
     ///
     /// Rejects an earlier refusal, missing input or inconsistent joins.
     pub fn finish(self, replay: &ReplaySummary) -> Result<MatchSummary, MatchError> {
+        self.complete(replay, None)
+    }
+
+    /// Use only the completed roster from the same callbacks.
+    pub(crate) fn finish_with_roster(
+        self,
+        replay: &ReplaySummary,
+        roster: &Roster,
+    ) -> Result<MatchSummary, MatchError> {
+        self.complete(replay, Some(roster))
+    }
+
+    fn complete(
+        self,
+        replay: &ReplaySummary,
+        shared: Option<&Roster>,
+    ) -> Result<MatchSummary, MatchError> {
         super::check_clock(self.error, replay.non_finite_frame_times, MatchError::Clock)?;
         let branch = &replay.metadata.header.replay_version.branch;
-        if self.branch.as_ref() != Some(branch)
+        if self.shared_roster != shared.is_some()
+            || self.branch.as_ref() != Some(branch)
             || self.events != replay.event_chunks
             || self.actors != replay.actor_rows
             || self.fields != replay.field_rows
@@ -252,7 +290,10 @@ impl MatchBuilder {
             .filter(|counts| counts.routes.contains(Route::TrackedRewards))
             .map(|counts| self.rewards.finish(counts.get(Route::TrackedRewards)))
             .transpose()?;
-        let roster = self.roster.finish()?;
+        let roster = match shared {
+            Some(roster) => roster.clone(),
+            None => self.roster.finish()?,
+        };
         let custody = self.custody.finish(&roster, &rounds.starts)?;
         Ok(MatchSummary {
             roster,

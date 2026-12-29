@@ -1,0 +1,14 @@
+# Scope per build in ascending release order, then China. M main, C checkpoint, B both, - unmeasured.
+# 11.06 11.07 11.08 11.09 11.10 11.11 12.00 12.01 12.02 12.03 12.04 12.05 12.06 12.07 12.08 12.09 12.10 12.11 13.00 13.01 13.02 13.04 13.05 13.06 13.08 13.09 13.10 13.11 china-13.11
+# checksum	coverage
+274764589	M--M---------------MM-M----M-
+301884067	M-M-M---------M----MMMM---MMM
+452421793	------M---M-MMM----MMMMM--MMM
+898531397	-------------------MM-M----M-
+957945936	MMMMMMMMMMMMMMMM---MMMMMM-MMM
+976048801	MMMMMMMMMMMMMMMM---MMMMMMMMMM
+1657992962	M-------MMM--------MMMMM--MM-
+1932044746	-------------------MM-M------
+2906939783	M----MM---MMM------MMMMM--MMM
+3853965310	--MM-MMMM----------MMMM---MMM
+4177120669	----------------------M------

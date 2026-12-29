@@ -3,10 +3,7 @@ import csv
 import json
 from pathlib import Path
 
-import pyarrow as pa
-import pyarrow.parquet as pq
-
-from support import TempDirTestCase, run_cli
+from support import TempDirTestCase, run_cli, write_manifest, write_rows
 from check_checksum_types import chain_checksum, compatible_checksum
 import extract_slot_modifiers as tool
 import inventory_slots as slots
@@ -71,10 +68,10 @@ def source(root, build, rows=None, *, corrupt_index=False):
     groups = [{"path": path, "fields": [{"handle": h, "name": n, "compatible_checksum": ch}
                                         for h, (n, ch) in fields.items()]} for path, fields in declarations]
     manifest = {"replay_build": build, "net_field_export_groups": groups}
-    (export / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    write_manifest(export, manifest)
 
     def write(name, data, schema=None):
-        pq.write_table(pa.Table.from_pylist(data, schema=schema), export / f"{name}.parquet")
+        write_rows(export / f"{name}.parquet", data, schema)
 
     write("fields", fixture(build) if rows is None else rows, FIELD_SCHEMA)
     snapshots, group_rows, field_rows = [], [], []

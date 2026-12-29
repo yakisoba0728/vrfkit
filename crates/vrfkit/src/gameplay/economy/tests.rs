@@ -627,3 +627,36 @@ fn purchase_references_are_distinct_from_both_source_ids() {
         }
     }
 }
+
+#[test]
+fn external_roster_retains_unmapped_snapshots_and_invalid_arrays() {
+    for malformed in [false, true] {
+        let mut f = Fixture::recent();
+        f.rows[3].actor_net_guid = 2;
+        f.info(10, 0, &[(1, 1)]);
+        for row in &mut f.rows[4..] {
+            row.actor_net_guid = 2;
+        }
+        if malformed {
+            f.rows.pop();
+        }
+        let expected = f.collect();
+        if let Ok(h) = &expected {
+            assert_eq!(h.coverage.snapshots_without_player, 1);
+        }
+        assert_eq!(expected.is_err(), malformed);
+        let mut roster = crate::gameplay::RosterBuilder::default();
+        let mut shared = Builder::without_roster();
+        let actual = (|| {
+            for event in [
+                ReplayEvent::Metadata(&f.replay.metadata),
+                ReplayEvent::Records(packet(&f.cache, &f.actors, &f.rows)),
+            ] {
+                roster.observe(&event)?;
+                shared.observe(&event)?;
+            }
+            shared.finish_with_roster(&f.replay, &roster.finish()?)
+        })();
+        assert_eq!(actual, expected);
+    }
+}

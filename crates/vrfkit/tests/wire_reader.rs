@@ -36,14 +36,7 @@ fn replay() -> Vec<u8> {
     while plain.len() % 64 != 0 {
         plain.serialized_int(1, 3).int_packed(0);
     }
-    let packet = reliable_packet(
-        2,
-        BitWriter::new()
-            .int_packed(3)
-            .extend_bits(&actor_block(&plain, 3)),
-        true,
-        None,
-    );
+    let packet = actor_open_packet(2, 3, &plain);
     let frames = |crc| {
         actor_frame(
             2.0,

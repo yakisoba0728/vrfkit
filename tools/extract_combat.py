@@ -35,10 +35,10 @@ from combat_scores import EVENT_COUNTS, Deaths, Totals
 import combat_stream as stream
 import damage_calls as damage
 from domain_report import Report, source_files
-from extract_kill_ledger import event_candidate
+from extract_kill_ledger import event_candidate, event_items, read_candidates
 from extract_kill_observations import GROUP as KILL_GROUP
 from team_state import TEAM
-from wire_bits import FIELDS, WireError, event_rows, iter_selected, text_mask
+from wire_bits import FIELDS, WireError, iter_selected, text_mask
 
 INPUTS = (*stream.INPUTS, "events.parquet")
 OUTPUTS = ("history", "damage", "reports", "kill_updates", "death_events", "deaths", "comparisons", "scores")
@@ -176,7 +176,13 @@ class Combat(Report):
                         self._kill(rows)
         count = self.counts
         count["selected_rows"] = sum(count[k] for k in ("history", "damage_rows", "report_rows", "kill_rows"))
-        for i, row in enumerate(event_rows(export) if events is None else events):
+        if events is None:
+            read_candidates(export, "characterDeath", consume=self._death_events)
+        else:
+            self._death_events(event_items(events))
+
+    def _death_events(self, pairs):
+        for i, row in pairs:
             if event_candidate(row, "characterDeath"):
                 self.emit("death_events", self.events.add(i, row))
 

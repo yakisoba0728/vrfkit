@@ -6,9 +6,6 @@ import json
 import struct
 import unittest
 
-import pyarrow as pa
-import pyarrow.parquet as pq
-
 import support
 from life_fixtures import EARLY, PREFIX
 from life_history import Index
@@ -121,8 +118,7 @@ def write_export(root, rows):
     source = root / "export"
     source.mkdir()
     data = [field_row(field_name="dummy") for _ in range(START)] + rows
-    pq.write_table(pa.Table.from_pylist(data, schema=FIELD_SCHEMA),
-                   source / "fields.parquet", row_group_size=3)
+    support.write_rows(source / "fields.parquet", data, FIELD_SCHEMA, row_group_size=3)
     return source
 
 

@@ -10,7 +10,7 @@ from ability_classes import CHARACTER_CLASSES
 from combat_reports import _typed
 from continuous_values import scalar
 from effect_links import witness
-from extract_kill_ledger import MAX_REPLICATION_LAG_MS, event_candidate, event_issue
+from extract_kill_ledger import MAX_REPLICATION_LAG_MS, event_candidate, event_issue, event_items
 from inventory_slots import BUILDS, INVENTORY, SHIFTED
 from resource_history import ORDER, TIME
 from wire_bits import FIELDS, WireError, iter_selected, require_field_clock, sorted_u32, text_mask
@@ -116,7 +116,7 @@ class BodySignals:
     def records(self, export, events, *, rows=None):
         if not self.bodies:
             return
-        for i, row in enumerate(events):
+        for i, row in event_items(events):
             if item := self.event(i, row):
                 yield "ultimates", item
         if rows is None:

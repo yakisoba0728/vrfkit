@@ -149,7 +149,6 @@ def run_passes(args, root, exe):
             reported = None
         else:
             scope = scope_line(scan, hint=False)
-            # --watch stays quiet while nothing is attempted and the scope holds.
             if not args.watch or any(counts.values()) or scope != reported:
                 console(scope)
                 console(" / ".join(f"{name} {count}" for name, count in counts.items()), flush=True)

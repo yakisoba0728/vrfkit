@@ -831,6 +831,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "vrfkit-wasm"
+version = "0.9.0"
+dependencies = [
+ "js-sys",
+ "serde_json",
+ "vrf-testkit",
+ "vrf-transform",
+ "vrfkit",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "wasi"
 version = "0.11.1+wasi-snapshot-preview1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

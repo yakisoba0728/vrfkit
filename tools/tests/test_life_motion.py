@@ -3,9 +3,6 @@ from __future__ import annotations
 
 import math
 
-import pyarrow as pa
-import pyarrow.parquet as pq
-
 import support
 from life_motion import Motion
 from wire_bits import WireError
@@ -42,7 +39,7 @@ class ResetMotion(support.TempDirTestCase):
 
     def read(self, calls, rows):
         root = self.tmp()
-        pq.write_table(pa.Table.from_pylist(rows), root / "movement.parquet", row_group_size=2)
+        support.write_rows(root / "movement.parquet", rows, row_group_size=2)
         return Motion.read(root, calls)
 
     def test_boundary_clocks_and_actor_isolation(self):

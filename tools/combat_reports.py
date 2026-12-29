@@ -79,13 +79,18 @@ class Patch:
     items: dict[int, dict[int, Patch | Write]]
 
 
-def _round_start(tree):
-    # Three short builds wrote only one initial report on each new round.
-    # They supply no evidence for the player interaction layout.
+def _round_start(tree, *, snapshot=False):
+    # Main appends one initial report. Each checkpoint stores the complete
+    # prefix of those initial reports. Neither proves an interaction layout.
+    if snapshot:
+        return (0 < tree.size == len(tree.items)
+                and all(i == j and _initial(i, entry)
+                        for i, (j, entry) in enumerate(tree.items.items())))
     index = tree.size - 1
-    if tree.items.keys() != {index}:
-        return False
-    entry = tree.items[index]
+    return tree.items.keys() == {index} and _initial(index, tree.items[index])
+
+
+def _initial(index, entry):
     if entry.keys() != {3, 4} or entry[3].value != index:
         return False
     reports = entry[4]
@@ -221,14 +226,14 @@ class Decoder:
             raise WireError("report_empty_update")
         return Patch(size, items)
 
-    def decode(self, rows):
+    def decode(self, rows, *, scope=None):
         if not rows or (self.build not in MEASURED_BUILDS and self.build not in ROUND_ONLY):
             raise WireError("report_scope")
         _, parent = rows[-1]
         if (parent["group_path"] != GROUP or parent["handle"] != 2 or 2 not in self.slots
                 or (parent["field_name"], parent["compatible_checksum"]) != PARENT):
             raise WireError("report_parent")
-        children = array_children(rows, "report_coordinates")
+        children = array_children(rows, "report_coordinates", scope=scope)
         actor, obj = parent["actor_net_guid"], parent["object_net_guid"]
         who = self.actors.on_channel(parent)
         if not who or who["class_path"] != OWNER or actor & 1 or not obj or obj & 1 or obj == actor:
@@ -236,6 +241,6 @@ class Decoder:
         tree = self._array(2, PARENT[0], parent["raw_bits"], parent["bit_count"], children)
         if next(children, None) is not None:
             raise WireError("report_extra_child")
-        if self.build in ROUND_ONLY and not _round_start(tree):
+        if self.build in ROUND_ONLY and not _round_start(tree, snapshot=scope is not None):
             raise WireError("report_round_only")
         return tree

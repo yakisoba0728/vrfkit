@@ -18,9 +18,10 @@ import extract_input_actions as actions
 from input_equipment import CHECKSUM, EQUIP, AlternateInventory, Equipment
 from input_item_evidence import Evidence
 from inventory_slots import INVENTORY, SHIFTED
+from life_events import Events
 from movement_evidence import Actors
 from replication_schema import main_declarations
-from wire_bits import WireError, event_rows, iter_selected, load_net_guids
+from wire_bits import WireError, iter_selected, load_net_guids
 
 INPUTS = (*actions.INPUTS, "net_guids.parquet", "events.parquet")
 SOURCES = source_files(__file__)
@@ -77,7 +78,7 @@ def write(export, stage):
         alternate = None
     with closing(_writes(export, build, collect=(pending,), alternate=alternate)) as rows:
         gear = Equipment(build, declared, actors, registry, rows)
-    evidence = Evidence(gear, event_rows(export), alternate=alternate)
+    evidence = Evidence(gear, Events.read(export), alternate=alternate)
     selected, errors = Counter(), Counter()
     records = actions.observations(export, manifest, selected, errors, collected=pending)
     path = stage / "runs.ndjson"

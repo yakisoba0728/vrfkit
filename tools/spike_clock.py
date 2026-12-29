@@ -4,6 +4,7 @@ from __future__ import annotations
 import math
 from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass
+from operator import itemgetter
 
 from domain_lifetimes import lifetime_index
 from movement_evidence import Actors
@@ -16,6 +17,7 @@ COUNTS = ("clock samples", "unreadable clock samples", "clock ties", "clock incr
           "plants with a positive last clock", "plants with no confirmed terminal call",
           "plants with a confirmed explosion", "plants with a confirmed defuse",
           "explosion calls without a matching plant", "explosion clock errors above 16 ms")
+_position = itemgetter("time_ms", "packet_id", "order")
 TIMER = "TimeRemainingToExplode"
 BEEP = "MulticastBeep"
 TICK = BEEP + ".BombTickState"
@@ -175,10 +177,6 @@ def _site_matches(call, observed):
     if set(params) == {""}:
         return observed is None and empty_parameters(params[""])
     return set(params) == {"PlantSite"} and observed in (1, 2) and params["PlantSite"] == observed
-
-
-def _position(call):
-    return call["time_ms"], call["packet_id"], call["order"]
 
 
 def _terminals(plant, bomb, history, index, by_time):

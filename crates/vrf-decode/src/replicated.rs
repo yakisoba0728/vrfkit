@@ -8,11 +8,16 @@
 use crate::wire;
 use vrf_bitio::{BitError, BitReader};
 
+#[cfg(feature = "array")]
+pub mod delta;
+#[cfg(feature = "array")]
+pub mod fragments;
 mod recon;
 mod references;
 mod rewards;
 mod rift;
 mod selection;
+pub mod value;
 pub use recon::{RevealDelta, RevealDuration, RevealLayout, RevealWrite};
 pub use references::ReferenceList;
 pub use rewards::{RewardWrite, TrackedRewards, tracked_rewards};

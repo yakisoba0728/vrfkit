@@ -540,7 +540,7 @@ impl ReplayReader {
     }
 }
 
-fn read_input<E>(
+pub(crate) fn read_input<E>(
     metadata: Preamble,
     options: ReadOptions,
     mut consumer: impl FnMut(ReplayEvent<'_>) -> Result<(), E>,

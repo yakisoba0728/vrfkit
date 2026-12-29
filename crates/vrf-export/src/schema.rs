@@ -296,9 +296,9 @@ columns! {
         channel_index: u32,
         actor_net_guid: u32,
         object_net_guid?: u32,
-        group_path: dict_interned(256, 20),
+        group_path: dict_interned(224, 40),
         handle: u32,
-        field_name?: dict_interned(256, 16),
+        field_name?: dict_interned(448, 64),
         compatible_checksum?: u32,
         bit_count: u32,
         raw_bits?: bytes,
@@ -306,7 +306,7 @@ columns! {
         value_f64?: f64 => |r| r.value_f64(),
         value_bool?: bool => |r| r.value_bool(),
         // A dictionary although the most varied string: enum strings and JSON repeat.
-        value_str?: dict(2048, 32) => |r| r.value_str(),
+        value_str?: dict(768, 56) => |r| r.value_str(),
     }
 }
 

@@ -56,8 +56,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 For an existing Reader pass, make a fresh `MatchBuilder::default()`. Use
 `ReadOptions::default().with_wire_routes(MatchBuilder::WIRE_ROUTES)` to
-include reward history. `gameplay::read_path` requests this set, currently
-just `Route::TrackedRewards`. It counts movement without retaining sample
+include reward history and explicit eliminated-team evidence.
+`gameplay::read_path` requests both `Route::TrackedRewards` and
+`Route::RoundResults`. It counts movement without retaining sample
 rows. To collect all other wire observations and their counts in the same
 pass, use `with_wire_values(true)` with a Reader and match builder. Feed
 every callback to `builder.observe(&event)`, including metadata. After the
@@ -137,11 +138,18 @@ must agree in order and time, after coalescing repeated confirmations.
 with file order breaking ties. A unique declaration in an interval supplies
 the round number. The measured reset-free opening also accepts a declaration
 exactly 1 ms before its start phase. Missing or repeated declarations leave
-the number unset. `RoundWin` uses the latest complete `RoundResults` entry
-at that number. In a nested team entry, the winning name must have the winning role
-and a different name must have a different role. Unjoined
-surrender awards appear separately in `awarded`. Other unjoined results
-are an error. Round ordinals never provide a missing wire number.
+the number unset. `RoundWin` counts agreeing retransmissions once. Its
+`source` is the last corroborated update and `previous_sources` retains
+earlier updates in physical order. Conflicting winners, roles, outcomes,
+modes or eliminated-team lists cause `MatchError::Result`. In a nested
+team entry, the winner must have the winning role and the opponent the
+other role. Round ordinals never provide a missing wire number.
+
+A surrender award can share the final start's index. Unjoined surrender
+awards appear separately in `awarded`. Other unjoined results are an error.
+Use `RoundTable::completed()` for joined non-surrender results.
+`surrender_awards()` includes awards joined to a start, while `results()`
+and `wins(team)` include awards as well as completed results.
 
 Spike plant, defuse and explosion times come from strict native Events.
 Replicated site, location, planter and defuser evidence is independent.
@@ -158,8 +166,11 @@ Replicated site, location, planter and defuser evidence is independent.
 - Attempts count distinct plant-start packet/time pairs. Tap counts include
   state writes of 1 and a same-component start/stop pair at a timestamp
   with exactly one start and no such write. A nonzero defuse section
-  records reaching the half. The defuser is the last nonzero
-  `CurrentDefuser` in the interval through 100 ms after the declaration.
+  records reaching the half. Use the last `CurrentDefuser` write from
+  the plant (or interval opening) through 100 ms after the defuse declaration,
+  inclusive. A zero clears the estimate. At a tied clock the last physical
+  write wins. `plant_start_calls` and `defuse_evidence` expose the underlying
+  observations separately from the v1 estimates.
 - `plant_attempts` needs a start observation somewhere in the replay.
   `defuse_taps` and `defuse_reached_half` require a plant time or site
   in this interval plus the corresponding source in the replay. Zero
@@ -269,8 +280,10 @@ balance changed. No credit total or payment time is inferred.
 
 ### CLI output
 
-The default report numbers played intervals from one for display. The
-JSON report uses `schema_version` 1 and the following top-level values.
+The default report numbers played intervals from one for display.
+`Players with team` counts players with a resolved team. The JSON
+`counts.team_pairs` counts observed report pairs, including repeats.
+Use JSON for programmatic reads. The JSON report uses `schema_version` 1 and the following top-level values.
 
 | Key | Contents |
 | --- | --- |
@@ -409,8 +422,10 @@ The tracker consumes each Reader notification once in file order. Use
 `ReadOptions::default().with_wire_routes(InputTimeline::WIRE_ROUTES)`.
 The tracker requires both `InputCapture` and `MultiContents`, even on
 replays with no writes. To feed both the tracker and a match builder in
-one pass, select those two routes and `TrackedRewards`, or enable all
-routes with `with_wire_values(true)`. Each call to `observe(&event)` returns
+one pass, call `with_wire_routes(MatchBuilder::WIRE_ROUTES)` followed by
+`with_additional_wire_routes(InputTimeline::WIRE_ROUTES)`, or enable all
+routes with `with_wire_values(true)`. A second `with_wire_routes` call
+replaces the first selection. Each call to `observe(&event)` returns
 a slice of `RecordedInput` for that callback. Non-record callbacks, including
 all checkpoints, return an empty slice. Copy the records you need. Publish
 only after the Reader succeeds and `finish(&replay)` verifies the branch,

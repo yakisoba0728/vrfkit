@@ -75,6 +75,37 @@ impl NetFieldExportGroup {
         self.fields.get(handle as usize)?.as_ref()
     }
 
+    /// Verify the adjacent repeated-name declaration of a primitive array.
+    /// The parent can itself be nested. Its live checksum seeds the child,
+    /// including any enclosing struct dependence. Supply the exact C++ type
+    /// spelling and, only for enum-backed elements, its checksum width.
+    /// The caller still verifies the parent identity and receiver.
+    #[must_use]
+    pub fn repeated_array_element(
+        &self,
+        parent: u32,
+        cpp_type: &str,
+        enum_width: Option<u8>,
+    ) -> Option<&NetFieldExport> {
+        let child = parent.checked_add(1)?;
+        let outer = self.get_field(parent)?;
+        let inner = self.get_field(child)?;
+        let seed = outer.compatible_checksum;
+        if outer.handle != parent
+            || inner.handle != child
+            || seed == 0
+            || inner.compatible_checksum == 0
+            || inner.name != outer.name
+        {
+            return None;
+        }
+        let expected = match enum_width {
+            Some(width) => crate::enum_checksum(&inner.name, cpp_type, seed, width)?,
+            None => crate::property_checksum(&inner.name, cpp_type, seed)?,
+        };
+        (inner.compatible_checksum == expected).then_some(inner)
+    }
+
     /// Insert or overwrite the field at its handle. An out-of-range handle
     /// returns `false`; the caller counts it.
     pub fn set_field(&mut self, field: NetFieldExport) -> bool {

@@ -9,6 +9,7 @@ from __future__ import annotations
 import re
 from collections import defaultdict
 from collections.abc import Iterable
+from contextlib import closing
 from pathlib import Path
 
 from atomic_io import is_dir, is_file, path_exists
@@ -348,14 +349,114 @@ def ordered_round_starts(rows):
     return rows
 
 
+def _text_after_read(source, columns, batch_size, *labels):
+    """A failed file read used to precede these schema checks, even on empty tables."""
+    from wire_bits import InputError, require_text_columns
+
+    try:
+        require_text_columns(source.schema_arrow, *labels)
+    except InputError:
+        for _ in source.iter_batches(columns=columns, batch_size=batch_size, use_threads=False):
+            pass
+        raise
+
+
+def _consume(batches, rows, consume):
+    try:
+        return consume(rows)
+    except (ValueError, TypeError, KeyError, OSError):
+        # Preserve later source failures ahead of earlier invalid rows.
+        for _ in batches:
+            pass
+        raise
+
+
+def projected_batches(path, columns, *, batch_size=8192, text_columns=()):
+    """Read a flat projection in file order with read_parquet's missing-name errors."""
+    import pyarrow.parquet as pq
+    from wire_bits import read_parquet, require_projection, require_text_columns
+
+    with pq.ParquetFile(path, pre_buffer=False) as source:
+        if set(columns).issubset(source.schema_arrow.names):
+            require_projection(source, columns)
+            if text_columns:
+                _text_after_read(source, columns, batch_size, *text_columns)
+            for batch in source.iter_batches(columns=columns, batch_size=batch_size, use_threads=False):
+                yield batch.select(columns)
+            return
+    # ParquetFile silently drops missing fields, while read_parquet uses the
+    # dataset reader for these legacy or nested projections.
+    table = read_parquet(path, columns=columns)
+    if text_columns:
+        require_text_columns(table.schema, *text_columns)
+    yield from table.to_batches(max_chunksize=batch_size)
+
+
+def read_actor_rows(export, columns, consume, *, text_columns=()):
+    """Consume a projection in physical order, including closes and dormancy across batches."""
+    from wire_bits import column_records
+
+    with closing(projected_batches(export / "actors.parquet", columns, text_columns=text_columns)) as batches:
+        rows = (row for batch in batches for row in column_records(batch))
+        return _consume(batches, rows, consume)
+
+
+_EVENT_PAYLOAD = ("group", "word0", "word1", "payload_tag", "payload_size", "payload_name", "time1",
+                  "payload_seconds", "raw_payload")
+EVENT_BATCH_SIZE = 8192
+
+
+def read_events(path, groups, columns=("group", "time1"), *, layouts=None, all_columns=False, consume=list):
+    """Feed (physical ordinal, row) pairs, including contradictory labels, to a synchronous consumer.
+
+    Retain a list only when the caller needs multiple passes over the candidates.
+    A source failure must still precede a bad candidate from an earlier batch.
+    """
+    import pyarrow as pa
+    import pyarrow.compute as pc
+    import pyarrow.parquet as pq
+    from wire_bits import require_projection, require_text_columns, rows_at, selected_batches, text_mask
+
+    labels = pa.array(sorted(groups))
+    if layouts is not None:
+        columns = _EVENT_PAYLOAD
+        names = pa.array([layouts[g][2] for g in groups])
+        tags = [layouts[g][1] for g in groups]
+
+    def selected(batch):
+        mask = text_mask(batch, "group", pc.is_in, labels)
+        if layouts is None:
+            return mask
+        mask = pc.or_kleene(mask, text_mask(batch, "payload_name", pc.is_in, names))
+        column = batch["payload_tag"]
+        if pa.types.is_dictionary(column.type):
+            column = pc.dictionary_decode(column)
+        # event_candidate deliberately excludes bools, floats and text tags.
+        if pa.types.is_integer(column.type):
+            mask = pc.or_kleene(mask, pc.is_in(column, pa.array(tags, type=column.type)))
+        return mask
+
+    with pq.ParquetFile(path, pre_buffer=False) as source:
+        fields = source.schema_arrow.names
+        projection = fields if all_columns else list(columns)
+        if layouts is not None and not all_columns and "time2" in fields:
+            projection.append("time2")
+        require_projection(source, [*columns, *projection])
+        require_text_columns(source.schema_arrow, "group")
+        if layouts is not None:
+            _text_after_read(source, projection, EVENT_BATCH_SIZE, "payload_name")
+        batches = selected_batches(source, projection, selected, batch_size=EVENT_BATCH_SIZE)
+        rows = (pair for base, batch, mask in batches
+                for pair in rows_at(batch.select(projection), pc.indices_nonzero(mask), base))
+        return _consume(batches, rows, consume)
+
+
 def read_round_starts(export: Path):
     """Return parallel start times and round numbers for time-based joins."""
-    import pyarrow.compute as pc
-    from wire_bits import event_table, text_mask
+    def starts(pairs):
+        return ordered_round_starts((r["time1"], r["word0"]) for _, r in pairs)
 
-    table = event_table(export / "events.parquet", ["group", "time1", "word0"])
-    starts = table.filter(text_mask(table, "group", pc.equal, "roundStarted"))
-    rows = ordered_round_starts(zip(starts["time1"].to_pylist(), starts["word0"].to_pylist()))
+    rows = read_events(export / "events.parquet", ("roundStarted",), ("group", "time1", "word0"), consume=starts)
     return [t for t, _ in rows], [n for _, n in rows]
 
 

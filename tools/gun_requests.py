@@ -224,15 +224,16 @@ class Ledger:
                 candidates = [p for p in purchases.get(key, ()) if p["first_row_ordinal"] > rec["last_row_ordinal"]
                               and p["first_packet_id"] >= rec["packet_id"]]
             claims.update(p["actor_net_guid"] for p in candidates)
-            joins.append((rec, candidates))
-        for rec, candidates in joins:
+            # Competing purchases still count as claims, but only a sole match can be reported.
+            joins.append((rec, len(candidates), candidates[0] if len(candidates) == 1 else None))
+        for rec, count, purchase in joins:
             status = "no_purchase"
-            if len(candidates) > 1:
+            if count > 1:
                 status = "ambiguous_purchase"
-            elif candidates:
-                status = "used_purchase" if claims[candidates[0]["actor_net_guid"]] > 1 else "exact_purchase"
+            elif purchase is not None:
+                status = "used_purchase" if claims[purchase["actor_net_guid"]] > 1 else "exact_purchase"
             rec["purchase_status"] = status
-            rec["purchase"] = candidates[0] if status == "exact_purchase" else None
+            rec["purchase"] = purchase if status == "exact_purchase" else None
             if rec["purchase"]:
                 obj = rec["purchase"]["item_component_net_guid"]
                 entry = self.roster.registry.get(obj)

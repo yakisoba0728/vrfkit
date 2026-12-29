@@ -3,7 +3,7 @@
 mod teams;
 pub use teams::{TeamCoverage, TeamReport};
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::sync::Arc;
 
 use thiserror::Error;
@@ -67,8 +67,9 @@ pub enum BodyClaim<'a> {
 #[non_exhaustive]
 pub struct Roster {
     pub team_coverage: TeamCoverage,
-    states: BTreeMap<u32, Player>,
-    owners: BTreeMap<u32, Option<u32>>,
+    // Finished projections can own the same immutable histories and joins.
+    states: Arc<BTreeMap<u32, Player>>,
+    owners: Arc<BTreeMap<u32, Option<u32>>>,
 }
 
 impl Roster {
@@ -243,23 +244,33 @@ impl RosterBuilder {
         }
         let mut owners = BTreeMap::new();
         for (&state, player) in &mut self.states {
-            let mut seen = BTreeSet::new();
+            // The owner map already identifies repeats until another state
+            // claims a body. Only disputed bodies need a per-player set.
+            let mut disputed = BTreeSet::new();
             for row in player.history.iter().rev() {
                 let guid = row.character_net_guid;
-                if guid != 0 && seen.insert(guid) {
-                    player.character_net_guids.push(guid);
-                    owners
-                        .entry(guid)
-                        .and_modify(|entry| *entry = None)
-                        .or_insert(Some(state));
+                if guid == 0 {
+                    continue;
                 }
+                match owners.entry(guid) {
+                    Entry::Vacant(entry) => {
+                        entry.insert(Some(state));
+                    }
+                    Entry::Occupied(mut entry) => {
+                        if *entry.get() == Some(state) || !disputed.insert(guid) {
+                            continue;
+                        }
+                        *entry.get_mut() = None;
+                    }
+                }
+                player.character_net_guids.push(guid);
             }
             player.character_net_guids.reverse();
         }
         Ok(Roster {
             team_coverage: self.teams.finish(&mut self.states)?,
-            states: self.states,
-            owners,
+            states: Arc::new(self.states),
+            owners: Arc::new(owners),
         })
     }
 }
@@ -278,4 +289,45 @@ fn read_subject(row: &FieldRecord) -> Result<Subject, RosterError> {
 pub(super) fn read_account(row: &FieldRecord) -> Option<Subject> {
     let subject = Subject::from_fstring(row.raw_bits.as_deref()?, row.bit_count).ok()?;
     (row.value_str() == Some(subject.as_str())).then_some(subject)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gameplay::tests::{declaration, subject};
+
+    #[test]
+    fn shared_roster_keeps_last_writes_and_conflicts_across_missing_subjects() {
+        let mut builder = RosterBuilder::default();
+        builder.field(&subject(2, "a")).unwrap();
+        for state in [2, 4, 6] {
+            for (packet, body) in [20, 30, 20, 0, 30, 40 + state, 20, 0]
+                .into_iter()
+                .enumerate()
+            {
+                builder
+                    .field(&declaration(packet as u32, state, body))
+                    .unwrap();
+            }
+        }
+        let roster = builder.finish().unwrap();
+        let shared = roster.clone();
+        assert!(Arc::ptr_eq(&roster.states, &shared.states));
+        assert!(Arc::ptr_eq(&roster.owners, &shared.owners));
+        drop(roster);
+        assert_eq!(shared.conflicts().collect::<Vec<_>>(), [20, 30]);
+        assert_eq!(shared.players().count(), 1);
+        for state in [2, 4, 6] {
+            let player = shared.state(state).unwrap();
+            assert_eq!(player.history.len(), 8);
+            assert_eq!(player.character_net_guids, [30, 40 + state, 20]);
+            assert_eq!(shared.body(20), BodyClaim::Conflict);
+            let claim = if state == 2 {
+                BodyClaim::Earlier(player)
+            } else {
+                BodyClaim::MissingSubject(player)
+            };
+            assert_eq!(shared.body(40 + state), claim);
+        }
+    }
 }

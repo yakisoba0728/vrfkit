@@ -117,6 +117,12 @@ pub fn export(path: &Path, out: &Path, flags: &[&str]) -> Run {
     vrfkit(&args)
 }
 
+#[track_caller]
+pub fn diagnostic_json(path: &Path, out: &Path) -> String {
+    vrfkit(&["diag", path_arg(path), "--json", path_arg(out)]).expect_code(0);
+    std::fs::read_to_string(out).expect("diag wrote its JSON")
+}
+
 pub fn vrfkit(args: &[&str]) -> Run {
     let output = Command::new(env!("CARGO_BIN_EXE_vrfkit"))
         .args(args)
@@ -183,6 +189,14 @@ pub fn check_diagnostic_counts(data: &[u8], counts: vrfkit::CheckpointTotals) ->
         assert_eq!(json_u64(&run.stdout, key), expected, "{key}");
     }
     run.stdout
+}
+
+pub fn actor_open_packet(channel: u32, actor: u32, plain: &[bool]) -> Vec<u8> {
+    let mut opened = BitWriter::new();
+    opened
+        .int_packed(actor)
+        .extend_bits(&actor_block(plain, actor));
+    reliable_packet(channel, &opened, true, None)
 }
 
 /// `actor`'s own ClassNetCache content block around `plain`, a whole number of

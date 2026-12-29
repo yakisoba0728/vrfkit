@@ -40,6 +40,34 @@ def compatible_enum_checksum(name: str, cpp_type: str, width: int, parent: int =
     return zlib.crc32(struct.pack("<Q", width), compatible_checksum(name, cpp_type, parent=parent))
 
 
+def repeated_array_element(fields, parent: int, cpp_type: str, enum_width=None):
+    """Check the adjacent same-name primitive element under a verified parent.
+
+    The field index must be local to the parent group and stream. Keep the
+    full spelling, including any generated suffix and C++ type whitespace.
+    """
+    if (type(parent) is not int or not 0 <= parent < 2**32 - 1
+            or not isinstance(cpp_type, str) or not cpp_type
+            or "\0" in cpp_type or not cpp_type.isascii()):
+        return None
+    outer, inner = fields.get(parent), fields.get(parent + 1)
+    if outer is None or inner is None:
+        return None
+    name, seed = outer
+    child, crc = inner
+    if (not isinstance(name, str) or not name or "\0" in name or not name.isascii()
+            or child != name or type(seed) is not int or not 0 < seed < 2**32
+            or type(crc) is not int or not 0 < crc < 2**32):
+        return None
+    if enum_width is None:
+        expected = compatible_checksum(name, cpp_type, parent=seed)
+    elif type(enum_width) is int and 1 <= enum_width <= 8:
+        expected = compatible_enum_checksum(name, cpp_type, enum_width, parent=seed)
+    else:
+        return None
+    return inner if crc == expected else None
+
+
 def chain_checksum(links) -> int:
     """The checksum at the end of `(name, cpp_type)` links, outermost first:
     the parent seed of the last link's members."""

@@ -48,6 +48,21 @@ impl Component {
         }
         for change in &delta.changed_items {
             self.change(history, owner, at, change, schema)?;
+            if let Some(writes) = &mut history.changes {
+                let lifetime = *self
+                    .active
+                    .get(&change.replication_id)
+                    .ok_or(Error::Incomplete)?;
+                writes.push(super::Change {
+                    lifetime,
+                    at,
+                    context: change.context,
+                    start_server_world_time: change.start_server_world_time,
+                    duration: change.duration,
+                    period: change.period,
+                    stack_count: change.stack_count,
+                });
+            }
         }
         Ok(())
     }

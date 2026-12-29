@@ -1,5 +1,6 @@
 """Release assets must fail verification when their bytes or identity change."""
 import contextlib
+import gzip
 import hashlib
 import io
 import json
@@ -8,6 +9,7 @@ import re
 from pathlib import Path
 import struct
 import subprocess
+import tarfile
 import unittest
 from unittest.mock import patch
 import zipfile
@@ -138,7 +140,14 @@ class ReleasePackageTests(TempDirTestCase):
         self.assertNotEqual(extracted, self.exe)
         self.assertEqual(extracted.read_bytes(), self.exe.read_bytes())
         self.assertEqual((extracted.parent, kwargs["timeout"]), (Path(kwargs["cwd"]), 30))
-        if args[1:] == ["--help"]:
+        if args[1:] == ["--version"]:
+            return subprocess.CompletedProcess(args, 0, f"vrfkit {self.TAG[1:]}\n", "")
+        if "--sample-hz" in args:
+            return subprocess.CompletedProcess(args, 1, "", "error: --sample-hz requires an integer in 0..=1000")
+        if any("smoke-canary" in arg for arg in args):
+            message = "surplus argument" if args[-1].endswith("-extra") else "I/O error"
+            return subprocess.CompletedProcess(args, 1, "", f"error: {message}\n")
+        if args[-1] == "--help":
             return subprocess.CompletedProcess(args, 0, self.HELP, "")
         command, = args[1:]
         self.assertIn(command, self.VERBS)
@@ -148,7 +157,10 @@ class ReleasePackageTests(TempDirTestCase):
         with patch.object(release.subprocess, "run", side_effect=self.execute) as run:
             archive = release.create_package(self.exe, directory or self.output,
                                              self.TAG, self.COMMIT, repository=self.root)
-        self.assertCountEqual((call.args[0][1] for call in run.call_args_list), ("--help", *self.VERBS))
+        calls = [call.args[0][1:] for call in run.call_args_list]
+        for verb in self.VERBS:
+            self.assertIn([verb, "--help"], calls)
+            self.assertIn([verb], calls)
         return archive
 
     def rewrite(self, edit):
@@ -335,7 +347,7 @@ class ReleasePackageTests(TempDirTestCase):
             for case in [(1, "", f"error: {verb} is not available"), (1, "", "error: other requires <file.vrf>"),
                          (0, "", expected), (1, expected, ""), (1, "", expected + "\nunexpected")]:
                 def execute(args, **kwargs):
-                    if args[1] == verb:
+                    if args[1:] == [verb]:
                         return subprocess.CompletedProcess(args, *case)
                     return self.execute(args, **kwargs)
                 with self.subTest(verb=verb, case=case), patch.object(release.subprocess, "run", side_effect=execute), \
@@ -385,3 +397,165 @@ class ReleasePackageTests(TempDirTestCase):
                 with self.assertRaises(SystemExit) as raised:
                     release.main([command])
                 self.assertEqual(raised.exception.code, 2)
+
+    def test_changed_source_documents_are_rejected_after_rehash(self):
+        self.create()
+        for document in ("LICENSE", "NOTICE.md"):
+            with self.subTest(document=document):
+                self.rewrite(lambda data: data.update({document: b"substitute"}))
+                with self.assertRaisesRegex(ValueError, "differs from source"):
+                    self.verify(self.TAG, self.COMMIT)
+                self.rewrite(lambda data: data.update({document: (self.root / document).read_bytes()}))
+
+    def test_crlf_checkout_verifies_on_lf_publisher(self):
+        (self.root / "NOTICE.md").write_bytes(b"notice\r\n")
+        self.create()
+        (self.root / "NOTICE.md").write_bytes(b"notice\n")
+        self.verify(self.TAG, self.COMMIT)
+
+    def test_version_help_rate_and_canary_regressions_fail(self):
+        self.create()
+        for marker in ("--version", "vrfview", "1001", "smoke-canary", "smoke-canary-extra"):
+            def broken(args, **kwargs):
+                if (marker == "vrfview" and args[1:] == ["vrfview", "--help"]
+                        or marker in args[2:] or marker == args[1] == "--version"
+                        or marker == "smoke-canary" and args[-1].endswith(".vrf")):
+                    return subprocess.CompletedProcess(args, 1, "", "I/O error: surplus argument smoke-canary")
+                return self.execute(args, **kwargs)
+            with self.subTest(marker=marker), patch.object(release.subprocess, "run", side_effect=broken):
+                with self.assertRaisesRegex(ValueError, "smoke"):
+                    self.verify(self.TAG, self.COMMIT, smoke=True)
+
+    def test_sidecar_requires_exact_lowercase_spacing_and_lf(self):
+        archive = self.create()
+        path = archive.with_suffix(".zip.sha256")
+        original = path.read_bytes()
+        for changed in (original.upper(), original.rstrip(), original.replace(b"  ", b" "), original + b"\n"):
+            path.write_bytes(changed)
+            with self.assertRaisesRegex(ValueError, "checksum"):
+                self.verify(self.TAG, self.COMMIT)
+
+    def test_linux_round_trips_include_executable_mode_and_are_reproducible(self):
+        self.exe.write_bytes(elf_image())
+        for fmt in ("zip", "tar.gz"):
+            with self.subTest(fmt=fmt), patch.object(release.subprocess, "run", side_effect=self.execute):
+                options = dict(repository=self.root, target=release.LINUX, archive_format=fmt)
+                first, second = [release.create_package(self.exe, self.root / (fmt + suffix),
+                                                       self.TAG, self.COMMIT, **options)
+                                 for suffix in ("1", "2")]
+                self.assertEqual(first.name, f"vrfkit-{self.TAG}-linux-x64.{fmt}")
+                self.assertEqual(first.read_bytes(), second.read_bytes())
+                if fmt == "zip":
+                    with zipfile.ZipFile(first) as archive:
+                        self.assertEqual(archive.getinfo("vrfkit").external_attr >> 16, 0o100755)
+                else:
+                    with tarfile.open(first) as archive:
+                        self.assertEqual(archive.getmember("vrfkit").mode, 0o755)
+                digest = hashlib.sha256(first.read_bytes()).hexdigest()
+                release.verify_package(first.parent, self.TAG, self.COMMIT, expected_sha256=digest, **options)
+                data = release.read_archive(first, "vrfkit")
+                self.assertEqual(json.loads(data["build-info.json"])["target"], release.LINUX)
+                self.assertEqual(data["vrfkit"], self.exe.read_bytes())
+
+    def test_linux_rejects_nonexecutable_and_link_members(self):
+        for fmt in ("zip", "tar.gz"):
+            path = self.root / release.archive_name(self.TAG, release.LINUX, fmt)
+            names = ("LICENSE", "NOTICE.md", "build-info.json", "vrfkit")
+            if fmt == "zip":
+                with zipfile.ZipFile(path, "w") as bundle:
+                    for name in names:
+                        bundle.writestr(name, b"data")
+            else:
+                with tarfile.open(path, "w:gz") as bundle:
+                    for name in names:
+                        member = tarfile.TarInfo(name)
+                        if name == "vrfkit":
+                            member.type = tarfile.SYMTYPE
+                            member.mode = 0o755
+                        bundle.addfile(member)
+            with self.assertRaisesRegex(ValueError, "mode"):
+                release.read_archive(path, "vrfkit")
+
+
+def elf_image():
+    loader = b"/lib64/ld-linux-x86-64.so.2\0"
+    image = bytearray(120)
+    image[:7] = b"\x7fELF\x02\x01\x01"
+    struct.pack_into("<HHI", image, 16, 3, 62, 1)
+    struct.pack_into("<Q", image, 32, 64)
+    struct.pack_into("<HH", image, 54, 56, 1)
+    struct.pack_into("<IIQQQQ", image, 64, 3, 4, 120, 0, 0, len(loader))
+    return bytes(image) + loader
+
+
+class ConsumerTests(unittest.TestCase):
+    def test_linux_rejects_wrong_machine_interpreter_and_truncation(self):
+        good = elf_image()
+        release.require_linux_x64(good)
+        for bad in (pe_image(), good[:63], good[:100], good[:-1], good.replace(b"linux", b"muslx"),
+                    good[:18] + b"\xb7" + good[19:], good[:64] + b"\1" + good[65:]):
+            with self.assertRaises(ValueError):
+                release.require_linux_x64(bad)
+        with self.assertRaises(ValueError):
+            release.archive_name("v1.0.0", release.WINDOWS, "tar.gz")
+        self.assertTrue(release.archive_name("v1.0.0", release.LINUX).endswith(".tar.gz"))
+
+    def test_anonymous_gzip_rejects_metadata_extra_members_trailing_bytes_and_corruption(self):
+        plain = b'{"example":true}\n'
+        good = compress(plain)
+        release.check_gzip(plain, good)
+        for bad in (good + compress(b""), good + b"\0", good[:-1], good[:-8] + bytes(8), b"",
+                    good[:3] + b"\x08" + good[4:], good[:4] + b"\1" + good[5:],
+                    good[:9] + b"\3" + good[10:], compress(plain.rstrip()), compress(plain * 2)):
+            with self.assertRaisesRegex(ValueError, "gzip"):
+                release.check_gzip(plain, bad)
+
+    def viewer(self, rate=4):
+        return {"format": "vrfview", "version": 1, "players": [{"id": 1, "label": "Player 1"}],
+                "tracks": [{"p": 1, "samples": [0] * 6}], "provenance": {"source": "vrfkit", "projection": "native",
+                                                     "vrfkitVersion": "1", "redacted": True, "sampleHz": rate}}
+
+    def test_viewer_requires_typed_provenance_local_identity_and_coverage(self):
+        for key, value in (("version", True), ("players", []), ("tracks", None), ("redacted", 1),
+                           ("sampleHz", False), ("source", "unknown"), ("projection", None),
+                           ("vrfkitVersion", "other"), ("players", [{"id": 1, "label": "foreign"}]),
+                           ("players", [{"id": 1, "label": "Player 1", "name": "user"}]),
+                           ("tracks", [{}]), ("tracks", [{"p": 1, "samples": [0]}]),
+                           ("tracks", [{"p": 2, "samples": [0] * 6}]),
+                           ("tracks", [{"p": 1, "samples": [0] * 6, "subject": "user"}])):
+            doc = self.viewer(0)
+            (doc if key in doc else doc["provenance"])[key] = value
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                release.check_viewer(json.dumps(doc).encode(), 0, "1")
+
+    def test_replay_probe_runs_every_rate_and_binary_gzip(self):
+        rates = []
+
+        def execute(args, **kwargs):
+            self.assertNotIn("text", kwargs)
+            if args[1] == "inspect":
+                raw = b'{"replay_info":{"friendly_name":null,"timestamp_ticks":null},"header":{"guid":null}}'
+            else:
+                hz = int(args[4]) if "--sample-hz" in args else None
+                rates.append((hz, "--gzip" in args))
+                raw = json.dumps(self.viewer(12 if hz is None else hz)).encode()
+                if "--gzip" in args:
+                    raw = compress(raw)
+            return subprocess.CompletedProcess(args, 0, raw, b"")
+
+        with patch.object(release.subprocess, "run", side_effect=execute):
+            release.smoke_replay(Path("vrfkit"), Path("match.vrf"), "1")
+        self.assertEqual(rates, [(0, False), (4, False), (4, True), (12, False), (None, False), (1000, False)])
+
+    def test_replay_probe_requires_explicit_null_identifiers(self):
+        for result in (b'{}', b'{"header":{"guid":1},"replay_info":{"friendly_name":null,"timestamp_ticks":null}}'):
+            with patch.object(release.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, result, b"")):
+                with self.assertRaisesRegex(ValueError, "redaction"):
+                    release.smoke_replay(Path("vrfkit"), Path("match.vrf"), "1")
+
+
+def compress(plain):
+    out = io.BytesIO()
+    with gzip.GzipFile(filename="", fileobj=out, mode="wb", mtime=0) as stream:
+        stream.write(plain)
+    return out.getvalue()

@@ -19,11 +19,12 @@ pub struct Signature {
 }
 
 impl Signature {
-    /// Recompute the checksum from the complete live name. The three
+    /// Recompute the checksum from the complete live name. The four
     /// hardcoded FNames are rendered numerically by the schema reader.
     #[must_use]
     pub fn verifies(&self, rendered: &str) -> bool {
         let name = match rendered {
+            "200" if self.compatible_checksum == 2250887200 => "State",
             "215" => "Role",
             "216" => "RemoteRole",
             "241" => "Team",
@@ -40,6 +41,7 @@ impl Signature {
 
     pub(super) fn rendered(self) -> &'static str {
         match self.compatible_checksum {
+            2250887200 => "200",
             1710918439 => "215",
             4109980037 => "216",
             965928656 => "241",
@@ -63,6 +65,17 @@ impl Signature {
     }
 }
 
+const fn generated(crc: u32) -> bool {
+    matches!(
+        crc,
+        // Cast slot, phase and both statistic declarations.
+        4228208913 | 2267879547 | 1046360960 | 2902927578
+        // Particle variant and time dilation in five independent structs.
+        | 1865242507 | 1469509420 | 4092523408 | 3249809017 | 3773712020
+        | 3109464256 | 1785262224 | 585227713 | 1747296000 | 384910933
+    )
+}
+
 macro_rules! signatures {
     ($(($crc:literal, $name:literal, $cpp:literal, $parent:literal, $width:literal, $nested:literal, $codes:pat),)+) => {
         /// Find a measured descriptor. A checksum alone does not select a decoder.
@@ -72,7 +85,7 @@ macro_rules! signatures {
                 $($crc => Some(&Signature {
                     property: $name, cpp_type:$cpp, parent:$parent,
                     compatible_checksum:$crc, width:$width, nested:$nested,
-                    generated: const { matches!($crc as u32, 4228208913 | 2267879547) },
+                    generated: const { generated($crc) },
                 }),)+
                 _ => None,
             }
@@ -98,6 +111,29 @@ macro_rules! signatures {
 
 #[rustfmt::skip]
 signatures! {
+    (916064802, "AddedCompatibility", "EAresItemSlot", 0, 8, false, 1),
+    (117149320, "TargetSlot", "EAresItemSlot", 3445281665, 8, true, 14..=16),
+    (615017706, "AddedCompatibility", "EAresItemSlot", 3445281665, 8, true, 0..=1),
+    (1744653283, "VariantColor", "EAresParticleVariantColor", 0, 3, false, 1..=3),
+    (1865242507, "Variant_87", "EAresParticleVariantColor", 2477473199, 3, true, 0..=3),
+    (1469509420, "Variant_87", "EAresParticleVariantColor", 507684172, 3, true, 0 | 2..=3),
+    (4092523408, "Variant_87", "EAresParticleVariantColor", 3233482759, 3, true, 0..=3),
+    (3249809017, "Variant_87", "EAresParticleVariantColor", 1658024473, 3, true, 0..=3),
+    (3773712020, "Variant_87", "EAresParticleVariantColor", 2845895341, 3, true, 0 | 2..=3),
+    (3109464256, "TimeDilationOverrideBehaviour_91", "TEnumAsByte<EAres_ParticleTimeDilationOverrideBehaviour>", 2477473199, 2, true, 0),
+    (1785262224, "TimeDilationOverrideBehaviour_91", "TEnumAsByte<EAres_ParticleTimeDilationOverrideBehaviour>", 507684172, 2, true, 0),
+    (585227713, "TimeDilationOverrideBehaviour_91", "TEnumAsByte<EAres_ParticleTimeDilationOverrideBehaviour>", 3233482759, 2, true, 0),
+    (1747296000, "TimeDilationOverrideBehaviour_91", "TEnumAsByte<EAres_ParticleTimeDilationOverrideBehaviour>", 1658024473, 2, true, 0),
+    (384910933, "TimeDilationOverrideBehaviour_91", "TEnumAsByte<EAres_ParticleTimeDilationOverrideBehaviour>", 2845895341, 2, true, 0),
+    (1168757683, "DoorState", "EAresDoorState", 1562472373, 3, false, 0..=3),
+    (3431642597, "Transition", "EAresDoorTransition", 1562472373, 2, false, 0..=1),
+    (2380676387, "Status", "EGroundVolumeFragmentStatus", 1254803148, 3, true, 0..=3),
+    (2280432031, "Status", "EMissionStatus", 1190129640, 8, false, 1..=2),
+    (3401222917, "Status", "EObjectiveStatus", 4138210737, 8, false, 1..=2),
+    (2250887200, "State", "TEnumAsByte<SmokeState>", 0, 3, false, 1),
+    (4096927958, "ExternalSlot", "EAresItemSlot", 0, 8, false, 4),
+    (2902927578, "Statistic_2", "TEnumAsByte<ECharacterAbilityStatisticList>", 2611805390, 7, true, 0..=10 | 12..=19 | 25 | 27 | 35 | 36 | 50..=51 | 53 | 56..=57 | 62 | 65),
+    (1046360960, "Statistic_2", "ECharacterAbilityStatisticList", 2611805390, 7, true, 0..=10 | 12..=19 | 25 | 27 | 35 | 36 | 50..=51 | 53 | 56..=57 | 62 | 65 | 67..=68 | 73),
     (2591136279, "StopEffectType", "EStopEffectType", 0, 2, false, 1),
     (2146801015, "Priority", "EVOLinePriority", 0, 3, false, 1..=6),
     (4213044345, "CooldownOption", "EZoomCooldownOption", 2303398978, 2, false, 0..=1),
@@ -169,11 +205,42 @@ signatures! {
     (2267879547, "RoundPhase_25", "EAresGamePhase", 580831892, 8, true, 2..=5),
     (4140995033, "AllianceFilter", "TEnumAsByte<EAresAlliance>", 965586717, 3, true, 0 | 3),
     (933158172, "RoundResult", "EAresRoundOutcome", 2344899009, 4, true, 0..=3 | 5),
+    (3386225255, "WinningTeamMode", "EAresRoundWinningTeamMode", 2344899009, 3, true, 1),
     (1956960439, "WinningTeamRole", "EAresTeamRole", 2344899009, 3, true, 1..=2),
     (2922277532, "Status", "ENodeStatus", 2244131408, 3, true, 0 | 2..=4),
     (2697682273, "ModuleType", "EForceModuleType", 114903008, 3, true, 0..=3),
     (3629164937, "AssistType", "EAresAssistType", 2328598778, 5, true, 1..=15),
     (2303278884, "TeamRole", "EAresTeamRole", 317912611, 3, true, 1..=2),
+    (188413519, "TeamOutcome", "EAresRoundTeamOutcome", 317912611, 3, true, 1..=2),
     (1663795092, "TeamRole", "EAresTeamRole", 699197927, 3, true, 1..=2),
     (3499119048, "InitialRole", "EAresTeamRole", 699197927, 3, true, 1..=2),
+}
+
+/// Descriptor for the generated two-bit member at relative slot 27. Each
+/// particle array has its own struct seed. This lookup alone establishes
+/// neither the receiver nor the presence of a write.
+#[must_use]
+pub const fn particle_time_dilation(root_checksum: u32) -> Option<&'static Signature> {
+    signature(match root_checksum {
+        2128990497 => 3109464256,
+        641767524 => 1785262224,
+        1307891182 => 585227713,
+        3082188509 => 1747296000,
+        1006746728 => 384910933,
+        _ => return None,
+    })
+}
+
+/// Three-bit variant at relative slot 26. The standalone VariantColor
+/// declaration has its own checksum and requires a scalar receiver.
+#[must_use]
+pub const fn particle_variant(root_checksum: u32) -> Option<&'static Signature> {
+    signature(match root_checksum {
+        2128990497 => 1865242507,
+        641767524 => 1469509420,
+        1307891182 => 4092523408,
+        3082188509 => 3249809017,
+        1006746728 => 3773712020,
+        _ => return None,
+    })
 }

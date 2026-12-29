@@ -5,9 +5,6 @@ import struct
 from types import SimpleNamespace
 import unittest
 
-import pyarrow as pa
-import pyarrow.parquet as pq
-
 import support
 from movement_evidence import Actors
 import resource_respawns as lives
@@ -168,7 +165,7 @@ class SignalStream(support.TempDirTestCase):
                 respawn(field_name="other", compatible_checksum=1), respawn(group_path="other"),
                 respawn(handle=7, compatible_checksum=1), respawn(group_path="unrelated", compatible_checksum=1),
                 respawn(200, 2, 13), respawn(field_name="unrelated", handle=3, compatible_checksum=0)]
-        pq.write_table(pa.Table.from_pylist(rows, schema=FIELD_SCHEMA), export / "fields.parquet", row_group_size=2)
+        support.write_rows(export / "fields.parquet", rows, FIELD_SCHEMA, row_group_size=2)
         sig = lives.Signals(setup())
         stream = list(sig.records(export, events))
         self.assertEqual([k for k, r in stream], ["ultimates"] + ["respawns"] * 6)
@@ -184,8 +181,7 @@ class SignalStream(support.TempDirTestCase):
             with self.subTest(change=change):
                 export = self.tmp()
                 rows = [field_row(group_path="other"), respawn(50, 0, 5), respawn(**change)]
-                pq.write_table(pa.Table.from_pylist(rows, schema=FIELD_SCHEMA),
-                               export / "fields.parquet", row_group_size=1)
+                support.write_rows(export / "fields.parquet", rows, FIELD_SCHEMA, row_group_size=1)
                 with self.assert_parquet_error(InputError):
                     stream = lives.Signals(setup()).records(export, [])
                     kind, row = next(stream)

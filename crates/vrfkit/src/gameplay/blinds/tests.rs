@@ -483,3 +483,28 @@ fn snapshot_distinguishes_current_causer_from_original_through_same_time_moves()
         }
     }
 }
+
+#[test]
+fn row_cut_does_not_apply_a_future_deletion_or_clear() {
+    let h = apply(&[delta(&[(9, 8)]), delta(&[(9, 0)]), delta(&[])]).unwrap();
+    let entry = &h.lifetimes()[0];
+    let id = entry.first.source.actor_net_guid;
+    assert_eq!(h.for_recipient(id).count(), 1);
+    assert_eq!(h.for_recipient(id + 2).count(), 0);
+    assert_eq!(
+        entry
+            .values_at_row(position(1).field_row_ordinal)
+            .unwrap()
+            .causing_actor_net_guid,
+        8
+    );
+    assert_eq!(
+        entry
+            .values_at_row(position(2).field_row_ordinal)
+            .unwrap()
+            .causing_actor_net_guid,
+        0
+    );
+    assert!(entry.values_at_row(position(3).field_row_ordinal).is_none());
+    assert_eq!(h.departures().collect::<Vec<_>>(), [(0, position(3))]);
+}

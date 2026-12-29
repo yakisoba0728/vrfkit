@@ -202,8 +202,7 @@ pub(super) fn run<W: Write + Send + 'static>(
     // identity directly as they enter the writer's batch.
     let mut scratch = Vec::new();
     chunks(&mut |payload| process_chunk(payload, replay, &mut writers, &mut out, &mut scratch))?;
-    // Release the last decompressed snapshot before the writers encode their
-    // final row groups.
+    // Free the last decompressed snapshot before encoding the final row groups.
     drop(scratch);
     writers.finish()?;
     Ok(out)
@@ -253,8 +252,7 @@ fn process_chunk<W: Write + Send>(
     stats.dropped_field_exports += pass.cache.dropped_field_exports();
     stats.replaced_export_groups += pass.cache.replaced_export_groups();
     stats.renamed_field_exports += pass.cache.renamed_field_exports();
-    // The snapshot's group declarations are no longer needed; release their
-    // lookup tables before building and writing the final GUID rows.
+    // Release declaration lookups before building the final GUID rows.
     pass.cache.release_group_lookup_tables();
 
     let net_guids = sorted_net_guid_entries(&pass.cache);

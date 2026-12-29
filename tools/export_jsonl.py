@@ -201,8 +201,7 @@ def column_fragments(column: pa.Array, encoding: str, text_type=_TEXT) -> pa.Arr
                   else column_fragments(words, encoding, text_type))
         return tokens.take(used.indices)
     if encoding == "json_string":
-        # Plain UTF-8 in Arrow can still repeat for thousands of rows.
-        # Quote the distinct text once, as for dictionary columns.
+        # Quote each distinct plain UTF-8 value once, just as for dictionary columns.
         words = column.dictionary_encode()
         return _json_tokens(words.dictionary).take(words.indices)
     if encoding in ("json_integer", "json_boolean"):
@@ -230,8 +229,7 @@ def write_block(handle, batch, template, encodings, float_groups) -> None:
     shared = {}
     text_type = template.text_type
     for grid, group in float_groups:
-        # Coordinates and angles often repeat. Format each bit pattern
-        # once for the group, retaining just slices of the joined text.
+        # Format each bit pattern once per group and keep slices of the joined text.
         joined = pa.concat_arrays([columns[i] for i in group]) if len(group) > 1 else columns[group[0]]
         tokens, indices = arrow_json.float32_tokens(joined, repr, text_type=text_type, grid=grid)
         text = tokens.take(indices)

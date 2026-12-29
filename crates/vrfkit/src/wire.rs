@@ -5,12 +5,15 @@
 //! `observation.source(batch.fields)` is the complete source in that
 //! callback. Indices start over with each packet. Main-stream observations
 //! and each checkpoint have independent counters and NetGUID namespaces.
+//! For complete declared calls on methods that already expose individual
+//! argument routes, use [`Routes::grouped_rpcs`].
 //! No inferred item names, asset catalogue or audio playback are involved.
 
 pub mod aliases;
 mod declarations;
 /// Additional direct and nested codes available on demand.
 pub mod enums;
+pub mod reflection;
 #[cfg(test)]
 mod tests;
 
@@ -145,6 +148,7 @@ routes! {
     LocationStop,
     ResetForRespawn,
     Resurrect,
+    DeclaredRpc,
 }
 
 impl Route {
@@ -162,10 +166,16 @@ impl Route {
 /// Set of selected wire identities. Selection only affects companion values.
 /// The default set is empty. Raw fields and source indices are unchanged.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub struct Routes(u64);
+pub struct Routes {
+    selected: u64,
+    grouped: bool,
+}
 
 impl Routes {
-    pub const NONE: Self = Self(0);
+    pub const NONE: Self = Self {
+        selected: 0,
+        grouped: false,
+    };
     /// Includes every route in [`Route::SUPPORTED`].
     pub const ALL: Self = Self::only(Route::SUPPORTED);
 
@@ -178,28 +188,57 @@ impl Routes {
             bits |= 1 << routes[i] as usize;
             i += 1;
         }
-        Self(bits)
+        Self {
+            selected: bits,
+            grouped: false,
+        }
+    }
+
+    /// Select [`Route::DeclaredRpc`] with complete calls for voice, life
+    /// notifications and force cleanup, including their array arguments.
+    /// Ordinary selections retain the original individual routes for these
+    /// arguments. A call with no such argument is available in both modes.
+    ///
+    /// Assign this to [`crate::ReadOptions::wire_routes`]. When combining
+    /// selections, a requested individual route takes priority on its own
+    /// calls. No two observations can claim the same field.
+    #[must_use]
+    pub const fn grouped_rpcs() -> Self {
+        Self {
+            grouped: true,
+            ..Self::only(&[Route::DeclaredRpc])
+        }
+    }
+
+    /// Whether the selection also requests complete calls for methods
+    /// with individually routed arguments. This consumes no route bit.
+    #[must_use]
+    pub const fn groups_rpc_arguments(self) -> bool {
+        self.grouped
     }
 
     #[must_use]
     pub const fn contains(self, route: Route) -> bool {
-        self.0 & (1 << route as usize) != 0
+        self.selected & (1 << route as usize) != 0
     }
 
     /// Combine selections, retaining each identity once.
     #[must_use]
     pub const fn union(self, other: Self) -> Self {
-        Self(self.0 | other.0)
+        Self {
+            selected: self.selected | other.selected,
+            grouped: self.grouped || other.grouped,
+        }
     }
 
     #[must_use]
     pub const fn len(self) -> usize {
-        self.0.count_ones() as usize
+        self.selected.count_ones() as usize
     }
 
     #[must_use]
     pub const fn is_empty(self) -> bool {
-        self.0 == 0
+        self.selected == 0
     }
 
     /// Selected routes in the same order as [`Route::all`].
@@ -210,6 +249,9 @@ impl Routes {
 
 impl std::fmt::Debug for Routes {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.grouped {
+            f.write_str("grouped_rpcs ")?;
+        }
         f.debug_set().entries(self.iter()).finish()
     }
 }
@@ -249,6 +291,9 @@ pub struct VoiceEvent {
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum Value {
+    /// A measured ClassNetCache method at its original call boundary.
+    /// One argument can have several earlier, derived child rows.
+    DeclaredRpc(Box<reflection::MethodCall>),
     SlotModifiers(SlotModifiers),
     MultiContents(MultiContents),
     /// The transition context's stored slots, even when the active context is null.
@@ -349,6 +394,7 @@ pub enum Value {
 impl Value {
     fn dimensions(&self) -> (u64, u64) {
         let (elements, width) = match self {
+            Self::DeclaredRpc(call) => (1, call.arguments.len()),
             Self::SlotModifiers(SlotModifiers::Components(_)) | Self::SpecificAllies(_) => (2, 1),
             Self::SlotModifiers(SlotModifiers::Inline(_)) => (2, 2),
             Self::MultiContents(items) => (items.writes.len(), 1),
@@ -450,6 +496,8 @@ pub enum Error {
     #[error("invalid damage or health RPC framing")]
     Health,
     #[error(transparent)]
+    DeclaredRpc(reflection::Error),
+    #[error(transparent)]
     LifeChange(#[from] vrf_decode::life_changes::Error),
     #[error(transparent)]
     LifeNotification(#[from] vrf_decode::temporary_death::Error),
@@ -505,6 +553,7 @@ impl RouteCounts {
                 self.consumed_bits += match v {
                     // Section child rows repeat bits of the original list.
                     Value::Health(call) => u64::from(call.parameter_bits),
+                    Value::DeclaredRpc(call) => u64::from(call.parameter_bits),
                     _ => source
                         .iter()
                         .map(|row| u64::from(row.bit_count))
@@ -522,6 +571,7 @@ impl RouteCounts {
                 | Error::ContinuousEffect(_)
                 | Error::GameplayEffect(_)
                 | Error::Health
+                | Error::DeclaredRpc(_)
                 | Error::LifeChange(_)
                 | Error::LifeNotification(_)
                 | Error::ResetPose(_)
@@ -572,6 +622,7 @@ impl Counts {
 /// Only these functions consume a complete call. All other RPC routes
 /// retain individual arguments as they arrive, with disjoint function names.
 pub(crate) enum Call<'a> {
+    Declared(BitReader<'a>),
     Actor {
         route: Route,
         payload: BitReader<'a>,
@@ -655,6 +706,12 @@ impl Capture {
             }
             HALO_RPC if routes.contains(Route::HaloAction) => {
                 Some(Call::Notification(&notifications::HALO, payload.clone()))
+            }
+            _ if routes.contains(Route::DeclaredRpc)
+                && self.scope == SnapshotScope::Main
+                && self.plan?.reflection.selects_method(group, handle, name) =>
+            {
+                Some(Call::Declared(payload.clone()))
             }
             _ => None,
         }
@@ -743,12 +800,41 @@ impl Capture {
         call: Call<'_>,
     ) {
         let (earlier, rows) = fields.split_at(start);
+        // A changed call may introduce a parameter already handled by an
+        // individual route. Never claim its source rows a second time.
+        if matches!(call, Call::Declared(_))
+            && (self.start > start
+                || (!self.counts.routes.groups_rpc_arguments()
+                    && rows.iter().any(|row| parameter(row).is_some())))
+        {
+            return;
+        }
         self.block(cache, earlier);
         let plan = self
             .plan
             .filter(|_| self.scope == SnapshotScope::Main)
             .ok_or(Error::Unmeasured);
         let (route, value) = match call {
+            Call::Declared(bits) => (
+                Route::DeclaredRpc,
+                plan.and_then(|p| {
+                    p.reflection
+                        .call_window(
+                            crate::PacketSchema(cache),
+                            self.scope,
+                            rows,
+                            parameters,
+                            bits,
+                        )
+                        .map(|call| Value::DeclaredRpc(Box::new(call)))
+                        .map_err(|e| match e {
+                            reflection::Error::Scope | reflection::Error::Declaration => {
+                                Error::Declaration
+                            }
+                            _ => Error::DeclaredRpc(e),
+                        })
+                }),
+            ),
             Call::Actor {
                 route,
                 payload,

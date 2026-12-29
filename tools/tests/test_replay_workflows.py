@@ -2,6 +2,7 @@
 import contextlib
 import io
 import json
+import math
 import os
 import shutil
 import signal
@@ -661,6 +662,13 @@ class TimelineBookmarkAndWindowTests(TempDirTestCase):
         self.assertEqual([e["kind"] for e in doc["timeline"]], groups[:-1])
         self.assertNotIn("roundEnded", timeline.BOOKMARKS)
 
+    def test_filtered_batches_never_restart_bookmark_ordinals(self):
+        root = self.export(["roundStarted", *(["other"] * 8190), "characterDeath",
+                            "switchTeams", *(["other"] * 8192), "spikeDefused"])
+        doc = timeline.build(root)
+        self.assertEqual([e["source_index"] for e in doc["timeline"]], [0, 8191, 8192, 16385])
+        self.assertEqual([e["round_number"] for e in doc["timeline"]], [1] * 4)
+
     def test_bookmark_names_are_real_event_groups(self):
         source = (Path(__file__).resolve().parents[2] / "crates" / "vrf-container" / "src" / "event.rs")
         text = source.read_text(encoding="utf-8")
@@ -878,3 +886,80 @@ class TimelineBookmarkAndWindowTests(TempDirTestCase):
         out.write_bytes(b"previous")
         code, _, err = run_cli(timeline.main, "--export", root, "--out", out, "--pawn", 1)
         self.assertEqual((code, err, out.read_bytes()), (1, "FAILED: 'packet_id'\n", b"previous"))
+
+    def _mixed_window(self, root, *, bad=None):
+        # Neither group order nor the first key describes the rest of a group.
+        rows = range(113)
+        values = {"time_ms": [i * 17 % 11 for i in rows], "packet_id": [i % 3 for i in rows],
+                  "character_net_guid": [1 if i % 5 else 2 for i in rows],
+                  "pos_x": [math.inf if i == bad else (-0.0 if i % 2 else None) for i in rows],
+                  "movement_state": [i % 8 for i in rows]}
+        pq.write_table(pa.table(values), root / "movement.parquet", row_group_size=6)
+
+    def test_spilled_movement_merges_repeated_keys_across_multiple_passes(self):
+        root = self.export(["roundStarted", "other", "roundStarted"])
+        self._mixed_window(root)
+        with (mock.patch.multiple(timeline, _RUN_ROWS=7, _MERGE_ROWS=3, _FAN_IN=2),
+              mock.patch.object(timeline, "_merge", wraps=timeline._merge) as merge):
+            rows = self.cli_json(root, 2, 10, 1)["movement"]
+            self.assertGreater(merge.call_count, 3)
+            self.assertTrue(all(1 <= len(args[0]) <= 2 for args, _ in merge.call_args_list))
+        selected = [i for i in range(113) if i % 5 and 2 <= i * 17 % 11 < 10]
+        self.assertEqual([r["source_index"] for r in rows],
+                         sorted(selected, key=lambda i: (i * 17 % 11, i % 3)))
+        self.assertEqual({json.dumps(r["pos_x"]) for r in rows}, {"-0.0", "null"})
+        self.assertTrue(all("pitch" not in r for r in rows))
+
+    def test_small_or_empty_movement_window_never_opens_a_run(self):
+        root = self.export(["roundStarted"])
+        self._mixed_window(root)
+        with mock.patch.object(timeline, "TemporaryDirectory", side_effect=AssertionError):
+            self.cli_json(root, 0, 11, 1)
+            self.cli_json(root, 0, 11, 3)
+
+    def test_spilled_movement_cleans_runs_on_late_read_merge_and_output_errors(self):
+        root = self.export(["roundStarted"])
+        out = root / "report"
+        out.write_bytes(b"old")
+        args = ("--export", root, "--out", out, "--pawn", 1)
+        scratch = self.tmp()
+        create = timeline.TemporaryDirectory
+
+        def check():
+            self.assertEqual(out.read_bytes(), b"old")
+            self.assertEqual(list(scratch.iterdir()), [])
+            self.assertEqual({p.name for p in root.iterdir()}, {"report", "events.parquet", "movement.parquet"})
+
+        with (mock.patch.multiple(timeline, _RUN_ROWS=7, _MERGE_ROWS=3, _FAN_IN=3),
+              mock.patch.object(timeline, "TemporaryDirectory", side_effect=lambda: create(dir=scratch)) as temp):
+            self._mixed_window(root, bad=109)
+            self.assertEqual(run_cli(timeline.main, *args),
+                             (1, "", "FAILED: movement row 109 has nonfinite pos_x\n"))
+            temp.assert_called_once()
+            check()
+            self._mixed_window(root)
+            with mock.patch.object(timeline, "_key", side_effect=OSError("unreadable run")):
+                self.assertEqual(run_cli(timeline.main, *args), (1, "", "FAILED: unreadable run\n"))
+            check()
+            with mock.patch.object(pa.ipc, "new_stream", side_effect=OSError("full disk")):
+                self.assertEqual(run_cli(timeline.main, *args), (1, "", "FAILED: full disk\n"))
+            check()
+            # Keep the exception alive while checking cleanup. Windows cannot
+            # remove files held open by an iterator in a suspended traceback.
+            with mock.patch.object(timeline, "column_records", side_effect=KeyboardInterrupt):
+                try:
+                    run_cli(timeline.main, *args)
+                except KeyboardInterrupt:
+                    check()
+                else:
+                    self.fail("the interrupt did not reach the caller")
+
+            @contextlib.contextmanager
+            def cleanup_error():
+                with create(dir=scratch) as folder:
+                    yield folder
+                raise OSError("cleanup failed")
+
+            temp.side_effect = cleanup_error
+            self.assertEqual(run_cli(timeline.main, *args), (1, "", "FAILED: cleanup failed\n"))
+            check()

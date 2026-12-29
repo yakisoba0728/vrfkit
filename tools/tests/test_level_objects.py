@@ -2,10 +2,7 @@
 import json
 import unittest
 
-import pyarrow as pa
-import pyarrow.parquet as pq
-
-from support import TempDirTestCase
+from support import TempDirTestCase, write_rows
 from check_checksum_types import compatible_checksum
 import extract_recovered_rpcs as extractor
 from level_objects import ObjectEvidence
@@ -127,7 +124,7 @@ def source(root, leaf, data, *, package=None, start=9):
     manifest.write_text(json.dumps(m), encoding="utf-8")
 
     def write(name, items):
-        pq.write_table(pa.Table.from_pylist(items), src / (name + ".parquet"))
+        write_rows(src / (name + ".parquet"), items)
 
     write("actors", [dict(actor_net_guid=31, channel_index=26, event="open", packet_id=start,
                           time_ms=200, class_path=None),

@@ -1,0 +1,27 @@
+[build-system]
+requires = ["maturin==1.17.1"]
+build-backend = "maturin"
+
+[project]
+name = "vrfkit-py"
+dynamic = ["version"]
+requires-python = ">=3.11,<3.15"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE.md"]
+readme = "README.md"
+classifiers = [
+    "Programming Language :: Rust",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+]
+
+[tool.maturin]
+bindings = "pyo3"
+module-name = "vrfkit._native"
+python-source = "python"
+# The generated CycloneDX references for local crates contain file URLs
+# from the builder. Audit the pinned lock separately before redistribution.
+sbom = { rust = false }

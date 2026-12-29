@@ -11,7 +11,7 @@ from combat_reports import _typed
 from continuous_values import scalar, small
 from effect_links import witness
 from inventory_slots import BUILDS
-from wire_bits import WireError, field_scope, same_coordinates
+from wire_bits import WireError, check_typed_column, field_scope, same_coordinates
 
 SIGNATURE = "/Script/ShooterGame.SignatureAbilityResourceComponent"
 GUN = "/Game/Characters/Components/Comp_Ability_GunAmmoResourceComponent.Comp_Ability_GunAmmoResourceComponent_C"
@@ -127,3 +127,37 @@ class Decoder:
         return dict(witness(row, i, value), status=status, anonymous_word=word,
                     checkpoint_index=row.get("checkpoint_index"), checkpoint_id=row.get("checkpoint_id"),
                     class_path=actor and actor["class_path"], component_path=component[0])
+
+
+# A fuel component can be attached to a body or an ability. The amount and
+# the drain flag are separate writes, even when the packet is shared.
+FUEL = "/Game/Characters/Components/Comp_AbilityFuelSystem.Comp_AbilityFuelSystem_C"
+FUEL_FIELDS = {2: ("CurrentFuel", 2364527316), 3: ("IsFuelDraining", 2158500965)}
+FUEL_ACTORS = {
+    "/Game/Characters/Pandemic/Pandemic_PC.Pandemic_PC_C",
+    "/Game/Characters/Sprinter/Sprinter_PC.Sprinter_PC_C",
+    "/Game/Characters/Guide/S0/Ability_4/Ability_Guide_4_Heal.Ability_Guide_4_Heal_C",
+}
+
+
+def fuel_write(row, roster, *, scope=None) -> float | bool:
+    """Read a declared CurrentFuel double or an independent IsFuelDraining bit.
+
+    The row identifies which value was transmitted. A missing flag is unknown.
+    The same component on a character never implies a particular source ability.
+    """
+    actor, obj = row["actor_net_guid"], row["object_net_guid"]
+    opened = roster.actors.on_channel(row)
+    slot = row["handle"]
+    expected = FUEL_FIELDS.get(slot)
+    if (roster.build not in BUILDS or not field_scope(row, scope) or not same_coordinates(row, row)
+            or not opened or opened["class_path"] not in FUEL_ACTORS or not actor or actor & 1
+            or not obj or obj & 1 or obj == actor or roster.registry.get(obj) != ("Comp_AbilityFuelSystem", actor)
+            or row["group_path"] != FUEL or not expected or roster.declared.get(FUEL, {}).get(slot) != expected
+            or (row["field_name"], row["compatible_checksum"]) != expected):
+        raise WireError("fuel_identity")
+    if slot == 2:
+        check_typed_column(row, "value_f64", "fuel_projection")
+        return scalar(row, "<d", "value_f64")
+    check_typed_column(row, "value_bool", "fuel_projection")
+    return bool(small(row, 1, "value_bool"))

@@ -7,7 +7,7 @@ import struct
 import unittest
 
 from support import ExportTestCase, run_cli, write_rows
-from wire_fixtures import FIELD_SCHEMA, field_row, malformed_windows, packed, rpc_key_aliases
+from wire_fixtures import FIELD_SCHEMA, array, field_row, malformed_windows, packed, rpc_key_aliases
 
 import extract_wall_paths as tool
 from movement_evidence import Actors
@@ -212,3 +212,78 @@ class WallPathReports(ExportTestCase):
         self.write(point(packet_id=None))
         error = self.assert_export_refused(tool.main, self.export, self.root / "result", prior=b"saved")
         self.assertIn("packet_id", error)
+
+
+    def test_typed_queries_keep_original_physical_positions_and_only_horizontal_segments(self):
+        self.write(point() + point(xyz=(2., 2., 3.)) + point(xyz=(2., 2., 4.))
+                   + point(scale=(2., 2., 2.)) + point())
+        h = tool.evidence(self.export)
+        self.assertEqual([p.first.row for p in h.for_actor(20)], [0, 3, 6, 12])
+        self.assertEqual([p.previous_row for p in h.points], [None, 0, 3, None])
+        self.assertEqual(h.points[0].direction_xy, (1., 0.))
+        self.assertEqual([(a.first.row, b.first.row) for a, b in h.segments()], [(0, 3)])
+        self.assertEqual(h.rejected, (tool.Refusal(9, 11, "non_unit_scale"),))
+
+
+class SparsePathTests(ExportTestCase):
+    def patch(self, size, edits=(), **updates):
+        data = packed(size)
+        for i, guid in edits:
+            data += packed(i+1, 17, len(packed(guid))*8, guid, 0)
+        data += packed(0)
+        row = field_row(time_ms=100, packet_id=10, channel_index=3, actor_net_guid=20,
+                        group_path=tool.WAVE, field_name="AliveChunks", handle=15,
+                        compatible_checksum=2654240405, bit_count=len(data)*8, raw_bits=data)
+        return dict(row, **updates)
+
+    def query(self, rows, *, group=tool.WAVE, h=15, build="13.11", actors=None):
+        _, name, crc, leaf = tool.LISTS[group]
+        fields = [{"handle": h, "name": name, "compatible_checksum": crc},
+                  {"handle": h+1, "name": name, "compatible_checksum": leaf}]
+        manifest = {"replay_build": PREFIX + build, "net_field_export_groups": [{"path": group, "fields": fields}]}
+        (self.export / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        if actors is None:
+            actors = [opened(group), opened(tool.CHUNK, 40, channel_index=7)]
+        write_rows(self.export / "actors.parquet", actors)
+        write_rows(self.export / "fields.parquet", rows, FIELD_SCHEMA, row_group_size=1)
+        return tool.evidence(self.export)
+
+    def test_sparse_preserve_shrink_grow_and_explicit_null(self):
+        h = self.query([self.patch(3, [(0, 40), (2, 50)]), self.patch(1), self.patch(3, [(1, 0)])])
+        self.assertFalse(h.rejected)
+        a, b, c = h.paths(20)
+        self.assertEqual([s.reference for s in a.live_chunks()], [40])
+        self.assertEqual(b.slots, (a.edits[0],))
+        self.assertEqual(c.slots, (a.edits[0], c.edits[0], None))
+        self.assertEqual(c.edits[0].reference, 0)
+        self.assertEqual(next(c.live_chunks()).at.row, 0)
+
+    def test_future_reference_does_not_become_a_link_on_resize(self):
+        late = opened(tool.CHUNK, 40, time_ms=110, packet_id=11, channel_index=7)
+        h = self.query([self.patch(1, [(0, 40)]), self.patch(1, time_ms=120, packet_id=12)],
+                       actors=[opened(tool.WAVE), late])
+        self.assertEqual(h.windows[1].slots[0].reference, 40)
+        self.assertFalse(list(h.windows[1].live_chunks()))
+
+    def test_refused_update_retires_prior_occupancy(self):
+        for bad in (self.patch(2, [(1, 40)]), self.patch(3, [(0, 5)]),
+                    self.patch(1, [(0, 0), (0, 4)]), self.patch(1, [(1, 4)]),
+                    self.patch(4097), self.patch(1, group_path="unknown"),
+                    self.patch(1, raw_bits=packed(1, 0, 0), bit_count=24),
+                    self.patch(1, value_i64=1), self.patch(1, packet_id=9)):
+            with self.subTest(row=bad):
+                h = self.query([self.patch(2, [(0, 40)]), bad, self.patch(2)])
+                self.assertEqual(len(h.rejected), 1)
+                self.assertEqual(h.windows[1].slots, (None, None))
+
+    def test_rewind_declarations_follow_both_historical_handle_shifts(self):
+        for build, h in (("11.09", 64), ("12.09", 62), ("13.11", 63)):
+            raw, width = array([(1, [(h+1, 192, struct.pack("<3d", 2., 3., 5.))])])
+            row = self.patch(1, group_path=tool.REWIND, handle=h, field_name="RewindPath",
+                             compatible_checksum=2339181609, raw_bits=raw, bit_count=width)
+            result = self.query([row], group=tool.REWIND, h=h, build=build)
+            self.assertEqual(result.windows[0].slots[1].location, (2., 3., 5.))
+            self.assertIsNone(result.windows[0].slots[0])
+            wrong = self.query([row], group=tool.REWIND, h=h,
+                               build="12.09" if h == 63 else "13.11")
+            self.assertEqual(wrong.rejected[0].reason, "path_identity")

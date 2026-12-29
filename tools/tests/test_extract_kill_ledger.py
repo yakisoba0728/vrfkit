@@ -314,6 +314,27 @@ class IntegrationTests(TempDirTestCase):
         self.assertEqual(code, 0, stderr)
         return json.loads(out.read_text(encoding="utf-8")), stdout
 
+    def test_batched_actor_ordinals_survive_dormancy_and_optional_channels(self):
+        export = make_export(self.tmp() / "export")
+        path = export / "actors.parquet"
+        rows = [actor(guid=None)] * 8190 + [actor(), actor(15, 2, "dormant"), actor(20, 3)]
+        pq.write_table(pa.Table.from_pylist(rows), path, row_group_size=8191)
+        expected = ActorIdentityIndex(rows, tool.player_state_rows(export / "fields.parquet"))
+        actual = ActorIdentityIndex.read(export)
+        self.assertEqual(actual.lifecycle, expected.lifecycle)
+        self.assertEqual(actual.wakes, 1)
+        self.assertEqual(actual.lifecycle[100][0]["source_row"], 8190)
+        path.unlink()
+
+    def test_field_read_failure_still_precedes_actor_validation(self):
+        export = make_export(self.tmp() / "export")
+        pq.write_table(pa.Table.from_pylist([actor(event="broken")]), export / "actors.parquet")
+        with self.assertRaisesRegex(InputError, "unknown actor lifecycle"):
+            ActorIdentityIndex.read(export)
+        (export / "fields.parquet").unlink()
+        with self.assertRaises(FileNotFoundError):
+            ActorIdentityIndex.read(export)
+
     def test_real_cli_retains_physical_sources(self):
         root = self.tmp()
         out = root / "ledger.json"

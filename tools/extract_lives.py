@@ -21,7 +21,7 @@ import life_snapshots
 from life_stream import Stream
 from resource_respawns import BodySignals
 from temporary_deaths import OLD
-from wire_bits import PendingRows, event_rows
+from wire_bits import PendingRows
 
 INPUTS = (*combat_stream.INPUTS, "events.parquet", "movement.parquet")
 SOURCES = source_files(__file__)
@@ -94,7 +94,7 @@ class Report(StreamReport):
         roster = combat_stream.roster(export)
         if roster.build not in BUILDS:
             raise ValueError("unvalidated build")
-        events = life_events.Events(event_rows(export))
+        events = life_events.Events.read(export)
         for row in events.records:
             self.emit("events", row)
         stream = Stream(roster)

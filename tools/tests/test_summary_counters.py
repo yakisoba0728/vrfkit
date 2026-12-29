@@ -61,6 +61,10 @@ def printed_lines() -> list[tuple[str, list[str], bool]]:
     assert len(rows) == len(sc.ROUTES), "measured routes were not found"
     formatters["route_children"] = (" / ".join("{} " + label for _, label in rows),
                                     ["sink." + field for field, _ in rows])
+    # Expand the two calls at their actual positions, retaining their literal prefixes.
+    shared = re.search(r"fn print_array_exceptions\([^{]*\) \{(.*?)\n}", source, re.S).group(1)
+    source = re.sub(r'print_array_exceptions\(out, sink, "(.*?)"\);',
+                    lambda m: shared.replace("{prefix}", m[1]), source.replace(shared, ""))
     start = source.index("fn print_checkpoints(")
     end = source.index("\nfn ", start + 1)
     out = []

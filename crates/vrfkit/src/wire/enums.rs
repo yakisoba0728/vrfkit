@@ -30,10 +30,11 @@ mod tests;
 
 use crate::{FieldRecord, PacketSchema, ReplayRecords};
 use smallvec::SmallVec;
+use vrf_decode::replicated::ModifierLayout;
 use vrf_decode::structs::RoundResultLayout;
 
 pub use coverage::Coverage;
-pub use signatures::{Signature, signature};
+pub use signatures::{Signature, particle_time_dilation, particle_variant, signature};
 pub use vrf_decode::continuous_effects::SnapshotScope as Scope;
 
 /// All bits in one measured unsigned code, including any unseen value.
@@ -127,6 +128,7 @@ impl From<vrf_bitio::BitError> for Error {
 pub struct Decoder<'a> {
     version: &'a str,
     rounds: RoundResultLayout,
+    modifiers: ModifierLayout,
     damage: Option<vrf_decode::damage_assists::Layout>,
 }
 
@@ -136,8 +138,22 @@ impl<'a> Decoder<'a> {
         Some(Self {
             version: vrf_decode::measured_version(branch)?,
             rounds: RoundResultLayout::for_branch(branch)?,
+            modifiers: ModifierLayout::for_branch(branch)?,
             damage: vrf_decode::damage_assists::Layout::for_branch(branch),
         })
+    }
+
+    /// The seven-bit `AbilityCastsThisRound[].Effects[].Statistic` descriptor.
+    /// Its C++ spelling changed in 12.03. This selects the expected descriptor
+    /// only. Use [`Self::decode`] to check the actual array and declarations.
+    #[must_use]
+    pub fn ability_statistic(self) -> &'static Signature {
+        let crc = match self.version {
+            "11.06" | "11.07" | "11.08" | "11.09" | "11.10" | "11.11" | "12.00" | "12.01"
+            | "12.02" => 2_902_927_578,
+            _ => 1_046_360_960,
+        };
+        signature(crc).expect("both statistic layouts are registered")
     }
 
     /// Decode one row with a measured declaration checksum. Unrelated rows
@@ -150,6 +166,11 @@ impl<'a> Decoder<'a> {
         scope: Scope,
     ) -> Option<Result<Update, Error>> {
         let crc = row.compatible_checksum?;
+        // Older inventory arrays carry component pointers. The codes are
+        // separate properties on those components until the inline layout.
+        if crc == 94312920 && self.modifiers == ModifierLayout::Components {
+            return None;
+        }
         let spec = signature(crc);
         if spec.is_none() && arrays::root(crc).is_none() {
             return None;
@@ -179,11 +200,14 @@ impl<'a> Decoder<'a> {
         spec: Option<&'static Signature>,
     ) -> Result<Update, Error> {
         let field = schema.declaration(row).ok_or(Error::Declaration)?;
+        if spec.is_some_and(|s| !s.nested && !s.accepts(field.name)) {
+            return Err(Error::Declaration);
+        }
         if !self.context(schema, row, field, scope) {
             return Err(Error::Scope);
         }
         if let Some(signature) = spec {
-            if signature.nested || !signature.accepts(field.name) {
+            if signature.nested {
                 return Err(Error::Declaration);
             }
             let value =

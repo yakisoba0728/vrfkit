@@ -1,0 +1,395 @@
+# Unversioned client data. A dot denotes the same asset. + denotes supplementary fields, which may repeat.
+# path	metric	unit	value	source_asset	field
+/Game/Characters/AggroBot/S0/Ability_4/Patch_Aggrobot_C_ExplodeyPatch.Patch_Aggrobot_C_ExplodeyPatch_C	activeDurationMs	ms	4000	.	FireActiveDuration
+/Game/Characters/AggroBot/S0/Ability_4/Patch_Aggrobot_C_ExplodeyPatch.Patch_Aggrobot_C_ExplodeyPatch_C	fadeMs	ms	1000	.	FadeOutDuration
+/Game/Characters/AggroBot/S0/Ability_4/Patch_Aggrobot_C_ExplodeyPatch.Patch_Aggrobot_C_ExplodeyPatch_C	innerRadiusCm	cm	550	.	Inner Radius
+/Game/Characters/AggroBot/S0/Ability_4/Patch_Aggrobot_C_ExplodeyPatch.Patch_Aggrobot_C_ExplodeyPatch_C	radiusCm	cm	620	.	ClampedRadius
+/Game/Characters/AggroBot/S0/Ability_4/Patch_Aggrobot_C_ExplodeyPatch.Patch_Aggrobot_C_ExplodeyPatch_C	+Explosion Delay	ms	100.00000149011612	.	Explosion Delay
+/Game/Characters/AggroBot/S0/Ability_4/Patch_Aggrobot_C_ExplodeyPatch.Patch_Aggrobot_C_ExplodeyPatch_C	+EntranceOverlapHeight	cm	120	.	EntranceOverlapHeight
+/Game/Characters/AggroBot/S0/Ability_4/Patch_Aggrobot_C_ExplodeyPatch.Patch_Aggrobot_C_ExplodeyPatch_C	+SpreadDelay	ms	100.00000149011612	.	SpreadDelay
+/Game/Characters/AggroBot/S0/Ability_E/Ability_E_Aggrobot_DiscTurret.Ability_E_Aggrobot_DiscTurret_C	activeDurationMs	ms	1000	/Game/Characters/AggroBot/S0/Ability_E/AbilityTuning_Aggrobot_E	AbilityTuning.Aggrobot.E.ActiveDuration
+/Game/Characters/AggroBot/S0/Ability_E/Projectile_Aggrobot_Zamboni_Rocket.Projectile_Aggrobot_Zamboni_Rocket_C	radiusCm	cm	300	.	Damage Radius
+/Game/Characters/AggroBot/S0/Ability_E/Projectile_E_Aggrobot_DiscTurret_PowerWave.Projectile_E_Aggrobot_DiscTurret_PowerWave_C	windupMs	ms	600.0000238418579	.	Missile Windup
+/Game/Characters/AggroBot/S0/Ability_Q/Pawn_Aggrobot_SeekerNade.Pawn_Aggrobot_SeekerNade_C	+Explosion Destroy Delay	ms	2000	.	Explosion Destroy Delay
+/Game/Characters/AggroBot/S0/Ability_Q/Pawn_Aggrobot_SeekerNade.Pawn_Aggrobot_SeekerNade_C	+Post Use Destroy Delay	ms	200.00000298023224	.	Post Use Destroy Delay
+/Game/Characters/AggroBot/S0/Ability_Q/Pawn_Aggrobot_SeekerNade.Pawn_Aggrobot_SeekerNade_C	+Unpacking Delay	ms	600.0000238418579	.	Unpacking Delay
+/Game/Characters/AggroBot/S0/Ability_Q/Pawn_Aggrobot_SeekerNade.Pawn_Aggrobot_SeekerNade_C	+BounceWindupTime	ms	200.00000298023224	.	BounceWindupTime
+/Game/Characters/AggroBot/S0/Ability_Q/Pawn_Aggrobot_SeekerNade.Pawn_Aggrobot_SeekerNade_C	+ConcussDuration	ms	2500	.	ConcussDuration
+/Game/Characters/AggroBot/S0/Ability_X/Pawn_Aggrobot_RollyPolly.Pawn_Aggrobot_RollyPolly_C	+BoostChargeTime	ms	1000	.	BoostChargeTime
+/Game/Characters/BountyHunter/S0/Ability_4/Pawn_BountyHunter_4_WolfHound.Pawn_BountyHunter_4_WolfHound_C	activeDurationMs	ms	2500	.	Duration
+/Game/Characters/BountyHunter/S0/Ability_4/Pawn_BountyHunter_4_WolfHound.Pawn_BountyHunter_4_WolfHound_C	+ExplodeDelay	ms	600.0000238418579	.	ExplodeDelay
+/Game/Characters/BountyHunter/S0/Ability_4/Pawn_BountyHunter_4_WolfHound.Pawn_BountyHunter_4_WolfHound_C	+Nearsight Radius	cm	700	.	Nearsight Radius
+/Game/Characters/BountyHunter/S0/Ability_E/GameObject_BountyHunter_E_LoSReveal_Source_Reactivate.GameObject_BountyHunter_E_LoSReveal_Source_Reactivate_C	radiusCm	cm	3000	.	Radius
+/Game/Characters/BountyHunter/S0/Ability_E/Projectile_E_BountyHunter_Divebomb.Projectile_E_BountyHunter_Divebomb_C	+MaxHeight	cm	300	.	MaxHeight
+/Game/Characters/BountyHunter/S0/Ability_Q/GameObject_Q_BountyHunter_Tether_SphereExpansion.GameObject_Q_BountyHunter_Tether_SphereExpansion_C	radiusCm	cm	658	.	Tether Scan Radius
+/Game/Characters/BountyHunter/S0/Ability_Q/GameObject_Q_BountyHunter_Tether_SphereExpansion.GameObject_Q_BountyHunter_Tether_SphereExpansion_C	+Expand Time	ms	699.999988079071	.	Expand Time
+/Game/Characters/BountyHunter/S0/Ability_X/GameObject_BountyHunter_X_WaveForm.GameObject_BountyHunter_X_WaveForm_C	+EndDelay	ms	12000	.	EndDelay
+/Game/Characters/BountyHunter/S0/Ability_X/GameObject_BountyHunter_X_WaveForm.GameObject_BountyHunter_X_WaveForm_C	+InitialDelay	ms	100.00000149011612	.	InitialDelay
+/Game/Characters/BountyHunter/S0/Ability_X/GameObject_BountyHunter_X_WaveForm.GameObject_BountyHunter_X_WaveForm_C	+FirstAudioDelayTime	ms	750	.	FirstAudioDelayTime
+/Game/Characters/BountyHunter/S0/Ability_X/GameObject_BountyHunter_X_WaveForm.GameObject_BountyHunter_X_WaveForm_C	+FirstAudioTravelTime	ms	500	.	FirstAudioTravelTime
+/Game/Characters/BountyHunter/S0/Ability_X/GameObject_BountyHunter_X_WaveForm.GameObject_BountyHunter_X_WaveForm_C	+SecondAudioDelayTime	ms	1500	.	SecondAudioDelayTime
+/Game/Characters/BountyHunter/S0/Ability_X/GameObject_BountyHunter_X_WaveForm.GameObject_BountyHunter_X_WaveForm_C	+SecondAudioTravelTime	ms	2000	.	SecondAudioTravelTime
+/Game/Characters/Breach/S0/Ability_4/Ability_Breach_4_FusionBlast.Ability_Breach_4_FusionBlast_C	lengthCm	cm	1000	.	ExplosionLength
+/Game/Characters/Breach/S0/Ability_4/Ability_Breach_4_FusionBlast.Ability_Breach_4_FusionBlast_C	widthCm	cm	600	.	ExplosionWidth
+/Game/Characters/Breach/S0/Ability_4/Projectile_Breach_4_FusionBlast.Projectile_Breach_4_FusionBlast_C	+FadeoutLifetime	ms	300.00001192092896	.	FadeoutLifetime
+/Game/Characters/Breach/S0/Ability_E/GameObject_Breach_E_SweetSpotFissure.GameObject_Breach_E_SweetSpotFissure_C	+InitialDelay	ms	1100	.	InitialDelay
+/Game/Characters/Breach/S0/Ability_E/GameObject_Breach_E_SweetSpotFissure.GameObject_Breach_E_SweetSpotFissure_C	+ConcussDuration	ms	2500	.	ConcussDuration
+/Game/Characters/Breach/S0/Ability_Q/Ability_Breach_Q_Flash.Ability_Breach_Q_Flash_C	+MinimapRadius	cm	400	.	MinimapRadius
+/Game/Characters/Breach/S0/Ability_X/GameObject_Breach_X_Shockwave.GameObject_Breach_X_Shockwave_C	+EndDelay	ms	4000	.	EndDelay
+/Game/Characters/Breach/S0/Ability_X/GameObject_Breach_X_Shockwave.GameObject_Breach_X_Shockwave_C	+InitialDelay	ms	300.00001192092896	.	InitialDelay
+/Game/Characters/Breach/S0/Ability_X/GameObject_Breach_X_Shockwave.GameObject_Breach_X_Shockwave_C	+ConcussDuration	ms	4000	.	ConcussDuration
+/Game/Characters/Breach/S0/Ability_X/GameObject_Breach_X_Shockwave.GameObject_Breach_X_Shockwave_C	+ForceDuration	ms	500	.	ForceDuration
+/Game/Characters/Cable/S0/Ability_4/Patch_Cable_4_NetToss.Patch_Cable_4_NetToss_C	activeDurationMs	ms	3000	.	FireActiveDuration
+/Game/Characters/Cable/S0/Ability_4/Patch_Cable_4_NetToss.Patch_Cable_4_NetToss_C	fadeMs	ms	100.00000149011612	.	FadeOutDuration
+/Game/Characters/Cable/S0/Ability_4/Patch_Cable_4_NetToss.Patch_Cable_4_NetToss_C	radiusCm	cm	650	.	ClampedRadius
+/Game/Characters/Cable/S0/Ability_4/Patch_Cable_4_NetToss.Patch_Cable_4_NetToss_C	+EntranceOverlapHeight	cm	150	.	EntranceOverlapHeight
+/Game/Characters/Cable/S0/Ability_E/GameObject_CableJamRoot.GameObject_CableJamRoot_C	+TraceRadius	cm	25	.	TraceRadius
+/Game/Characters/Cable/S0/Ability_E/GameObject_CableJam_CableDeployer_Precomputed.GameObject_CableJam_CableDeployer_Precomputed_C	heightCm	cm	300	.	WallHeight
+/Game/Characters/Cable/S0/Ability_Q/GameObject_SoundSensor_SweetSpotFissure.GameObject_SoundSensor_SweetSpotFissure_C	+InitialDelay	ms	500	.	InitialDelay
+/Game/Characters/Cable/S0/Ability_Q/GameObject_SoundSensor_SweetSpotFissure.GameObject_SoundSensor_SweetSpotFissure_C	+ConcussDuration	ms	2500	.	ConcussDuration
+/Game/Characters/Cable/S0/Ability_Q/GameObject_StealthingTrap_SoundSensor.GameObject_StealthingTrap_SoundSensor_C	+Detected Audio Delay Duration	ms	349.9999940395355	.	Detected Audio Delay Duration
+/Game/Characters/Cable/S0/Ability_Q/GameObject_StealthingTrap_SoundSensor.GameObject_StealthingTrap_SoundSensor_C	+WaitToDestructAfterActivatingDelay	ms	150.00000596046448	.	WaitToDestructAfterActivatingDelay
+/Game/Characters/Cable/S0/Ability_X/Actor_FishingHook.Actor_FishingHook_C	+Projectile Stopped Radius	cm	650	.	Projectile Stopped Radius
+/Game/Characters/Cable/S0/Ability_X/GameObject_MotherNode.GameObject_MotherNode_C	+Tether Travel Time	ms	500	.	Tether Travel Time
+/Game/Characters/Cashew/S0/Ability_4/Ability_Cashew_4_Spider_Abilities_SelfDestruct.Ability_Cashew_4_Spider_Abilities_SelfDestruct_C	+Unpossess Delay	ms	100.00000149011612	.	Unpossess Delay
+/Game/Characters/Cashew/S0/Ability_4/GameObject_Cashew_4_SonarPing.GameObject_Cashew_4_SonarPing_C	radiusCm	cm	1600	.	ActualFinalRadius
+/Game/Characters/Cashew/S0/Ability_4/GameObject_Cashew_4_SonarPing.GameObject_Cashew_4_SonarPing_C	+MaxSonarRadius	cm	1600	.	MaxSonarRadius
+/Game/Characters/Cashew/S0/Ability_4/GameObject_Cashew_4_SonarPing.GameObject_Cashew_4_SonarPing_C	+SonarSpreadTime	ms	699.999988079071	.	SonarSpreadTime
+/Game/Characters/Cashew/S0/Ability_4/GameObject_Cashew_4_SonarPing.GameObject_Cashew_4_SonarPing_C	+NearsightRadius	cm	575	.	NearsightRadius
+/Game/Characters/Cashew/S0/Ability_4/GameObject_Cashew_4_SonarPing.GameObject_Cashew_4_SonarPing_C	+Suppress UI Duration	ms	5000	.	Suppress UI Duration
+/Game/Characters/Cashew/S0/Ability_E/Ability_Cashew_E_Airstrike.Ability_Cashew_E_Airstrike_C	+Initial Forward Trace Radius	cm	20	.	Initial Forward Trace Radius
+/Game/Characters/Cashew/S0/Ability_E/GameObject_Cashew_E_Explosion.GameObject_Cashew_E_Explosion_C	innerRadiusCm	cm	250	.	ExplosionInnerRadius
+/Game/Characters/Cashew/S0/Ability_E/GameObject_Cashew_E_Explosion.GameObject_Cashew_E_Explosion_C	radiusCm	cm	450	/Game/Characters/Cashew/S0/Ability_E/AbilityTuning_Cashew_E_Airstrike	AbilityTuning.Cashew.E.ExplosionRadius
+/Game/Characters/Cashew/S0/Ability_E/GameObject_Cashew_E_MapMissileMarker.GameObject_Cashew_E_MapMissileMarker_C	+Zone Expand Time	ms	300.00001192092896	.	Zone Expand Time
+/Game/Characters/Cashew/S0/Ability_E/GameObject_Cashew_E_MapMissileMarker.GameObject_Cashew_E_MapMissileMarker_C	+Normal Expand Duration	ms	300.00001192092896	.	Normal Expand Duration
+/Game/Characters/Cashew/S0/Ability_E/GameObject_Cashew_E_MapMissileMarker.GameObject_Cashew_E_MapMissileMarker_C	+Fast Expand Duration	ms	100.00000149011612	.	Fast Expand Duration
+/Game/Characters/Cashew/S0/Ability_X/GameObject_Cashew_X_SegmentManager.GameObject_Cashew_X_SegmentManager_C	+InitialVisualsDelay	ms	2000	.	InitialVisualsDelay
+/Game/Characters/Clay/S0/Ability_4/Projectile_Clay_4_Projectile_Primary.Projectile_Clay_4_Projectile_Primary_C	+PreExplosionDelay	ms	500	.	PreExplosionDelay
+/Game/Characters/Clay/S0/Ability_4/Projectile_Clay_4_Projectile_Primary.Projectile_Clay_4_Projectile_Primary_C	+InitialHideTime	ms	100.00000149011612	.	InitialHideTime
+/Game/Characters/Clay/S0/Ability_4/Projectile_Clay_4_Projectile_Secondary.Projectile_Clay_4_Projectile_Secondary_C	+MinimumFuseTime	ms	1299.9999523162842	.	MinimumFuseTime
+/Game/Characters/Clay/S0/Ability_4/Projectile_Clay_4_Projectile_Secondary.Projectile_Clay_4_Projectile_Secondary_C	+PostStopFuseDelay	ms	300.00001192092896	.	PostStopFuseDelay
+/Game/Characters/Clay/S0/Ability_E/Pawn_Clay_E_Boomba.Pawn_Clay_E_Boomba_C	activeDurationMs	ms	5000	.	Duration
+/Game/Characters/Clay/S0/Ability_E/Pawn_Clay_E_Boomba.Pawn_Clay_E_Boomba_C	innerRadiusCm	cm	200	.	ExplosionInnerRadius
+/Game/Characters/Clay/S0/Ability_E/Pawn_Clay_E_Boomba.Pawn_Clay_E_Boomba_C	radiusCm	cm	600	.	ExplosionOuterRadius
+/Game/Characters/Clay/S0/Ability_E/Pawn_Clay_E_Boomba.Pawn_Clay_E_Boomba_C	+ExplodeDelay	ms	600.0000238418579	.	ExplodeDelay
+/Game/Characters/Clay/S0/Ability_E/Pawn_Clay_E_Boomba.Pawn_Clay_E_Boomba_C	+UnpackingForceModuleDuration	ms	1000	.	UnpackingForceModuleDuration
+/Game/Characters/Clay/S0/Ability_E/Pawn_Clay_E_Boomba.Pawn_Clay_E_Boomba_C	+UnpackingDuration	ms	500	.	UnpackingDuration
+/Game/Characters/Clay/S0/Ability_E/Pawn_Clay_E_Boomba.Pawn_Clay_E_Boomba_C	+ShellShockedRadius	cm	600	.	ShellShockedRadius
+/Game/Characters/Clay/S0/Ability_E/Pawn_Clay_E_Boomba.Pawn_Clay_E_Boomba_C	+InitialHideDuration	ms	150.00000596046448	.	InitialHideDuration
+/Game/Characters/Clay/S0/Ability_E/Pawn_Clay_E_Boomba.Pawn_Clay_E_Boomba_C	+PostExpirationDuration	ms	100.00000149011612	.	PostExpirationDuration
+/Game/Characters/Clay/S0/Ability_Q/Projectile_Clay_Q_Satchel_Arming.Projectile_Clay_Q_Satchel_Arming_C	windupMs	ms	1500	.	ArmTime
+/Game/Characters/Clay/S0/Ability_Q/Projectile_Clay_Q_Satchel_Arming.Projectile_Clay_Q_Satchel_Arming_C	+WindUpToArmAudioDuration	ms	760	.	WindUpToArmAudioDuration
+/Game/Characters/Deadeye/S0/Ability_4/GameObject_Deadeye_E_Trap.GameObject_Deadeye_E_Trap_C	radiusCm	cm	1000	.	DetectionRadius2D
+/Game/Characters/Deadeye/S0/Ability_4/GameObject_Deadeye_E_Trap.GameObject_Deadeye_E_Trap_C	windupMs	ms	2000	.	InitialArmTime
+/Game/Characters/Deadeye/S0/Ability_4/GameObject_Deadeye_E_Trap.GameObject_Deadeye_E_Trap_C	+DetectionHeightAbove	cm	400	.	DetectionHeightAbove
+/Game/Characters/Deadeye/S0/Ability_4/GameObject_Deadeye_E_Trap.GameObject_Deadeye_E_Trap_C	+DetectionHeightBelow	cm	1000	.	DetectionHeightBelow
+/Game/Characters/Deadeye/S0/Ability_4/GameObject_Deadeye_E_Trap.GameObject_Deadeye_E_Trap_C	+TrapCooldownTime	ms	10000	.	TrapCooldownTime
+/Game/Characters/Deadeye/S0/Ability_4/GameObject_Deadeye_E_Trap.GameObject_Deadeye_E_Trap_C	+RearmTime	ms	1000	.	RearmTime
+/Game/Characters/Deadeye/S0/Ability_4/OLD/GameObject_Deadeye_E_SuppressionField.GameObject_Deadeye_E_SuppressionField_C	activeDurationMs	ms	3000	.	Duration
+/Game/Characters/Deadeye/S0/Ability_4/OLD/GameObject_Deadeye_E_SuppressionField.GameObject_Deadeye_E_SuppressionField_C	+Delay	ms	9.999999776482582	.	Delay
+/Game/Characters/Deadeye/S0/Ability_4/OLD/GameObject_Deadeye_E_SuppressionField.GameObject_Deadeye_E_SuppressionField_C	+ConcussDuration	ms	3000	.	ConcussDuration
+/Game/Characters/Deadeye/S0/Ability_4/OLD/Patch_Deadeye_E_Slow.Patch_Deadeye_E_Slow_C	activeDurationMs	ms	4000	.	FireActiveDuration
+/Game/Characters/Deadeye/S0/Ability_4/OLD/Patch_Deadeye_E_Slow.Patch_Deadeye_E_Slow_C	fadeMs	ms	3000	/Game/Characters/Global/Patch/Patch_Molotovs_Parent.Patch_Molotovs_Parent_C	FadeOutDuration
+/Game/Characters/Deadeye/S0/Ability_4/OLD/Patch_Deadeye_E_Slow.Patch_Deadeye_E_Slow_C	radiusCm	cm	450	/Game/Characters/Global/Patch/Patch_Molotovs_Parent.Patch_Molotovs_Parent_C	ClampedRadius
+/Game/Characters/Deadeye/S0/Ability_4/Patch_Deadeye_E_Slow_Large.Patch_Deadeye_E_Slow_Large_C	activeDurationMs	ms	6000	.	FireActiveDuration
+/Game/Characters/Deadeye/S0/Ability_4/Patch_Deadeye_E_Slow_Large.Patch_Deadeye_E_Slow_Large_C	fadeMs	ms	1000	.	FadeOutDuration
+/Game/Characters/Deadeye/S0/Ability_4/Patch_Deadeye_E_Slow_Large.Patch_Deadeye_E_Slow_Large_C	radiusCm	cm	600	.	ClampedRadius
+/Game/Characters/Deadeye/S0/Ability_4/Patch_Deadeye_E_Slow_Large.Patch_Deadeye_E_Slow_Large_C	+SpreadDelay	ms	9.999999776482582	.	SpreadDelay
+/Game/Characters/Deadeye/S0/Ability_E/Ability_Deadeye_E_Teleporter_Tethers.Ability_Deadeye_E_Teleporter_Tethers_C	radiusCm	cm	1800	/Game/Characters/Deadeye/S0/Ability_E/AbilityTuning_Deadeye_E_Teleport_Tether	AbilityTuning.Deadeye.E.Radius
+/Game/Characters/Grenadier/S0/Ability_E/Gameobject_Grenadier_E_SuppressionPulse.Gameobject_Grenadier_E_SuppressionPulse_C	radiusCm	cm	1500	.	Tech Scan Radius
+/Game/Characters/Grenadier/S0/Ability_E/Gameobject_Grenadier_E_SuppressionPulse.Gameobject_Grenadier_E_SuppressionPulse_C	+Minimap Fade Duration	ms	5000	.	Minimap Fade Duration
+/Game/Characters/Grenadier/S0/Ability_E/Gameobject_Grenadier_E_SuppressionPulse.Gameobject_Grenadier_E_SuppressionPulse_C	+Empty Array Destroy Delay	ms	300.00001192092896	.	Empty Array Destroy Delay
+/Game/Characters/Grenadier/S0/Ability_E/Projectile_Grenadier_E_SuppressionBlade.Projectile_Grenadier_E_SuppressionBlade_C	+Destroy Delay	ms	1500	.	Destroy Delay
+/Game/Characters/Grenadier/S0/Ability_Q/Projectile_Grenadier_Q_SemtexBasic.Projectile_Grenadier_Q_SemtexBasic_C	+Windup Delay	ms	500	.	Windup Delay
+/Game/Characters/Grenadier/S0/Ability_Q/Projectile_Grenadier_Q_SemtexBasic.Projectile_Grenadier_Q_SemtexBasic_C	+Explosion Delay	ms	1000	.	Explosion Delay
+/Game/Characters/Grenadier/S0/Ability_X/Gameobject_Grenadier_X_UltPulse.Gameobject_Grenadier_X_UltPulse_C	radiusCm	cm	4250	.	ActualFinalRadius
+/Game/Characters/Grenadier/S0/Ability_X/Gameobject_Grenadier_X_UltPulse.Gameobject_Grenadier_X_UltPulse_C	+Pulse Out Total Time	ms	699.999988079071	.	Pulse Out Total Time
+/Game/Characters/Grenadier/S0/Ability_X/Gameobject_Grenadier_X_UltPulse.Gameobject_Grenadier_X_UltPulse_C	+Cast Anim Delay	ms	750	.	Cast Anim Delay
+/Game/Characters/Grenadier/S0/Ability_X/Gameobject_Grenadier_X_UltPulse.Gameobject_Grenadier_X_UltPulse_C	+Destroy Delay	ms	300.00001192092896	.	Destroy Delay
+/Game/Characters/Grenadier/S0/Ability_X/Gameobject_Grenadier_X_UltPulseManager.Gameobject_Grenadier_X_UltPulseManager_C	+Cast Anim Delay	ms	750	.	Cast Anim Delay
+/Game/Characters/Guide/S0/Ability_E/GameObject_Guide_E_HawkFlash_FlashSource.GameObject_Guide_E_HawkFlash_FlashSource_C	radiusCm	cm	5000	.	Radius
+/Game/Characters/Guide/S0/Ability_Q/Pawn_Guide_Q_PossessableScout.Pawn_Guide_Q_PossessableScout_C	+CustomDestructionDelay	ms	50.00000074505806	.	CustomDestructionDelay
+/Game/Characters/Guide/S0/Ability_X/Ability_Guide_X_Pack.Ability_Guide_X_Pack_C	+SpawnDelay	ms	100.00000149011612	.	SpawnDelay
+/Game/Characters/Guide/S0/Ability_X/Pawn_Guide_X_Pack.Pawn_Guide_X_Pack_C	activeDurationMs	ms	15000	.	FollowDuration
+/Game/Characters/Gumshoe/S0/Ability_4/GameObject_Gumshoe_4_TripWire.GameObject_Gumshoe_4_TripWire_C	windupMs	ms	1500	.	ArmTime
+/Game/Characters/Gumshoe/S0/Ability_4/GameObject_Gumshoe_4_TripWire.GameObject_Gumshoe_4_TripWire_C	+ChainedLifeTime	ms	700	.	ChainedLifeTime
+/Game/Characters/Gumshoe/S0/Ability_E/GameObject_RemovableObject_GumshoeTrackingDart.GameObject_RemovableObject_GumshoeTrackingDart_C	+PingMarkedTargetDelay	ms	2000	.	PingMarkedTargetDelay
+/Game/Characters/Gumshoe/S0/Ability_E/GameObject_RemovableObject_GumshoeTrackingDart.GameObject_RemovableObject_GumshoeTrackingDart_C	+AssistDuration	ms	4000	.	AssistDuration
+/Game/Characters/Gumshoe/S0/Ability_E/Pawn_Gumshoe_E_PossessableCamera.Pawn_Gumshoe_E_PossessableCamera_C	+HideTime	ms	1000	.	HideTime
+/Game/Characters/Gumshoe/S0/Ability_Q/GameObject_Gumshoe_Q_CageTrap.GameObject_Gumshoe_Q_CageTrap_C	fadeMs	ms	699.999988079071	.	DissolveTime
+/Game/Characters/Gumshoe/S0/Ability_Q/Projectile_Gumshoe_Q_CageTrap.Projectile_Gumshoe_Q_CageTrap_C	fadeMs	ms	699.999988079071	.	DissolveTime
+/Game/Characters/Gumshoe/S0/Ability_Q/Zone_Gumshoe_Q_Cage.Zone_Gumshoe_Q_Cage_C	activeDurationMs	ms	6400	.	SustainTime
+/Game/Characters/Gumshoe/S0/Ability_Q/Zone_Gumshoe_Q_Cage.Zone_Gumshoe_Q_Cage_C	fadeMs	ms	500	.	ContractTime
+/Game/Characters/Gumshoe/S0/Ability_Q/Zone_Gumshoe_Q_Cage.Zone_Gumshoe_Q_Cage_C	radiusCm	cm	345	/Game/Characters/Gumshoe/S0/Ability_Q/AbilityTuning_Gumshoe_Q_CageTrap	AbilityTuning.Gumshoe.Q.CageRadius
+/Game/Characters/Gumshoe/S0/Ability_Q/Zone_Gumshoe_Q_Cage.Zone_Gumshoe_Q_Cage_C	windupMs	ms	350	.	DeployTime
+/Game/Characters/Gumshoe/S0/Ability_Q/Zone_Gumshoe_Q_Cage.Zone_Gumshoe_Q_Cage_C	+GlitchTime	ms	300.00001192092896	.	GlitchTime
+/Game/Characters/Gumshoe/S0/Ability_Q/Zone_Gumshoe_Q_Cage.Zone_Gumshoe_Q_Cage_C	+AssistDuration	ms	4000	.	AssistDuration
+/Game/Characters/Gumshoe/S0/Ability_X/GameObject_Gumshoe_X_InterrogateHat.GameObject_Gumshoe_X_InterrogateHat_C	+Reveal Delay	ms	2000	.	Reveal Delay
+/Game/Characters/Gumshoe/S0/Ability_X/GameObject_Gumshoe_X_InterrogateHat.GameObject_Gumshoe_X_InterrogateHat_C	+Reping Delay	ms	2000	.	Reping Delay
+/Game/Characters/Gumshoe/S0/Ability_X/GameObject_Gumshoe_X_InterrogateHat.GameObject_Gumshoe_X_InterrogateHat_C	+Initial Start Delay	ms	1000	.	Initial Start Delay
+/Game/Characters/Hunter/S0/Ability_4/Ability_Hunter_4_BoltExplosive.Ability_Hunter_4_BoltExplosive_C	innerRadiusCm	cm	150	/Game/Characters/Hunter/S0/Ability_4/AbilityTuning_Hunter_4_BoltExplosive	AbilityTuning.Hunter.Q.InnerRadius
+/Game/Characters/Hunter/S0/Ability_4/Ability_Hunter_4_BoltExplosive.Ability_Hunter_4_BoltExplosive_C	radiusCm	cm	400	/Game/Characters/Hunter/S0/Ability_4/AbilityTuning_Hunter_4_BoltExplosive	AbilityTuning.Hunter.Q.OuterRadius
+/Game/Characters/Hunter/S0/Ability_E/Drone/GameObject_Hunter_E_Drone_RevealDart.GameObject_Hunter_E_Drone_RevealDart_C	+InitialPingDelay	ms	1600.000023841858	.	InitialPingDelay
+/Game/Characters/Hunter/S0/Ability_E/Drone/GameObject_Hunter_E_Drone_RevealDart.GameObject_Hunter_E_Drone_RevealDart_C	+PingMarkedTargetDelay	ms	500	.	PingMarkedTargetDelay
+/Game/Characters/Hunter/S0/Ability_E/Drone/Other/GameObject_Hunter_E_Drone_RevealDart.GameObject_Hunter_E_Drone_RevealDart_C	+InitialPingDelay	ms	1200.0000476837158	.	InitialPingDelay
+/Game/Characters/Hunter/S0/Ability_E/Drone/Other/GameObject_Hunter_E_Drone_RevealDart.GameObject_Hunter_E_Drone_RevealDart_C	+PingMarkedTargetDelay	ms	500	.	PingMarkedTargetDelay
+/Game/Characters/Hunter/S0/Ability_E/Drone/Other/Pawn_Hunter_E_Drone_Prototype.Pawn_Hunter_E_Drone_Prototype_C	+EMP_Radius	cm	350	.	EMP_Radius
+/Game/Characters/Hunter/S0/Ability_E/Drone/Other/Pawn_Hunter_E_Drone_Prototype.Pawn_Hunter_E_Drone_Prototype_C	+BoostChargeTime	ms	1000	.	BoostChargeTime
+/Game/Characters/Hunter/S0/Ability_E/Drone/Pawn_Hunter_E_Drone.Pawn_Hunter_E_Drone_C	+EMP_Radius	cm	350	.	EMP_Radius
+/Game/Characters/Hunter/S0/Ability_E/Drone/Pawn_Hunter_E_Drone.Pawn_Hunter_E_Drone_C	+BoostChargeTime	ms	1000	.	BoostChargeTime
+/Game/Characters/Hunter/S0/Ability_Q/GameObject_Hunter_Q_SonarBolt.GameObject_Hunter_Q_SonarBolt_C	+InitialPingDelay	ms	699.999988079071	.	InitialPingDelay
+/Game/Characters/Hunter/S0/Ability_Q/GameObject_Hunter_Q_SonarPing.GameObject_Hunter_Q_SonarPing_C	radiusCm	cm	3000	.	ActualFinalRadius
+/Game/Characters/Hunter/S0/Ability_Q/GameObject_Hunter_Q_SonarPing.GameObject_Hunter_Q_SonarPing_C	+MaxSonarRadius	cm	3000	.	MaxSonarRadius
+/Game/Characters/Hunter/S0/Ability_Q/GameObject_Hunter_Q_SonarPing.GameObject_Hunter_Q_SonarPing_C	+SonarSpreadTime	ms	1875	.	SonarSpreadTime
+/Game/Characters/Hunter/S0/Ability_Q/GameObject_Hunter_Q_SonarPing.GameObject_Hunter_Q_SonarPing_C	+NearsightRadius	cm	575	.	NearsightRadius
+/Game/Characters/Hunter/S0/Ability_Q/GameObject_Hunter_Q_SonarPing.GameObject_Hunter_Q_SonarPing_C	+RevealAssistDuration	ms	4000	.	RevealAssistDuration
+/Game/Characters/Iris/S0/Ability_4/Ability_Iris_Thumper.Ability_Iris_Thumper_C	+ToggleDelay	ms	100	.	ToggleDelay
+/Game/Characters/Iris/S0/Ability_4/GameObject_Thumper_Base.GameObject_Thumper_Base_C	activeDurationMs	ms	2000	.	ThumpDuration
+/Game/Characters/Iris/S0/Ability_4/GameObject_Thumper_Base.GameObject_Thumper_Base_C	radiusCm	cm	525	/Game/Characters/Iris/S0/Ability_4/AbilityTuning_Iris_Thumper	AbilityTuning.Iris.4.Radius
+/Game/Characters/Iris/S0/Ability_4/GameObject_Thumper_Base.GameObject_Thumper_Base_C	windupMs	ms	1000	.	WindupDuration
+/Game/Characters/Iris/S0/Ability_4/GameObject_Thumper_Base.GameObject_Thumper_Base_C	+LiftDuration	ms	800	.	LiftDuration
+/Game/Characters/Iris/S0/Ability_4/GameObject_Thumper_ConcussPulse.GameObject_Thumper_ConcussPulse_C	+MaxConcussDuration	ms	2000	.	MaxConcussDuration
+/Game/Characters/Iris/S0/Ability_E/GameObject_Iris_E_Smoke.GameObject_Iris_E_Smoke_C	activeDurationMs	ms	16250	.	SmokeDuration
+/Game/Characters/Iris/S0/Ability_E/GameObject_Iris_E_Smoke.GameObject_Iris_E_Smoke_C	fadeMs	ms	1000	.	SmokeContractDuration
+/Game/Characters/Iris/S0/Ability_E/GameObject_Iris_E_Smoke.GameObject_Iris_E_Smoke_C	radiusCm	cm	410	.	VisionBlockingSphere_GEN_VARIABLE.SphereRadius * min(RelativeScale3D)
+/Game/Characters/Iris/S0/Ability_E/GameObject_Iris_E_Smoke.GameObject_Iris_E_Smoke_C	windupMs	ms	1000	.	SmokeDelayTime
+/Game/Characters/Iris/S0/Ability_E/GameObject_Iris_E_Smoke.GameObject_Iris_E_Smoke_C	+SmokeExpandDuration	ms	500	/Game/Characters/Global/Smoke/GameObject_NewSmokeZone_Parent.GameObject_NewSmokeZone_Parent_C	SmokeExpandDuration
+/Game/Characters/Iris/S0/Ability_E/GameObject_Iris_E_Smoke.GameObject_Iris_E_Smoke_C	+SmokeExpandDuration	ms	750	.	SmokeExpandDuration
+/Game/Characters/Iris/S0/Ability_Q/Ability_Iris_Harmonize.Ability_Iris_Harmonize_C	+Buff Duration	ms	8000	.	Buff Duration
+/Game/Characters/Iris/S0/Ability_Q/Ability_Iris_Harmonize.Ability_Iris_Harmonize_C	+Cast Delay	ms	100	.	Cast Delay
+/Game/Characters/Iris/S0/Ability_X/SonicWave/Ability_Iris_X_SonicWave.Ability_Iris_X_SonicWave_C	radiusCm	cm	4000	.	Wave Radius
+/Game/Characters/Iris/S0/Ability_X/SonicWave/Ability_Iris_X_SonicWave.Ability_Iris_X_SonicWave_C	windupMs	ms	1600	.	Windup Duration
+/Game/Characters/Iris/S0/Ability_X/SonicWave/Ability_Iris_X_SonicWave.Ability_Iris_X_SonicWave_C	+Wave Half Height	cm	3000	.	Wave Half Height
+/Game/Characters/Iris/S0/Ability_X/SonicWave/Ability_Iris_X_SonicWave.Ability_Iris_X_SonicWave_C	+Slow Buff Duration	ms	8000	.	Slow Buff Duration
+/Game/Characters/Killjoy/S0/Ability_4/GameObject_Killjoy_4_BeeSwarm_Damage.GameObject_Killjoy_4_BeeSwarm_Damage_C	activeDurationMs	ms	5000	.	Duration
+/Game/Characters/Killjoy/S0/Ability_4/GameObject_Killjoy_4_BeeSwarm_Damage.GameObject_Killjoy_4_BeeSwarm_Damage_C	+Delay	ms	500	.	Delay
+/Game/Characters/Killjoy/S0/Ability_4/Projectile_Killjoy_4_RemoteBees_MultiDetonate.Projectile_Killjoy_4_RemoteBees_MultiDetonate_C	+ArmingDelay	ms	200	.	ArmingDelay
+/Game/Characters/Killjoy/S0/Ability_4/Projectile_Killjoy_4_RemoteBees_MultiDetonate.Projectile_Killjoy_4_RemoteBees_MultiDetonate_C	+DissolveRevealTime	ms	700	.	DissolveRevealTime
+/Game/Characters/Killjoy/S0/Ability_4/Projectile_Killjoy_4_RemoteBees_MultiDetonate.Projectile_Killjoy_4_RemoteBees_MultiDetonate_C	+DissolveConcealTime	ms	700	.	DissolveConcealTime
+/Game/Characters/Killjoy/S0/Ability_4/Projectile_Killjoy_4_RemoteBees_MultiDetonate.Projectile_Killjoy_4_RemoteBees_MultiDetonate_C	+ExplosionSpawnDelay	ms	400.0000059604645	.	ExplosionSpawnDelay
+/Game/Characters/Killjoy/S0/Ability_4/Projectile_Killjoy_4_RemoteBees_MultiDetonate.Projectile_Killjoy_4_RemoteBees_MultiDetonate_C	+FadeRevealTime	ms	700	.	FadeRevealTime
+/Game/Characters/Killjoy/S0/Ability_4/Projectile_Killjoy_4_RemoteBees_MultiDetonate.Projectile_Killjoy_4_RemoteBees_MultiDetonate_C	+FadeConcealTime	ms	700	.	FadeConcealTime
+/Game/Characters/Killjoy/S0/Ability_Q/Pawn_Killjoy_Q_StealthAlarmbot.Pawn_Killjoy_Q_StealthAlarmbot_C	+ExplodeDelay	ms	649.9999761581421	.	ExplodeDelay
+/Game/Characters/Killjoy/S0/Ability_Q/Pawn_Killjoy_Q_StealthAlarmbot.Pawn_Killjoy_Q_StealthAlarmbot_C	+BurrowTime	ms	1500	.	BurrowTime
+/Game/Characters/Killjoy/S0/Ability_Q/Pawn_Killjoy_Q_StealthAlarmbot.Pawn_Killjoy_Q_StealthAlarmbot_C	+DetectionEffectThrottleTime	ms	1000	.	DetectionEffectThrottleTime
+/Game/Characters/Killjoy/S0/Ability_X/GameObject_Killjoy_X_Bomb.GameObject_Killjoy_X_Bomb_C	+WindupTime	ms	3000	.	WindupTime
+/Game/Characters/Killjoy/S0/Ability_X/GameObject_Killjoy_X_Bomb.GameObject_Killjoy_X_Bomb_C	+ShockwaveDelay	ms	13000	.	ShockwaveDelay
+/Game/Characters/Killjoy/S0/Ability_X/GameObject_Killjoy_X_Bomb.GameObject_Killjoy_X_Bomb_C	+BombStartTime	ms	1000	.	BombStartTime
+/Game/Characters/Mage/S0/Ability_4/GameObject_Mage_4_SplashGrenade.GameObject_Mage_4_SplashGrenade_C	radiusCm	cm	600	.	ExplosionRadius
+/Game/Characters/Mage/S0/Ability_4/GameObject_Mage_4_SplashGrenade.GameObject_Mage_4_SplashGrenade_C	windupMs	ms	600	.	Windup
+/Game/Characters/Mage/S0/Ability_E/GameObject_Mage_E_WorldSmoke.GameObject_Mage_E_WorldSmoke_C	activeDurationMs	ms	15000	/Game/Characters/Global/Smoke/GameObject_NewSmokeZone_Parent.GameObject_NewSmokeZone_Parent_C	SmokeDuration
+/Game/Characters/Mage/S0/Ability_E/GameObject_Mage_E_WorldSmoke.GameObject_Mage_E_WorldSmoke_C	fadeMs	ms	500	/Game/Characters/Global/Smoke/GameObject_NewSmokeZone_Parent.GameObject_NewSmokeZone_Parent_C	SmokeContractDuration
+/Game/Characters/Mage/S0/Ability_E/GameObject_Mage_E_WorldSmoke.GameObject_Mage_E_WorldSmoke_C	radiusCm	cm	460	.	VisionBlockingSphere_GEN_VARIABLE.SphereRadius * min(RelativeScale3D)
+/Game/Characters/Mage/S0/Ability_E/GameObject_Mage_E_WorldSmoke.GameObject_Mage_E_WorldSmoke_C	windupMs	ms	500	/Game/Characters/Global/Smoke/GameObject_NewSmokeZone_Parent.GameObject_NewSmokeZone_Parent_C	SmokeDelayTime
+/Game/Characters/Mage/S0/Ability_E/GameObject_Mage_E_WorldSmoke.GameObject_Mage_E_WorldSmoke_C	+SmokeExpandDuration	ms	500	/Game/Characters/Global/Smoke/GameObject_NewSmokeZone_Parent.GameObject_NewSmokeZone_Parent_C	SmokeExpandDuration
+/Game/Characters/Mage/S0/Ability_E/GameObject_Mage_E_WorldSmoke.GameObject_Mage_E_WorldSmoke_C	+ShieldFormDelay	ms	800.000011920929	.	ShieldFormDelay
+/Game/Characters/Mage/S0/Ability_E/Projectile_Mage_E_WorldSmoke.Projectile_Mage_E_WorldSmoke_C	windupMs	ms	1000	.	ActivateToDeployTime
+/Game/Characters/Mage/S0/Ability_Q/GameObject_Mage_Q_WallManager.GameObject_Mage_Q_WallManager_C	activeDurationMs	ms	15000	.	WallDuration
+/Game/Characters/Mage/S0/Ability_Q/GameObject_Mage_Q_WallManager.GameObject_Mage_Q_WallManager_C	+EndTelegraphDuration	ms	1000	.	EndTelegraphDuration
+/Game/Characters/Mage/S0/Ability_X/GameObject_Mage_X_TidalWave.GameObject_Mage_X_TidalWave_C	+MinReactivationTime	ms	920	.	MinReactivationTime
+/Game/Characters/Mage/S0/Ability_X/GameObject_Mage_X_TidalWave_Chunk.GameObject_Mage_X_TidalWave_Chunk_C	heightCm	cm	400	.	ColliderActiveHeight
+/Game/Characters/Mage/S0/Ability_X/GameObject_Mage_X_TidalWave_Chunk.GameObject_Mage_X_TidalWave_Chunk_C	+AboveGroundHeight	cm	825	.	AboveGroundHeight
+/Game/Characters/Mage/S0/Ability_X/GameObject_Mage_X_TidalWave_Chunk.GameObject_Mage_X_TidalWave_Chunk_C	+CurveColliderHeight	cm	100	.	CurveColliderHeight
+/Game/Characters/Mage/S0/Ability_X/GameObject_Mage_X_TidalWave_Chunk.GameObject_Mage_X_TidalWave_Chunk_C	+ChunkWidth	cm	560	.	ChunkWidth
+/Game/Characters/Mage/S0/Ability_X/GameObject_Mage_X_TidalWave_Chunk.GameObject_Mage_X_TidalWave_Chunk_C	+ReactivateLingerDuration	ms	7000	.	ReactivateLingerDuration
+/Game/Characters/Nox/S0/Ability_4/GameObject_Nox_BarbedWire.GameObject_Nox_BarbedWire_C	windupMs	ms	200.00000298023224	.	ActivationDelay
+/Game/Characters/Nox/S0/Ability_4/GameObject_Nox_BarbedWire.GameObject_Nox_BarbedWire_C	+Deploying Delay	ms	100.00000149011612	.	Deploying Delay
+/Game/Characters/Nox/S0/Ability_4/GameObject_Nox_BarbedWire.GameObject_Nox_BarbedWire_C	+Arming Delay	ms	449.99998807907104	.	Arming Delay
+/Game/Characters/Nox/S0/Ability_4/GameObject_Nox_BarbedWire.GameObject_Nox_BarbedWire_C	+Stealthed Reveal Time	ms	1000	.	Stealthed Reveal Time
+/Game/Characters/Nox/S0/Ability_4/GameObject_Nox_BarbedWire.GameObject_Nox_BarbedWire_C	+Stealthed Conceal Time	ms	2000	.	Stealthed Conceal Time
+/Game/Characters/Nox/S0/Ability_4/GameObject_Nox_BarbedWire.GameObject_Nox_BarbedWire_C	+PlacedAnimDelay	ms	500	.	PlacedAnimDelay
+/Game/Characters/Nox/S0/Ability_4/GameObject_Nox_BarbedWire.GameObject_Nox_BarbedWire_C	+GameObjectRadius	cm	30	.	GameObjectRadius
+/Game/Characters/Nox/S0/Ability_4/Patch_Nox_BarbedWire.Patch_Nox_BarbedWire_C	activeDurationMs	ms	6000	.	FireActiveDuration
+/Game/Characters/Nox/S0/Ability_4/Patch_Nox_BarbedWire.Patch_Nox_BarbedWire_C	fadeMs	ms	500	.	FadeOutDuration
+/Game/Characters/Nox/S0/Ability_4/Patch_Nox_BarbedWire.Patch_Nox_BarbedWire_C	radiusCm	cm	625	.	ClampedRadius
+/Game/Characters/Nox/S0/Ability_4/Patch_Nox_BarbedWire.Patch_Nox_BarbedWire_C	+CheckMovementDelay	ms	400.0000059604645	.	CheckMovementDelay
+/Game/Characters/Nox/S0/Ability_4/Patch_Nox_BarbedWire.Patch_Nox_BarbedWire_C	+DissipateDelay	ms	200.00000298023224	.	DissipateDelay
+/Game/Characters/Nox/S0/Ability_4/Patch_Nox_BarbedWire.Patch_Nox_BarbedWire_C	+SpreadDelay	ms	100.00000149011612	.	SpreadDelay
+/Game/Characters/Nox/S0/Ability_E/GameObject_Nox_StealthingTrap_Flash_2.GameObject_Nox_StealthingTrap_Flash_2_C	+Arming Delay	ms	9.999999776482582	.	Arming Delay
+/Game/Characters/Nox/S0/Ability_E/GameObject_Nox_StealthingTrap_Flash_2.GameObject_Nox_StealthingTrap_Flash_2_C	+Armed Delay	ms	800.000011920929	.	Armed Delay
+/Game/Characters/Nox/S0/Ability_E/GameObject_Nox_StealthingTrap_Flash_2.GameObject_Nox_StealthingTrap_Flash_2_C	+Stealth Delay	ms	800.000011920929	.	Stealth Delay
+/Game/Characters/Nox/S0/Ability_E/GameObject_Nox_StealthingTrap_Flash_2.GameObject_Nox_StealthingTrap_Flash_2_C	+GameObjectRadius	cm	12	.	GameObjectRadius
+/Game/Characters/Nox/S0/Ability_E/GameObject_Nox_StealthingTrap_Flash_2.GameObject_Nox_StealthingTrap_Flash_2_C	+RevealPlayTime	ms	750	.	RevealPlayTime
+/Game/Characters/Nox/S0/Ability_E/GameObject_Nox_StealthingTrap_Flash_2.GameObject_Nox_StealthingTrap_Flash_2_C	+ConcealPlayTime	ms	750	.	ConcealPlayTime
+/Game/Characters/Nox/S0/Ability_Q/GameObject_Nox_Wall.GameObject_Nox_Wall_C	heightCm	cm	274.1186218261719	/Game/Characters/Nox/S0/Ability_Q/3P/Nox_S0_Q_FullWall	BodySetup local bounds
+/Game/Characters/Nox/S0/Ability_Q/GameObject_Nox_Wall.GameObject_Nox_Wall_C	lengthCm	cm	1198.7467041015625	/Game/Characters/Nox/S0/Ability_Q/3P/Nox_S0_Q_FullWall	BodySetup local bounds
+/Game/Characters/Nox/S0/Ability_Q/GameObject_Nox_Wall.GameObject_Nox_Wall_C	thicknessCm	cm	99.03887176513672	/Game/Characters/Nox/S0/Ability_Q/3P/Nox_S0_Q_FullWall	BodySetup local bounds
+/Game/Characters/Nox/S0/Ability_Q/GameObject_Nox_WallTrap.GameObject_Nox_WallTrap_C	+ArmingDelay	ms	2000	.	ArmingDelay
+/Game/Characters/Nox/S0/Ability_Q/GameObject_Nox_WallTrap.GameObject_Nox_WallTrap_C	+TrapTriggerDelay	ms	10	.	TrapTriggerDelay
+/Game/Characters/Nox/S0/Ability_Q/GameObject_Nox_WallTrap.GameObject_Nox_WallTrap_C	+DecalRevealPlayTime	ms	699.999988079071	.	DecalRevealPlayTime
+/Game/Characters/Nox/S0/Ability_Q/GameObject_Nox_WallTrap.GameObject_Nox_WallTrap_C	+DecalConcealPlayTime	ms	699.999988079071	.	DecalConcealPlayTime
+/Game/Characters/Nox/S0/Ability_X/Gameobject_Nox_DisarmPulse.Gameobject_Nox_DisarmPulse_C	radiusCm	cm	2800	.	ActualFinalRadius
+/Game/Characters/Nox/S0/Ability_X/Gameobject_Nox_DisarmPulse.Gameobject_Nox_DisarmPulse_C	+Pulse Out Total Time	ms	4000	.	Pulse Out Total Time
+/Game/Characters/Nox/S0/Ability_X/Gameobject_Nox_DisarmPulse.Gameobject_Nox_DisarmPulse_C	+LIfe Time	ms	15000	.	LIfe Time
+/Game/Characters/Pandemic/S0/Ability_4/GameObject_Pandemic_4_SmokeZone.GameObject_Pandemic_4_SmokeZone_C	+DelayTime	ms	600.0000238418579	.	DelayTime
+/Game/Characters/Pandemic/S0/Ability_4/GameObject_Pandemic_4_SmokeZone.GameObject_Pandemic_4_SmokeZone_C	+SmokeContractTime	ms	1200.0000476837158	.	SmokeContractTime
+/Game/Characters/Pandemic/S0/Ability_4/GameObject_Pandemic_4_SmokeZone.GameObject_Pandemic_4_SmokeZone_C	+SmokeExpandTime	ms	1299.9999523162842	.	SmokeExpandTime
+/Game/Characters/Pandemic/S0/Ability_E/GameObject_Pandemic_E_SmokeScreenManager.GameObject_Pandemic_E_SmokeScreenManager_C	fadeMs	ms	1000	.	DissolveTime
+/Game/Characters/Pandemic/S0/Ability_E/GameObject_Pandemic_E_SmokeScreenManager.GameObject_Pandemic_E_SmokeScreenManager_C	+WallDelay	ms	1000	.	WallDelay
+/Game/Characters/Pandemic/S0/Ability_E/GameObject_Pandemic_E_SmokeScreenManager.GameObject_Pandemic_E_SmokeScreenManager_C	+WallDeactivationDelay	ms	800.000011920929	.	WallDeactivationDelay
+/Game/Characters/Pandemic/S0/Ability_Q/Patch_Pandemic_AcidMolotov_NewMolotov.Patch_Pandemic_AcidMolotov_NewMolotov_C	activeDurationMs	ms	6500	.	FireActiveDuration
+/Game/Characters/Pandemic/S0/Ability_Q/Patch_Pandemic_AcidMolotov_NewMolotov.Patch_Pandemic_AcidMolotov_NewMolotov_C	fadeMs	ms	1000	.	FadeOutDuration
+/Game/Characters/Pandemic/S0/Ability_Q/Patch_Pandemic_AcidMolotov_NewMolotov.Patch_Pandemic_AcidMolotov_NewMolotov_C	radiusCm	cm	450	/Game/Characters/Global/Patch/Patch_Molotovs_Parent.Patch_Molotovs_Parent_C	ClampedRadius
+/Game/Characters/Pandemic/S0/Ability_X/Patch_Pandemic_X_Circular.Patch_Pandemic_X_Circular_C	+ExpandTime	ms	1000	.	ExpandTime
+/Game/Characters/Pandemic/S0/Ability_X/Patch_Pandemic_X_Circular.Patch_Pandemic_X_Circular_C	+ExpandDuration	ms	5000	.	ExpandDuration
+/Game/Characters/Pandemic/S0/Ability_X/Patch_Pandemic_X_Circular.Patch_Pandemic_X_Circular_C	+RiseDuration	ms	1000	.	RiseDuration
+/Game/Characters/Pandemic/S0/Ability_X/Patch_Pandemic_X_Circular.Patch_Pandemic_X_Circular_C	+OutOfSmokeUpdateTime	ms	50.00000074505806	.	OutOfSmokeUpdateTime
+/Game/Characters/Pandemic/S0/Ability_X/Patch_Pandemic_X_Circular.Patch_Pandemic_X_Circular_C	+CollapseTime	ms	1750	.	CollapseTime
+/Game/Characters/Pandemic/S0/Ability_X/Patch_Pandemic_X_Circular.Patch_Pandemic_X_Circular_C	+VisionBlockRemovalDelay	ms	2000	.	VisionBlockRemovalDelay
+/Game/Characters/Pandemic/S0/Ability_X/Patch_Pandemic_X_Circular.Patch_Pandemic_X_Circular_C	+TopThickness	cm	30	.	TopThickness
+/Game/Characters/Pandemic/S0/Ability_X/Patch_Pandemic_X_Circular.Patch_Pandemic_X_Circular_C	+BottomThickness	cm	30	.	BottomThickness
+/Game/Characters/Pandemic/S0/Ability_X/Patch_Pandemic_X_Circular.Patch_Pandemic_X_Circular_C	+TopCosmeticHeight	cm	60	.	TopCosmeticHeight
+/Game/Characters/Pandemic/S0/Ability_X/Patch_Pandemic_X_Circular.Patch_Pandemic_X_Circular_C	+SmokeIntegrityRegenTime	ms	25000	.	SmokeIntegrityRegenTime
+/Game/Characters/Pandemic/S0/Ability_X/Patch_Pandemic_X_Circular.Patch_Pandemic_X_Circular_C	+CollapseDelay	ms	500	.	CollapseDelay
+/Game/Characters/Pandemic/S0/Ability_X/Patch_Pandemic_X_Circular.Patch_Pandemic_X_Circular_C	+BottomCosmeticHeight	cm	60	.	BottomCosmeticHeight
+/Game/Characters/Paprika/S0/Ability_E/GameObject_Paprika_E_RedirectPullArea.GameObject_Paprika_E_RedirectPullArea_C	radiusCm	cm	575	.	RangeRadius
+/Game/Characters/Paprika/S0/Ability_X/Ability_Paprika_X_FullBendPop.Ability_Paprika_X_FullBendPop_C	activeDurationMs	ms	4000	/Game/Characters/Paprika/S0/Ability_X/AbilityTuning_Paprika_X_Levitate	AbilityTuning.Paprika.X.Duration
+/Game/Characters/Paprika/S0/Ability_X/Ability_Paprika_X_FullBendPop.Ability_Paprika_X_FullBendPop_C	radiusCm	cm	700	/Game/Characters/Paprika/S0/Ability_X/AbilityTuning_Paprika_X_Levitate	AbilityTuning.Paprika.X.PlayerHitRadius
+/Game/Characters/Paprika/S0/Ability_X/Ability_Paprika_X_FullBendPop.Ability_Paprika_X_FullBendPop_C	+ItemHitRadius	cm	900	/Game/Characters/Paprika/S0/Ability_X/AbilityTuning_Paprika_X_Levitate	AbilityTuning.Paprika.X.ItemHitRadius
+/Game/Characters/Paprika/S0/Ability_X/Ability_Paprika_X_FullBendPop.Ability_Paprika_X_FullBendPop_C	+FlightDuration	ms	2000	/Game/Characters/Paprika/S0/Ability_X/AbilityTuning_Paprika_X_Levitate	AbilityTuning.Paprika.X.Projectile.FlightDuration
+/Game/Characters/Paprika/S0/Ability_X/Ability_Paprika_X_FullBendPop.Ability_Paprika_X_FullBendPop_C	+TargetingDuration	ms	6000	/Game/Characters/Paprika/S0/Ability_X/AbilityTuning_Paprika_X_Levitate	AbilityTuning.Paprika.X.TargetingDuration
+/Game/Characters/Phoenix/S0/Ability_4/Production/NewMolotov/Patch_Phoenix_MolotovFire.Patch_Phoenix_MolotovFire_C	activeDurationMs	ms	4199.999809265137	.	FireActiveDuration
+/Game/Characters/Phoenix/S0/Ability_4/Production/NewMolotov/Patch_Phoenix_MolotovFire.Patch_Phoenix_MolotovFire_C	fadeMs	ms	3000	/Game/Characters/Global/Patch/Patch_Molotovs_Parent.Patch_Molotovs_Parent_C	FadeOutDuration
+/Game/Characters/Phoenix/S0/Ability_4/Production/NewMolotov/Patch_Phoenix_MolotovFire.Patch_Phoenix_MolotovFire_C	radiusCm	cm	475	.	ClampedRadius
+/Game/Characters/Phoenix/S0/Ability_E/Production/Projectile_Phoenix_E_FlareCurve_Production.Projectile_Phoenix_E_FlareCurve_Production_C	+DetonationTime	ms	699.999988079071	.	DetonationTime
+/Game/Characters/Phoenix/S0/Ability_E/Production/Projectile_Phoenix_E_FlareCurve_Production.Projectile_Phoenix_E_FlareCurve_Production_C	+PreExplodeTime	ms	500	.	PreExplodeTime
+/Game/Characters/Phoenix/S0/Ability_Q/Production/GameObject_Phoenix_Q_FlameWallManager_Production.GameObject_Phoenix_Q_FlameWallManager_Production_C	activeDurationMs	ms	8000	.	WallDuration
+/Game/Characters/Phoenix/S0/Ability_Q/Production/GameObject_Phoenix_Q_FlameWallManager_Production.GameObject_Phoenix_Q_FlameWallManager_Production_C	fadeMs	ms	1000	.	DissolveTime
+/Game/Characters/Phoenix/S0/Ability_Q/Production/GameObject_Phoenix_Q_FlameWallManager_Production.GameObject_Phoenix_Q_FlameWallManager_Production_C	+PostDeathLifetime	ms	1000	.	PostDeathLifetime
+/Game/Characters/Phoenix/S0/Ability_Q/Production/GameObject_Phoenix_Q_FlameWallManager_Production.GameObject_Phoenix_Q_FlameWallManager_Production_C	+EndTelegraphDuration	ms	1000	.	EndTelegraphDuration
+/Game/Characters/Phoenix/S0/Ability_Q/Production/GameObject_Phoenix_Q_FlameWallManager_Production.GameObject_Phoenix_Q_FlameWallManager_Production_C	+WarmupGroundDuration	ms	1000	.	WarmupGroundDuration
+/Game/Characters/Pine/S0/Ability_4/Ability_Pine_4_UsableTP.Ability_Pine_4_UsableTP_C	+KillsReportedAfterTPTime	ms	6000	.	KillsReportedAfterTPTime
+/Game/Characters/Pine/S0/Ability_4/GameObject_Pine_4_UsableTeleport.GameObject_Pine_4_UsableTeleport_C	+RecallEffectDelay	ms	100.00000149011612	.	RecallEffectDelay
+/Game/Characters/Pine/S0/Ability_E/Ability_Pine_E_RadEater.Ability_Pine_E_RadEater_C	windupMs	ms	500	.	ArmingDuration
+/Game/Characters/Pine/S0/Ability_Q/GameObject_Pine_Q_SeizeTrap.GameObject_Pine_Q_SeizeTrap_C	+Arming Delay	ms	100.00000149011612	.	Arming Delay
+/Game/Characters/Pine/S0/Ability_Q/GameObject_Pine_Q_SeizeTrap.GameObject_Pine_Q_SeizeTrap_C	+Armed Delay	ms	1500	.	Armed Delay
+/Game/Characters/Pine/S0/Ability_Q/GameObject_Pine_Q_SeizeTrap.GameObject_Pine_Q_SeizeTrap_C	+ProcDelay	ms	500	.	ProcDelay
+/Game/Characters/Pine/S0/Ability_Q/GameObject_Pine_Q_SeizeTrap.GameObject_Pine_Q_SeizeTrap_C	+Stealthed Reveal Time	ms	1000	.	Stealthed Reveal Time
+/Game/Characters/Pine/S0/Ability_Q/GameObject_Pine_Q_SeizeTrap.GameObject_Pine_Q_SeizeTrap_C	+Stealthed Conceal Time	ms	2000	.	Stealthed Conceal Time
+/Game/Characters/Pine/S0/Ability_Q/GameObject_Pine_Q_SeizeTrap.GameObject_Pine_Q_SeizeTrap_C	+GameObjectRadius	cm	30	.	GameObjectRadius
+/Game/Characters/Pine/S0/Ability_Q/GameObject_Pine_Q_Tether_SphereExpansion.GameObject_Pine_Q_Tether_SphereExpansion_C	radiusCm	cm	660	.	TetherScanRadius
+/Game/Characters/Pine/S0/Ability_Q/GameObject_Pine_Q_Tether_SphereExpansion.GameObject_Pine_Q_Tether_SphereExpansion_C	+Expand Time	ms	400.0000059604645	.	Expand Time
+/Game/Characters/Rift/S0/Ability_4/BlackHole/GameObject_Rift_4_BlackHole.GameObject_Rift_4_BlackHole_C	+ExpandTime	ms	1250	.	ExpandTime
+/Game/Characters/Rift/S0/Ability_4/BlackHole/GameObject_Rift_4_BlackHole.GameObject_Rift_4_BlackHole_C	+ExplodeTime	ms	200.00000298023224	.	ExplodeTime
+/Game/Characters/Rift/S0/Ability_4/BlackHole/GameObject_Rift_4_BlackHole.GameObject_Rift_4_BlackHole_C	+GravityOnlyTime	ms	2000	.	GravityOnlyTime
+/Game/Characters/Rift/S0/Ability_4/BlackHole/GameObject_Rift_4_BlackHole.GameObject_Rift_4_BlackHole_C	+TotalAbilityTime	ms	10000	.	TotalAbilityTime
+/Game/Characters/Rift/S0/Ability_4/BlackHole/GameObject_Rift_4_BlackHole.GameObject_Rift_4_BlackHole_C	+FragileDuration	ms	2500	.	FragileDuration
+/Game/Characters/Rift/S0/Ability_E/GameObject_Rift_E_SmokeZone.GameObject_Rift_E_SmokeZone_C	activeDurationMs	ms	15000	/Game/Characters/Global/Smoke/GameObject_NewSmokeZone_Parent.GameObject_NewSmokeZone_Parent_C	SmokeDuration
+/Game/Characters/Rift/S0/Ability_E/GameObject_Rift_E_SmokeZone.GameObject_Rift_E_SmokeZone_C	fadeMs	ms	500	/Game/Characters/Global/Smoke/GameObject_NewSmokeZone_Parent.GameObject_NewSmokeZone_Parent_C	SmokeContractDuration
+/Game/Characters/Rift/S0/Ability_E/GameObject_Rift_E_SmokeZone.GameObject_Rift_E_SmokeZone_C	radiusCm	cm	475	.	VisionBlockingSphere_GEN_VARIABLE.SphereRadius * min(RelativeScale3D)
+/Game/Characters/Rift/S0/Ability_E/GameObject_Rift_E_SmokeZone.GameObject_Rift_E_SmokeZone_C	windupMs	ms	500	/Game/Characters/Global/Smoke/GameObject_NewSmokeZone_Parent.GameObject_NewSmokeZone_Parent_C	SmokeDelayTime
+/Game/Characters/Rift/S0/Ability_E/GameObject_Rift_E_SmokeZone.GameObject_Rift_E_SmokeZone_C	+SmokeExpandDuration	ms	500	/Game/Characters/Global/Smoke/GameObject_NewSmokeZone_Parent.GameObject_NewSmokeZone_Parent_C	SmokeExpandDuration
+/Game/Characters/Rift/S0/Ability_E/GameObject_Rift_E_SmokeZone.GameObject_Rift_E_SmokeZone_C	+SmokeExpandDuration	ms	750	.	SmokeExpandDuration
+/Game/Characters/Rift/S0/Ability_E/GameObject_Rift_E_SmokeZone_Fake.GameObject_Rift_E_SmokeZone_Fake_C	activeDurationMs	ms	1750	.	SmokeDuration
+/Game/Characters/Rift/S0/Ability_E/GameObject_Rift_E_SmokeZone_Fake.GameObject_Rift_E_SmokeZone_Fake_C	fadeMs	ms	500	/Game/Characters/Global/Smoke/GameObject_NewSmokeZone_Parent.GameObject_NewSmokeZone_Parent_C	SmokeContractDuration
+/Game/Characters/Rift/S0/Ability_E/GameObject_Rift_E_SmokeZone_Fake.GameObject_Rift_E_SmokeZone_Fake_C	radiusCm	cm	475	.	VisionBlockingSphere_GEN_VARIABLE.SphereRadius * min(RelativeScale3D)
+/Game/Characters/Rift/S0/Ability_E/GameObject_Rift_E_SmokeZone_Fake.GameObject_Rift_E_SmokeZone_Fake_C	windupMs	ms	500	/Game/Characters/Global/Smoke/GameObject_NewSmokeZone_Parent.GameObject_NewSmokeZone_Parent_C	SmokeDelayTime
+/Game/Characters/Rift/S0/Ability_E/GameObject_Rift_E_SmokeZone_Fake.GameObject_Rift_E_SmokeZone_Fake_C	+SmokeExpandDuration	ms	500	/Game/Characters/Global/Smoke/GameObject_NewSmokeZone_Parent.GameObject_NewSmokeZone_Parent_C	SmokeExpandDuration
+/Game/Characters/Rift/S0/Ability_E/GameObject_Rift_E_SmokeZone_Fake.GameObject_Rift_E_SmokeZone_Fake_C	+SmokeExpandDuration	ms	750	.	SmokeExpandDuration
+/Game/Characters/Rift/S0/Ability_Q/GameObject_Rift_Q_FlashBurst.GameObject_Rift_Q_FlashBurst_C	+ConcussDelay	ms	1000	.	ConcussDelay
+/Game/Characters/Rift/S0/Ability_Q/GameObject_Rift_Q_FlashBurst.GameObject_Rift_Q_FlashBurst_C	+ConcussDuration	ms	2500	.	ConcussDuration
+/Game/Characters/Rift/S0/Ability_X/GameObject_Rift_X_Markers.GameObject_Rift_X_Markers_C	+CreationWarmupTime	ms	3000	.	CreationWarmupTime
+/Game/Characters/Rift/S0/Ability_X/GameObject_Rift_X_Markers.GameObject_Rift_X_Markers_C	+ReplenishCooldownTime	ms	8000	.	ReplenishCooldownTime
+/Game/Characters/Rift/S0/Ability_X/GameObject_Rift_X_Markers.GameObject_Rift_X_Markers_C	+RiftActivateTime	ms	1250	.	RiftActivateTime
+/Game/Characters/Rift/S0/Ability_X/WorldTargeting/GlobalWall/GameObject_Rift_X_GlobalWall.GameObject_Rift_X_GlobalWall_C	+UpDuration	ms	16000	.	UpDuration
+/Game/Characters/Sarge/S0/Ability_MapTargetSmoke/GameObject_Sarge_4_Smoke_ProductionNEW.GameObject_Sarge_4_Smoke_ProductionNEW_C	activeDurationMs	ms	19250	.	SmokeDuration
+/Game/Characters/Sarge/S0/Ability_MapTargetSmoke/GameObject_Sarge_4_Smoke_ProductionNEW.GameObject_Sarge_4_Smoke_ProductionNEW_C	fadeMs	ms	500	/Game/Characters/Global/Smoke/GameObject_NewSmokeZone_Parent.GameObject_NewSmokeZone_Parent_C	SmokeContractDuration
+/Game/Characters/Sarge/S0/Ability_MapTargetSmoke/GameObject_Sarge_4_Smoke_ProductionNEW.GameObject_Sarge_4_Smoke_ProductionNEW_C	radiusCm	cm	410	.	VisionBlockingSphere_GEN_VARIABLE.SphereRadius * min(RelativeScale3D)
+/Game/Characters/Sarge/S0/Ability_MapTargetSmoke/GameObject_Sarge_4_Smoke_ProductionNEW.GameObject_Sarge_4_Smoke_ProductionNEW_C	windupMs	ms	1000	.	SmokeDelayTime
+/Game/Characters/Sarge/S0/Ability_MapTargetSmoke/GameObject_Sarge_4_Smoke_ProductionNEW.GameObject_Sarge_4_Smoke_ProductionNEW_C	+SmokeExpandDuration	ms	500	/Game/Characters/Global/Smoke/GameObject_NewSmokeZone_Parent.GameObject_NewSmokeZone_Parent_C	SmokeExpandDuration
+/Game/Characters/Sarge/S0/Ability_MapTargetSmoke/GameObject_Sarge_4_Smoke_ProductionNEW.GameObject_Sarge_4_Smoke_ProductionNEW_C	+SmokeExpandDuration	ms	750	.	SmokeExpandDuration
+/Game/Characters/Sarge/S0/Ability_Molotov/Patch_Sarge_Q_Molotov_Production.Patch_Sarge_Q_Molotov_Production_C	activeDurationMs	ms	8000	/Game/Characters/Global/Patch/Patch_Molotovs_Parent.Patch_Molotovs_Parent_C	FireActiveDuration
+/Game/Characters/Sarge/S0/Ability_Molotov/Patch_Sarge_Q_Molotov_Production.Patch_Sarge_Q_Molotov_Production_C	fadeMs	ms	3000	/Game/Characters/Global/Patch/Patch_Molotovs_Parent.Patch_Molotovs_Parent_C	FadeOutDuration
+/Game/Characters/Sarge/S0/Ability_Molotov/Patch_Sarge_Q_Molotov_Production.Patch_Sarge_Q_Molotov_Production_C	radiusCm	cm	450	/Game/Characters/Global/Patch/Patch_Molotovs_Parent.Patch_Molotovs_Parent_C	ClampedRadius
+/Game/Characters/Sarge/S0/Ability_OrbitalStrike/GameObject_Sarge_X_OrbitalStrike_Production.GameObject_Sarge_X_OrbitalStrike_Production_C	fadeMs	ms	4000	.	FadeOutDuration
+/Game/Characters/Sarge/S0/Ability_OrbitalStrike/GameObject_Sarge_X_OrbitalStrike_Production.GameObject_Sarge_X_OrbitalStrike_Production_C	+TelegraphTime	ms	2000	.	TelegraphTime
+/Game/Characters/Sarge/S0/Ability_SpeedStim/GameObject_Sarge_E_SpeedStim.GameObject_Sarge_E_SpeedStim_C	activeDurationMs	ms	12000	/Game/Characters/Sarge/S0/Ability_SpeedStim/AbilityTuning_Sarge_E_SpeedStim	AbilityTuning.Sarge.E.Duration
+/Game/Characters/Sarge/S0/Ability_SpeedStim/GameObject_Sarge_E_SpeedStim.GameObject_Sarge_E_SpeedStim_C	innerRadiusCm	cm	600	/Game/Characters/Sarge/S0/Ability_SpeedStim/AbilityTuning_Sarge_E_SpeedStim	AbilityTuning.Sarge.E.InnerRadius
+/Game/Characters/Sarge/S0/Ability_SpeedStim/GameObject_Sarge_E_SpeedStim.GameObject_Sarge_E_SpeedStim_C	radiusCm	cm	650	/Game/Characters/Sarge/S0/Ability_SpeedStim/AbilityTuning_Sarge_E_SpeedStim	AbilityTuning.Sarge.E.OuterRadius
+/Game/Characters/Sarge/S0/Ability_SpeedStim/GameObject_Sarge_E_SpeedStim.GameObject_Sarge_E_SpeedStim_C	+ZoneLifetime	ms	12000	.	ZoneLifetime
+/Game/Characters/Sarge/S0/Ability_SpeedStim/GameObject_Sarge_E_SpeedStim.GameObject_Sarge_E_SpeedStim_C	+BurstSpeedBuffDuration	ms	449.99998807907104	.	BurstSpeedBuffDuration
+/Game/Characters/Sequoia/S0/Ability_4/Ability_Sequoia_4_Wave.Ability_Sequoia_4_Wave_C	lengthCm	cm	262	/Game/Characters/Sequoia/S0/Ability_4/AbilityTuning_Sequoia_4_Wave	AbilityTuning.Sequoia.4.FrontWallLength
+/Game/Characters/Sequoia/S0/Ability_4/GameObject_Sequoia_4_MovingCover.GameObject_Sequoia_4_MovingCover_C	+SplineTotalLength	cm	2750	.	SplineTotalLength
+/Game/Characters/Sequoia/S0/Ability_E/WreckingBall/Ability_Sequoia_E_WreckingBall.Ability_Sequoia_E_WreckingBall_C	+AssistTime	ms	8000	.	AssistTime
+/Game/Characters/Sequoia/S0/Ability_X/Actor_Sequoia_X_StandardArena.Actor_Sequoia_X_StandardArena_C	+FaceOffTimeoutDuration	ms	1500	.	FaceOffTimeoutDuration
+/Game/Characters/Sequoia/S0/Ability_X/Actor_Sequoia_X_StandardArena.Actor_Sequoia_X_StandardArena_C	+DuelTimeoutDuration	ms	13000	.	DuelTimeoutDuration
+/Game/Characters/Sequoia/S0/Ability_X/Actor_Sequoia_X_StandardArena.Actor_Sequoia_X_StandardArena_C	+PostTimeoutDelayDuration	ms	3500	.	PostTimeoutDelayDuration
+/Game/Characters/Sequoia/S0/Ability_X/GameObject_Sequoia_X_LineCapture.GameObject_Sequoia_X_LineCapture_C	+InitialDelay	ms	800.000011920929	.	InitialDelay
+/Game/Characters/Smonk/S0/Ability_4/ReactiveArmor/Ability_Smonk_BFArmor_Reactive.Ability_Smonk_BFArmor_Reactive_C	+SpeedBuffFadeInDuration	ms	449.99998807907104	.	SpeedBuffFadeInDuration
+/Game/Characters/Smonk/S0/Ability_E/MapTargetSmoke/GameObject_Smonk_NewSmoke.GameObject_Smonk_NewSmoke_C	activeDurationMs	ms	13500	.	SmokeDuration
+/Game/Characters/Smonk/S0/Ability_E/MapTargetSmoke/GameObject_Smonk_NewSmoke.GameObject_Smonk_NewSmoke_C	fadeMs	ms	500	/Game/Characters/Global/Smoke/GameObject_NewSmokeZone_Parent.GameObject_NewSmokeZone_Parent_C	SmokeContractDuration
+/Game/Characters/Smonk/S0/Ability_E/MapTargetSmoke/GameObject_Smonk_NewSmoke.GameObject_Smonk_NewSmoke_C	radiusCm	cm	410	.	VisionBlockingSphere_GEN_VARIABLE.SphereRadius * min(RelativeScale3D)
+/Game/Characters/Smonk/S0/Ability_E/MapTargetSmoke/GameObject_Smonk_NewSmoke.GameObject_Smonk_NewSmoke_C	windupMs	ms	1000	.	SmokeDelayTime
+/Game/Characters/Smonk/S0/Ability_E/MapTargetSmoke/GameObject_Smonk_NewSmoke.GameObject_Smonk_NewSmoke_C	+SmokeExpandDuration	ms	500	/Game/Characters/Global/Smoke/GameObject_NewSmokeZone_Parent.GameObject_NewSmokeZone_Parent_C	SmokeExpandDuration
+/Game/Characters/Smonk/S0/Ability_E/MapTargetSmoke/GameObject_Smonk_NewSmoke.GameObject_Smonk_NewSmoke_C	+SmokeExpandDuration	ms	750	.	SmokeExpandDuration
+/Game/Characters/Smonk/S0/Ability_E/MapTargetSmoke/GameObject_Smonk_NewSmoke_PDS.GameObject_Smonk_NewSmoke_PDS_C	activeDurationMs	ms	5500	.	SmokeDuration
+/Game/Characters/Smonk/S0/Ability_E/MapTargetSmoke/GameObject_Smonk_NewSmoke_PDS.GameObject_Smonk_NewSmoke_PDS_C	fadeMs	ms	500	/Game/Characters/Global/Smoke/GameObject_NewSmokeZone_Parent.GameObject_NewSmokeZone_Parent_C	SmokeContractDuration
+/Game/Characters/Smonk/S0/Ability_E/MapTargetSmoke/GameObject_Smonk_NewSmoke_PDS.GameObject_Smonk_NewSmoke_PDS_C	radiusCm	cm	410	.	VisionBlockingSphere_GEN_VARIABLE.SphereRadius * min(RelativeScale3D)
+/Game/Characters/Smonk/S0/Ability_E/MapTargetSmoke/GameObject_Smonk_NewSmoke_PDS.GameObject_Smonk_NewSmoke_PDS_C	windupMs	ms	1000	/Game/Characters/Smonk/S0/Ability_E/MapTargetSmoke/GameObject_Smonk_NewSmoke.GameObject_Smonk_NewSmoke_C	SmokeDelayTime
+/Game/Characters/Smonk/S0/Ability_E/MapTargetSmoke/GameObject_Smonk_NewSmoke_PDS.GameObject_Smonk_NewSmoke_PDS_C	+SmokeExpandDuration	ms	500	/Game/Characters/Global/Smoke/GameObject_NewSmokeZone_Parent.GameObject_NewSmokeZone_Parent_C	SmokeExpandDuration
+/Game/Characters/Smonk/S0/Ability_E/MapTargetSmoke/GameObject_Smonk_NewSmoke_PDS.GameObject_Smonk_NewSmoke_PDS_C	+SmokeExpandDuration	ms	750	/Game/Characters/Smonk/S0/Ability_E/MapTargetSmoke/GameObject_Smonk_NewSmoke.GameObject_Smonk_NewSmoke_C	SmokeExpandDuration
+/Game/Characters/Smonk/S0/Ability_Q/DebuffKnife/DecayLauncher/GameObject_Smonk_Q_DecayExplosion.GameObject_Smonk_Q_DecayExplosion_C	radiusCm	cm	400	.	Radius
+/Game/Characters/Sprinter/S0/Ability_4/GameObject_Sprinter_4_Tunnel.GameObject_Sprinter_4_Tunnel_C	activeDurationMs	ms	4000	.	WallDuration
+/Game/Characters/Sprinter/S0/Ability_4/GameObject_Sprinter_4_Tunnel.GameObject_Sprinter_4_Tunnel_C	fadeMs	ms	2000	.	DissolveTime
+/Game/Characters/Sprinter/S0/Ability_4/GameObject_Sprinter_4_Tunnel.GameObject_Sprinter_4_Tunnel_C	widthCm	cm	350	.	TunnelWidth
+/Game/Characters/Sprinter/S0/Ability_4/GameObject_Sprinter_4_Tunnel.GameObject_Sprinter_4_Tunnel_C	+EndTelegraphDuration	ms	1000	.	EndTelegraphDuration
+/Game/Characters/Sprinter/S0/Ability_4/GameObject_Sprinter_4_Tunnel.GameObject_Sprinter_4_Tunnel_C	+WallDamageStartDelay	ms	250	.	WallDamageStartDelay
+/Game/Characters/Sprinter/S0/Ability_Q/GameObject_Sprinter_Q_ElectricSphere.GameObject_Sprinter_Q_ElectricSphere_C	+Concuss Duration	ms	2500	.	Concuss Duration
+/Game/Characters/Stealth/S0/Ability_4/GameObject_Stealth_DecoySpawner.GameObject_Stealth_DecoySpawner_C	+DecoyHalfHeight	cm	98	.	DecoyHalfHeight
+/Game/Characters/Stealth/S0/Ability_4/Pawn_Stealth_4_Decoy_V2.Pawn_Stealth_4_Decoy_V2_C	activeDurationMs	ms	10000	.	Duration
+/Game/Characters/Stealth/S0/Ability_4/Pawn_Stealth_4_Decoy_V2.Pawn_Stealth_4_Decoy_V2_C	+Dissolve Out Delay	ms	1000	.	Dissolve Out Delay
+/Game/Characters/Stealth/S0/Ability_4/Pawn_Stealth_4_Decoy_V2.Pawn_Stealth_4_Decoy_V2_C	+Time	ms	6000	.	Time
+/Game/Characters/Stealth/S0/Ability_4/Pawn_Stealth_4_Decoy_V2_Activatable.Pawn_Stealth_4_Decoy_V2_Activatable_C	+Spawn Delay	ms	699.999988079071	.	Spawn Delay
+/Game/Characters/Stealth/S0/Ability_E/Pawn_Stealth_E_TeleporterMoving.Pawn_Stealth_E_TeleporterMoving_C	activeDurationMs	ms	20000	.	Duration
+/Game/Characters/Stealth/S0/Ability_E/Pawn_Stealth_E_TeleporterMoving.Pawn_Stealth_E_TeleporterMoving_C	+PostExpirationDuration	ms	100.00000149011612	.	PostExpirationDuration
+/Game/Characters/Stealth/S0/Ability_E/Pawn_Stealth_E_TeleporterMoving.Pawn_Stealth_E_TeleporterMoving_C	+BrakingTime	ms	30000	.	BrakingTime
+/Game/Characters/Stealth/S0/Ability_E/Pawn_Stealth_E_TeleporterMoving.Pawn_Stealth_E_TeleporterMoving_C	+Movement Logic Delay	ms	200.00000298023224	.	Movement Logic Delay
+/Game/Characters/Stealth/S0/Ability_Q/Projectile_Stealth_Q_BounceFlash.Projectile_Stealth_Q_BounceFlash_C	windupMs	ms	699.999988079071	.	FlashDelay
+/Game/Characters/Stealth/S0/Ability_Q/Projectile_Stealth_Q_BounceFlash.Projectile_Stealth_Q_BounceFlash_C	+AutoActivateDelay	ms	2000	.	AutoActivateDelay
+/Game/Characters/Stealth/S0/Ability_X/Ability_Stealth_X_Cloak_Equip.Ability_Stealth_X_Cloak_Equip_C	+CastTelegraphRadius	cm	5000	.	CastTelegraphRadius
+/Game/Characters/Terra/S0/Ability_4/GameObject_Terra_C_TimeSlowGrenade_Explosion.GameObject_Terra_C_TimeSlowGrenade_Explosion_C	radiusCm	cm	600	.	Debuff Radius
+/Game/Characters/Terra/S0/Ability_4/GameObject_Terra_C_TimeSlowGrenade_Explosion.GameObject_Terra_C_TimeSlowGrenade_Explosion_C	windupMs	ms	600.0000238418579	.	Windup
+/Game/Characters/Terra/S0/Ability_E/Ability_Terra_E_RewindTime.Ability_Terra_E_RewindTime_C	+MinRewindTime	ms	349.9999940395355	.	MinRewindTime
+/Game/Characters/Terra/S0/Ability_E/Ability_Terra_E_RewindTime.Ability_Terra_E_RewindTime_C	+MaxRewindTime	ms	2000	.	MaxRewindTime
+/Game/Characters/Terra/S0/Ability_E/Ability_Terra_E_RewindTime.Ability_Terra_E_RewindTime_C	+PathLengthForMinRewindTime	ms	250000	.	PathLengthForMinRewindTime
+/Game/Characters/Terra/S0/Ability_E/Ability_Terra_E_RewindTime.Ability_Terra_E_RewindTime_C	+PathLengthForMaxRewindTime	ms	5000000	.	PathLengthForMaxRewindTime
+/Game/Characters/Terra/S0/Ability_E/Ability_Terra_E_RewindTime.Ability_Terra_E_RewindTime_C	+MinEaseInTime	ms	500	.	MinEaseInTime
+/Game/Characters/Terra/S0/Ability_E/Ability_Terra_E_RewindTime.Ability_Terra_E_RewindTime_C	+MaxEaseInTime	ms	1000	.	MaxEaseInTime
+/Game/Characters/Terra/S0/Ability_X/Ability_Terra_X_DelayedBeam.Ability_Terra_X_DelayedBeam_C	+EnemyHighlightDuration	ms	7000	.	EnemyHighlightDuration
+/Game/Characters/Terra/S0/Ability_X/GameObject_Terra_X_DelayedBeam_Beam.GameObject_Terra_X_DelayedBeam_Beam_C	windupMs	ms	1000	.	ActivationDelay
+/Game/Characters/Thorne/S0/Ability_4/Patch_Thorne_4_SlowField_Production.Patch_Thorne_4_SlowField_Production_C	activeDurationMs	ms	7000	.	MaixmumLifetime
+/Game/Characters/Thorne/S0/Ability_4/Patch_Thorne_4_SlowField_Production.Patch_Thorne_4_SlowField_Production_C	fadeMs	ms	1000	.	DissipateDuration
+/Game/Characters/Thorne/S0/Ability_4/Patch_Thorne_4_SlowField_Production.Patch_Thorne_4_SlowField_Production_C	radiusCm	cm	900	.	ClampedRadius
+/Game/Characters/Thorne/S0/Ability_4/Patch_Thorne_4_SlowField_Production.Patch_Thorne_4_SlowField_Production_C	+CheckPlayerInZoneTime	ms	500	.	CheckPlayerInZoneTime
+/Game/Characters/Thorne/S0/Ability_4/Patch_Thorne_4_SlowField_Production.Patch_Thorne_4_SlowField_Production_C	+CheckMovementDelay	ms	400.0000059604645	.	CheckMovementDelay
+/Game/Characters/Thorne/S0/Ability_4/Patch_Thorne_4_SlowField_Production.Patch_Thorne_4_SlowField_Production_C	+SpreadDelay	ms	500	.	SpreadDelay
+/Game/Characters/Thorne/S0/Ability_E/GameObject_Thorne_E_Wall_Fortifying.GameObject_Thorne_E_Wall_Fortifying_C	+WallSegmentLength	cm	260	.	WallSegmentLength
+/Game/Characters/Thorne/S0/Ability_E/GameObject_Thorne_E_Wall_Segment_Fortifying.GameObject_Thorne_E_Wall_Segment_Fortifying_C	heightCm	cm	270	/Game/Characters/Thorne/S0/Ability_E/3P/Models/AB_Thorne_S0_E	BodySetup local bounds
+/Game/Characters/Thorne/S0/Ability_E/GameObject_Thorne_E_Wall_Segment_Fortifying.GameObject_Thorne_E_Wall_Segment_Fortifying_C	lengthCm	cm	260	/Game/Characters/Thorne/S0/Ability_E/3P/Models/AB_Thorne_S0_E	BodySetup local bounds
+/Game/Characters/Thorne/S0/Ability_E/GameObject_Thorne_E_Wall_Segment_Fortifying.GameObject_Thorne_E_Wall_Segment_Fortifying_C	thicknessCm	cm	160	/Game/Characters/Thorne/S0/Ability_E/3P/Models/AB_Thorne_S0_E	BodySetup local bounds
+/Game/Characters/Vampire/S0/Ability_4/GameObject_Vampire_4_NearsightAOE_Source.GameObject_Vampire_4_NearsightAOE_Source_C	radiusCm	cm	40000	.	Radius
+/Game/Characters/Vampire/S0/Ability_4/Projectile_Vampire_4_NearsightAoE.Projectile_Vampire_4_NearsightAoE_C	windupMs	ms	400.0000059604645	.	ActivateToDeployTime
+/Game/Characters/Vampire/S0/Ability_4/Projectile_Vampire_4_NearsightAoE.Projectile_Vampire_4_NearsightAoE_C	+CheckForObstacleTime	ms	500	.	CheckForObstacleTime
+/Game/Characters/Vampire/S0/Ability_Q/GameObject_Vampire_Q_Heal_HealPool_AutoActivate.GameObject_Vampire_Q_Heal_HealPool_AutoActivate_C	+FullHealTime	ms	2000	.	FullHealTime
+/Game/Characters/Vampire/S0/Ability_Q/GameObject_Vampire_Q_Heal_HealPool_Parent.GameObject_Vampire_Q_Heal_HealPool_Parent_C	+FullHealTime	ms	3000	.	FullHealTime
+/Game/Characters/Vampire/S0/Ability_Q/GameObject_Vampire_Q_Heal_HealPool_Parent.GameObject_Vampire_Q_Heal_HealPool_Parent_C	+OrbLifetimeDuration	ms	3000	.	OrbLifetimeDuration
+/Game/Characters/Vampire/S0/Ability_Q/GameObject_Vampire_Q_Heal_HealPool_Parent.GameObject_Vampire_Q_Heal_HealPool_Parent_C	+LOS_GraceTime	ms	600.0000238418579	.	LOS_GraceTime
+/Game/Characters/Wraith/S0/Ability_4/Projectile_Wraith_4_Smoke.Projectile_Wraith_4_Smoke_C	windupMs	ms	1000	.	ActivateToDeployTime
+/Game/Characters/Wraith/S0/Ability_4/Projectile_Wraith_4_Smoke.Projectile_Wraith_4_Smoke_C	+CheckForObstacleTime	ms	500	.	CheckForObstacleTime
+/Game/Characters/Wraith/S0/Ability_4/Zone_Wraith_4_Smoke.Zone_Wraith_4_Smoke_C	activeDurationMs	ms	14700	.	SmokeDuration
+/Game/Characters/Wraith/S0/Ability_4/Zone_Wraith_4_Smoke.Zone_Wraith_4_Smoke_C	fadeMs	ms	1000	.	SmokeContractDuration
+/Game/Characters/Wraith/S0/Ability_4/Zone_Wraith_4_Smoke.Zone_Wraith_4_Smoke_C	radiusCm	cm	409.9999783171666	.	VisionBlockingSphere_GEN_VARIABLE.SphereRadius * min(RelativeScale3D)
+/Game/Characters/Wraith/S0/Ability_4/Zone_Wraith_4_Smoke.Zone_Wraith_4_Smoke_C	windupMs	ms	300	.	SmokeDelayTime
+/Game/Characters/Wraith/S0/Ability_4/Zone_Wraith_4_Smoke.Zone_Wraith_4_Smoke_C	+SmokeExpandDuration	ms	500	/Game/Characters/Global/Smoke/GameObject_NewSmokeZone_Parent.GameObject_NewSmokeZone_Parent_C	SmokeExpandDuration
+/Game/Characters/Wraith/S0/Ability_Q/Ability_Wraith_Q_NearsightMissile.Ability_Wraith_Q_NearsightMissile_C	+MinimapWidth	cm	900	.	MinimapWidth
+/Game/Characters/Wushu/S0/Ability_4/GameObject_Wushu_4_SmokeZone.GameObject_Wushu_4_SmokeZone_C	activeDurationMs	ms	2500	/Game/Characters/Wushu/S0/Ability_4/AbilityTuning_Wushu_4_Smoke	AbilityTuning.Wushu.4.SmokeDuration
+/Game/Characters/Wushu/S0/Ability_4/GameObject_Wushu_4_SmokeZone.GameObject_Wushu_4_SmokeZone_C	fadeMs	ms	500	/Game/Characters/Global/Smoke/GameObject_NewSmokeZone_Parent.GameObject_NewSmokeZone_Parent_C	SmokeContractDuration
+/Game/Characters/Wushu/S0/Ability_4/GameObject_Wushu_4_SmokeZone.GameObject_Wushu_4_SmokeZone_C	radiusCm	cm	335	.	VisionBlockingSphere_GEN_VARIABLE.SphereRadius * min(RelativeScale3D)
+/Game/Characters/Wushu/S0/Ability_4/GameObject_Wushu_4_SmokeZone.GameObject_Wushu_4_SmokeZone_C	windupMs	ms	500	/Game/Characters/Global/Smoke/GameObject_NewSmokeZone_Parent.GameObject_NewSmokeZone_Parent_C	SmokeDelayTime
+/Game/Characters/Wushu/S0/Ability_4/GameObject_Wushu_4_SmokeZone.GameObject_Wushu_4_SmokeZone_C	+SmokeExpandDuration	ms	500	/Game/Characters/Global/Smoke/GameObject_NewSmokeZone_Parent.GameObject_NewSmokeZone_Parent_C	SmokeExpandDuration
+/Game/Characters/Wushu/S0/Ability_4/GameObject_Wushu_4_SmokeZone.GameObject_Wushu_4_SmokeZone_C	+SmokeExpandDuration	ms	600.0000238418579	.	SmokeExpandDuration
+/Game/Characters/Wushu/S0/Ability_4/GameObject_Wushu_4_SmokeZone.GameObject_Wushu_4_SmokeZone_C	+SmokeEndTelegraphDuration	ms	750	.	SmokeEndTelegraphDuration
+/Game/Characters/Wushu/S0/Ability_X/Ability_Wushu_X_Dagger_Production.Ability_Wushu_X_Dagger_Production_C	+FullCommitRequiredTime	ms	550.000011920929	.	FullCommitRequiredTime
+/Game/Characters/Wushu/S0/Ability_X/Ability_Wushu_X_Dagger_Production.Ability_Wushu_X_Dagger_Production_C	+ClientDisagreementTimeout	ms	200.00000298023224	.	ClientDisagreementTimeout
+/Game/Characters/Wushu/S0/Glide/Ability_Wushu_Passive_Glide.Ability_Wushu_Passive_Glide_C	+StartIntensityMaxTime	ms	1000	.	StartIntensityMaxTime
+/Game/Characters/Wushu/S0/Glide/Ability_Wushu_Passive_Glide.Ability_Wushu_Passive_Glide_C	+LandIntensityMaxTime	ms	750	.	LandIntensityMaxTime

@@ -12,7 +12,7 @@ For upgrades, check the [changelog](../CHANGELOG.md) and
 | I want to... | Go to |
 |---|---|
 | Build the CLI and choose its features | [1. Build](#1-build) |
-| Check a replay's container or framing, summarize a match, or export it | [`inspect`](#inspect), [`validate`](#validate), [`diag`](#diag), [`gameplay`](#gameplay), [`export`](#export) |
+| Check a replay's container or framing, summarize a match, or export it | [`inspect`](#inspect), [`validate`](#validate), [`diag`](#diag), [`gameplay`](#gameplay), [`vrfview`](#vrfview), [`export`](#export) |
 | Recover from an interrupted export | [If an export is interrupted](#if-an-export-is-interrupted) |
 | Process a folder of replays incrementally | [Incremental folders and replay timelines](#incremental-folders-and-replay-timelines) |
 | Look up a table, column or manifest key | [3. Output](#3-output), [checkpoint tables](#checkpoint_fieldsparquet), [`manifest.json`](#manifestjson) |
@@ -27,16 +27,17 @@ For upgrades, check the [changelog](../CHANGELOG.md) and
 
 ## 1. Build
 
-This checkout contains the target release 0.9.0 plus
-[unreleased changes](../CHANGELOG.md#unreleased). The `v0.9.0` tag lacks
-`gameplay` and some tools and output keys. Use the documentation in the
+The current release is **0.9.0**. This guide also covers
+[unreleased v0.10.0 changes](../CHANGELOG.md#unreleased). The `v0.9.0` tag lacks
+`gameplay`, `vrfview` and some tools and output keys. Use the documentation in the
 [source checkout](ADOPTION.md#select-and-record-the-source) you build.
 The crates are source dependencies. Record `git rev-parse HEAD` for upgrades.
 
 See [build instructions](../CONTRIBUTING.md#build). The default `export` feature
-adds the Parquet writers. With `--no-default-features`, `inspect`, `validate`,
-`gameplay` and `diag` still work. Help lists `export` but the command refuses
-to run. That build omits Arrow, Parquet and Zstd.
+adds the Parquet writers and native viewer conversion. With
+`--no-default-features`, help lists only `inspect`, `validate`, `gameplay` and
+`diag`. Both `export` and `vrfview` are unavailable. That build omits Arrow,
+Parquet, Zstd and the gzip writer.
 
 ## 2. CLI
 
@@ -45,6 +46,7 @@ vrfkit inspect  <file.vrf> [--redact-identifiers] [--json]
 vrfkit validate <file.vrf> [--diagnostics]
 vrfkit gameplay <file.vrf> [--json]
 vrfkit diag     <file.vrf> [--json <path>] [--include-payloads]
+vrfkit vrfview  <file.vrf> [--sample-hz <rate>] [--gzip] [--out <file> [--force]]
 vrfkit export   <file.vrf> --out <dir> [--checkpoints] [--low-resource] [--progress] [--cancel-file <path>]
 vrfkit --help | -h       # also `vrfkit <subcommand> --help`
 vrfkit --version | -V    # also `vrfkit <subcommand> --version`
@@ -67,14 +69,14 @@ while `--out --progress` reports a missing output path. `--help`/`-h` and
 with `-` needs `./` or `--` (for example `./-x.vrf` or `-- -x.vrf`). Note
 `--json` is a path for `diag` and a plain flag for `inspect` and `gameplay`.
 
-`--help` and `--version` print to stdout and exit 0. An input or output that
-cannot be opened is reported with its path (`error: I/O error: <path>: ...`),
-and a directory given as the replay says `is a directory`. Usage and I/O
-errors exit 1. The executable rejects non-UTF-8 arguments with exit 2 before
+`--help` and `--version` print to stdout and exit 0. In `vrfview`,
+`gameplay --json` and `inspect --redact-identifiers`, read errors suppress
+input paths and surplus argument values. Other modes can print paths and
+replay text. Keep local diagnostics private. Usage and I/O errors exit 1. The executable rejects non-UTF-8 arguments with exit 2 before
 dispatch. For `validate`, distinguish this from a printed no-content verdict.
 
-**File input.** All five commands read the replay through the same read-only,
-chunk-buffered file input: `validate`, `gameplay`, `export` and `diag` retain no owned copy
+**File input.** All six commands read the replay through the same read-only,
+chunk-buffered file input: `validate`, `gameplay`, `vrfview`, `export` and `diag` retain no owned copy
 of the replay, and `inspect` reads only the preamble and chunk headers, seeking
 over every body (the measurements are in [CLI input](CLI_INPUT_STREAMING.md);
 `export --checkpoints` adds a separate checkpoint cursor). Keep the input file
@@ -153,6 +155,34 @@ separately. Player names and account identifiers are omitted. Keep the
 file private because local references and replay text can still be
 sensitive. See [the gameplay API](GAMEPLAY_API.md#cli-output) for the
 fields and evidence rules.
+
+### `vrfview`
+
+Convert a recording to a redacted v1 viewer bundle without an intermediate
+export. Use the default source build and redirect stdout to a new file.
+For platform-specific commands, see [Open a replay in vrfview](ADOPTION.md#open-a-replay-in-vrfview).
+
+```bash
+vrfkit vrfview match.vrf > viewer.json
+vrfkit vrfview match.vrf --sample-hz 4 --gzip > viewer-4hz.json.gz
+```
+
+`--sample-hz` takes an integer from 0 through 1000. The default is 12.
+Zero retains distinct valid timestamps and can increase output size.
+Higher rates cannot recover missing observations. A rate of 1001 fails
+before input access. `--gzip` writes one anonymous member with zero mtime
+and refuses terminal output. Inflation reproduces the plain CLI bytes at
+the same rate, including the final LF. Discard any redirected output on error.
+
+The main-stream pass requires identifiable players, finite movement for
+unambiguous bodies and consistent round boundaries. Look for `format`
+`vrfview`, integer `version` 1, `provenance.source` `vrfkit`,
+`projection` `native`, `redacted` true and the chosen `sampleHz`.
+Player IDs and labels are local. Movement and event patterns may still
+identify a game. Review `provenance.layers` alongside counts. A partial
+layer has gaps, an empty layer has no observations and an unavailable
+layer was not measured. Checkpoints require a separate export.
+For Rust callers, see [Write a viewer bundle](RUST_API.md#write-a-viewer-bundle).
 
 ### `inspect`
 
@@ -908,7 +938,12 @@ Take only the layer you need. Every crate is `#![forbid(unsafe_code)]`, and
 | Field decoder + nested arrays + type overlay + effects | `vrf-decode` | `array` `effect` `overlay` `structs` |
 | Movement decoder | `vrf-movement` | none |
 | Parquet writer | `vrf-export` | `parquet`, `fields`, `movement`, `actors`, `net-guids`, `events`, `partials`, `checkpoint-context`. Optional `snappy` enables reading that codec when Parquet is present |
-| Main/checkpoint reader and CLI | `vrfkit` | `export` (default; optional for the reader) |
+| Main/checkpoint reader and CLI | `vrfkit` | `export` (default, adds Parquet and `vrfview-gzip`), `vrfview`, `vrfview-gzip`, `vrfview-browser` |
+| Browser WebAssembly worker binding (`@vrfkit/browser`) | `vrfkit-wasm` | none (`vrfkit/vrfview-browser`) |
+| Standalone native Python ABI3 SDK (`vrfkit`) | `vrfkit-py` | standalone workspace |
+| Standalone panic-safe C ABI v1 library (`libvrfkit_ffi`) | `vrfkit-ffi` | standalone workspace |
+| Standalone open-source synthetic `.vrf` E2E & benchmark suite | `vrf-synth-suite` | standalone workspace |
+| Standalone deterministic parser boundary & mutation suite | `vrf-resilience-tests` | standalone workspace |
 
 Every enabled Parquet writer compresses with ZSTD. For packages with features,
 CI compiles the core-only build and each feature alone, a matrix derived from `cargo
@@ -1010,6 +1045,7 @@ and accepts only the measured packed zero velocity.
 | `movement_cues.py`, `movement_cue_routes.py` | Check one-shot and continuous effect containers, clock offsets and explicit recipient managers |
 | `check_effect_decoder.py` | Effect decoder (12 cases), run by `tools/tests/test_check_effect_decoder.py`; no command line of its own |
 | `check_ascii.py` | Rust source ASCII sweep |
+| `audit_release_hygiene.py` | Scan Git-tracked files for identifiers, secrets, client dumps and stray artifacts. Verify Apache-2.0, vendored notices and the locked registry inventory. Add `--check-graph` to compare the two default CLI dependency trees with Cargo. |
 | `check_docs.py` | Repository links, source references, registered builds, tables and test counts. See below |
 | `atomic_io.py` | Internal containment, recursive-removal, atomic-replacement, streamed JSON and Parquet-CLI helpers shared by mutating tools |
 
@@ -1158,10 +1194,15 @@ python tools/match_report.py --export-dir match-export --out-dir match-report
 python tools/extract_engagements.py --export-dir match-export --out-dir engagements
 ```
 
-For a quick review, open `match-report/match.json`. Start with `coverage`,
-then compare each team's `opening_kills` and `opening_wins`, `plants` and
-`plant_wins`, and `retakes`. The denominator for `played_round_wins` is
-played rounds. `awarded_unplayed` reports the extra surrender results.
+For a quick review, open `match-report/match.json`. Start with `coverage`.
+In schema v1, `played_rounds` counts **starts**, including `started_awards`
+and `unknown_results`. The legacy `teams` totals use those starts. For
+completed results, use `confirmed_teams` and divide `played_round_wins`
+by `confirmed_played_rounds` only when that count is positive.
+`started_rounds` equals `confirmed_played_rounds + started_awards + unknown_results`.
+`score_awards` includes awards with and without starts. `awarded_unplayed`
+counts awards without starts. Compare `opening_kills` with `opening_wins`,
+`plants` with `plant_wins` and check `retakes` within the same population.
 A retake here requires a defender win and a defuse event after the plant.
 Use `attack_rounds` and `defense_rounds` for side splits. Compare
 `retakes` with `plants_faced` and `retakes_outnumbered` with
@@ -1180,9 +1221,9 @@ import pyarrow.parquet as pq
 root = Path("match-report")
 players = pq.read_table(root / "players.parquet")
 print(players.select(["player_state_net_guid", "team", "opening_kills",
-                      "trades", "blind_assists", "score_per_played_round"]))
+                      "trades", "blind_assists", "score_per_confirmed_round"]))
 rows = pq.read_table(root / "player_rounds.parquet")
-print(rows.filter(rows["team_won"]).select(["round_number", "player_state_net_guid",
+print(rows.filter(rows["confirmed_team_won"]).select(["round_number", "player_state_net_guid",
                                            "role", "live_enemy_kills", "traded_deaths"]))
 ```
 
@@ -1193,10 +1234,11 @@ an identified player credited for the trade.
 import pyarrow.compute as pc
 
 rounds = pq.read_table(root / "rounds.parquet")
-answered = rounds.filter(pc.is_valid(rounds["opening_trade_player"]))
+confirmed = rounds.filter(rounds["has_played_result"])
+answered = confirmed.filter(pc.is_valid(confirmed["opening_trade_player"]))
 print(answered.select(["round_number", "first_contact_pair_opened",
                        "opening_killer", "opening_victim", "opening_trade_player",
-                       "opening_trade_delay_ms", "opening_team_won"]))
+                       "opening_trade_delay_ms", "confirmed_opening_team_won"]))
 ```
 
 `openers_traded` counts a team's opening killers who were then traded.
@@ -1206,9 +1248,9 @@ counts opening kills by the first damager against that first target.
 
 | File | Unit and fields to inspect |
 |---|---|
-| `players.parquet` | One row per observed PlayerState. `last_kills`, `last_deaths`, `last_assists` and `last_score` are the last published counter values, with their field ordinals. Missing writes are null. `score_per_played_round` divides the last bound score by played rounds |
-| `player_rounds.parquet` | One row per observed PlayerState and played round. Team, role and body are sampled at buy end. Numeric observations include first contacts, positive enemy damage taken by targets, openings, trades, deaths answered by a trade, corroborated assists, wall and post-plant kills, last-player windows, clutch awards and penalized rounds |
-| `rounds.parquet` | Played round, result, team roles, objective times, `attackers_at_plant`, `defenders_at_plant`, `plant_lineup_gap`, first contact, opening and reply, aggregate kills and deaths, trades, clutch subject, gaps, transition parameters, and the union of explicitly listed penalized players |
+| `players.parquet` | One row per observed PlayerState. `last_kills`, `last_deaths`, `last_assists` and `last_score` are the last published counter values, with their field ordinals. Missing writes are null. `score_per_played_round` uses starts. `score_per_confirmed_round` uses confirmed rounds |
+| `player_rounds.parquet` | One row per observed PlayerState and round start. Use `has_played_result` for confirmed rows. Team, role and body are sampled at buy end. Numeric observations include first contacts, positive enemy damage taken by targets, openings, trades, deaths answered by a trade, corroborated assists, wall and post-plant kills, last-player windows, clutch awards and penalized rounds |
+| `rounds.parquet` | Round start, result, team roles, objective times, `attackers_at_plant`, `defenders_at_plant`, `plant_lineup_gap`, first contact, opening and reply, aggregate kills and deaths, trades, clutch subject, gaps, transition parameters, and the union of explicitly listed penalized players |
 | `rounds.ndjson` | Detailed round evidence including start and objective event ordinals, buy-end roster links, life changes, last-player intervals and gap reasons, ceremony, penalty updates and transition to this round |
 | `contacts.ndjson` | One body damage call, including nonfatal calls. Follow `damage_row_ordinal` to the first physical field row. Fatal rows list candidate death events, kill updates, notifications, alarms and assist reports |
 | `trades.ndjson` | One credited reply. Join `first_damage_row_ordinal` and `reply_damage_row_ordinal` to contacts. `delay_ms` uses the two death event clocks |
@@ -1550,7 +1592,7 @@ python tools/minimap.py --export match-export --maps maps.json
 
 | Script | Output |
 |---|---|
-| `extract_rounds.py` | `rounds.parquet`, one row per played round: reset, round start, buy phase end (`buy_end_ms`, the `CastTime` epoch), the unnamed post-round phase and side switch from `MulticastSetPhase`, each checked against the named RPC of its frame (a difference exits 1 and writes nothing); `round_number` from `roundStarted`; winner, role, result and attacker team from `RoundResults`; plant/defuse/explode times. **The plant site** is the replicated `TimedBomb.PlantedAtSite` and `BombPlantedRPC.PlantSite` value, with the omitted enum defaulting to site A; a `BombDestination` actor name is not a site source (a differing name is counted, never used to name the site or fail the run), and two replicated sources that disagree fail the run. Also `plant_x/y/z`, `planter_guid`, `defuser_guid`, `defuse_reached_half`, `plant_attempts`, `defuse_taps` (defusing writes plus start/stop RPC pairs on one component in a frame with no such write, null without either source), `ceremony` (the class `ChosenCeremonyForRound` names) and `ultimates_used` (event count). A surrender pads `RoundResults` with awarded rounds: counted, never rows |
+| `extract_rounds.py` | `rounds.parquet` has one row per observed start. Phase RPCs supply reset, start, buy end (`buy_end_ms` anchors `CastTime`), post-round and side switch. The extractor checks named RPCs where available and joins `roundStarted` to `RoundResults` by number. A surrender award can share the last start. Awards without starts add no rows. Filter `has_played_result` for confirmed results and inspect `result_index` and `score_award`. Bomb fields cover event times, location, planter, defuser, attempts, taps and half progress. A complete plant invocation can omit the site and default to A. Destination names are diagnostics. See [spike evidence](DATA.md#spike-attempts-and-round-outcomes). Ceremony and ultimate counts remain separate. |
 | `extract_damage_events.py` | `damage_events.parquet` has one row per `MulticastNotifyDamage_{Point,Base}` invocation. It records time, victim actor, class and player subject when known, damager subject from `DamagerPlayerState`, weapon, origin/impact/direction/normal, dealt/taken/falloff, bone, regional damage, killed, wallbang, `kill_credit_player_state`, `damage_type` / `damage_type_name`, `is_zoomed` and `is_focus_mode`. The victim is the row's actor (`Character` can be zero on a utility kill). `weapon_source` identifies the route through `EquippableUsed`'s class, its optional NetGUID path or the ability object named by `DamageCauser`. The `NetTimestamp` and `RespawnNumber` sentinels and GUID 0 become null. A repeated parameter splits an invocation in the same bunch and increments a counter. A different clock or intervening field also ends the run. Invalid field clocks or identifiers, incompatible typed parameters, conflicting PlayerState subjects and malformed `characterDeath` keys cause exit 1 without publication. The same applies if player killing blows cannot be paired one to one with `characterDeath`. A `SpawnedCharacter` write proves a player body even without a roster subject. The reader counts non-body deaths and blows separately. The NetGUID table may be absent. If present, it must have valid, unique `net_guid` keys and text or null paths. |
 | `extract_active_effects.py` | `active_effects.parquet`, one row per persistent ability instance (smoke/wall/molly/slow/trap/recon/orb) with class, spawn position, `actor_kind` (`projectile`/`game_object`/`zone`/`patch`/`pawn`/`other`) and open/close lifetime; `actor_net_guid` is `int64`. A `dormant` event does NOT end an instance (a settled smoke that stops replicating has not despawned); an instance that never closes stays open-ended and is counted, while a later wake and close keep its original open time. Packet order resolves boundaries in the same millisecond. A wake may change the channel. A close may omit its class. A conflicting class or channel, inconsistent packet order, invalid key or spawn position that cannot round-trip as three finite `float32` values stops publication. A wholly absent spawn stays null. Sonar bolts and pings have separate actor lifetimes. A trapwire's second endpoint is counted separately. Barbed-wire patches count as damage zones and net patches as slows. Unmapped game object, patch, projectile and zone classes are listed and counted even when the total is zero. The filter excludes weapons (`Gun_`) and Breach's through-wall flash. `--tracks <path>` also writes `actor_tracks.parquet`: one row per `ReplicatedMovement` update or `MulticastAddSmokeScreenPoint.Translation` wall point with its class and `source` (an untyped row, a partial component, a conflicting projection or an integer that loses precision in `float64` is kept with null coordinates and counted). The movement reader preserves signed zero |
 | `extract_spike_carrier.py` | `spike_carrier.parquet`, one row per spike custody interval resolved to the manifest `subject`. Reads `BombEquippable_C.Owner` on the spike's own channel (so backpack carrying counts, not just in-hand) and follows proxy carriers (Gekko's Wingman) back through `Instigator`; any `SpawnedCharacter` pawn of a player counts, `carrier_identity_provenance` says which |
@@ -1563,6 +1605,36 @@ python tools/minimap.py --export match-export --maps maps.json
 | `aggregate_matches.py` | Aggregate verified role rates (`win`, `plant`, `post_plant`, `retake`, `half`) across multiple `--gameplay-json` or `--match-report` inputs into count-only `vrfkit.aggregate` or `vrfkit.compare` v1 JSON without modifying or exposing source paths. |
 | `extract_ultimate_balance.py` | Use `--export-dir DIR --out-dir DIR [--with-checkpoints]` for point writes, balance steps, active spans, native uses and saved comparisons. The zero origin is conditional. |
 | `extract_wall_paths.py` | Use `--export DIR --out FILE [--with-directions]` for accepted wall points, rejected observations and optional yaw comparisons. |
+| `patch_onboard.py` | Compare two patch snapshots or exports across schema, handle, checksum and route guards and emit a disabled review scaffold (`vrfkit.patch_onboard` v1). |
+| `patch_drift_matrix.py` | Run chronological cross-build and regional drift comparisons across historical patch transitions. |
+| `client_ability_specs.py` | Static ability measurements, tuning, slot provenance and registration evidence lookup. |
+| `reflection_arrays.py` | Sparse property or RPC arrays, edits, outcomes and slot modifiers across all measured builds. |
+| `reflection_enums.py` | Versioned numeric enum codes, field spelling, width and padding checks. |
+| `reflection_events.py` | Event chunks, round observations and checkpoint positions. |
+| `reflection_ground.py` | Bounded ground fragment deltas and geometry. |
+| `reflection_instances.py` | Ordered actor streams, instance calls, properties and retained windows. |
+| `reflection_methods.py` | Whole declared RPC call envelopes and supplied argument handles. |
+| `reflection_preserved.py` | Whole and trailing retained gameplay-effect windows. |
+| `reflection_properties.py` | Scalar writes, static indices, scores, streaks and object references. |
+| `reflection_schema.py` | Branch, stream, receiver, owner and declaration guards. |
+| `reflection_values.py` | Exact primitive replication windows and bounded sparse update deltas. |
+| `ability_lineage.py` | Ability ownership, two-hop `Instigator` chains and split roles. |
+| `combat_damage.py` | Ability-causer damage broadcasts separated from projectile cues. |
+| `combat_evidence.py` | Opt-in combat claims, attribution, sparse reports and checked notifications. |
+| `combat_falls.py` | Lethal fall attribution and same-life comparison evidence. |
+| `combat_snapshots.py` | Independent checkpoint property and K/D/A comparisons. |
+| `extract_effect_phases.py` | Receiver histories, commands and observed ability activation windows. |
+| `extract_item_custody.py` | Physical weapon generations, transfers, storage, pulls and optional input joins. |
+| `projectile_contacts.py` | Projectile bounces, predictions, sound and checked placement or damage witnesses. |
+| `ultimate_evidence.py` | Measured ultimate point changes, conditional accounting, uses and reward evidence. |
+| `ultimate_orbs.py` | Ultimate orb delivery pairs, hold outcomes and reciprocal orb receipts. |
+| `ultimate_rewards.py` | Sparse `TrackedRewards` edits, pulses, independent loss streaks and refusals. |
+| `ultimate_signals.py` | Low-level combat and objective action signal collectors. |
+| `tactical_metrics.py` | Anonymous evidence-based tactical metrics (KAST, ADR, HS%, opening duels, clutches, multikills, economy tiers and site rates) from gameplay JSON or match reports. |
+| `match_summary_card.py` | Bilingual (EN/KO) anonymous scoreboard cards, round strips, killfeeds and economy sparklines in Markdown, HTML, ANSI or JSON. |
+| `export_formats.py` | Export anonymous normalized match tables (`matches`, `rounds`, `players`, `kills`, etc.) to CSV, NDJSON or SQLite with SQL views. |
+| `replay_diff.py` | Anonymous structural regression comparator for `gameplay`, `vrfview` (plain/gzip) and `match-report` outputs. |
+| `map_analytics.py` | 2D spatial heatmap grid binning, opening-duel hotspots, plant distributions and standalone colorblind-safe SVG renderer. |
 
 The section observations, section timeline, healing, player effects and
 `extract_input_events.py --include-events` commands stage large JSON arrays as
@@ -1746,8 +1818,8 @@ counters match ([resource comparisons](RESOURCE_BENCHMARKS.md)).
 
 See [CONTRIBUTING.md](../CONTRIBUTING.md#before-you-open-a-pr) for local
 and CI checks. On 64-bit targets the default workspace suite includes
-1956 Rust tests (Linux), 1936 Rust tests (Windows) or 1950 Rust tests (other Unix).
-The tools suite has 5467 Python tests. Run the example tests separately with
+2280 Rust tests (Linux), 2261 Rust tests (Windows) or 2274 Rust tests (other Unix).
+The tools suite has 6076 Python tests. Run the example tests separately with
 `cargo +1.86.0 test -p vrfkit --examples --locked`.
 
 Keep Rust source and comments ASCII for compatibility with Windows
@@ -1952,9 +2024,13 @@ five-case integer-reader check and the upstream capture are distinguished in the
 
 `package_release.py` creates and verifies the versioned Windows x64 ZIP used by
 CI and tagged releases, rejecting invalid tags, wrong executable formats,
-changed checksums, unexpected ZIP entries and mismatched provenance. Creation
-also runs the extracted binary with `--help` (`--smoke` repeats that when
-verifying on Windows; verification without it is portable). The tag must name
+changed checksums, unexpected entries and mismatched provenance. Creation
+checks the extracted version, help and dispatch for all six commands,
+redacted failures and rejection of 1001 Hz. `verify --smoke` repeats these
+checks on the native OS. `verify --replay` also runs redacted inspection,
+viewer conversion at 0, 4, 12 and 1000 Hz, default-rate parity with 12 Hz,
+movement samples and single-member gzip parity at 4 Hz. Use a checksum-verified public input with roster and movement.
+Verification without either option is portable. The tag must name
 the `[workspace.package] version` in `Cargo.toml` (after dropping the leading
 `v` and any `+build` metadata; a prerelease suffix is part of the version, so
 `v0.6.0-rc.1` needs workspace version `0.6.0-rc.1`), and both `create` and
@@ -1969,13 +2045,43 @@ $version = python tools/package_release.py version
 $commit = git rev-parse HEAD
 $dist = "out/package-$commit"
 python tools/package_release.py create --exe target/x86_64-pc-windows-msvc/release/vrfkit.exe --directory $dist --tag "v$version" --commit $commit
-python tools/package_release.py verify --directory $dist --tag "v$version" --commit $commit --smoke
+if ($LASTEXITCODE -ne 0) { throw "Package creation failed" }
+$digest = (Get-FileHash "$dist/vrfkit-v$version-windows-x64.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
+python tools/package_release.py verify --directory $dist --tag "v$version" --commit $commit --expected-sha256 $digest --smoke
 ```
 
 The ZIP holds the executable, license, third-party notice and `build-info.json`,
 beside a `.zip.sha256`. Only tag pushes publish a GitHub Release, after the
 complete CI run and a packaged-binary replay audit ([release
 maintenance](../CONTRIBUTING.md#tagged-windows-releases)).
+
+The sidecar is the lowercase SHA-256, two spaces, archive basename and LF.
+Obtain the expected digest independently on the consumer runner. Verification
+compares `LICENSE` and `NOTICE.md` with LF-normalized source texts and
+checks tag, commit, target and executable hash in `build-info.json`.
+
+### Optional Linux packaging
+
+On x86-64 GNU/Linux the helper defaults to a reproducible `.tar.gz` when
+the Linux target is explicit. Use `--format zip` on both commands for ZIP.
+This is a local packaging path. GitHub Releases publish Windows x64 only.
+The ELF check requires the x86-64 GNU interpreter and the archive preserves
+mode 0755. Check libc compatibility on each intended deployment host.
+
+```bash
+set -eu
+target=x86_64-unknown-linux-gnu
+commit=$(git rev-parse HEAD)
+tag=v$(python tools/package_release.py version)
+dist=$(mktemp -d)/package
+cargo +1.86.0 build -p vrfkit --release --locked --target "$target"
+python tools/package_release.py create --target "$target" --directory "$dist" \
+  --tag "$tag" --commit "$commit" --exe "${CARGO_TARGET_DIR:-target}/$target/release/vrfkit"
+archive="$dist/vrfkit-$tag-linux-x64.tar.gz"
+digest=$(sha256sum "$archive" | cut -d ' ' -f 1)
+python tools/package_release.py verify --target "$target" --directory "$dist" \
+  --tag "$tag" --commit "$commit" --expected-sha256 "$digest" --smoke
+```
 
 ### Uniform build verification
 

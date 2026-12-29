@@ -4,10 +4,8 @@ from __future__ import annotations
 import hashlib
 import json
 
-import pyarrow as pa
-import pyarrow.parquet as pq
-
-from support import TempDirTestCase, expected_source_hashes, rewrite_parquet, run_cli
+from support import (TempDirTestCase, declaration_groups, expected_source_hashes, rewrite_parquet,
+                     run_cli, write_manifest, write_rows)
 import test_combat_actors as players
 import test_damage_calls as hits
 from test_extract_combat import call as hit, load
@@ -50,7 +48,7 @@ def fixture(root, rows, *, build=players.BUILD, declarations=None, references=No
     export.mkdir()
 
     def write(name, data, schema=None):
-        pq.write_table(pa.Table.from_pylist(data, schema=schema), export / (name + ".parquet"), row_group_size=3)
+        write_rows(export / (name + ".parquet"), data, schema, row_group_size=3)
 
     if declarations is None:
         declarations = merge(players.declarations(), wire.decl(), hits.decl())
@@ -58,10 +56,8 @@ def fixture(root, rows, *, build=players.BUILD, declarations=None, references=No
         for opened in evidence.OPEN.values():
             entries = declarations.setdefault(opened["class_path"], {})
             entries.update({h: (k, crc) for k, (h, crc) in evidence.SLOTS.items()})
-    tables = [dict(path=g, fields=[dict(handle=h, name=k, compatible_checksum=crc)
-                                   for h, (k, crc) in slots.items()]) for g, slots in declarations.items()]
-    (export / "manifest.json").write_text(json.dumps(dict(replay_build=build, net_field_export_groups=tables)),
-                                          encoding="utf-8")
+    tables = declaration_groups(declarations)
+    write_manifest(export, dict(replay_build=build, net_field_export_groups=tables))
     write("fields", rows, FIELD_SCHEMA)
     write("actors", [*evidence.OPEN.values(), evidence.CLOSE, *additional])
     registry = hits.REG | (references or {})

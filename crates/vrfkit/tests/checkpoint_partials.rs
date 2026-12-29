@@ -26,10 +26,7 @@ fn checkpoint_partial_rows_reach_the_partials_table() {
 
     let export = |name: &str, extra: &[&str]| {
         let out = dir.join(name);
-        let mut args = vec!["export", path_arg(&replay), "--out", path_arg(&out)];
-        args.extend(extra);
-        let run = vrfkit(&args);
-        assert_eq!(run.code, Some(0), "{}\n{}", run.stdout, run.stderr);
+        let run = common::export(&replay, &out, extra).expect_code(0);
         let table = std::fs::read(out.join("partials.parquet")).expect("partials.parquet");
         (run, table)
     };

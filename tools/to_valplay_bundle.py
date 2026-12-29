@@ -727,7 +727,6 @@ def _plan_rpc_events(cols: FieldColumns, rpc_groups: RowGroups,
     first = rpc_groups.first_rows()
     sizes = rpc_groups.sizes()
     named = numpy.frombuffer(cols.named, dtype=bool)
-    # Whether any row of a group is named, per group in iteration order.
     group_named = rpc_groups.any_row(named)
     dropped = ~group_named
     tally.bump("unnamed_rpc_rows", int(sizes[dropped].sum()))
@@ -890,7 +889,6 @@ def _write_movement(movement_path: Path, output_dir: Path, verbose: bool) -> tup
     return n_mv, movement_written, non_finite_rows
 
 
-# Main conversion
 def _field_types(schema):
     require_text_columns(schema, "group_path", "field_name", "value_str")
     for name, predicate in (("value_i64", pa.types.is_integer),
@@ -1218,7 +1216,6 @@ def convert(export_dir: Path, output_dir: Path, *, verbose: bool = False):
     return result
 
 
-# Entry point
 def main():
     parser = argparse.ArgumentParser(
         description="Convert vrfkit Parquet export to valplay NDJSON bundle"

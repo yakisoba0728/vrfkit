@@ -19,6 +19,11 @@ use vrf_bitio::{BitReader, MAX_ARCHIVE_FSTRING_BYTES};
 use crate::error::ContainerError;
 use crate::io::{declared_range, read_fstring, read_i32, read_u32};
 
+mod observation;
+pub use observation::{
+    EventKind, EventObservation, EventObservationError, EventTimeline, measured_event_group,
+};
+
 /// Six Event header fields and their borrowed payload. The groups in
 /// [`KNOWN_EVENT_GROUPS`] use
 /// `[u32 group tag][N x u32 words][FString "EReplayEventGroup::<Name>"][f32 seconds]`

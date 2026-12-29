@@ -15,10 +15,11 @@
 //! ```
 
 mod ledger;
+pub mod snapshots;
 mod source;
 #[cfg(test)]
 mod tests;
-#[cfg(all(test, feature = "export"))]
+#[cfg(test)]
 pub(crate) use tests::hit as example_hit;
 
 use super::{
@@ -102,6 +103,21 @@ pub struct Hit {
 }
 
 impl Hit {
+    /// Inclusive first and last field of the entire damage RPC. The
+    /// `position` field identifies its Character argument separately.
+    #[must_use]
+    pub fn call_bounds(&self) -> Option<(Position, Position)> {
+        self.fields
+            .contains(&self.position.field_row_ordinal)
+            .then(|| {
+                let at = |field_row_ordinal| Position {
+                    field_row_ordinal,
+                    ..self.position
+                };
+                (at(self.fields.start), at(self.fields.end - 1))
+            })
+    }
+
     /// Damage term before measured exceptions, independently of team eligibility.
     #[must_use]
     pub fn unsuppressed_damage_points(&self) -> Option<u32> {
@@ -339,6 +355,26 @@ impl History {
         self.hits
             .iter()
             .filter_map(|h| Some((h, h.prior_opposition?)))
+    }
+
+    /// All observed kill, death and assist counter intervals, including first
+    /// writes with no baseline. Does not include pending contributions.
+    pub fn kda(&self) -> impl Iterator<Item = &Interval> {
+        self.intervals
+            .iter()
+            .filter(|i| i.counter != Counter::Score)
+    }
+
+    /// Physical writes for a particular player and counter without sorting by time.
+    pub fn for_counter(&self, state: u32, counter: Counter) -> impl Iterator<Item = &Interval> {
+        self.intervals
+            .iter()
+            .filter(move |i| i.counter == counter && i.player_state_net_guid() == state)
+    }
+
+    /// Credits still pending a counter write remain separate from mismatches.
+    pub fn pending_kda(&self) -> impl Iterator<Item = &Pending> {
+        self.pending.iter().filter(|p| p.counter != Counter::Score)
     }
 
     pub fn scores(&self) -> impl Iterator<Item = &Interval> {

@@ -17,13 +17,14 @@ import pyarrow.compute as pc
 from atomic_io import load_manifest, report_hashes, report_tool, sha256_file as sha, write_line
 from domain_report import source_files
 from effect_links import witness
+from export_scan import read_actor_rows
 import extract_ground_volumes as ground
 from extract_patch_effects import volumes
 import patch_components as components
 from patch_effects import actors
 from patch_profile import profile
 from replication_schema import main_declarations, registries
-from wire_bits import PendingTuples, WireError, column_records, iter_selected, read_parquet, same_coordinates, text_mask
+from wire_bits import PendingTuples, WireError, iter_selected, same_coordinates, text_mask
 
 INPUTS = ground.INPUTS
 PENDING_LIMIT = 32 << 20  # Per stream. Either stream can fall back independently.
@@ -146,7 +147,7 @@ def write(export, stage):
     conflict = source["declarations"]["schema_error"] == "declaration_conflict"
     declared = main_declarations(manifest).get(ground.CLASS_GROUP, {})
     guids = registries(export, False)[0][None]
-    patches = actors(column_records(read_parquet(export / "actors.parquet", columns=ACTOR_COLUMNS)))
+    patches = read_actor_rows(export, ACTOR_COLUMNS, actors)
     counts = Counter(dict.fromkeys(COUNTERS, 0))
     counts["actor_wakes"] = sum(len(p.woken) for p in patches.values())
     reasons, bad = Counter(), set()

@@ -167,7 +167,6 @@ def combat_report_leaf_name(group_path: str, field_name: str, handle,
     return head + dot + name
 
 
-# Field rows -> nested payloads
 def _bool_property_name(field_name: str) -> str:
     """Strip the 'b' of a boolean property name ('bUltimateActive' ->
     'UltimateActive'), as the reference format does and compute_metrics.py expects."""
@@ -350,7 +349,6 @@ def to_package_path(class_path: str) -> str:
     return class_path[: slash + 1] + tail.split(".", 1)[0]
 
 
-# RPC parameter normalization
 #: Damage RPC booleans the reference format spells without vrfkit's 'b' prefix.
 _DAMAGE_PARAM_RENAMES = {name: name[1:] for name in (
     "bDamageKilledTarget", "bAliveAfterDamage", "bIsWallPenetration",
@@ -472,7 +470,6 @@ def property_payload(cols, row_indices, tally, gp, combat_report_names):
             tally.bump("empty_property_rows")
             continue
 
-        # See "Combat report leaf labels".
         if report:
             fn = combat_report_leaf_name(gp, fn, col_handle[ri], combat_report_names)
 
@@ -493,10 +490,8 @@ def property_payload(cols, row_indices, tally, gp, combat_report_names):
         parts = _parse_field_path(fn, tally) if "." in fn or "[" in fn or "]" in fn else None
         if parts is None or (len(parts) == 1 and parts[0][1] is None):
             bare_name = fn if parts is None else parts[0][0]
-            # Struct members and static-array elements share a name only
-            # `handle` tells apart, so a repeat is a different property
-            # (most collisions); keyed by name anyway,
-            # as valplay consumes names.
+            # Handles distinguish most colliding struct members and static-array elements.
+            # valplay still consumes these properties by name.
             if bare_name in payload:
                 _count_overwrite(tally, payload[bare_name])
             payload[bare_name] = value

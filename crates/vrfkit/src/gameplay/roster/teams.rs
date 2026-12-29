@@ -65,13 +65,25 @@ impl Player {
 pub(super) struct Builder {
     pub coverage: TeamCoverage,
     reporters: Actors,
+    rejected: vrf_schema::FxHashSet<u32>,
     reports: BTreeMap<Subject, Vec<TeamReport>>,
 }
 
 impl Builder {
     pub fn actor(&mut self, row: &ActorRecord) {
-        self.reporters
-            .observe(row, |class| class == OWNER_EXCLUSIVE_PLAYER_INFO);
+        // An unrelated first row permanently disqualifies this GUID. Keep
+        // its key, but reserve channel and lifetime state for real reporters.
+        let guid = row.actor_net_guid;
+        let candidate =
+            row.event == "open" && row.class_path.as_deref() == Some(OWNER_EXCLUSIVE_PLAYER_INFO);
+        if self.reporters.get(guid).is_some() || candidate && !self.rejected.contains(&guid) {
+            self.reporters.observe(row, |_| true);
+        } else {
+            if guid != 0 && guid & 1 == 0 {
+                self.rejected.insert(guid);
+            }
+            self.reporters.rows += 1;
+        }
     }
 
     // The checked sink requires unique indices and handles, complete
@@ -169,6 +181,59 @@ fn interaction(row: &FieldRecord) -> Option<([usize; 3], &str)> {
     let (report, rest) = split_index(rest.strip_prefix("Reports")?)?;
     let (interaction, name) = split_index(rest.strip_prefix("Interactions")?)?;
     Some(([round, report, interaction], name))
+}
+
+#[cfg(test)]
+#[test]
+fn compact_reporter_filter_tracks_the_full_actor_history() {
+    use crate::gameplay::tests::declaration;
+
+    let class = Some(OWNER_EXCLUSIVE_PLAYER_INFO);
+    let cases = [
+        ("open", class, 2),
+        ("open", class, 3),
+        ("open", Some("Other"), 2),
+        ("open", None, 2),
+        ("dormant", None, 2),
+        ("close", class, 2),
+        ("close", Some("Other"), 2),
+    ];
+    for a in cases {
+        for b in cases {
+            for c in cases {
+                let mut expected = Actors::default();
+                let mut compact = Builder::default();
+                for (packet, (event, path, channel)) in [a, b, c].into_iter().enumerate() {
+                    let actor = ActorRecord {
+                        actor_net_guid: 2,
+                        class_path: path.map(Arc::from),
+                        packet_id: packet as u32,
+                        time_ms: packet as u32,
+                        channel_index: channel,
+                        event,
+                        ..Default::default()
+                    };
+                    expected.observe(&actor, |name| name == OWNER_EXCLUSIVE_PLAYER_INFO);
+                    compact.actor(&actor);
+                    assert_eq!(compact.reporters.rows, expected.rows);
+                    for at in 0..4 {
+                        let mut field = declaration(at, 2, 10);
+                        field.time_ms = at;
+                        field.channel_index = channel;
+                        let source = RecordProvenance::of(&field);
+                        assert_eq!(
+                            compact.reporters.class_at(&field),
+                            expected.class_at(&field)
+                        );
+                        assert_eq!(
+                            compact.reporters.consistent(source),
+                            expected.consistent(source)
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn team_name(row: &FieldRecord) -> Option<Team> {

@@ -29,11 +29,11 @@ from ability_classes import ABILITY_CLASSES
 from atomic_io import count_lines, non_null_line, load_manifest, run_json_cli
 from domain_report import closed_counts
 from equippable_table import ARMOR_BY_PATH, EQUIPPABLE_BY_PATH
-from export_scan import is_u32, read_round_starts
+from export_scan import is_u32, read_events, read_round_starts
 import player_info
 from player_identity import PLAYER_STATE_GROUPS, load_player_bodies, manifest_subjects, pending_bodies
 from replication_schema import resolved_members
-from wire_bits import (PROPERTY_COLUMNS as _COLUMNS, InputError, check_typed_column, event_table,
+from wire_bits import (PROPERTY_COLUMNS as _COLUMNS, InputError, check_typed_column,
                        indexed_member, iter_selected, optional_scalar, owner_reference, parse_array,
                        remember_component, require_field_keys, selected_guid_names, text_mask, unique_names)
 
@@ -335,8 +335,8 @@ def _info_players(reads, positions, subjects, counts, bindings):
 
 
 def _switch_times(export: Path) -> list:
-    events = event_table(export / "events.parquet")
-    times = events.filter(text_mask(events, "group", pc.equal, "switchTeams"))["time1"].to_pylist()
+    times = read_events(export / "events.parquet", ("switchTeams",),
+                        consume=lambda rows: [r["time1"] for _, r in rows])
     for time in times:
         if not is_u32(time):
             raise ValueError(f"switchTeams event has no usable time: {time!r}")

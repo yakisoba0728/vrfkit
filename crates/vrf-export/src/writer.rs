@@ -286,9 +286,7 @@ impl<T: Table, W: Write + Send> TableWriter<T, W> {
         let mut builder = WriterProperties::builder()
             .set_max_row_group_row_count(Some(row_group_size))
             .set_compression(Compression::ZSTD(Default::default()))
-            // Statistics on every column, for predicate pushdown.
             .set_statistics_enabled(EnabledStatistics::Page)
-            // The library default, pinned: see PARQUET_WRITE_BATCH_SIZE.
             .set_write_batch_size(PARQUET_WRITE_BATCH_SIZE)
             // Off unless listed: parquet-rs defaults it on for every column
             // (`Table::DICTIONARY_COLUMNS`).
@@ -306,7 +304,6 @@ impl<T: Table, W: Write + Send> TableWriter<T, W> {
         // freed before the encoder runs.
         self.buffer.clear();
         self.writer.write(&batch)?;
-        // The batch ended exactly at a row-group boundary.
         if self.writer.in_progress_rows() == 0 {
             self.pending_bytes = 0;
         }

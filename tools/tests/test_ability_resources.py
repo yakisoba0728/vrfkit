@@ -9,6 +9,7 @@ import support  # noqa: F401  (puts tools/ on sys.path)
 import ability_resources as res
 from check_checksum_types import compatible_checksum
 from movement_evidence import Actors
+from wire_bits import WireError
 from wire_fixtures import field_row
 
 BUILD = "++Ares-Core+release-13.05"
@@ -205,3 +206,28 @@ class ResourceFields(unittest.TestCase):
         self.bad(value(BARE, 3, 1), "resource_declaration", path=WALL)
         self.bad(value(BARE, 5, 2), "resource_word", path=WALL)
         self.bad(value(BARE, 7, 1, bit_count=31), "effect_scalar_width", path=WALL)
+
+
+class FuelTests(unittest.TestCase):
+    def setUp(self):
+        from types import SimpleNamespace
+
+        self.owner = SimpleNamespace(build=BUILD, actors=Actors([opening("/Game/Characters/Sprinter/Sprinter_PC.Sprinter_PC_C")]),
+                                     declared={res.FUEL: res.FUEL_FIELDS}, registry={22: ("Comp_AbilityFuelSystem", 20)})
+        self.row = value(res.FUEL, 2, 0., obj=22, field_name="CurrentFuel", compatible_checksum=2364527316)
+
+    def test_zero_and_separate_false_flag_are_different_writes(self):
+        amount = res.fuel_write(self.row, self.owner)
+        self.assertIs(type(amount), float)
+        self.assertEqual(amount, 0.)
+        flag = value(res.FUEL, 3, False, obj=22, field_name="IsFuelDraining", compatible_checksum=2158500965)
+        self.assertIs(res.fuel_write(flag, self.owner), False)
+
+    def test_wrong_outer_projection_nonfinite_and_cross_stream_are_refused(self):
+        for patch in (dict(object_net_guid=20), dict(handle=3), dict(value_i64=0),
+                      dict(value_f64=-0.), dict(raw_bits=struct.pack("<d", math.inf)), dict(checkpoint_index=0)):
+            with self.assertRaises(WireError):
+                res.fuel_write(self.row | patch, self.owner)
+        self.owner.registry[22] = ("Comp_AbilityFuelSystem", 26)
+        with self.assertRaises(WireError):
+            res.fuel_write(self.row, self.owner)

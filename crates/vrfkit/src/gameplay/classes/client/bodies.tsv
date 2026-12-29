@@ -1,0 +1,33 @@
+# Measured character body declarations. Each slots@streams pair requires both live role fields.
+# 11.06 11.07 11.08 11.09 11.10 11.11 12.00 12.01 12.02 12.03 12.04 12.05 12.06 12.07 12.08 12.09 12.10 12.11 13.00 13.01 13.02 13.04 13.05 13.06 13.08 13.09 13.10 13.11 china-13.11
+# path	opens	slots
+/Game/Characters/AggroBot/AggroBot_PC.AggroBot_PC_C	BBBBBBBBBB--BB-----BBBB-B-BBB	61@BBBBBB-----------------------,62@------------BB-----BBBB-B-BBB,63@------BBBB-------------------
+/Game/Characters/BountyHunter/BountyHunter_PC.BountyHunter_PC_C	---BB-B--BBBBBB----BBBBB-BBBB	61@---BB------------------------,62@----------BBBBB----BBBBB-BBBB,63@------B--B-------------------
+/Game/Characters/Breach/Breach_PC.Breach_PC_C	BB-B-BBBBB-B-BBB---BBBB----B-	61@BB-B-B-----------------------,62@-----------B-BBB---BBBB----B-,63@------BBBB-------------------
+/Game/Characters/Cable/Cable_PC.Cable_PC_C	--B----B-------B---BBBB---BB-	61@--B--------------------------,62@---------------B---BBBB---BB-,63@-------B---------------------
+/Game/Characters/Cashew/Cashew_PC.Cashew_PC_C	-----------B--B----BBBB---BB-	62@-----------B--B----BBBB---BB-
+/Game/Characters/Clay/Clay_PC.Clay_PC_C	BBBBBBBBB--BB-BB---BBBBBB-BBB	61@BBBBBB-----------------------,62@-----------BB-BB---BBBBBB-BBB,63@------BBB--------------------
+/Game/Characters/Deadeye/Deadeye_PC.Deadeye_PC_C	BBBBB-BBBBBBBB-B-B-BBBBBB-BBB	61@BBBBB------------------------,62@----------BBBB-B-B-BBBBBB-BBB,63@------BBBB-------------------
+/Game/Characters/Grenadier/Grenadier_PC.Grenadier_PC_C	--B-B---BB-BBBBB---BBBBB--BBB	61@--B-B------------------------,62@-----------BBBBB---BBBBB--BBB,63@--------BB-------------------
+/Game/Characters/Guide/Guide_PC.Guide_PC_C	BBBB-B-BB--BB-B----BBBBB-BBB-	61@BBBB-B-----------------------,62@-----------BB-B----BBBBB-BBB-,63@-------BB--------------------
+/Game/Characters/Gumshoe/Gumshoe_PC.Gumshoe_PC_C	BB--BB--B---B-B---BBBBB---BBB	61@BB--BB-----------------------,62@------------B-B---BBBBB---BBB,63@--------B--------------------
+/Game/Characters/Hunter/Hunter_PC.Hunter_PC_C	BB--B-BBBBBB-------BBBBB--BBB	61@BB--B------------------------,62@----------BB-------BBBBB--BBB,63@------BBBB-------------------
+/Game/Characters/Iris/Iris_PC.Iris_PC_C	-----------BBBBB---BBBBB--BBB	62@-----------BBBBB---BBBBB--BBB
+/Game/Characters/Killjoy/Killjoy_PC.Killjoy_PC_C	B-BBB-B-------BB---BBBB---BB-	61@B-BBB------------------------,62@--------------BB---BBBB---BB-,63@------B----------------------
+/Game/Characters/Mage/Mage_PC.Mage_PC_C	------B------------BBBB---BBB	62@-------------------BBBB---BBB,63@------B----------------------
+/Game/Characters/Nox/Nox_PC.Nox_PC_C	-B-B---B--B---B----BBBB---BB-	61@-B-B-------------------------,62@----------B---B----BBBB---BB-,63@-------B---------------------
+/Game/Characters/Pandemic/Pandemic_PC.Pandemic_PC_C	---B--B-----B--B---BBBB---BBB	61@---B-------------------------,62@------------B--B---BBBB---BBB,63@------B----------------------
+/Game/Characters/Paprika/Paprika_PC.Paprika_PC_C	-------------------------BBBB	62@-------------------------BBBB
+/Game/Characters/Phoenix/Phoenix_PC.Phoenix_PC_C	-BBBBBBBBBBB--BB---BBBBBBBBBB	61@-BBBBB-----------------------,62@----------BB--BB---BBBBBBBBBB,63@------BBBB-------------------
+/Game/Characters/Pine/Pine_PC.Pine_PC_C	-B---B---B---------BBBB---BBB	61@-B---B-----------------------,62@-------------------BBBB---BBB,63@---------B-------------------
+/Game/Characters/Rift/Rift_PC.Rift_PC_C	----B-----BB-B-B---BBBB---BB-	61@----B------------------------,62@----------BB-B-B---BBBB---BB-
+/Game/Characters/Sarge/Sarge_PC.Sarge_PC_C	B-B-B----BBB-BB----BBBBB--BB-	61@B-B-B------------------------,62@----------BB-BB----BBBBB--BB-,63@---------B-------------------
+/Game/Characters/Sequoia/Sequoia_PC.Sequoia_PC_C	B-B---BB-B---B-B---BBBBB--BB-	61@B-B--------------------------,62@-------------B-B---BBBBB--BB-,63@------BB-B-------------------
+/Game/Characters/Smonk/Smonk_PC.Smonk_PC_C	BBBBBBBBBBBBBBBB---BBBBBBBBBB	61@BBBBBB-----------------------,62@----------BBBBBB---BBBBBBBBBB,63@------BBBB-------------------
+/Game/Characters/Sprinter/Sprinter_PC.Sprinter_PC_C	BB-----BBB-BBB-----BBBBBB-BBB	61@BB---------------------------,62@-----------BBB-----BBBBBB-BBB,63@-------BBB-------------------
+/Game/Characters/Stealth/Stealth_PC.Stealth_PC_C	BB----B-BBB----B---BBBBB--BBB	61@BB---------------------------,62@----------B----B---BBBBB--BBB,63@------B-BB-------------------
+/Game/Characters/Terra/Terra_PC.Terra_PC_C	-B-B---BB-B----B---BBBBB--BBB	61@-B-B-------------------------,62@----------B----B---BBBBB--BBB,63@-------BB--------------------
+/Game/Characters/Thorne/Thorne_PC.Thorne_PC_C	B-BBBBBBBBBBBBBBB--BBBBB-BBBB	61@B-BBBB-----------------------,62@----------BBBBBBB--BBBBB-BBBB,63@------BBBB-------------------
+/Game/Characters/Vampire/Vampire_PC.Vampire_PC_C	BBBBBBBBBBBBBBBB---BBBBBBBBBB	61@BBBBBB-----------------------,62@----------BBBBBB---BBBBBBBBBB,63@------BBBB-------------------
+/Game/Characters/Wraith/Wraith_PC.Wraith_PC_C	BBBBBBBBB-BB-B-----BBBBBB-BBB	61@BBBBBB-----------------------,62@----------BB-B-----BBBBBB-BBB,63@------BBB--------------------
+/Game/Characters/Wushu/Wushu_PC.Wushu_PC_C	BB-BBBBBBBBBBBBB---BBBBBBBBBB	61@BB-BBB-----------------------,62@----------BBBBBB---BBBBBBBBBB,63@------BBBB-------------------

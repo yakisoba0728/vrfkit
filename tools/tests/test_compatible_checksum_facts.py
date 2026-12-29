@@ -14,6 +14,7 @@ when it has an entry, so a retyped donor whose table was not regenerated fails.
 import unittest
 
 import support  # noqa: F401  (puts tools/ on sys.path)
+from checksum_model import repeated_array_element
 import extract_checksum_types as ect
 import generate_scoped_types as gst
 from check_checksum_types import (
@@ -278,6 +279,25 @@ def field_type_of(cpp_type: str) -> str:
 
 
 class FormulaTests(unittest.TestCase):
+    def test_repeated_array_element_keeps_the_declared_parent_and_enum_suffix(self):
+        fields = {2: ("GameRuleBoolValues", 2281685007), 3: ("GameRuleBoolValues", 3120757323)}
+        self.assertEqual(repeated_array_element(fields, 2, "uint8", 8), fields[3])
+        for width in [None, 0, 1, 7, 9, 8.0, True]:
+            self.assertIsNone(repeated_array_element(fields, 2, "uint8", width))
+        for h in [1, 3, False, 2.0]:
+            self.assertIsNone(repeated_array_element(fields, h, "uint8", 8))
+        for child in [("gameruleboolvalues", 3120757323), ("GameRuleBoolValues", True),
+                      ("GameRuleBoolValues", 3120757324)]:
+            self.assertIsNone(repeated_array_element({**fields, 3: child}, 2, "uint8", 8))
+
+    def test_repeated_type_spelling_includes_significant_whitespace(self):
+        fields = {2: ("AllowedVoteTypes", 4227353041), 3: ("AllowedVoteTypes", 1899868218)}
+        cpp = "TSubclassOf<AGameplayVote> "
+        self.assertEqual(repeated_array_element(fields, 2, cpp), fields[3])
+        self.assertIsNone(repeated_array_element(fields, 2, cpp.strip()))
+        fields = {5: ("PenalizedPlayers", 2079537864), 6: ("PenalizedPlayers", 955739231)}
+        self.assertEqual(repeated_array_element(fields, 5, "AShooterPlayerState*"), fields[6])
+
     def test_a_known_blueprint_field_reproduces(self):
         """A fact with no struct nesting, as an anchor for the formula itself."""
         self.assertEqual(chain_checksum([("Deployed", "bool")]), 3902815170)

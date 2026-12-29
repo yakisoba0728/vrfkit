@@ -12,7 +12,7 @@
 //! | `guid` | [`NetworkGuid`], [`ExportFlags`], [`NetGuidEntry`] -- wire vocabulary |
 //! | `export` | [`NetFieldExport`], [`NetFieldExportGroup`] -- one group's fields |
 //! | `cache` | [`NetGuidCache`] storage and the direct lookups |
-//! | `checksum` | [`property_checksum`] and width-bound [`enum_checksum`] |
+//! | `checksum` | [`property_checksum`], [`indexed_property_checksum`] and [`enum_checksum`] |
 //! | `resolve` | Bare-name resolution over the leaf index |
 //! | `path` | Alias generation (`Default__`, `/_Core/`, `_ClassNetCache`) |
 //! | `hash` | The hasher the cache's maps use, and why it is not the default |
@@ -43,7 +43,7 @@ mod resolve;
 mod checkpoint;
 
 pub use cache::{NetGuidCache, SchemaLimits};
-pub use checksum::{enum_checksum, property_checksum};
+pub use checksum::{enum_checksum, indexed_property_checksum, property_checksum};
 pub use error::SchemaError;
 pub use export::{NetFieldExport, NetFieldExportGroup};
 pub use guid::{ExportFlags, NetGuidEntry, NetworkGuid};

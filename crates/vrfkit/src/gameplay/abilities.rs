@@ -23,6 +23,7 @@
 mod casts;
 pub mod contexts;
 mod healing;
+pub mod lineage;
 mod loadout;
 mod matching;
 mod snapshot;
@@ -30,9 +31,12 @@ mod sources;
 mod statistic;
 #[cfg(test)]
 mod tests;
-#[cfg(all(test, feature = "export"))]
+#[cfg(all(test, feature = "vrfview"))]
 pub(crate) use tests::example_cast;
+pub mod contacts;
+pub mod phases;
 mod timing;
+pub mod walls;
 mod window;
 
 pub use healing::{Binding, Comparison, Counter, Heal, Prefix, Proof, Reason};

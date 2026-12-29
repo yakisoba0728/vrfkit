@@ -3,7 +3,7 @@ from pathlib import Path
 from unittest import mock
 import pyarrow as pa, pyarrow.parquet as pq
 
-from support import TempDirTestCase, read_parquet, run_cli
+from support import TempDirTestCase, declaration_groups, read_parquet, run_cli, write_manifest, write_rows
 import extract_kill_observations as tool
 from wire_fixtures import (EMPTY_TABLE_SCHEMAS, FIELD_SCHEMA as SCHEMA, array, field_row, rpc_key_aliases,
                            write_checkpoint_declarations, write_empty_tables)
@@ -62,19 +62,13 @@ LEGACY_BUILDS = [
 def build_export(root, build):
     """A minimal export directory: one finisher-only KillData update."""
     root.mkdir()
-    fields = [{"handle": h, "name": v[0], "compatible_checksum": v[1]}
-              for h, v in DECL[None].items()]
-    manifest = {"net_field_export_groups": [{"path": tool.GROUP, "fields": fields}]}
+    manifest = {"net_field_export_groups": declaration_groups({tool.GROUP: DECL[None]})}
     if build is not None:
         manifest["replay_build"] = build
-    (root / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
-    pq.write_table(pa.Table.from_pylist(fixture(), schema=SCHEMA), root / "fields.parquet")
+    write_manifest(root, manifest)
+    write_rows(root / "fields.parquet", fixture(), SCHEMA)
     write_empty_tables(root)
-    pq.write_table(
-        pa.Table.from_pylist([{"actor_net_guid": 4}],
-                             schema=pa.schema([("actor_net_guid", pa.uint32())])),
-        root / "actors.parquet",
-    )
+    write_rows(root / "actors.parquet", [{"actor_net_guid": 4}], pa.schema([("actor_net_guid", pa.uint32())]))
     return root
 
 
@@ -148,8 +142,8 @@ class HashingAndDeclarationTests(TempDirTestCase):
         groups = [{"checkpoint_index": 0, "ordinal": 3, "group_path": tool.GROUP},
                   {"checkpoint_index": 0, "ordinal": 4, "group_path": "Other"},
                   {"checkpoint_index": 1, "ordinal": 3, "group_path": "Other"}]
-        pq.write_table(pa.Table.from_pylist(groups, schema=EMPTY_TABLE_SCHEMAS["checkpoint_export_groups"]),
-                       export / "checkpoint_export_groups.parquet")
+        write_rows(export / "checkpoint_export_groups.parquet", groups,
+                   EMPTY_TABLE_SCHEMAS["checkpoint_export_groups"])
 
         def field(checkpoint, ordinal, handle, name):
             return {"checkpoint_index": checkpoint, "group_ordinal": ordinal, "handle": handle,
@@ -159,15 +153,15 @@ class HashingAndDeclarationTests(TempDirTestCase):
                   field(0, 4, 1, "foreign group, same handle"),
                   field(1, 3, 1, "other checkpoint, same ordinal"),
                   field(0, 3, 2, "b")]
-        pq.write_table(pa.Table.from_pylist(fields, schema=EMPTY_TABLE_SCHEMAS["checkpoint_export_fields"]),
-                       export / "checkpoint_export_fields.parquet")
+        write_rows(export / "checkpoint_export_fields.parquet", fields,
+                   EMPTY_TABLE_SCHEMAS["checkpoint_export_fields"])
         _, declared = tool.declarations(export)
         self.assertEqual(declared[0], {1: ("a", 7), 2: ("b", 7)})
         self.assertEqual(set(declared), {0, None})
         # A duplicate handle inside the declaration group is still refused.
         fields.append(field(0, 3, 1, "again"))
-        pq.write_table(pa.Table.from_pylist(fields, schema=EMPTY_TABLE_SCHEMAS["checkpoint_export_fields"]),
-                       export / "checkpoint_export_fields.parquet")
+        write_rows(export / "checkpoint_export_fields.parquet", fields,
+                   EMPTY_TABLE_SCHEMAS["checkpoint_export_fields"])
         with self.assertRaisesRegex(tool.InputError, "duplicate checkpoint declaration handle"):
             tool.declarations(export)
 
@@ -253,9 +247,7 @@ class HashingAndDeclarationTests(TempDirTestCase):
 class ExtractionTests(TempDirTestCase):
     def run_rows(self, rows, decl=DECL, refs=None):
         root = self.tmp()
-        pq.write_table(
-            pa.Table.from_pylist(rows, schema=SCHEMA), root / "fields.parquet"
-        )
+        write_rows(root / "fields.parquet", rows, SCHEMA)
         return tool.extract_table(
             root, "fields", decl, refs or {None: ({4}, set())}
         )
@@ -492,9 +484,6 @@ class ExtractionTests(TempDirTestCase):
             ]
         )
         root = self.tmp()
-        pq.write_table(
-            pa.Table.from_pylist(cp, schema=schema),
-            root / "checkpoint_fields.parquet",
-        )
+        write_rows(root / "checkpoint_fields.parquet", cp, schema)
         with self.assertRaisesRegex(tool.InputError, "declaration"):
             tool.extract_table(root, "checkpoint_fields", bad, {0: ({4}, set())})

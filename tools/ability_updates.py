@@ -12,7 +12,8 @@ from dataclasses import dataclass
 from combat_reports import Write, _subject, _typed, array_children, physical_child
 import continuous_values as payload
 from extract_ability_stats import ARRAY, GROUP, nested_window
-from inventory_slots import BUILDS, LEGACY, row_reference
+from inventory_slots import BUILDS, row_reference
+from reflection_enums import statistic, statistic_signature
 from wire_bits import ExactBits, InputError, WireError, parse_array
 
 COMPONENT = "Comp_AbilityStatisticsReplicator"
@@ -54,9 +55,11 @@ class Array:
 
 
 def _layout(build, fields, *, saved=False):
+    signature = statistic_signature(build)
+    if signature is None:
+        return False
     expected = DECLARED.copy()
-    if build in LEGACY and build != "++Ares-Core+release-12.03":
-        expected[14] = expected[14][0], 2902927578
+    expected[14] = expected[14][0], signature.checksum
     if ((build == "++Ares-Core+release-13.01" and len(fields) in (10, 15))
             or (saved and build == "++Ares-Core+release-13.02" and len(fields) == 10)):
         end = 12 if len(fields) == 10 else 17
@@ -140,6 +143,11 @@ class Decoder:
                 if h == 9:
                     _typed(row, None)
                     value = self._array(h, path, data, bits, rows, i)
+                elif h == 14:
+                    code = statistic(self.roster.build, self.fields, data, bits)
+                    if code is None or code != _value(h, row, i, self.roster.resolve):
+                        raise WireError("cast_statistic")
+                    value = Write(i, code)
                 else:
                     value = Write(i, _value(h, row, i, self.roster.resolve))
             items.setdefault(index, {})[h] = value

@@ -1,6 +1,5 @@
 """Spike custody across pawn replacement, proxy changes and tied updates."""
 import contextlib
-import json
 import subprocess
 import sys
 import unittest
@@ -10,7 +9,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from support import (TempDirTestCase, denied_stat, edit_rows, insert_row_copy, linked_output,
-                     read_parquet, refused_symlink, run_cli)
+                     read_parquet, refused_symlink, run_cli, write_manifest, write_rows)
 from wire_fixtures import FIELD_SCHEMA, field_row, packed
 import extract_spike_carrier as spike
 
@@ -159,10 +158,9 @@ class ReconnectedCarrierTests(TempDirTestCase):
 
     def export(self):
         root = self.tmp()
-        (root / "manifest.json").write_text(json.dumps({"players": [
+        write_manifest(root, {"players": [
             {"actor_net_guid": 256, "subject": "reconnected", "character_net_guid": 45530},
-            {"actor_net_guid": 300, "subject": "no-character", "character_net_guid": None}]}),
-            encoding="utf-8")
+            {"actor_net_guid": 300, "subject": "no-character", "character_net_guid": None}]})
 
         def field(time_ms, actor, group, name, value):
             return {"time_ms": time_ms, "packet_id": time_ms, "actor_net_guid": actor,
@@ -175,17 +173,17 @@ class ReconnectedCarrierTests(TempDirTestCase):
                   field(1851838, 256, PLAYER_STATE, "SpawnedCharacter", 0),
                   field(1948245, 256, PLAYER_STATE, "SpawnedCharacter", 45530),
                   field(1948300, 900, BOMB, "Owner", 45530)]
-        pq.write_table(pa.Table.from_pylist(fields, schema=pa.schema([
+        write_rows(root / "fields.parquet", fields, pa.schema([
             ("time_ms", pa.uint32()), ("packet_id", pa.uint32()),
             ("actor_net_guid", pa.uint32()), ("object_net_guid", pa.uint32()),
             ("group_path", pa.string()), ("field_name", pa.string()),
-            ("value_i64", pa.int64()), ("raw_bits", pa.binary())])), root / "fields.parquet")
+            ("value_i64", pa.int64()), ("raw_bits", pa.binary())]))
         actors = [{"time_ms": 66, "actor_net_guid": 1510, "event": "open", "class_path": WRAITH},
                   {"time_ms": 90, "actor_net_guid": 900, "event": "open", "class_path": BOMB},
                   {"time_ms": 290, "actor_net_guid": 950, "event": "open", "class_path": GROUND}]
-        pq.write_table(pa.Table.from_pylist(actors, schema=pa.schema([
+        write_rows(root / "actors.parquet", actors, pa.schema([
             ("time_ms", pa.uint32()), ("actor_net_guid", pa.uint32()),
-            ("event", pa.string()), ("class_path", pa.string())])), root / "actors.parquet")
+            ("event", pa.string()), ("class_path", pa.string())]))
         events = {"group": ["roundStarted", "spikePlanted"], "time1": [50, 250],
                   "metadata": ["5", None]}
         pq.write_table(pa.table(events), root / "events.parquet")
@@ -347,7 +345,7 @@ class ReconnectedCarrierTests(TempDirTestCase):
                     rows = fields.to_pylist()
                     rows.append(dict(rows[1], actor_net_guid=actor, object_net_guid=obj, field_name=name,
                                      group_path=group, **wrong))
-                    pq.write_table(pa.Table.from_pylist(rows, schema=schema), path)
+                    write_rows(path, rows, schema)
                     self.assert_refused(root)
 
     def test_self_instigator_is_allowed_but_self_owner_is_not(self):
@@ -359,10 +357,10 @@ class ReconnectedCarrierTests(TempDirTestCase):
         rows.append(dict(rows[1], actor_net_guid=1510, field_name="Instigator", group_path=WRAITH))
         for row in (rows[1], rows[-1]):
             row.update(raw_bits=b"\xcd\x16", bit_count=16)
-        pq.write_table(pa.Table.from_pylist(rows, schema=schema), path)
+        write_rows(path, rows, schema)
         self.assertEqual(spike.build(root)[0][0]["carrier_pawn_guid"], 1510)
         rows[1].update(raw_bits=None, value_i64=900)
-        pq.write_table(pa.Table.from_pylist(rows, schema=schema), path)
+        write_rows(path, rows, schema)
         with self.assertRaisesRegex(ValueError, "Owner"):
             spike.build(root)
 
@@ -460,7 +458,7 @@ class ReconnectedCarrierTests(TempDirTestCase):
                 if event == "open":
                     actors.append(dict(proxy, event="dormant", time_ms=450))
                 actors.append(dict(proxy, event=event, channel_index=channel, time_ms=500, class_path=path))
-                pq.write_table(pa.Table.from_pylist(actors), root / "actors.parquet")
+                write_rows(root / "actors.parquet", actors)
                 with self.assertRaisesRegex(ValueError, "inconsistent actor class or channel"):
                     spike.build(root)
 
@@ -496,7 +494,7 @@ class ReconnectedCarrierTests(TempDirTestCase):
                 for r in actors:
                     r["packet_id"] = r["time_ms"]
                 actors[2].update(time_ms=time, packet_id=301)
-                pq.write_table(pa.Table.from_pylist(actors), path)
+                write_rows(path, actors)
                 self.assertEqual(spike.build(root)[0][1]["holder_kind"], expected)
 
     def test_equipping_before_ownership_in_the_same_frame_counts_until_cleared(self):
@@ -642,7 +640,7 @@ class ReconnectedCarrierTests(TempDirTestCase):
         rows.append(dict(rows[1], time_ms=1948300, packet_id=1948299, event="close",
                          class_path=None))
         schema = actors.schema.append(pa.field("packet_id", pa.uint32()))
-        pq.write_table(pa.Table.from_pylist(rows, schema=schema), root / "actors.parquet")
+        write_rows(root / "actors.parquet", rows, schema)
         with self.assertRaisesRegex(ValueError, "follows actor close"):
             spike.build(root)
 
@@ -653,7 +651,7 @@ class ReconnectedCarrierTests(TempDirTestCase):
         rows[0]["value_i64"] = -1
         untyped = dict(rows[1], time_ms=150, packet_id=150, value_i64=None)
         for ordered in ([*rows, untyped], [untyped, *rows]):
-            pq.write_table(pa.Table.from_pylist(ordered, schema=table.schema), root / "fields.parquet")
+            write_rows(root / "fields.parquet", ordered, table.schema)
             with self.assertRaisesRegex(ValueError, "SpawnedCharacter is not a u32 NetGUID"):
                 spike.build(root)
 
@@ -684,7 +682,7 @@ class MeasuredCarrierTests(TempDirTestCase):
                   for group, name, h, crc in routes]
         manifest = dict(replay_build="++Ares-Core+release-13.11", net_field_export_groups=groups,
                         players=[dict(actor_net_guid=256, subject="p", character_net_guid=1510)])
-        (self.root / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        write_manifest(self.root, manifest)
         self.actors = [dict(actor_net_guid=a, class_path=path, event="open", channel_index=ch,
                             time_ms=1, packet_id=1) for a, ch, path in
                        [(900, 2, BOMB), (950, 3, WINGMAN), (1510, 4, WRAITH)]]
@@ -698,9 +696,8 @@ class MeasuredCarrierTests(TempDirTestCase):
                                          handle=h, compatible_checksum=crc, raw_bits=raw, bit_count=8 * len(raw)))
 
     def rows(self, *, actors=None, fields=None, outer=1510, label="InventoryComponent", strict=True):
-        pq.write_table(pa.Table.from_pylist(self.actors if actors is None else actors), self.root / "actors.parquet")
-        pq.write_table(pa.Table.from_pylist(self.fields if fields is None else fields, schema=FIELD_SCHEMA),
-                       self.root / "fields.parquet")
+        write_rows(self.root / "actors.parquet", self.actors if actors is None else actors)
+        write_rows(self.root / "fields.parquet", self.fields if fields is None else fields, FIELD_SCHEMA)
         pq.write_table(pa.table({"net_guid": [1700], "path": [label], "outer_net_guid": [outer]}),
                        self.root / "net_guids.parquet")
         return spike.build(self.root, strict=strict)[0]

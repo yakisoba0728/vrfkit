@@ -112,6 +112,7 @@ pub(super) struct Source {
     events: u64,
     children: u64,
     roster: RosterBuilder,
+    shared_roster: bool,
     schedule: Schedule,
     updates: Updates,
     purchases: purchases::Items,
@@ -121,6 +122,13 @@ pub(super) struct Source {
 }
 
 impl Source {
+    pub fn without_roster() -> Self {
+        Self {
+            shared_roster: true,
+            ..Self::default()
+        }
+    }
+
     pub fn observe(&mut self, event: &ReplayEvent<'_>) -> Result<(), Error> {
         if let ReplayEvent::Metadata(metadata) = event {
             if self.layout.is_some() {
@@ -130,7 +138,9 @@ impl Source {
         } else if self.layout.is_none() {
             return Err(Error::Incomplete);
         }
-        self.roster.observe(event)?;
+        if !self.shared_roster {
+            self.roster.observe(event)?;
+        }
         match event {
             ReplayEvent::ContainerEvent(chunk) => {
                 match chunk.group.as_str() {
@@ -220,9 +230,14 @@ impl Source {
         Ok(())
     }
 
-    pub fn finish(mut self, replay: &ReplaySummary) -> Result<History, Error> {
+    pub fn finish(
+        mut self,
+        replay: &ReplaySummary,
+        shared: Option<&super::Roster>,
+    ) -> Result<History, Error> {
         if self.layout.ok_or(Error::Incomplete)?.branch
             != replay.metadata.header.replay_version.branch
+            || self.shared_roster != shared.is_some()
             || self.events != replay.event_chunks
             || self.actors != replay.actor_rows
             || self.fields != replay.field_rows
@@ -232,7 +247,10 @@ impl Source {
         if self.children != self.coverage.children {
             return Err(Error::RoundInfos);
         }
-        let roster = self.roster.finish()?;
+        let roster = match shared {
+            Some(roster) => roster.clone(),
+            None => self.roster.finish()?,
+        };
         self.schedule.prepare();
         for rows in self.before.values_mut() {
             balances::sort(rows);
