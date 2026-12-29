@@ -132,8 +132,8 @@ def _shot(item, counts):
                       plus_2s_press=any(s["plus_2s_press_row_ordinals"] for s in states))
 
 
-def build(source: Export) -> Report:
-    roster, ledger = Roster.read(source), Ledger(STREAMS, METRICS)
+def build(source: Export, *, _sinks=None) -> Report:
+    roster, ledger = Roster.read(source), Ledger(STREAMS, METRICS, sinks=_sinks)
     commands, damage = location.Decoder(roster), combat_stream.decoder(roster)
     kit, shots, points = context.Equipment(roster), [], []
     for kind, records in groupby(_records(source), key=lambda x: x[0]):

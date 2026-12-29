@@ -13,6 +13,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 from concurrent.futures import CancelledError
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
+from functools import partial
 from pathlib import Path
 from typing import Any
 from unicodedata import normalize
@@ -76,6 +77,7 @@ def _signed_int(token: str):
 
 _JSON_TOKENS = re.compile(r'"(?:[^"\\]++|\\.)*+"|[\[\]{}]')
 _NESTING_LIMIT = 512
+_COMPACT = json.JSONEncoder(allow_nan=False, ensure_ascii=True, separators=(",", ":"))
 
 
 def _check_depth(text: str) -> None:
@@ -105,8 +107,9 @@ def loads(raw: str | bytes, *, preserve_negative_zero=False) -> Any:
 
 
 def encoded(obj: Any, *, pretty: bool = False) -> bytes:
-    return (json.dumps(obj, allow_nan=False, ensure_ascii=True, indent=2 if pretty else None,
-                       sort_keys=pretty, separators=None if pretty else (",", ":")) + "\n").encode()
+    text = (json.dumps(obj, allow_nan=False, ensure_ascii=True, indent=2, sort_keys=True)
+            if pretty else _COMPACT.encode(obj))
+    return (text + "\n").encode()
 
 
 def read_document(path: Path) -> dict:
@@ -235,28 +238,43 @@ def write_document(path: Path, data: Mapping) -> str:
     return checksum
 
 
-def write_streams(folder: Path, streams: Mapping[str, Iterable[dict]]) -> tuple[dict, dict]:
+@contextmanager
+def stream_writers(folder: Path, names: Iterable[str]):
+    """Write interleaved evidence directly to a private stage, including empty streams."""
     counts: dict[str, int] = {}
     outputs: dict[str, str] = {}
-    for name, records in streams.items():
-        if not name.isidentifier():
-            raise InputError("invalid stream name")
-        target = folder / (name + ".ndjson")
-        size = 0
-        seal = hashlib.sha256()
-        with target.open("xb") as output:
-            for record in records:
-                if size % 1024 == 0:
-                    check_cancel()
-                if not isinstance(record, dict):
-                    raise InputError("expected a stream record")
-                line = encoded(record)
-                output.write(line)
-                seal.update(line)
-                size += 1
-        counts[name] = size
-        outputs[target.name] = seal.hexdigest()
+    writers = {}
+    with ExitStack() as stack:
+        for name in names:
+            if not name.isidentifier() or name in writers:
+                raise InputError("invalid stream name")
+            target = folder / (name + ".ndjson")
+            writers[name] = stack.enter_context(target.open("xb")), hashlib.sha256()
+            counts[name] = 0
+
+        def append(name: str, record: dict) -> None:
+            if name not in writers or not isinstance(record, dict):
+                raise InputError("expected a stream record")
+            if counts[name] % 1024 == 0:
+                check_cancel()
+            output, seal = writers[name]
+            line = encoded(record)
+            if output.write(line) != len(line):
+                raise InputError("incomplete stream record")
+            seal.update(line)
+            counts[name] += 1
+
+        yield {name: partial(append, name) for name in writers}, counts, outputs
+    outputs.update({name + ".ndjson": seal.hexdigest() for name, (_, seal) in writers.items()})
     check_hashes(folder, outputs)
+
+
+def write_streams(folder: Path, streams: Mapping[str, Iterable[dict]]) -> tuple[dict, dict]:
+    with stream_writers(folder, streams) as (writers, counts, outputs):
+        for name, records in streams.items():
+            append = writers[name]
+            for record in records:
+                append(record)
     return counts, outputs
 
 

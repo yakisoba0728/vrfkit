@@ -1,15 +1,18 @@
 """The shot join retains repeated hits, ambiguous projectiles and negative controls."""
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from tests.support.evidence import Window, export, field, write
 from tests.support.firing import (AMMO, BUCKY, STATE, button, calls, command, firing_export, gear,
                                   point, samples)
 from tests.support.isolated import invoke, read_stream, receipt
-from vrfkit_tools.extract import firing
+from vrfkit_tools.extract import firing, write_view
 from vrfkit_tools.parquet import Export
 from vrfkit_tools.parquet.firing_geometry import interval
+from vrfkit_tools.wire import InputError
 
 
 class FiringTests(unittest.TestCase):
@@ -144,6 +147,45 @@ class FiringTests(unittest.TestCase):
         self.assertEqual(report.counts["input_state_errors"], 1)
         self.assertEqual(report.counts["rejected"], 1)
         self.assertEqual(report.counts["body_edges"], 0)
+
+    def test_staged_firing_matches_in_memory_streams_and_drops_completed_rows(self):
+        root = firing_export(self.root)
+        expected = firing.build(Export.open(root))
+        target = root.parent / "published"
+        original = firing._inputs
+
+        def after_commands(source, roster, ledger):
+            self.assertGreater(ledger.counts["commands"], 0)
+            self.assertFalse(any(ledger.streams.values()))
+            self.assertFalse(target.exists())
+            return original(source, roster, ledger)
+
+        with patch.object(firing, "_inputs", after_commands):
+            write_view(root, view="firing", out=target)
+        self.assertEqual(receipt(target)["counts"], expected.counts)
+        for name, rows in expected.streams.items():
+            text = "".join(json.dumps(row, separators=(",", ":"), allow_nan=False) + "\n" for row in rows)
+            self.assertEqual((target / (name + ".ndjson")).read_bytes(), text.encode(), name)
+
+    def test_interrupt_after_first_command_rolls_back_all_streams(self):
+        root = firing_export(self.root)
+        target = root.parent / "interrupted"
+        before = set(root.parent.iterdir())
+        with patch.object(firing, "_inputs", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            write_view(root, view="firing", out=target)
+        self.assertEqual(set(root.parent.iterdir()), before)
+
+    def test_rewritten_stream_is_rejected_before_publication(self):
+        root = firing_export(self.root)
+        target = root.parent / "result"
+
+        def change():
+            stage, = root.parent.glob(".vrfkit-*/result")
+            (stage / "commands.ndjson").write_bytes(b"{}\n")
+
+        with self.assertRaisesRegex(InputError, "evidence changed"):
+            write_view(root, view="firing", out=target, _verify=change)
+        self.assertFalse(target.exists())
 
     def test_inverted_or_duplicate_movement_order_refuses_bracket(self):
         self.assertEqual(self.read(movement=list(reversed(samples()))).counts["movement_brackets"], 0)
