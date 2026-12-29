@@ -1,6 +1,12 @@
 [workspace]
 resolver = "3"
-exclude = ["vendor/oozextract"]
+exclude = [
+    "vendor/oozextract",
+    "crates/vrf-synth-suite",
+    "crates/vrfkit-py",
+    "crates/vrfkit-ffi",
+    "crates/vrf-resilience-tests",
+]
 members = ["crates/*", "dev/vrf-testkit", "tools/extract_component_classes"]
 
 [workspace.package]

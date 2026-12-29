@@ -1,12 +1,15 @@
 [workspace]
 resolver = "3"
 
+[workspace.package]
+license = "Apache-2.0"
+
 [package]
 name = "vrfkit-py"
 version = "0.1.0-alpha.1"
 edition = "2024"
 rust-version = "1.86"
-license = "Apache-2.0"
+license.workspace = true
 publish = false
 description = "In-process Python bindings for the vrfkit replay reader"
 

@@ -118,7 +118,7 @@ fn static_messages_cover_every_code_and_unknown_values() {
 #[test]
 fn path_guards_corruption_and_no_error_disclosure() {
     let dir = TestDir::temp();
-    let file = dir.join("secret-비공개.vrf");
+    let file = dir.join("secret-\u{BE44}\u{ACF5}\u{AC1C}.vrf");
     let name = CString::new(file.to_str().unwrap()).unwrap();
     type Call = unsafe fn(*const c_char, *mut VrfkitBuffer) -> VrfkitStatus;
     // SAFETY: The test provides null or live C strings and exclusive slots.

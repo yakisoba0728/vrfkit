@@ -46,7 +46,7 @@ vrfkit inspect  <file.vrf> [--redact-identifiers] [--json]
 vrfkit validate <file.vrf> [--diagnostics]
 vrfkit gameplay <file.vrf> [--json]
 vrfkit diag     <file.vrf> [--json <path>] [--include-payloads]
-vrfkit vrfview  <file.vrf> [--sample-hz <rate>] [--gzip]
+vrfkit vrfview  <file.vrf> [--sample-hz <rate>] [--gzip] [--out <file> [--force]]
 vrfkit export   <file.vrf> --out <dir> [--checkpoints] [--low-resource] [--progress] [--cancel-file <path>]
 vrfkit --help | -h       # also `vrfkit <subcommand> --help`
 vrfkit --version | -V    # also `vrfkit <subcommand> --version`
@@ -938,7 +938,12 @@ Take only the layer you need. Every crate is `#![forbid(unsafe_code)]`, and
 | Field decoder + nested arrays + type overlay + effects | `vrf-decode` | `array` `effect` `overlay` `structs` |
 | Movement decoder | `vrf-movement` | none |
 | Parquet writer | `vrf-export` | `parquet`, `fields`, `movement`, `actors`, `net-guids`, `events`, `partials`, `checkpoint-context`. Optional `snappy` enables reading that codec when Parquet is present |
-| Main/checkpoint reader and CLI | `vrfkit` | `export` (default, adds Parquet and `vrfview`, optional for the reader) |
+| Main/checkpoint reader and CLI | `vrfkit` | `export` (default, adds Parquet and `vrfview-gzip`), `vrfview`, `vrfview-gzip`, `vrfview-browser` |
+| Browser WebAssembly worker binding (`@vrfkit/browser`) | `vrfkit-wasm` | none (`vrfkit/vrfview-browser`) |
+| Standalone native Python ABI3 SDK (`vrfkit`) | `vrfkit-py` | standalone workspace |
+| Standalone panic-safe C ABI v1 library (`libvrfkit_ffi`) | `vrfkit-ffi` | standalone workspace |
+| Standalone open-source synthetic `.vrf` E2E & benchmark suite | `vrf-synth-suite` | standalone workspace |
+| Standalone deterministic parser boundary & mutation suite | `vrf-resilience-tests` | standalone workspace |
 
 Every enabled Parquet writer compresses with ZSTD. For packages with features,
 CI compiles the core-only build and each feature alone, a matrix derived from `cargo
@@ -1600,6 +1605,36 @@ python tools/minimap.py --export match-export --maps maps.json
 | `aggregate_matches.py` | Aggregate verified role rates (`win`, `plant`, `post_plant`, `retake`, `half`) across multiple `--gameplay-json` or `--match-report` inputs into count-only `vrfkit.aggregate` or `vrfkit.compare` v1 JSON without modifying or exposing source paths. |
 | `extract_ultimate_balance.py` | Use `--export-dir DIR --out-dir DIR [--with-checkpoints]` for point writes, balance steps, active spans, native uses and saved comparisons. The zero origin is conditional. |
 | `extract_wall_paths.py` | Use `--export DIR --out FILE [--with-directions]` for accepted wall points, rejected observations and optional yaw comparisons. |
+| `patch_onboard.py` | Compare two patch snapshots or exports across schema, handle, checksum and route guards and emit a disabled review scaffold (`vrfkit.patch_onboard` v1). |
+| `patch_drift_matrix.py` | Run chronological cross-build and regional drift comparisons across historical patch transitions. |
+| `client_ability_specs.py` | Static ability measurements, tuning, slot provenance and registration evidence lookup. |
+| `reflection_arrays.py` | Sparse property or RPC arrays, edits, outcomes and slot modifiers across all measured builds. |
+| `reflection_enums.py` | Versioned numeric enum codes, field spelling, width and padding checks. |
+| `reflection_events.py` | Event chunks, round observations and checkpoint positions. |
+| `reflection_ground.py` | Bounded ground fragment deltas and geometry. |
+| `reflection_instances.py` | Ordered actor streams, instance calls, properties and retained windows. |
+| `reflection_methods.py` | Whole declared RPC call envelopes and supplied argument handles. |
+| `reflection_preserved.py` | Whole and trailing retained gameplay-effect windows. |
+| `reflection_properties.py` | Scalar writes, static indices, scores, streaks and object references. |
+| `reflection_schema.py` | Branch, stream, receiver, owner and declaration guards. |
+| `reflection_values.py` | Exact primitive replication windows and bounded sparse update deltas. |
+| `ability_lineage.py` | Ability ownership, two-hop `Instigator` chains and split roles. |
+| `combat_damage.py` | Ability-causer damage broadcasts separated from projectile cues. |
+| `combat_evidence.py` | Opt-in combat claims, attribution, sparse reports and checked notifications. |
+| `combat_falls.py` | Lethal fall attribution and same-life comparison evidence. |
+| `combat_snapshots.py` | Independent checkpoint property and K/D/A comparisons. |
+| `extract_effect_phases.py` | Receiver histories, commands and observed ability activation windows. |
+| `extract_item_custody.py` | Physical weapon generations, transfers, storage, pulls and optional input joins. |
+| `projectile_contacts.py` | Projectile bounces, predictions, sound and checked placement or damage witnesses. |
+| `ultimate_evidence.py` | Measured ultimate point changes, conditional accounting, uses and reward evidence. |
+| `ultimate_orbs.py` | Ultimate orb delivery pairs, hold outcomes and reciprocal orb receipts. |
+| `ultimate_rewards.py` | Sparse `TrackedRewards` edits, pulses, independent loss streaks and refusals. |
+| `ultimate_signals.py` | Low-level combat and objective action signal collectors. |
+| `tactical_metrics.py` | Anonymous evidence-based tactical metrics (KAST, ADR, HS%, opening duels, clutches, multikills, economy tiers and site rates) from gameplay JSON or match reports. |
+| `match_summary_card.py` | Bilingual (EN/KO) anonymous scoreboard cards, round strips, killfeeds and economy sparklines in Markdown, HTML, ANSI or JSON. |
+| `export_formats.py` | Export anonymous normalized match tables (`matches`, `rounds`, `players`, `kills`, etc.) to CSV, NDJSON or SQLite with SQL views. |
+| `replay_diff.py` | Anonymous structural regression comparator for `gameplay`, `vrfview` (plain/gzip) and `match-report` outputs. |
+| `map_analytics.py` | 2D spatial heatmap grid binning, opening-duel hotspots, plant distributions and standalone colorblind-safe SVG renderer. |
 
 The section observations, section timeline, healing, player effects and
 `extract_input_events.py --include-events` commands stage large JSON arrays as
@@ -1783,8 +1818,8 @@ counters match ([resource comparisons](RESOURCE_BENCHMARKS.md)).
 
 See [CONTRIBUTING.md](../CONTRIBUTING.md#before-you-open-a-pr) for local
 and CI checks. On 64-bit targets the default workspace suite includes
-1956 Rust tests (Linux), 1936 Rust tests (Windows) or 1950 Rust tests (other Unix).
-The tools suite has 5495 Python tests. Run the example tests separately with
+2280 Rust tests (Linux), 2261 Rust tests (Windows) or 2274 Rust tests (other Unix).
+The tools suite has 6076 Python tests. Run the example tests separately with
 `cargo +1.86.0 test -p vrfkit --examples --locked`.
 
 Keep Rust source and comments ASCII for compatibility with Windows

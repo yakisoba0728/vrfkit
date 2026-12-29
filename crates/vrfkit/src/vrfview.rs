@@ -250,6 +250,7 @@ struct Source {
 impl Source {
     fn new() -> Self {
         Self {
+            economy: economy::Builder::without_roster(),
             firing: firing::Builder::recording_refusals(),
             ..Self::default()
         }
@@ -350,10 +351,13 @@ impl Source {
         let lives = self.lives.finish(r)?;
         out.lives(&players, &lives);
 
+        let roster = game.roster.clone();
+
         Ok(Prepared {
             movement: self.movement,
             lives,
             builders: Builders {
+                roster,
                 economy: self.economy,
                 ultimates: self.ultimates,
                 abilities: self.abilities,
@@ -385,6 +389,7 @@ struct Prepared {
 }
 
 struct Builders {
+    roster: Roster,
     economy: economy::Builder,
     ultimates: ultimates::Builder,
     abilities: abilities::Builder,
@@ -403,7 +408,7 @@ struct Histories {
 impl Builders {
     fn finish(self, r: &ReplaySummary, has_rounds: bool) -> Result<Histories, Error> {
         Ok(Histories {
-            economy: self.economy.finish(r)?,
+            economy: self.economy.finish_with_roster(r, &self.roster)?,
             ultimates: self.ultimates.finish(r, ultimates::Origin::FirstWrite)?,
             abilities: has_rounds.then(|| self.abilities.finish(r)).transpose()?,
             blinds: self.blinds.finish(r)?,

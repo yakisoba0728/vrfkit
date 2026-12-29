@@ -449,7 +449,8 @@ class ReplayDiffTests(TempDirTestCase):
         for expected, value in enumerate((doc, changed, {"bad": NAME})):
             write(self.b, value)
             run = subprocess.run([sys.executable, "-W", "error", diff.__file__, self.a, self.b],
-                                 capture_output=True, text=True, check=False)
+                                 capture_output=True, text=True, encoding="utf-8", errors="replace",
+                                 check=False)
             self.assertEqual(run.returncode, expected, run.stderr)
             for token in CANARIES:
                 self.assertNotIn(token, run.stdout + run.stderr)

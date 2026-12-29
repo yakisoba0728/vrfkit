@@ -138,7 +138,7 @@ class Drift(TempDirTestCase):
         result = report(before, after)
         self.assertEqual([r["outside_observed"] for r in result["enum_codes"]], [False, True])
         self.assertEqual(result["new_unparsed"][0]["kind"], "rpc")
-        self.assertEqual(len(p.enums()), 77)
+        self.assertEqual(len(p.enums()), 102)
 
 
 class Gates(TempDirTestCase):

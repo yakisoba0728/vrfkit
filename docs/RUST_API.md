@@ -416,7 +416,7 @@ counts with different meanings.
 | API | Scope at this revision |
 |---|---|
 | `wire::Route::ALL` | Deprecated fixed array of the original 31 routes. Code denying deprecations must migrate. |
-| `wire::Route::SUPPORTED` or `Route::all()` | Slice or iterator over all 55 supported reader routes. `Routes::ALL` is the corresponding selection. |
+| `wire::Route::SUPPORTED` or `Route::all()` | Slice or iterator over all 56 supported reader routes. `Routes::ALL` is the corresponding selection. |
 | [Measured array routes](DATA.md#structured-array-children) | 18 export expansions with [build-specific admission](LEGACY_BUILD_SUPPORT.md#measured-array-routes). Reader selection leaves them unchanged. |
 
 `with_wire_routes` replaces the earlier selection for both the main stream

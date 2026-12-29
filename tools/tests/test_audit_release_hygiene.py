@@ -94,9 +94,9 @@ class LicenseTests(unittest.TestCase):
     def setUp(self):
         self.files = {path.relative_to(REPO).as_posix(): path.read_text(encoding="utf-8")
                       for pattern in ("Cargo.toml", "Cargo.lock", "LICENSE", "NOTICE.md",
-                                      "crates/*/Cargo.toml", "crates/*/NOTICE.md", "crates/*/LICENSE",
-                                      "tools/*/Cargo.toml", "dev/*/Cargo.toml", "vendor/*/Cargo.toml",
-                                      "vendor/*/LICENSE")
+                                      "crates/*/Cargo.toml", "crates/*/Cargo.lock", "crates/*/NOTICE.md",
+                                      "crates/*/LICENSE", "tools/*/Cargo.toml", "dev/*/Cargo.toml",
+                                      "vendor/*/Cargo.toml", "vendor/*/LICENSE")
                       for path in REPO.glob(pattern)}
 
     def test_current_notices_and_local_manifests_agree(self):

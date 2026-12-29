@@ -206,7 +206,7 @@ A route also requires the matching layout in the input. For instance, an
 unexpanded array. Check [blind coverage](docs/BLINDS.md) before counting
 observations.
 
-The Rust reader separately offers [55 opt-in wire routes](docs/RUST_API.md#declaration-checked-wire-values)
+The Rust reader separately offers [56 opt-in wire routes](docs/RUST_API.md#declaration-checked-wire-values)
 through `ReadOptions::with_wire_routes` or `with_wire_values(true)`. Iterate
 `Route::all()` for the current set. Deprecated `Route::ALL` retains 31. These
 observations accompany field rows and have their own counters.
@@ -251,9 +251,9 @@ preserves selected values and row order. It does not infer gameplay events.
 
 **Test suites.** On 64-bit targets, a local
 `cargo +1.86.0 test --workspace --locked` run passed
-**1956 Rust tests (Linux)** with zero failures or ignored tests. Platform
-gates select **1936 Rust tests (Windows)** and **1950 Rust tests (other Unix)**.
-The full Python suite has **5495 Python tests**. The
+**2280 Rust tests (Linux)** with zero failures or ignored tests. Platform
+gates select **2261 Rust tests (Windows)** and **2274 Rust tests (other Unix)**.
+The full Python suite has **6076 Python tests**. The
 [documentation guard](tools/check_docs.py) measures the suites on the
 current platform. Run [the example tests](CONTRIBUTING.md) separately.
 
