@@ -5,20 +5,17 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Unreal Engine replication: packets, bunches, and content-block framing"
+description = "VALORANT packet transforms, framing, bunch reassembly, channel admission, and replication blocks"
+
+[lints]
+workspace = true
 
 [dependencies]
-vrf-bitio = { workspace = true }
-vrf-transform = { workspace = true }
-# Direct path: only a direct entry can turn the checkpoint default off.
-vrf-schema = { path = "../vrf-schema", default-features = false }
+vrf-base = { workspace = true }
+vrf-data = { workspace = true }
+vrf-records = { workspace = true }
+smallvec = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
 vrf-testkit = { workspace = true }
-
-# `diagnostics` is a no-op kept for dependents that name it: the event log is
-# always built.
-[features]
-default = ["diagnostics"]
-diagnostics = []

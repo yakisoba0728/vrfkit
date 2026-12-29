@@ -1,0 +1,19 @@
+[package]
+name = "vrf-records"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Net-field schema registry, packet views, snapshot declarations, and decoded row types"
+
+[lints]
+workspace = true
+
+[dependencies]
+vrf-base = { workspace = true }
+smallvec = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+vrf-testkit = { workspace = true }

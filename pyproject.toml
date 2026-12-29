@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vrfkit-tools"
+version = "0.9.0"
+description = "Typed Python analytics, review, bridge, and maintenance toolkit for vrfkit"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+parquet = [
+    "pyarrow>=15.0.2",
+    "numpy>=1.26.4",
+]
+
+[project.scripts]
+vrfkit-tools = "vrfkit_tools.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["vrfkit_tools*"]
+
+[tool.setuptools.package-data]
+vrfkit_tools = ["py.typed", "contracts/*.json"]

@@ -5,47 +5,39 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Rust reader API and CLI for inspecting, validating, and exporting VALORANT replays"
+description = "Rust replay decoding facade, multi-layer API, and CLI for VALORANT .vrf files"
+
+[lints]
+workspace = true
 
 [[bin]]
 name = "vrfkit"
 path = "src/main.rs"
 
 [features]
-# Only the default `export` adds CLI exporters and the Parquet writer graph.
-# The viewer library can project JSON independently, with opt-in gzip or a
-# bounded browser reader. All configurations retain the core reader and CLI.
 default = ["export"]
-vrfview = ["dep:serde", "dep:serde_json"]
-vrfview-gzip = ["vrfview", "dep:flate2"]
-vrfview-browser = ["vrfview"]
-export = [
-    "vrfview-gzip",
-    "vrf-export/fields",
-    "vrf-export/movement",
-    "vrf-export/actors",
-    "vrf-export/net-guids",
-    "vrf-export/events",
-    "vrf-export/partials",
-    "vrf-export/checkpoint-context",
-]
+export = ["vrfview-gzip", "dep:vrf-export"]
+vrfview = ["dep:vrf-view"]
+vrfview-gzip = ["vrfview", "vrf-view/gzip"]
+vrfview-browser = ["vrfview", "vrf-view/browser", "vrf-engine/browser"]
 
 [dependencies]
-vrf-bitio = { workspace = true }
-vrf-container = { workspace = true }
-vrf-schema = { workspace = true }
+vrf-base = { workspace = true }
+vrf-data = { workspace = true }
+vrf-container = { workspace = true, features = ["oodle"] }
+vrf-records = { workspace = true }
 vrf-net = { workspace = true }
-vrf-export = { workspace = true }
-vrf-frame = { workspace = true }
-vrf-movement = { workspace = true }
 vrf-decode = { workspace = true }
+vrf-engine = { workspace = true }
+vrf-game = { workspace = true }
+vrf-view = { workspace = true, optional = true }
 smallvec = { workspace = true }
 thiserror = { workspace = true }
-# Identify previous exports and serialize vrfview bundles.
-flate2 = { version = "1", optional = true, default-features = false, features = ["rust_backend"] }
-serde = { version = "1", features = ["derive"], optional = true }
-serde_json = { version = "1", optional = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+vrf-engine = { workspace = true, features = ["native"] }
+vrf-export = { workspace = true, optional = true }
 
 [dev-dependencies]
 vrf-testkit = { workspace = true }
-vrf-transform = { workspace = true }
+serde_json = { workspace = true }
