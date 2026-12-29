@@ -945,6 +945,7 @@ mod tests {
     #[derive(Default)]
     pub(super) struct TestSink {
         fields: Vec<(u32, u32)>,
+        field_debug: Option<String>,
         rpcs: Vec<(u32, u32)>,
         stream_failures: Vec<StreamFailure>,
         unresolved_payloads: Vec<(StreamFailure, Vec<u8>)>,
@@ -975,8 +976,11 @@ mod tests {
     }
 
     impl FieldSink for TestSink {
-        fn on_field(&mut self, handle: u32, bit_count: u32, _reader: BitReader<'_>) {
+        fn on_field(&mut self, handle: u32, bit_count: u32, reader: BitReader<'_>) {
             self.fields.push((handle, bit_count));
+            if let Some(debug) = &mut self.field_debug {
+                *debug = format!("{reader:?}");
+            }
         }
         fn on_rpc(&mut self, handle: u32, bit_count: u32, _reader: BitReader<'_>) {
             self.rpcs.push((handle, bit_count));
@@ -2219,6 +2223,61 @@ mod tests {
                 .expect("the transform is bijective");
         }
         wire
+    }
+
+    #[test]
+    fn field_reader_debug_does_not_include_previous_block_bytes() {
+        let mut bits = vec![false];
+        bits.int_packed(3);
+        bits.int_packed(1);
+        bits.push(true);
+        bits.int_packed(0);
+        let wire = wire_for_short_decoded(&pack(&bits), bits.len(), 2);
+        let observe = |scratch| {
+            let run = decode_block(
+                &wire,
+                bits.len() as u64,
+                bits.len(),
+                None,
+                scratch,
+                TestSink {
+                    field_debug: Some(String::new()),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(run.sink.fields, [(2, 1)]);
+            run.sink.field_debug.unwrap()
+        };
+        let fresh = observe(Vec::new());
+        assert!(!fresh.is_empty());
+        assert_eq!(observe(vec![0xff; 32]), fresh);
+    }
+
+    #[test]
+    fn scratch_tail_cannot_complete_a_truncated_field_length() {
+        let mut bits = vec![false]; // property checksum
+        bits.int_packed(3);
+        bits.int_packed(128);
+        bits.truncate(1 + 8 + 8 + 3); // only three bits of the second length byte
+        let wire = wire_for_short_decoded(&pack(&bits), bits.len(), 2);
+        for scratch in [Vec::new(), vec![0; 32], vec![0xff; 32]] {
+            let Run { stats, sink, .. } = decode_block(
+                &wire,
+                bits.len() as u64,
+                bits.len(),
+                None,
+                scratch,
+                TestSink::default(),
+            );
+            assert!(sink.fields.is_empty());
+            assert_eq!(stats.skipped_bits, 20);
+            let [failure] = sink.stream_failures.as_slice() else {
+                panic!("expected a single truncated length");
+            };
+            assert_eq!(failure.cause, StreamFailureCause::ReadError);
+            assert_eq!(failure.record_handle, Some(2));
+            assert_eq!((failure.consumed_bits, failure.remaining_bits), (17, 3));
+        }
     }
 
     #[test]

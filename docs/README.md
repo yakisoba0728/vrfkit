@@ -39,6 +39,8 @@ Measurements refer to the builds, inputs and revisions named beside them.
 | [`LIVES.md`](LIVES.md) | Body-specific life numbers, reset poses, revivals and temporary-death episodes |
 | [`CONNECTIONS.md`](CONNECTIONS.md) | Reconstruct connection changes and check owner views, conflicting observations, AFK evidence and the first side switch |
 | [`REPLAY_EVIDENCE.md`](REPLAY_EVIDENCE.md) | How to compare damage, firing rays, ability costs, healing, target IDs and effect lifetimes |
+| [`REVIEW_V1_CONTRACT.md`](REVIEW_V1_CONTRACT.md) | Reconciled review v1 16-family schema, caps, custody links, leakage gate and allowlisted gameplay text |
+| [`MODE_INTAKE.md`](MODE_INTAKE.md) | Mode intake verification checklist and holdout gates for Bomb, Swiftplay and candidate future rulesets |
 
 A runnable Python read of an export is in
 [`examples/summarize_fields.py`](examples/summarize_fields.py).

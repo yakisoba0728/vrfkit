@@ -41,7 +41,7 @@ The checked-in JSON facts list 19 primary recipes and 12 controls. Tests generat
 | Family | Recipes | Key probes |
 | --- | --- | --- |
 | S1 | `s1`, `no-reviver` | Exact 480/481 ms follow-ups, invalid first observations, replacement, close, correction order, 500 cm vertical jump, 1,000/1,001 ms gaps, two deaths and revival at one clock, last tick, valid target without a known caster |
-| S2 | `s2`, `duel`, `lag`, `reuse` | Opposed and friendly falls, a verified scout owner, delayed post-death attack, competing type 3/4 assist evidence, forward 0–50 ms ledger and symmetric 100 ms visual attachment, shared lethal observation and self-contact |
+| S2 | `s2`, `duel`, `lag`, `reuse` | Opposed and friendly falls, a verified scout owner, delayed post-death attack, competing type 3/4 assist evidence, forward 0-50 ms ledger and symmetric 100 ms visual attachment, shared lethal observation and self-contact |
 | S3 | `s3`, `reopen`, `section-invalid` | Direct and proxy custody, competing writes at 44,100 ms, expiry and a new plant, half-defuse, zero versus missing section, invalid section, timeout and reverse lookup |
 | S4 | `s4`, `rival-armor` | Pre-bind zero, unobserved ammo, reload, handoff, replacement, Plasma life and pool, contradictory attached sections, reward words, held/acquired ultimate points, side switch and paired grant |
 | S5 | `s5`, `rays`, `sparse-ray` | Equal-time casts and cleared array, fourth blind and same-source refresh, empty/populated patches, wall and screen transforms, smoke and zone, predictions, projectile movement and collision cues, sparse shot vectors |
@@ -60,9 +60,11 @@ The checked-in JSON facts list 19 primary recipes and 12 controls. Tests generat
 
 ### Privacy
 
-Use redacted inspection. The raw `validate` and `diag` commands echo the input argument on stderr and diagnostic JSON can identify the file. Tests run them on a byte-identical relative `input.vrf` inside the private temporary directory, then scan stdout, stderr and inflated viewer data for the canaries. A separate direct-path probe accounts for the known echoes and rejects additional disclosure. Full exports contain the invented identifiers needed for joins. Keep exports, logs and replays ephemeral.
+Use `--redact-identifiers` for inspection, validation and diagnostics. The S5 and S8 gates pass the marked input path directly to `validate` and `diag`, check stdout and stderr independently, then scan decoded JSON strings. Schema v4 must retain the aggregates and report `[redacted]` in `file`, `branch` and each `group_path`. Full exports contain the invented identifiers needed for joins. Keep exports, logs and replays ephemeral.
 
-To verify a change to the shipping CLI, run the direct-path audit after building the binaries. This command returns a failing exit status while any of the known echoes remain. The audit prints only a count.
+Unflagged reports still echo the supplied filename. The suite uses a byte-identical relative `input.vrf` inside the private temporary directory and checks for additional disclosures. For comparisons with a binary that predates both flags, pass `--legacy-aliases` before the generator and consumer paths to `tests/conformance.py`. The normal test gate always requires direct redaction.
+
+The separate private probe below deliberately omits the flags and prints only a count. It exits nonzero on any raw disclosure. Three echoes are expected for the legacy output contract.
 
 ```bash
 "$PYTHON" -B "$suite/tests/conformance.py" --audit-raw-paths "$bin/vrf-synth" "$bin/synth-consumer"

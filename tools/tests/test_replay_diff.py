@@ -115,6 +115,70 @@ class ReplayDiffTests(TempDirTestCase):
             self.assertEqual(changes[f"players[{i}].observed.{key}"]["delta"], -1)
         self.assertIn("rounds[0].deaths.count", changes)
 
+    def test_self_and_known_team_kills_have_no_enemy_or_assist_credit(self):
+        for friendly in (False, True):
+            doc = gameplay()
+            if friendly:
+                for player in doc["players"]:
+                    player["team"] = "Blue"
+            else:
+                doc["deaths"][0]["killer"] = doc["deaths"][0]["victim"]
+            totals, _ = diff.ledger(doc)
+            self.assertEqual(sum(p["kills"] for p in totals.values()), 0)
+            self.assertEqual(sum(p["deaths"] for p in totals.values()), 1)
+            self.assertEqual(sum(p["assists"] for p in totals.values()), 0)
+
+    def test_unresolved_actor_and_unlinked_assist(self):
+        doc = gameplay()
+        doc["deaths"][0].update(observation_index=None)
+        doc["deaths"][0]["killer"]["status"] = "ambiguous_player_state"
+        totals, _ = diff.ledger(doc)
+        self.assertEqual(sum(p["kills"] + p["assists"] for p in totals.values()), 0)
+
+    def test_viewer_round_and_event_positions_follow_tolerances(self):
+        doc = viewer()
+        doc["rounds"] = [dict(start=1, live=10, post=80, end=100, winner="Blue")]
+        doc["events"][0].update(at=[10, 0, 100], p=1)
+        self.files(doc)
+        doc["rounds"][0]["live"] += 1
+        doc["events"][0]["at"][1] = -3
+        write(self.b, doc)
+        self.compare("--time-tol-ms", 1, "--pos-tol-cm", 3, code=0)
+        self.assertEqual(set(self.compare()), {"rounds[0].live", "events[0].at.y"})
+        doc["events"][0]["p"] = 99887766
+        write(self.b, doc)
+        self.assertEqual(self.compare()["events[0].p"], {"field": "events[0].p"})
+
+    def test_changed_holder_key_is_never_published(self):
+        doc = self.files(gameplay())
+        doc["custody"] = [dict(round_number=1, owner_net_guid=44)]
+        self.files(doc)
+        doc["custody"][0]["owner_net_guid"] = 99887766
+        write(self.b, doc)
+        self.assertEqual(self.compare()["rounds[0].custody[0].owner_net_guid"],
+                         {"field": "rounds[0].custody[0].owner_net_guid"})
+
+    def test_reward_changes_do_not_reveal_payload_or_name(self):
+        doc = gameplay()
+        doc["rewards"] = [dict(first_ms=0, last_ms=100, word_bits=[1])]
+        self.files(doc)
+        doc["rewards"][0].update(reward_name=NAME, word_bits=[99887766])
+        write(self.b, doc)
+        changes = self.compare()
+        self.assertEqual(set(changes), {"rewards[0].reward_name", "rewards[0].word_bits"})
+        self.assertTrue(all(list(value) == ["field"] for value in changes.values()))
+
+    def test_viewer_states_and_auxiliary_vectors(self):
+        doc = viewer()
+        doc["states"] = [dict(t=1, p=1, weapon=None)]
+        doc["events"][0]["extraVectors"] = [[1, 2, 3]]
+        self.files(doc)
+        doc["states"][0].update(t=2, weapon=NAME)
+        doc["events"][0]["extraVectors"][0][2] = 7
+        write(self.b, doc)
+        self.assertEqual(set(self.compare("--time-tol-ms", 1, "--pos-tol-cm", 4)), {"states[0].weapon"})
+        self.assertEqual(set(self.compare()), {"states[0].t", "states[0].weapon", "events[0].extraVectors[0].z"})
+
     def test_unmatched_assist_is_not_credit(self):
         doc = self.files(gameplay())
         doc["kill_data"][0]["matched_death"] = None

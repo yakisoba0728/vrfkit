@@ -208,6 +208,48 @@ class ExportTests(TempDirTestCase):
         self.assertEqual(rows.fetchall(), [(1, 1), (2, 1)])
         self.assertEqual(db.execute("SELECT sum(trades),sum(kills) FROM v_round_summary").fetchone(), (2, 4))
 
+    def test_null_assists_and_absent_economy_preserve_the_fatal_row(self):
+        (self.directory / "economy.ndjson").unlink()
+        self.report["economy"] = None
+        stream(self.directory / "match.json", [self.report])
+        file = self.directory / "contacts.ndjson"
+        contacts = [json.loads(line) for line in file.read_bytes().splitlines()]
+        contacts[1]["assists"] = None
+        stream(file, contacts)
+        db = self.database(reports=True)
+        self.assertEqual(db.execute("SELECT count(*) FROM kills").fetchone(), (2,))
+        self.assertEqual(db.execute("SELECT count(*) FROM assists").fetchone(), (0,))
+        self.assertEqual(db.execute("SELECT count(*) FROM economy").fetchone(), (0,))
+
+    def test_inline_gameplay_snapshot_uses_session_slots(self):
+        self.doc["economy"] = [dict(round_number=42, player_state_net_guid=ACTORS[2],
+                                    start_money=None, end_money=0, subject=PRIVATE)]
+        self.save()
+        db = self.database()
+        self.assertEqual(db.execute("SELECT * FROM economy").fetchall(),
+                         [(1, 1, 1, 3, None, 0, None, None, None)])
+
+    def test_wrong_economy_build_is_rejected(self):
+        (self.directory / "economy.ndjson").unlink()
+        self.report["replay_build"] = "one"
+        stream(self.directory / "match.json", [self.report])
+        stream(self.directory / "economy.json", [dict(build="two", round_snapshots=[])])
+        self.invoke(reports=True, success=False)
+
+    def test_self_kill_without_team_cannot_create_assist_credit(self):
+        self.doc["players"][0]["team"] = None
+        death = self.doc["deaths"][0]
+        death["victim"] = death["killer"]
+        self.save()
+        db = self.database()
+        self.assertEqual(db.execute("SELECT sum(kills),sum(deaths),sum(assists) FROM v_player_kda").fetchone(),
+                         (0, 1, 0))
+
+    def test_ambiguous_observation_is_not_credit(self):
+        self.doc["deaths"][0]["kill_data_status"] = "ambiguous"
+        self.save()
+        self.assertEqual(self.database().execute("SELECT * FROM assists").fetchall(), [])
+
     def test_missing_optional_fields(self):
         stream(self.source, [{"players": [{"actor_net_guid": 123}], "rounds": [{}]}])
         db = self.database()

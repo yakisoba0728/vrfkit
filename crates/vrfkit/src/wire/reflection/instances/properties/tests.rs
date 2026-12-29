@@ -264,3 +264,208 @@ fn nested_component_and_native_hole_require_the_registered_actor_and_local_group
     set_field(&mut c, 2, 2, b.name, b.compatible_checksum);
     assert_eq!(run(&c), Err(Error::Declaration));
 }
+
+fn role_packet<'a>(
+    cache: &'a NetGuidCache,
+    fields: &'a [FieldRecord],
+    actors: &'a [ActorRecord],
+) -> crate::ReplayRecords<'a> {
+    let mut packet = batch(&[], &[]);
+    packet.schema = PacketSchema(cache);
+    packet.fields = fields;
+    packet.actors = actors;
+    packet
+}
+
+#[test]
+fn role_controls_distinguish_scope_pair_projection_code_and_lifetime() {
+    use super::super::{
+        RoleProof::{Accepted, AmbiguousOpen, Code, Declaration, MissingOpen, Projection, Width},
+        RoleSource::Control,
+    };
+    let b = binding("DescentBox_v5", 3);
+    let (mut c, mut open, row) = context(b, &[1], 3);
+    open.packet_id = row.packet_id;
+    let mut close = open.clone();
+    close.event = "dormant";
+    let mut reader = decoder("13.11").roles(Scope::Main);
+    let mut invalid = row.clone();
+    invalid.raw_bits.as_mut().unwrap()[0] = 2;
+    let mut wrong_width = row.clone();
+    wrong_width.bit_count = 2;
+    let mut projected = row.clone();
+    projected.value = crate::FieldValue::I64(1);
+    let fields = [row.clone(), invalid, wrong_width, projected];
+    reader
+        .packet(role_packet(&c, &fields, &[open.clone(), close]))
+        .unwrap();
+    let mut stale = row.clone();
+    stale.packet_id += 1;
+    reader.packet(role_packet(&c, &[stale], &[])).unwrap();
+    let counts = reader.finish();
+    for proof in [Accepted, Code, Width, Projection, MissingOpen] {
+        assert_eq!(counts.writes[&(Control, proof, 3)], 1);
+    }
+    let run = |version, actors: &[ActorRecord], c: &NetGuidCache| {
+        let mut r = decoder(version).roles(Scope::Checkpoint);
+        r.packet(role_packet(c, std::slice::from_ref(&row), actors))
+            .unwrap();
+        r.finish().writes.keys().next().unwrap().1
+    };
+    assert_eq!(run("13.11", &[], &c), MissingOpen);
+    assert_eq!(
+        run("12.02", std::slice::from_ref(&open), &c),
+        super::super::RoleProof::Scope
+    );
+    let mut other = open.clone();
+    other.channel_index += 1;
+    assert_eq!(
+        run("13.11", &[open.clone(), open.clone()], &c),
+        AmbiguousOpen
+    );
+    assert_eq!(run("13.11", &[open.clone(), other], &c), AmbiguousOpen);
+    set_field(&mut c, 1, 12, "215", 1_710_918_438);
+    assert_eq!(run("13.11", &[open], &c), Declaration);
+}
+
+#[test]
+fn even_unique_live_wires_do_not_supply_a_mesh_class() {
+    use super::super::{RoleProof, RoleSource};
+    let b = binding("RespawningPlummetShootable", 16);
+    let mut w = BitWriter::new();
+    w.int_packed(3);
+    for i in 0..3 {
+        w.int_packed(i + 1)
+            .int_packed(18)
+            .int_packed(16)
+            .int_packed(129 + i * 2)
+            .int_packed(0);
+    }
+    let (bytes, bits) = w.int_packed(0).finish();
+    let (mut c, mut owner, wires) = context(b, &bytes, bits);
+    set_field(&mut c, 1, 17, "Wires", 2_457_482_947);
+    let register = |c: &mut NetGuidCache, id, name: &str, outer| {
+        c.set_net_guid_path(id, name, Some(NetworkGuid(outer)))
+            .unwrap();
+    };
+    register(&mut c, 9, "Plummet_Gameplay", 11);
+    c.set_net_guid_path(11, "/Game/Maps/Plummet/Plummet_Gameplay", None)
+        .unwrap();
+    for id in [129, 131, 133, 135] {
+        register(
+            &mut c,
+            id,
+            &format!("StaticMeshActor_UAID_{id:018X}_{id:010}"),
+            7,
+        );
+    }
+    let mut mesh = wires.clone();
+    mesh.handle = 3;
+    mesh.bit_count = 3;
+    mesh.raw_bits = Some([1].as_slice().into());
+    mesh.actor_net_guid = 129;
+    mesh.channel_index = 7;
+    mesh.group_path = PacketSchema(&c).guid(129).unwrap().0.into();
+    let mut other = mesh.clone();
+    other.handle = 12;
+    other.raw_bits = Some([3].as_slice().into());
+    let mut actor = owner.clone();
+    actor.channel_index = 7;
+    actor.actor_net_guid = 129;
+    owner.packet_id = mesh.packet_id;
+    actor.packet_id = mesh.packet_id;
+    let mut reader = decoder("13.11").roles(Scope::Main);
+    reader
+        .packet(role_packet(
+            &c,
+            &[mesh.clone(), other, wires.clone()],
+            &[actor.clone(), owner.clone()],
+        ))
+        .unwrap();
+    let counts = reader.finish();
+    assert_eq!(
+        (
+            counts.wire_windows,
+            counts.wire_references,
+            counts.wire_links
+        ),
+        (1, 3, [0, 2, 0])
+    );
+    for h in [3, 12] {
+        assert_eq!(
+            counts.writes[&(RoleSource::Plummet, RoleProof::Unbound, h)],
+            1
+        );
+    }
+    let mut more = wires.clone();
+    more.actor_net_guid = 13;
+    more.channel_index = 9;
+    more.group_path = format!("RespawningPlummetShootable_UAID_{:018X}_{:010}", 13, 13).into();
+    register(&mut c, 13, &more.group_path, 7);
+    let mut second = owner.clone();
+    second.actor_net_guid = 13;
+    second.channel_index = 9;
+    let mut reader = decoder("13.11").roles(Scope::Main);
+    reader
+        .packet(role_packet(
+            &c,
+            &[wires, more, mesh.clone()],
+            &[actor.clone(), owner, second],
+        ))
+        .unwrap();
+    assert_eq!(reader.finish().wire_links, [0, 0, 1]);
+    assert!(
+        decoder("13.11")
+            .instance_property(PacketSchema(&c), &mesh, Scope::Main, Some(&actor))
+            .is_none()
+    );
+    let mut reader = decoder("13.11").roles(Scope::Main);
+    register(&mut c, 9, "OtherWorld", 11);
+    reader.packet(role_packet(&c, &[mesh], &[actor])).unwrap();
+    assert_eq!(
+        reader.finish().writes[&(RoleSource::Plummet, RoleProof::Registration, 3)],
+        1
+    );
+}
+
+#[test]
+fn exact_rook_placement_does_not_borrow_journal_roles() {
+    use super::super::{RoleProof, RoleSource};
+    let (mut c, mut open, mut row) = context(binding("DescentBox_v5", 3), &[1], 3);
+    row.group_path = "LiveStory_Email_3".into();
+    open.packet_id = row.packet_id;
+    c.set_net_guid_path(5, "LiveStory_Email_3", Some(NetworkGuid(7)))
+        .unwrap();
+    c.set_net_guid_path(9, "Rook_LiveStory_Permanent", Some(NetworkGuid(11)))
+        .unwrap();
+    c.set_net_guid_path(11, "/Game/Maps/Rook/Rook_LiveStory_Permanent", None)
+        .unwrap();
+    let journal = "/Game/GameObjects/InteractiveObjects/BP_Journal.BP_Journal_C";
+    group_sized(
+        &mut c,
+        2,
+        journal,
+        19,
+        [(3, "216", 4_109_980_037), (12, "215", 1_710_918_439)],
+    );
+    for (v, reason) in [
+        ("11.08", RoleProof::Unbound),
+        ("12.02", RoleProof::Unbound),
+        ("13.11", RoleProof::Scope),
+    ] {
+        let mut reader = decoder(v).roles(Scope::Checkpoint);
+        reader
+            .packet(role_packet(
+                &c,
+                std::slice::from_ref(&row),
+                std::slice::from_ref(&open),
+            ))
+            .unwrap();
+        assert_eq!(reader.finish().writes[&(RoleSource::Rook, reason, 3)], 1);
+        assert!(
+            decoder(v)
+                .instance_property(PacketSchema(&c), &row, Scope::Checkpoint, Some(&open))
+                .is_none()
+        );
+    }
+}

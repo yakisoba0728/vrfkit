@@ -14,9 +14,9 @@ const USAGE: &[&str] = &[
 
 USAGE:
     vrfkit inspect  <file.vrf> [--redact-identifiers] [--json]
-    vrfkit validate <file.vrf> [--diagnostics]
+    vrfkit validate <file.vrf> [--diagnostics | --redact-identifiers]
     vrfkit gameplay <file.vrf> [--json]
-    vrfkit diag     <file.vrf> [--json <path>] [--include-payloads]
+    vrfkit diag     <file.vrf> [--json <path>] [--include-payloads | --redact-identifiers]
 ",
     #[cfg(feature = "export")]
     "    vrfkit vrfview  <file.vrf> [--sample-hz <rate>] [--gzip] [--out <file> [--force]]
@@ -34,6 +34,7 @@ SUBCOMMANDS:
     validate  Run the RepLayout grammar oracle on every ReplayData content
               block. Exits 0 on a pass, 1 on any counted failure, and 2
               when the file carried no content blocks to check.
+              --redact-identifiers  Hide paths, branch and detailed event text
               --diagnostics  Print full context for every malformed/skipped event
     gameplay  Summarize the roster, rounds, spike, deaths and reward updates
               --json  Print a main-stream report with replay-local references.
@@ -42,6 +43,7 @@ SUBCOMMANDS:
               stream failure (kind, cause, group, function count, handle)
               into one bounded JSON document. Writes no table.
               --json  Write the aggregate to a file instead of stdout
+              --redact-identifiers  Hide paths and branch and omit raw samples
               --include-payloads  Include bounded raw payload samples
 ",
     #[cfg(feature = "export")]
@@ -105,20 +107,25 @@ pub fn run(args: &[String]) -> Result<u8, CliError> {
             public_result(result, redact_identifiers)
         }
         "validate" => {
-            let (file, [diagnostics], []) = parse(args, ["--diagnostics"], [])?;
-            oracle::run(file, diagnostics).map(oracle::Verdict::exit_code)
+            let (file, [diagnostics, redact], []) =
+                parse(args, ["--diagnostics", "--redact-identifiers"], [])?;
+            let mode = ReportMode::new(redact, diagnostics, "--diagnostics")?;
+            mode.finish(oracle::run(file, mode))
+                .map(oracle::Verdict::exit_code)
         }
         "gameplay" => {
             let (file, [json], []) = parse(args, ["--json"], [])?;
             public_result(crate::gameplay_cli::run(file, json), json)
         }
         "diag" => {
-            let (file, [include_payloads], [json]) = parse(
+            let (file, [include_payloads, redact], [json]) = parse(
                 args,
-                ["--include-payloads"],
+                ["--include-payloads", "--redact-identifiers"],
                 [("--json", "--json requires a file path")],
             )?;
-            crate::diagnose::run(file, json, include_payloads).map(|()| 0)
+            let mode = ReportMode::new(redact, include_payloads, "--include-payloads")?;
+            mode.finish(crate::diagnose::run(file, json, mode))
+                .map(|()| 0)
         }
         #[cfg(feature = "export")]
         "export" => export(args).map(|()| 0),
@@ -141,6 +148,48 @@ pub fn run(args: &[String]) -> Result<u8, CliError> {
             safe(other),
             USAGE.concat()
         ))),
+    }
+}
+
+/// Keep raw diagnostics and identifier redaction mutually exclusive, including
+/// when choosing which samples to retain during the walk.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReportMode {
+    Standard,
+    Detailed,
+    Redacted,
+}
+
+impl ReportMode {
+    fn new(redact: bool, detailed: bool, option: &str) -> Result<Self, CliError> {
+        match (redact, detailed) {
+            (true, true) => Err(CliError::Usage(format!(
+                "--redact-identifiers conflicts with {option}"
+            ))),
+            (true, false) => Ok(Self::Redacted),
+            (false, true) => Ok(Self::Detailed),
+            (false, false) => Ok(Self::Standard),
+        }
+    }
+
+    pub(crate) fn label(self, text: &str) -> &str {
+        if self == Self::Redacted {
+            "[redacted]"
+        } else {
+            text
+        }
+    }
+
+    fn finish<T>(self, result: Result<T, CliError>) -> Result<T, CliError> {
+        if self != Self::Redacted {
+            return result;
+        }
+        result.map_err(|error| match error {
+            CliError::Checkpoint { .. } => CliError::Redacted("invalid replay checkpoint"),
+            CliError::CheckpointSchema { .. } => CliError::Redacted("invalid checkpoint schema"),
+            CliError::Usage(_) => CliError::Redacted("invalid command options"),
+            other => other.redacted(),
+        })
     }
 }
 
@@ -242,7 +291,9 @@ fn parse<'a, const F: usize, const V: usize>(
             let sensitive = match args[1].as_str() {
                 "vrfview" => true,
                 "gameplay" => args[2..].iter().any(|v| v == "--json"),
-                "inspect" => args[2..].iter().any(|v| v == "--redact-identifiers"),
+                "inspect" | "validate" | "diag" => {
+                    args[2..].iter().any(|v| v == "--redact-identifiers")
+                }
                 _ => false,
             };
             let detail = if sensitive {

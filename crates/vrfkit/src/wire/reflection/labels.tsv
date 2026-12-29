@@ -1,0 +1,46 @@
+# Scope per build in ascending release order, then China. M main, C checkpoint, B both, - unmeasured.
+# 11.06 11.07 11.08 11.09 11.10 11.11 12.00 12.01 12.02 12.03 12.04 12.05 12.06 12.07 12.08 12.09 12.10 12.11 13.00 13.01 13.02 13.04 13.05 13.06 13.08 13.09 13.10 13.11 china-13.11
+# checksum	raw	observed_behavior	coverage
+# Cohort descriptions, never native enum spellings. Require the additional context in analytics.rs.
+# Terminal pattern verified against round results, both winners, starts, checkpoints and votes.
+1086860633	1	played_round_win	MMMMMMMMMMMMMMMM---MMMMMMMMMM
+1086860633	5	surrender_awards	------------M-M-MMMMMMMM--MMM
+1086860633	6	voted_draw	-------------------MM-M------
+# Same-build report and damage RPC agreement. Exclude both linked codes on a conflict.
+1378464178	1	prior_damage	BBBBBBBBBBBBBBBB---BBBBBBBBBB
+1378464178	2	Assist.Resurrection	--------------BB---BBBB---BBB
+1378464178	3	Assist.Heal	--------------BB-----B-B---BB
+1378464178	4	Assist.CombatBuff	--------------B------B-----BB
+1378464178	5	Assist.Detain	--------------BB---BBBB---BBB
+1378464178	6	Assist.Blind	--------------BB---BBBBBB-BBB
+1378464178	7	Assist.Concussion	--------------BB---BBBBBBBBBB
+1378464178	8	Assist.Vulnerable	---------------B---BBBB---BB-
+1378464178	9	Assist.Decay	--------------B----BBBB---BBB
+1378464178	10	Assist.Reveal	--------------B----BBBBB--BBB
+1378464178	11	Assist.Gravity	-------------------BB-B------
+1378464178	12	Assist.Slow	--------------BB---BBBBB-BBBB
+1378464178	13	Assist.Suppression	--------------BB---BBBBB--BBB
+1378464178	14	Assist.Smoke	--------------BB---BBBBBB-BBB
+1378464178	15	Assist.Other	--------------B----BBBB----B-
+# A time, item, receiver and distinct payer match to a fulfillment in the main stream.
+2048697847	2	fulfilled_gun_request	----------MMMMMM---MMMMMMMMMM
+# A same-tick action and balance step in the same build. Require a same-edit key and amount.
+1118571008	1	kill	BBBBBBBBBBBBBBBB---BBBBBBBBBB
+1118571008	2	death	BBBBBBBBBBBBBBBB---BBBBBBBBBB
+1118571008	3	spike_objective	-BBBBBBBBBBBBBBB---BBBBBB-BBB
+3589631714	0	immediate_grant	BBBBBBBBBBBBBBBB---BBBBBBBBBB
+# Expected credit pool at the round boundary. No assertion of payment or total.
+3589631714	1	round_end_credit_pool	BBBBBBBBBBBBBBBBBBBBBBBBB-BBB
+# Every observed action in a marked build had the same actor, time and adjacent ping family.
+2753932650	35	need_support_ping	MM-MMMMMMM-MM-MM-----M-MM-MMM
+2753932650	36	enemy_here_ping	MMM-M-MMMMMMMMMM---M---MM-M-M
+2753932650	41	base_ping	MMMMMMMMMMMMMMMM---MMMMMMMMMM
+2753932650	42	countdown_ping	MMMMMMMMMMMMMMM----MMMMM--MM-
+# Same-tick item owner change, or relinquishing the previous item at a verified switch.
+107481604	2	item_owner_assigned	MMMMMMMMMMMMMMMMMMM-MMMMMMMMM
+107481604	4	previous_item_relinquished	--------------M--------MMM--M
+# Only the fresh owner view of an independently joined nonzero controller assignment.
+2394924769	4	controller_assignment	MMMMMMMMMMMMMMMMMMMMMMMMMMMMM
+# Relative durations of paired gun ReadyingState to IdleState transitions. No time inferred.
+3151779304	1	longer_readying	MMMMMMMMMMMMMMMM----MMMMMM-MM
+3151779304	2	shorter_readying	MMMMMMMMMMMMMMMM----MMMMMM-MM

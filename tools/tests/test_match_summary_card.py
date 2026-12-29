@@ -72,6 +72,24 @@ class ProjectionTests(TempDirTestCase):
         self.doc["kill_data"][0] = {"damage_region": 1}
         self.assertFalse(self.build()["rounds"][0]["events"][0]["headshot"])
 
+    def test_self_or_friendly_death_does_not_consume_first_blood(self):
+        for victim in (30101, 30103):
+            self.doc["deaths"][1]["victim"]["player_state_ref"] = victim
+            players = self.build()["players"]
+            self.assertEqual(players[1]["first_bloods"], 1)
+            self.assertIsNone(players[2]["assists"])
+
+    def test_zero_assists_only_when_every_death_is_linked(self):
+        self.doc["deaths"].pop(0)
+        self.doc["kill_data"][0]["matched_death"] = 0
+        self.assertEqual(self.build()["players"][0]["assists"], 0)
+        self.doc["kill_data"][0]["matched_death"] = None
+        self.assertTrue(all(p["assists"] is None for p in self.build()["players"]))
+
+    def test_unresolved_status_suppresses_stale_reference(self):
+        self.doc["deaths"][1]["killer"]["status"] = "ambiguous_player_state"
+        self.assertIsNone(self.build()["rounds"][0]["events"][0]["killer"])
+
     def test_tied_kills_do_not_choose_an_opener(self):
         self.doc["deaths"][0]["time_ms"] = 13000
         self.assertFalse(any(p["first_bloods"] for p in self.build()["players"]))
@@ -121,7 +139,7 @@ class ProjectionTests(TempDirTestCase):
                               for i in range(26)]
         result = self.build()
         self.assertEqual([r["phase"] for r in result["rounds"]], [0]*12 + [1]*12 + [2]*2)
-        self.assertIn("Overtime · W(T) W(T)", card.render(result))
+        self.assertIn("Overtime \u00b7 W(T) W(T)", card.render(result))
 
     def test_short_halves_from_switch(self):
         self.doc["rounds"] = [dict(round_number=i, switch_events=int(i == 3)) for i in range(9)]
@@ -157,18 +175,18 @@ class ProjectionTests(TempDirTestCase):
 class RendererTests(unittest.TestCase):
     def test_markdown(self):
         text = card.render(card.build_card(gameplay()))
-        for fragment in ("# Match summary", "| Player | Team |", "L(D) W(E)", "Player 1 → Player 2",
-                         "Vandal · Headshot", "Trade", "Credits · unavailable"):
+        for fragment in ("# Match summary", "| Player | Team |", "L(D) W(E)", "Player 1 \u2192 Player 2",
+                         "Vandal \u00b7 Headshot", "Trade", "Credits \u00b7 unavailable"):
             self.assertIn(fragment, text)
 
     def test_korean(self):
         for fmt in ("markdown", "html", "ansi", "json"):
             with self.subTest(fmt=fmt):
                 text = card.render(card.build_card(gameplay(), "ko"), fmt)
-                self.assertIn("경기 요약", text)
-                self.assertIn("플레이어 1", text)
+                self.assertIn("\uacbd\uae30 \uc694\uc57d", text)
+                self.assertIn("\ud50c\ub808\uc774\uc5b4 1", text)
                 if fmt != "json":
-                    for label in ("점수판", "전반", "해체", "설치", "경제", "정보 없음", "헤드샷"):
+                    for label in ("\uc810\uc218\ud310", "\uc804\ubc18", "\ud574\uccb4", "\uc124\uce58", "\uacbd\uc81c", "\uc815\ubcf4 \uc5c6\uc74c", "\ud5e4\ub4dc\uc0f7"):
                         self.assertIn(label, text)
 
     def test_html_escapes_even_post_projection(self):
@@ -216,9 +234,9 @@ class RendererTests(unittest.TestCase):
         result = card.build_card(doc)
         self.assertEqual(result["trends"]["credits"]["sparklines"], {"Blue": ".+", "Red": "@?"})
         text = card.render(result)
-        self.assertIn("Blue `.+` · 0 500", text)
-        self.assertIn("Red `@?` · 1000 ?", text)
-        self.assertIn("Blue `.?` · 0 ?", text)
+        self.assertIn("Blue `.+` \u00b7 0 500", text)
+        self.assertIn("Red `@?` \u00b7 1000 ?", text)
+        self.assertIn("Blue `.?` \u00b7 0 ?", text)
         web = card.render(result, "html")
         self.assertEqual(web.count("<svg"), 4)
         self.assertEqual(web.count("<rect"), 5)
@@ -282,7 +300,7 @@ class CliTests(TempDirTestCase):
         with mock.patch("sys.stdin", io.StringIO(self.source.read_text(encoding="utf-8"))):
             code, out, err = run_cli(card.main, "--input", "-", "--lang", "ko")
         self.assertEqual((code, err), (0, ""))
-        self.assertIn("# 경기 요약", out)
+        self.assertIn("# \uacbd\uae30 \uc694\uc57d", out)
 
     def test_output_only_atomic_utf8(self):
         out = self.root / "sub" / "summary.html"
@@ -290,7 +308,7 @@ class CliTests(TempDirTestCase):
             self.assertEqual(run_cli(card.main, self.source, "--format", "html", "--lang", "ko",
                                      "--output", out), (0, "", ""))
         write.assert_called_once()
-        self.assertIn("경기 요약", out.read_text(encoding="utf-8"))
+        self.assertIn("\uacbd\uae30 \uc694\uc57d", out.read_text(encoding="utf-8"))
 
     def test_failed_replace_preserves_existing_output(self):
         out = self.root / "result"

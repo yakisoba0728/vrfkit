@@ -98,6 +98,18 @@ pub struct Pickup {
     pub player: Option<u32>,
 }
 
+/// Separate witnesses for a gun call without a reciprocal slot receipt.
+/// An absent or ambiguous witness stays unknown. Neither grants custody.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct UnconfirmedEvidence<'a> {
+    pub call: &'a Pickup,
+    /// Verified ground-to-flight transition with this exact call and restriction.
+    pub relaunch: Option<&'a Edge>,
+    /// The gun closed at the same millisecond as the lift clear and call.
+    pub lift_at_close: Option<&'a Lift>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Input {
     pub position: Position,
@@ -620,6 +632,71 @@ impl History {
             .collect::<std::collections::BTreeSet<_>>();
         self.pickups.iter().filter(move |p| {
             p.first.value.is_some_and(|g| guns.contains(&g)) && !called.contains(&p.first.row())
+        })
+    }
+
+    /// Explain calls in [`Self::unconfirmed`] order. Never assign the evidence
+    /// of a later receipt on the same item to the earlier call.
+    pub fn unconfirmed_evidence(&self) -> impl Iterator<Item = UnconfirmedEvidence<'_>> {
+        use std::collections::BTreeMap;
+
+        let mut flights = BTreeMap::new();
+        let mut closing = BTreeMap::new();
+        for item in &self.items {
+            if let (Some(row), Some(ms)) = (item.terminal.close_row, item.terminal.time_ms) {
+                closing.insert(item.generation, (row, ms));
+            }
+            for edge in &item.edges {
+                let Some(call) = edge.proxy.and_then(|p| p.relaunch_call) else {
+                    continue;
+                };
+                if edge.verified()
+                    && edge.item == item.generation
+                    && call.first.value == Some(edge.item.guid)
+                    && edge.before == Kind::Ground
+                    && edge.after == Kind::Flight
+                {
+                    flights
+                        .entry(call.first.row())
+                        .and_modify(|v| *v = None)
+                        .or_insert(Some(edge));
+                }
+            }
+        }
+        let mut lifts = BTreeMap::new();
+        for lift in &self.lifts {
+            let (Some(call), Some(clear), Some(row)) = (lift.pickup, lift.clear, lift.close_row)
+            else {
+                continue;
+            };
+            let ms = call.first.time_ms();
+            if lift.kind == LiftKind::Gun
+                && call.first.value == Some(lift.item.guid)
+                && clear.time_ms() == ms
+                && lift.closed_ms == Some(ms)
+                && closing.get(&lift.item) == Some(&(row, ms))
+            {
+                lifts
+                    .entry(call.first.row())
+                    .and_modify(|v| *v = None)
+                    .or_insert(Some(lift));
+            }
+        }
+        self.unconfirmed().map(move |call| {
+            let row = call.first.row();
+            UnconfirmedEvidence {
+                call,
+                relaunch: flights
+                    .get(&row)
+                    .copied()
+                    .flatten()
+                    .filter(|e| e.proxy.and_then(|p| p.relaunch_call).as_ref() == Some(call)),
+                lift_at_close: lifts
+                    .get(&row)
+                    .copied()
+                    .flatten()
+                    .filter(|l| l.pickup.as_ref() == Some(call)),
+            }
         })
     }
 }

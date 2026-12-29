@@ -9,6 +9,7 @@ mod checks;
 mod preserved;
 mod properties;
 mod registry;
+mod roles;
 #[cfg(test)]
 mod tests;
 
@@ -19,6 +20,7 @@ pub use calls::{InstanceArgument, InstanceCall};
 pub use preserved::{PreservedValue, PreservedWindow};
 pub use properties::{InstanceBinding, InstanceProperty};
 pub use registry::InstanceMethod;
+pub use roles::{RoleCounts, RoleProof, RoleReader, RoleSource};
 use vrf_schema::FxHashMap;
 
 /// The source's relationship to the actor open and GUID registrations.

@@ -840,6 +840,30 @@ mod tests {
     }
 
     #[test]
+    fn reaching_cost_with_an_earlier_or_later_rule_cannot_establish_a_grant() {
+        for (amount, cost) in [(7, 7), (2, 9)] {
+            for (ms, row) in [(199, 39), (200, 39), (200, 41), (263, 41)] {
+                let mut h = fixture();
+                let mut s = entry(200, amount);
+                s.cost = Some(cost);
+                s.step.balance.held = Some(cost);
+                h.ability_rules.push(AbilityRule {
+                    at: at(ms, row),
+                    enabled: true,
+                });
+                s.grant_pattern = h.additional_pattern(&s, None);
+                assert_eq!(s.grant_pattern, Some(Grant::BalanceFill));
+                assert_eq!(h.gate(&s), None);
+                assert_eq!(h.grant(&s, None, None, false), None);
+                h.steps.push(s.clone());
+                assert_eq!(h.unattributed_grants().next(), Some(&s));
+                s.step.balance.held = Some(cost - 1);
+                assert_eq!(h.additional_pattern(&s, None), None);
+            }
+        }
+    }
+
+    #[test]
     fn same_body_death_and_its_reward_and_control_remain_independent() {
         let mut h = fixture();
         let mut e = entry(200, 1);
@@ -872,6 +896,10 @@ mod tests {
         });
         e.markers.push(0);
         e.life.push(0);
+        e.phase = Some(RoundPhase::RoundStart);
+        e.grant_pattern = h.additional_pattern(&e, Some(1));
+        assert_eq!(e.grant_pattern, Some(Grant::Respawn));
+        assert_eq!(h.grant(&e, None, Some(1), false), None);
         h.steps.push(e);
         let v = h.respawn_evidence(0).unwrap();
         assert_eq!(v.prior_death, Some(&h.actions[0]));
@@ -887,6 +915,21 @@ mod tests {
         });
         h.steps[0].pulses.push(0);
         assert!(h.respawn_evidence(0).unwrap().death_reward.is_some());
+        assert_eq!(h.unattributed_grants().count(), 1);
+        assert_eq!(h.gate(&h.steps[0]), None);
+        assert_eq!(h.returned(&h.steps[0], None), None);
+        // Even a prior death and exact reward cannot replace the return link.
+        h.returns.push(Return {
+            player,
+            form: at(100, 21),
+            body: at(200, 32),
+            controller: 16,
+        });
+        let mut with_return = h.steps[0].clone();
+        with_return.possession = Some(0);
+        assert_eq!(h.returned(&with_return, None), Some(Grant::ReturnBuy));
+        h.returns[0].body.source.actor_net_guid += 2;
+        assert_eq!(h.returned(&with_return, None), None);
         h.actions.push(h.actions[0]);
         assert!(h.respawn_evidence(0).unwrap().prior_death.is_none());
         h.actions.pop();

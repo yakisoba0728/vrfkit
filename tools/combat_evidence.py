@@ -26,7 +26,7 @@ import extract_kill_ledger as ledger
 from effect_links import actor_ref
 import life_stream
 import tactical_signals as signals
-from wire_bits import (FIELDS, PendingTuples, WireError, column_records, event_rows,
+from wire_bits import (FIELDS, PendingTuples, WireError, column_records,
                        group_slots, read_parquet, text_mask)
 
 
@@ -476,7 +476,7 @@ class _Pass(Combat):
             elif name.partition(".")[0] in (signals.ALARM, signals.KILL):
                 yield i, row
 
-    def scan(self, export, events):
+    def scan(self, export):
         life = life_stream.Stream(self.roster)
         calls = group_slots(life_stream.CACHES, life.handles)
         pattern = "^(?:" + "|".join((*life_stream.ROUTES, signals.KILL, signals.ALARM,
@@ -487,7 +487,7 @@ class _Pass(Combat):
             return pc.or_kleene(named, calls(batch))
 
         extra = PendingTuples(selected, FIELDS, limit_bytes=16 << 20)
-        self.read(export, extra, events=events)
+        self.read(export, extra)
         self.ledger()
         for group in signals.calls(self._signals(extra.dict_rows(export / "fields.parquet"), life)):
             try:
@@ -565,10 +565,12 @@ class _Pass(Combat):
         return refs[0] if refs[0] == refs[1] else None
 
 
-def _native(reader, directory, events):
+def _native(reader, directory):
     actors = list(column_records(read_parquet(directory / "actors.parquet", use_threads=False)))
     identities = ledger.ActorIdentityIndex(actors, reader.state_writes)
-    starts, deaths = ledger._events(events, identities, Counter())
+    # Both candidate readers retain original event ordinals, including rows
+    # whose group, payload name and tag disagree.
+    starts, deaths = ledger._read_events(directory, identities, Counter())
     indices = {(x["object_net_guid"], x["element_index"]): i for i, x in enumerate(reader.complete)}
     for strict in (True, False):
         ledger._joins(deaths, reader.complete, range(len(reader.complete)), indices, require_instigator=strict)
@@ -818,9 +820,8 @@ def build(directory: Path | str, *, with_effects=False) -> Evidence:
     """
     directory = Path(directory)
     reader = _Pass(combat_stream.roster(directory))
-    events = list(event_rows(directory, all_columns=True))
-    reader.scan(directory, events)
-    starts, native = _native(reader, directory, events)
+    reader.scan(directory)
+    starts, native = _native(reader, directory)
     claims = _Claims(reader, starts)
     deaths = tuple(claims.records(native))
     falls = tuple(combat_falls.collect(deaths, claims.hits, reader.pairs.interactions, starts))

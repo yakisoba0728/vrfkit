@@ -313,3 +313,14 @@ impl Decoder {
         Some(binding.read(schema, row))
     }
 }
+
+pub(super) fn role_candidate(name: &str, handle: u32) -> bool {
+    BINDINGS
+        .get(name)
+        .and_then(|m| m.get(&handle))
+        .is_some_and(|items| {
+            items
+                .iter()
+                .any(|b| matches!(b.compatible_checksum, 4_109_980_037 | 1_710_918_439))
+        })
+}

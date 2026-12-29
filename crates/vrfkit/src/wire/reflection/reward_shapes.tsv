@@ -1,0 +1,35 @@
+# Scope per build in ascending release order, then China. M main, C checkpoint, B both, - unmeasured.
+# 11.06 11.07 11.08 11.09 11.10 11.11 12.00 12.01 12.02 12.03 12.04 12.05 12.06 12.07 12.08 12.09 12.10 12.11 13.00 13.01 13.02 13.04 13.05 13.06 13.08 13.09 13.10 13.11 china-13.11
+# RewardName	Source	RewardGrantStrategy	Rewards[1]	Rewards[4]	Rewards[5]	coverage
+# Same edit only. All nine words transmitted and the other six zero. No implied payment.
+BombDefused	3	0	0	0	1	-BBBBBBBBBBBBBBB---BBBBBB-BBB
+Death	2	0	0	0	1	BBBBBBBBBBBBBBBB---BBBBBBBBBB
+Death	2	0	0	0	2	C-CCCCCCCCCCCCCC---CCCC--CCCC
+Kill	0	1	1000	0	0	CCC-C-C-CC-CC------CCCC---CCC
+Kill	0	1	1200	0	0	-------------------CCCC----C-
+Kill	0	1	200	0	0	BBBBBBBBBBBBBBBB---BBBBBB-BBB
+Kill	0	1	400	0	0	BCCBCBCBCBBCBCBB---BBBBBC-BBC
+Kill	0	1	600	0	0	CCCCCCCCCCCCCCCC---CBCBCC-CCC
+Kill	0	1	800	0	0	CCCCCCCCCCCCCCCC---CCCCC--CCC
+Kill	1	0	0	1	1	BBBBBBBBBBBBBBBB---BBBBBBBBBB
+Kill	1	0	0	2	1	-C-C-CC-C---C------CCCC---CC-
+Kill	1	0	0	2	2	BCCCCBCCCBBCBCBB---BBBBBCCBBC
+Kill	1	0	0	3	1	--C----------------CCCCC---C-
+Kill	1	0	0	3	2	C--C-C-C---C-------CCCCC--CCC
+Kill	1	0	0	3	3	CCCCCCCCCCCCCCCC---CBCCCCCCCC
+Kill	1	0	0	4	1	------C------------CCCC---CC-
+Kill	1	0	0	4	2	----------C--------C--C------
+Kill	1	0	0	4	3	---C--------C------CCCC----C-
+Kill	1	0	0	4	4	CCCCCCCCCCCCCCCC---CCCCC--CCC
+Kill	1	0	0	5	1	----------------------C------
+Kill	1	0	0	5	2	--------------------CCC------
+Kill	1	0	0	5	3	-------------------C---------
+Kill	1	0	0	5	4	-------------------CC-C------
+Kill	1	0	0	5	5	CCC-C-C-CC-CC------CCCC---CCC
+Kill	1	0	0	6	6	---------------------C-----C-
+LoseRound	0	1	1900	0	0	BBBBBBBBBBBBBBBB---BBBBBB-BBB
+SP1-K3 Inititated	3	0	300	0	0	-BBBBBBBBBBBBBBB---BBBBBB-BBB
+SP1-K3 Inititated	3	0	300	0	1	-BBBBBBBBBBBBBBB---BBBBBB-BBB
+StrikeRecovery	0	1	1000	0	0	BBBBBBBBBBBBBBBB---BBBBBB-BBB
+StrikeRecovery	0	1	500	0	0	BBBBBBBBBBBBBBBB---BBBBBB-BBB
+WinRound	0	1	3000	0	0	BBBBBBBBBBBBBBBBBBBBBBBBB-BBB

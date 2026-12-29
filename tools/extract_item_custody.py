@@ -263,6 +263,13 @@ class Edge(NamedTuple):
         return not self.failures
 
 
+class UnconfirmedEvidence(NamedTuple):
+    """Independent witnesses for a gun call. Neither grants a receipt."""
+    call: Pickup
+    relaunch: Edge | None
+    lift_at_close: Lift | None
+
+
 class Interval(NamedTuple):
     item: Generation
     kind: str
@@ -403,6 +410,32 @@ class History:
         confirmed = {r.pickup.first.row for r in self.receipts}
         guns = {item.generation.guid for item in self.items}
         return (p for p in self.pickups if p.first.value in guns and p.first.row not in confirmed)
+
+    def unconfirmed_evidence(self):
+        """Join only unique physical witnesses to the exact unconfirmed call."""
+        flights, lifts, closing = defaultdict(list), defaultdict(list), {}
+        for item in self.items:
+            terminal = item.terminal
+            if terminal.close_row is not None and terminal.time_ms is not None:
+                closing[item.generation] = (terminal.close_row, terminal.time_ms)
+            for edge in item.edges:
+                call = edge.proxy and edge.proxy.relaunch_call
+                if (call and edge.verified and edge.item == item.generation and call.first.value == edge.item.guid
+                        and edge.before == "ground" and edge.after == "flight"):
+                    flights[call.first.row].append(edge)
+        for lift in self.lifts:
+            call = lift.pickup
+            if not call or not lift.clear or lift.close_row is None:
+                continue
+            ms = call.first.time_ms
+            if (lift.kind == "gun" and call.first.value == lift.item.guid and lift.clear.time_ms == ms
+                    and lift.closed_ms == ms and closing.get(lift.item) == (lift.close_row, ms)):
+                lifts[call.first.row].append(lift)
+        for call in self.unconfirmed():
+            flight = _one(flights.get(call.first.row, ()))
+            lift = _one(lifts.get(call.first.row, ()))
+            yield UnconfirmedEvidence(call, flight if flight and flight.proxy.relaunch_call == call else None,
+                                      lift if lift and lift.pickup == call else None)
 
 
 def _one(values):

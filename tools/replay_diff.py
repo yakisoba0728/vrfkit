@@ -5,8 +5,8 @@ local key when available. Events and samples use serialized order. Position
 tolerance applies per axis, time tolerance to viewer timestamps (inclusive).
 Yaw uses shortest angular distance and, like pitch, must match exactly.
 
-Gameplay totals use resolved native killer/victim references and assistants
-on matched KillData observations. Scoreboard credits may differ.
+Gameplay totals exclude self and known friendly kills. Deaths use resolved
+victims and assists use linked KillData observations. Scoreboard credits may differ.
 Match streams compare ordered canonical JSON rows, ignoring whitespace and
 object key order. Only fixed field names and public metrics leave the tool.
 Exit 0 for equivalent, 1 for differences or 2 for invalid input/output.
@@ -224,28 +224,43 @@ class Diff:
         self.maxima[key] = max(delta, self.maxima.get(key, 0))
 
 
+def resolved(identity):
+    require(isinstance(identity, dict))
+    if identity.get("status", "resolved") == "resolved":
+        return identity.get("player_state_ref")
+
+
 def ledger(doc):
+    teams = {p.get("actor_net_guid"): p.get("team") for p in doc["players"]}
     totals = defaultdict(Counter)
+    credited = set()
     groups = defaultdict(lambda: defaultdict(list))
     for key in ("deaths", "kill_data", "events", "custody"):
         if key not in doc:
             continue
-        for row in rows(doc, key):
+        for index, row in enumerate(rows(doc, key)):
             if row.get("round_number") is not None:
                 count(row["round_number"])
             if "time_ms" in row:
                 count(row["time_ms"])
             groups[row.get("round_number")][key].append(row)
             if key == "deaths":
-                for role, metric in (("killer", "kills"), ("victim", "deaths")):
-                    require(isinstance(row[role], dict))
-                    ref = row[role].get("player_state_ref")
-                    if ref is not None:
-                        totals[ref][metric] += 1
-            if key == "kill_data" and row.get("matched_death") is not None:
+                killer, victim = resolved(row["killer"]), resolved(row["victim"])
+                if victim is not None:
+                    totals[victim]["deaths"] += 1
+                if killer != victim and not (teams.get(killer) in ("Blue", "Red")
+                                             and teams[killer] == teams.get(victim)):
+                    if killer is not None:
+                        totals[killer]["kills"] += 1
+                    credited.add(index)
+            if key == "kill_data" and row.get("matched_death") in credited:
+                death = doc["deaths"][count(row["matched_death"])]
+                if (death.get("observation_index", index) != index
+                        or death.get("kill_data_status", "matched") != "matched"):
+                    continue
                 assistants = row.get("assisting_players", [])
                 require(isinstance(assistants, list))
-                for ref in assistants:
+                for ref in set(assistants):
                     totals[ref]["assists"] += 1
     return totals, groups
 
@@ -253,7 +268,8 @@ def ledger(doc):
 EVENT_FIELDS = ("time_ms", "from_ms", "to_ms", "kind", "type", "round_status", "kill_data_status",
                 "kill_data_candidates", "replication_lag_ms", "observation_index", "matched_death",
                 "damage_taken", "damage_region", "triggered_finisher", "victim_ref", "actor_net_guid",
-                "carrier_player_state_guid", "in_hand", "holder_kind", "round_timestamp",
+                "carrier_player_state_guid", "carrier_pawn_guid", "owner_net_guid", "bomb_net_guid",
+                "object_net_guid", "revises", "in_hand", "holder_kind", "round_timestamp",
                 "game_time_elapsed", "candidate_deaths", "damage_type_ref", "killing_equippable_class_ref",
                 "t", "amount", "site", "event_row_ordinal", "round_event_row_ordinal")
 
@@ -281,6 +297,13 @@ def gameplay(diff, a, b):
         for key in ("kills", "deaths", "assists"):
             diff.check(f"{path}.observed.{key}", left[x.get("actor_net_guid")][key],
                        right[y.get("actor_net_guid")][key])
+
+    # Reward names and payload words may carry opaque replay data.
+    rewards = [rows(d, "rewards") if "rewards" in d else [] for d in (a, b)]
+    for path, x, y in diff.pairs("rewards", *rewards):
+        diff.fields(path + ".", x, y, ("first_ms", "last_ms", "instances"))
+        diff.fields(path + ".", x, y, ("info_net_guid", "player_state_net_guid", "slot", "end",
+                                       "reward_name", "grant_strategy", "source", "word_bits"), private=True)
 
     for key in ("plant", "defuse"):
         diff.check(f"spike.{key}s", *(sum(r.get(key + "_ms") is not None for r in d["rounds"])
@@ -347,6 +370,18 @@ def movement(diff, path, left, right):
 TIMES = ("t", "start", "end", "timeMs", "startMs", "endMs", "time_ms", "start_ms", "end_ms")
 
 
+def vector_change(diff, path, left, right):
+    if left is None or right is None:
+        diff.check(path, left, right, private=True)
+        return
+    require(isinstance(left, list) and isinstance(right, list) and len(left) == len(right) == 3)
+    for axis, before, after in zip("xyz", left, right, strict=True):
+        delta = abs(difference(number(before), number(after)))
+        diff.maximum("coordinate_cm", delta)
+        if delta > diff.position:
+            diff.check(f"{path}.{axis}", before, after)
+
+
 def viewer_events(diff, key, a, b):
     groups = [rows(doc, key) if key in doc else [] for doc in (a, b)]
     for group in groups:
@@ -364,7 +399,15 @@ def viewer_events(diff, key, a, b):
         diff.check("events.projectileCount", *(sum(count(e.get("projectileCount", 0)) for e in g)
                                                for g in groups))
     for path, x, y in diff.pairs(key, *groups):
-        diff.fields(path + ".", x, y, ("kind", "projectileCount"))
+        diff.fields(path + ".", x, y, ("kind", "projectileCount", "amount", "taken",
+                                       "lethal", "head", "wallbang", "zoomed", "active"))
+        diff.fields(path + ".", x, y, ("p", "target", "caster", "credit", "site", "weapon",
+                                       "hitRegion", "effectAgent"), private=True)
+        for field in ("at", "vector"):
+            vector_change(diff, f"{path}.{field}", x.get(field), y.get(field))
+        for field, left, right in diff.pairs(path + ".extraVectors", x.get("extraVectors", []),
+                                             y.get("extraVectors", [])):
+            vector_change(diff, field, left, right)
         for k in TIMES:
             if k in x or k in y:
                 diff.timestamp(f"{path}.{k}", x.get(k, MISSING), y.get(k, MISSING))
@@ -380,7 +423,20 @@ def vrfview(diff, a, b):
         diff.counters("provenance." + key, x.get(key, {}), y.get(key, {}))
     extra = (x.keys() | y.keys()) - set(metadata + tables)
     diff.check("provenance.other", *({k: d[k] for k in extra if k in d} for d in (x, y)), private=True)
-    diff.check("players.count", len(a["players"]), len(b["players"]))
+    for path, left, right in diff.pairs("players", a["players"], b["players"], key="id"):
+        diff.fields(path + ".", left, right, ("team", "agent"))
+    states = [rows(d, "states") if "states" in d else [] for d in (a, b)]
+    for path, left, right in diff.pairs("states", *states):
+        diff.timestamp(path + ".t", count(left["t"]), count(right["t"]))
+        diff.fields(path + ".", left, right, ("p", "hp", "overheal", "regenPool", "armor", "armorType",
+                                            "credits", "weapon", "magazineAmmo", "reserveAmmo", "reloading",
+                                            "ult", "assists", "equippedSlot"), private=True)
+    for path, left, right in diff.pairs("rounds", a.get("rounds", []), b.get("rounds", [])):
+        diff.fields(path + ".", left, right, ("number", "sourceNumber", "attack", "winner", "result",
+                                              "scoreAward", "hasPlayedResult"))
+        diff.check(path + ".loadouts", left.get("loadouts", []), right.get("loadouts", []), private=True)
+        for field in ("start", "live", "post", "end"):
+            diff.timestamp(path + "." + field, left.get(field), right.get(field))
     tracks = a["tracks"], b["tracks"]
     diff.check("tracks.samples.count", *(sum(len(row["samples"]) // 6 for row in group) for group in tracks))
     for path, left, right in diff.pairs("tracks", *tracks, key="p"):
@@ -469,7 +525,7 @@ def main(argv=None):
         else:
             sys.stdout.write(result)
         return int(bool(diff.changes))
-    except (OSError, ValueError, TypeError, KeyError, OverflowError,
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError,
             RecursionError, EOFError, zlib.error):
         print(f"replay_diff: {error}", file=sys.stderr)
         return 2

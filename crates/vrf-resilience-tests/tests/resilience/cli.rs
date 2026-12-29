@@ -74,6 +74,8 @@ fn private_cli_output_and_errors() {
             for (verb, flags) in [
                 ("inspect", &["--redact-identifiers"][..]),
                 ("inspect", &["--redact-identifiers", "--json"]),
+                ("validate", &["--redact-identifiers"]),
+                ("diag", &["--redact-identifiers"]),
                 ("gameplay", &["--json"]),
                 ("vrfview", &[]),
             ] {

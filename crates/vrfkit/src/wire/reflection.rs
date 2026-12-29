@@ -12,12 +12,14 @@
 //! keep the exact declaration, including enclosing group sizes. Only
 //! transmitted children require a live export. A clear can precede them.
 
+pub mod analytics;
 mod arrays;
 mod calls;
 mod ground;
 mod instances;
 mod methods;
 mod particles;
+mod points;
 mod properties;
 mod table;
 #[cfg(test)]
@@ -35,13 +37,14 @@ pub use ground::{Fragment, GroundEntry, fragment_status};
 pub use instances::{
     Instance, InstanceArgument, InstanceBinding, InstanceCall, InstanceMethod, InstanceObservation,
     InstancePacket, InstanceProperty, InstanceReader, InstanceSource, PreservedValue,
-    PreservedWindow,
+    PreservedWindow, RoleCounts, RoleProof, RoleReader, RoleSource,
 };
 pub use methods::{
     ArgumentSource, Body, Method, MethodCall, ModifierChange, Parameter, ParameterBinding,
     ParameterGroup, ParameterKind, ParameterValue,
 };
 pub use particles::Particle;
+pub use points::{NonFinite, PatchPointCounts};
 pub use properties::ScalarUpdate;
 pub(super) use properties::scalar_context;
 pub use properties::{

@@ -553,6 +553,24 @@ class InstanceReader:
         return tuple(out)
 
     def _packet(self, records, actors, declarations, registry, reads, *, retained):
+        def observe(i, row, live):
+            if retained and row["field_name"] not in (UNRESOLVED, TAIL):
+                return
+            if not retained and row["compatible_checksum"] is not None:
+                return
+            opened = live.get((row["channel_index"], row["actor_net_guid"]))
+            for read, output in reads:
+                try:
+                    value = read(row, self.build, declarations, registry, opened, saved=self.saved)
+                except WireError as exc:
+                    output.append(InstanceObservation(i, None, str(exc)))
+                else:
+                    if value is not None:
+                        output.append(InstanceObservation(i, value, None))
+
+        self._visit(records, actors, observe)
+
+    def _visit(self, records, actors, observe):
         records, actors = tuple(records), tuple(actors)
         packet = None
         for source in (records, actors):
@@ -573,19 +591,7 @@ class InstanceReader:
                     raise WireError("instance_actor")
                 self._actors[key] = dict(a)
         for i, row in enumerate(records):
-            if retained and row["field_name"] not in (UNRESOLVED, TAIL):
-                continue
-            if not retained and row["compatible_checksum"] is not None:
-                continue
-            opened = self._actors.get((row["channel_index"], row["actor_net_guid"]))
-            for read, output in reads:
-                try:
-                    value = read(row, self.build, declarations, registry, opened, saved=self.saved)
-                except WireError as exc:
-                    output.append(InstanceObservation(i, None, str(exc)))
-                else:
-                    if value is not None:
-                        output.append(InstanceObservation(i, value, None))
+            observe(i, row, self._actors)
         for a in actors:
             if a["event"] in ("close", "dormant"):
                 self._actors.pop((a["channel_index"], a["actor_net_guid"]), None)

@@ -45,9 +45,9 @@ compares verdicts when both reads complete and checks that file and in-memory
 gameplay agree on acceptance. A failure includes the seed, case, fixture index,
 byte offset and XOR mask. Pass either test name to `cargo test` to replay it.
 
-The privacy checks cover the redacted inspect modes, gameplay JSON, viewer
-JSON and gzip, and the corresponding public CLI errors. The private summary
-retains metadata and the validation CLI prints the input path by design. Gzip
+The privacy checks cover redacted inspect, validate and diag output, gameplay
+JSON, viewer JSON and gzip, and the corresponding public CLI errors. The private
+summary retains metadata. Unflagged validation prints the input path. Gzip
 is an output format. The tests independently decode the viewer output, check
 corruption and truncation, and verify that malformed gzip is refused as a replay.
 

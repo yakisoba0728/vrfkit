@@ -143,20 +143,59 @@ fn unknown_members_bad_widths_and_malformed_nested_values_refuse_the_root() {
 
 #[test]
 fn nonfinite_points_remain_opaque_only_on_the_explicit_layout() {
-    let mut xyz = BitWriter::new();
-    xyz.repeat(false, 128).bits(f64::NAN.to_bits(), 64);
-    let w = one(18, &xyz);
-    assert_eq!(read(&w).unwrap().leaf_counts(), (0, 1));
-    let (raw, n) = w.finish();
-    assert!(
-        delta::decode(&raw, n, ROOT, Resize::RequireEdits, |_, _| Some((
-            707,
-            Layout::Scalar(Kind::Vector)
-        )))
-        .is_err()
-    );
-    assert!(read(&one(18, &xyz[..191])).is_err());
-    assert_eq!(read(&one(18, &[false; 192])).unwrap().leaf_counts(), (1, 0));
+    let point = |lanes: [f64; 3]| {
+        let mut bits = BitWriter::new();
+        for value in lanes {
+            bits.bits(value.to_bits(), 64);
+        }
+        bits
+    };
+    for lane in 0..3 {
+        // Include a NaN with only the low fraction bit set. Do not
+        // normalize the words before testing the exponent and fraction.
+        for value in [
+            f64::NAN,
+            f64::from_bits(0x7ff0_0000_0000_0001),
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ] {
+            let mut lanes = [-0.0, f64::MAX, f64::MIN];
+            lanes[lane] = value;
+            let mut xyz = point(lanes);
+            let w = one(18, &xyz);
+            let result = read(&w).unwrap();
+            assert_eq!(result.leaf_counts(), (0, 1));
+            let member = &result.edits[0].members[0];
+            assert_eq!((member.bit_count, &member.value), (192, &Value::Opaque));
+            let (raw, n) = w.finish();
+            assert!(
+                delta::decode(&raw, n, ROOT, Resize::RequireEdits, |_, _| Some((
+                    707,
+                    Layout::Scalar(Kind::Vector)
+                )))
+                .is_err()
+            );
+            let wrong = Field {
+                compatible_checksum: 102,
+                ..ROOT
+            };
+            assert!(delta::decode(&raw, n, wrong, Resize::RequireEdits, resolve).is_err());
+            assert!(read(&one(18, &xyz[..191])).is_err());
+            xyz.bit(false);
+            assert!(read(&one(18, &xyz)).is_err());
+        }
+    }
+    for lanes in [
+        [0.0, -0.0, f64::MIN_POSITIVE],
+        [f64::MIN, f64::MAX, f64::from_bits(1)],
+    ] {
+        let result = read(&one(18, &point(lanes))).unwrap();
+        assert_eq!(result.leaf_counts(), (1, 0));
+        let Value::Scalar(value::Value::Vector(v)) = &result.edits[0].members[0].value else {
+            panic!("finite point");
+        };
+        assert_eq!(v.to_array().map(f64::to_bits), lanes.map(f64::to_bits));
+    }
 }
 
 #[test]
