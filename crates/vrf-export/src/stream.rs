@@ -53,6 +53,13 @@ fn open<T: Table, W: Write + Send + 'static>(
     let sink = create(T::FILE_NAME)?;
     if serial {
         TableWriter::new(sink)
+    } else if matches!(
+        T::FILE_NAME,
+        FieldsTable::FILE_NAME | MovementTable::FILE_NAME
+    ) {
+        // Absorb short bursts while the encoder compresses a row group.
+        // The worker handles batches above 2 MiB synchronously.
+        TableWriter::with_queue(sink, 4)
     } else {
         TableWriter::threaded(sink)
     }
@@ -135,7 +142,7 @@ impl<W: Write + Send + 'static> MainWriters<W> {
         partials: &[PartialRecord],
     ) -> Result {
         self.fields.push_slice(fields)?;
-        self.movement.push_slice(movement)?;
+        self.movement.push_moves(movement)?;
         self.actors.push_slice(actors)?;
         for row in partials {
             if row.checkpoint_id.is_some() {
@@ -169,18 +176,26 @@ impl<W: Write + Send + 'static> MainWriters<W> {
         mut self,
         write_guids: impl FnOnce(&mut NetGuidWriter<W>) -> Result,
     ) -> Result<PendingPartials<W>> {
-        // Release the large row groups before sorting final registry entries.
-        let mut stats = TableStats {
-            fields: self.fields.finish()?,
-            movement: self.movement.finish()?,
-            actors: self.actors.finish()?,
-            events: self.events.finish()?,
+        // Let both encoders drain and sync while we write the smaller tables.
+        // Each join still takes precedence over any subsequent table error.
+        let (fields, (movement, (actors, events, net_guids))) = self.fields.finish_while(|| {
+            self.movement.finish_while(|| {
+                let actors = self.actors.finish()?;
+                let events = self.events.finish()?;
+                write_guids(&mut self.net_guids)?;
+                Ok((actors, events, self.net_guids.finish()?))
+            })
+        })?;
+        let stats = TableStats {
+            fields,
+            movement,
+            actors,
+            events,
+            net_guids,
             event_stats: self.event_stats,
             main_partials: self.main_partials,
             ..Default::default()
         };
-        write_guids(&mut self.net_guids)?;
-        stats.net_guids = self.net_guids.finish()?;
         Ok(PendingPartials {
             partials: self.partials,
             stats,

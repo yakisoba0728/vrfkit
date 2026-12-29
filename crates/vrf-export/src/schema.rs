@@ -16,6 +16,16 @@ type Result<T = ()> = std::result::Result<T, ExportError>;
 // runs once per borrowed row and cannot retain the source borrow. An
 // optional => parameter lets the stream supply a borrowed column directly.
 macro_rules! layout {
+    (dense $vis:vis $name:ident ($row:ty) |$r:ident| {
+        $($column:ident : $ty:ty = $value:expr),+ $(,)?
+    }) => {
+        layout! { $vis $name($row) |$r| { $($column: $ty = $value,)+ } }
+        impl $name {
+            pub(crate) fn extend(&mut self, rows: &[$row]) {
+                $(self.$column.extend(rows.iter().map(|$r| $value));)+
+            }
+        }
+    };
     ($vis:vis $name:ident ($row:ty) |$r:ident| {
         $($column:ident : $ty:ty = $value:expr $(=> $arg:ident : $input:ty)?),+ $(,)?
     }) => {
@@ -86,7 +96,7 @@ layout! {
 }
 
 layout! {
-    pub MovementTable(MovementRecord) |r| {
+    dense pub MovementTable(MovementRecord) |r| {
         time_ms: U32 = r.time_ms,
         packet_id: U32 = r.packet_id,
         character_net_guid: U32 = r.character_net_guid,
