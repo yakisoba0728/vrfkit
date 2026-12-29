@@ -1,12 +1,13 @@
 """Audit tracked working files and the release notice without printing matched data.
 
 The default check needs only Git and Python 3.11+. Use --check-graph with
-Cargo 1.86 to check the target columns against both default CLI trees.
+Cargo 1.86 to check all workspace locks and both default CLI trees.
 """
 from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 from pathlib import Path
 import re
 import subprocess
@@ -23,6 +24,12 @@ SIMD = "627eff66d6c4b984355e737e8a92b262d584865956e93a1ece6e285a083d8be9"
 PROJECT = "866f45b6a5dd880f54445aaba7364f366f6c3fce1c42a7f4a8173e4b73d8886e"
 DERIVED = "19128ab4204cb3d1c7d8efea46c58b175ba3f66f2290303c0b5fcf404e0142eb"
 TARGETS = {"Windows": "x86_64-pc-windows-msvc", "Linux": "x86_64-unknown-linux-gnu"}
+STANDALONE_ROOTS = {
+    "crates/vrf-synth-suite",
+    "crates/vrfkit-py",
+    "crates/vrfkit-ffi",
+    "crates/vrf-resilience-tests",
+}
 ARTIFACTS = re.compile(
     r"(?i)(?:^|/)(?:\.?cache|__pycache__|\.pytest_cache|\.mypy_cache|\.ruff_cache|\.venv|"
     r"node_modules|target(?:-[^/]*)?|out|dist|tmp|temp|exports?|\.refsrc)(?:/|$)|"
@@ -253,14 +260,10 @@ def licenses(files: dict[str, str]) -> list[str]:
         issues.append("source-notice")
     version = workspace["package"]["version"]
     excluded = set(workspace.get("exclude", []))
-    standalone_roots = {
-        "crates/vrf-synth-suite",
-        "crates/vrfkit-py",
-        "crates/vrfkit-ffi",
-        "crates/vrf-resilience-tests",
-    }
-    expected_excluded = {"vendor/oozextract"} | {d for d in standalone_roots if (d + "/Cargo.toml") in files}
-    if excluded != expected_excluded:
+    nested_locks = {path for path in files if path.endswith("/Cargo.lock")}
+    if (excluded != {"vendor/oozextract"} | STANDALONE_ROOTS
+            or nested_locks != {d + "/Cargo.lock" for d in STANDALONE_ROOTS}
+            or any(d + "/Cargo.toml" not in files for d in STANDALONE_ROOTS)):
         issues.append("local-lock")
     local = {(p["name"], p["version"]) for p in packages if "source" not in p}
     manifests = set()
@@ -288,7 +291,7 @@ def licenses(files: dict[str, str]) -> list[str]:
                 if not crate_notice.startswith(project) or (
                         name in {"vrf-bitio", "vrf-decode", "vrf-transform", "vrfkit"} and crate_notice != derived):
                     issues.append("crate-notice")
-        if dir_key in standalone_roots:
+        if dir_key in STANDALONE_ROOTS:
             nested_ws = manifest.get("workspace")
             nested_lock_text = files.get(directory + "Cargo.lock")
             declared = crate.get("version", "0.0.0")
@@ -300,7 +303,8 @@ def licenses(files: dict[str, str]) -> list[str]:
             else:
                 nested_pkgs = tomllib.loads(nested_lock_text)["package"]
                 nested_local = {(p["name"], p["version"]) for p in nested_pkgs if "source" not in p}
-                if (name, declared) not in nested_local or (name, declared) in local:
+                if (nested_local - local != {(name, declared)}
+                        or ("vrfkit", version) not in nested_local):
                     issues.append("local-lock")
             continue
         declared = crate.get("version", "0.0.0")
@@ -324,6 +328,29 @@ def licenses(files: dict[str, str]) -> list[str]:
 def simd_text(texts: str, version: str) -> str:
     marker = f"### simd-adler32 {version} / LICENSE.md\n\n\x60\x60\x60\n"
     return texts.partition(marker)[2].partition("\n\x60\x60\x60\n")[0]
+
+
+def check_locks(root: Path, files: dict[str, str]) -> list[str]:
+    """Let Cargo verify dependency edges, including feature-selected writers."""
+    def packages(rows):
+        return sorted((p["name"], p["version"], p.get("source") or "") for p in rows)
+
+    for directory in ["", *sorted(STANDALONE_ROOTS)]:
+        lock = (Path(directory) / "Cargo.lock").as_posix()
+        if lock not in files:
+            return ["locked-dependency-graph"]
+        result = subprocess.run(
+            ["cargo", "metadata", "--locked", "--format-version", "1", "--all-features"],
+            cwd=root / directory, capture_output=True,
+        )
+        if result.returncode:
+            return ["locked-dependency-graph"]
+        metadata = json.loads(result.stdout)
+        if (packages(metadata["packages"]) != packages(tomllib.loads(files[lock])["package"])
+                or Path(metadata["workspace_root"]).resolve() != root / directory
+                or (directory and len(metadata["workspace_members"]) != 1)):
+            return ["locked-dependency-graph"]
+    return []
 
 
 def check_graph(root: Path, notice: str) -> list[str]:
@@ -363,6 +390,7 @@ def audit(root: Path, graph: bool = False) -> int:
             files[path] = data.decode("utf-8").replace("\r\n", "\n")
     issues = licenses(files)
     if graph:
+        issues.extend(check_locks(root, files))
         issues.extend(check_graph(root, files["NOTICE.md"]))
     for issue in issues:
         print(f"license review: {issue}", file=sys.stderr)
@@ -381,7 +409,7 @@ class _RedactedArgumentParser(argparse.ArgumentParser):
 
 def main(argv=None) -> int:
     parser = _RedactedArgumentParser(prog="audit_release_hygiene.py", description=__doc__)
-    parser.add_argument("--check-graph", action="store_true", help="compare normal dependencies with Cargo")
+    parser.add_argument("--check-graph", action="store_true", help="verify all locks and CLI dependencies with Cargo")
     args = parser.parse_args(argv)
     try:
         return audit(ROOT, args.check_graph)

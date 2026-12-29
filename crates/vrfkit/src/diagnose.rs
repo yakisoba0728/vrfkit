@@ -12,6 +12,7 @@ use vrf_net::stats::NetStats;
 use vrf_schema::SchemaLimits;
 
 use crate::checkpoints::{CheckpointDecode, CheckpointMode, decode_checkpoint};
+use crate::cli::ReportMode;
 use crate::error::{CliError, io_at};
 use crate::json::{Object, Optional, ascii};
 use crate::pass::{Chunk, Pass, Replay};
@@ -62,17 +63,19 @@ struct DiagRun {
 
 /// Run the diag pass over one replay, writing the aggregate JSON to
 /// `json_path` when given, to stdout otherwise.
-pub fn run(path: &str, json_path: Option<&str>, include_payloads: bool) -> Result<(), CliError> {
+pub fn run(path: &str, json_path: Option<&str>, mode: ReportMode) -> Result<(), CliError> {
     let destination = json_path.map(|p| json_destination(path, p)).transpose()?;
-    status!("reading {}...", safe(path));
+    status!("reading {}...", safe(mode.label(path)));
     let (preamble, input) = FileInput::open(Path::new(path))?;
     let replay = Replay::new(&preamble);
     let branch = replay.branch;
-    status!("branch: {}", safe(branch));
+    if mode != ReportMode::Redacted {
+        status!("branch: {}", safe(branch));
+    }
     status!("diag: walking ReplayData and Checkpoint chunks, writing no table...");
 
-    let run = walk_replay(input, &replay, include_payloads)?;
-    let json = render_document(path, branch, &run);
+    let run = walk_replay(input, &replay, mode == ReportMode::Detailed)?;
+    let json = render_document(path, branch, &run, mode);
     match destination {
         Some(out) => write_json_file(out, &json)?,
         None => writeln!(std::io::stdout().lock(), "{json}")?,
@@ -135,16 +138,16 @@ fn walk_replay(
 
 /// The one JSON document, newline terminated. Its key order is part of the
 /// output, so a new member belongs beside its group.
-fn render_document(path: &str, branch: &str, run: &DiagRun) -> String {
+fn render_document(path: &str, branch: &str, run: &DiagRun, mode: ReportMode) -> String {
     let include_payloads = run.include_payloads;
     let checkpoint = &run.checkpoint;
     let mut json = String::with_capacity(1 << 16);
     let mut doc = Object::begin(&mut json, 0);
     doc.add("schema_version", 4)
         .add("tool", ascii("vrfkit diag"))
-        .add("file", ascii(path))
+        .add("file", ascii(mode.label(path)))
         .add("file_size", run.file_size)
-        .add("branch", ascii(branch))
+        .add("branch", ascii(mode.label(branch)))
         .add("build", ascii(build_label(branch)))
         .add(
             "options",
@@ -168,11 +171,17 @@ fn render_document(path: &str, branch: &str, run: &DiagRun) -> String {
         });
     }
     doc.object("failures", |failures| {
-        push_failure_aggregate(failures.key("main"), &run.main_failures, &run.net_main);
+        push_failure_aggregate(
+            failures.key("main"),
+            &run.main_failures,
+            &run.net_main,
+            mode,
+        );
         push_failure_aggregate(
             failures.key("checkpoint"),
             &checkpoint.failures,
             &checkpoint.net,
+            mode,
         );
     });
     doc.finish();
@@ -349,7 +358,7 @@ fn write_json_file(path: impl AsRef<Path>, json: &str) -> Result<(), CliError> {
             Err(error) => return Err(io_at(path, error).into()),
         }
     }
-    let Some((mut file, temp)) = created else {
+    let Some((file, temp)) = created else {
         return Err(std::io::Error::new(
             ErrorKind::AlreadyExists,
             "could not reserve a temporary diagnostic output file",
@@ -357,17 +366,13 @@ fn write_json_file(path: impl AsRef<Path>, json: &str) -> Result<(), CliError> {
         .into());
     };
 
-    if let Err(error) = file
-        .write_all(json.as_bytes())
-        .and_then(|()| file.sync_all())
-    {
-        drop(file);
-        let _ = fs::remove_file(&temp);
-        return Err(io_at(path, error).into());
-    }
-    drop(file);
-
-    if let Err(error) = publish_json_file(&temp, path) {
+    // Close the handle before either publishing or removing the staged file.
+    let staged = {
+        let mut file = file;
+        file.write_all(json.as_bytes())
+            .and_then(|()| file.sync_all())
+    };
+    if let Err(error) = staged.and_then(|()| publish_json_file(&temp, path)) {
         let _ = fs::remove_file(&temp);
         return Err(io_at(path, error).into());
     }
@@ -463,7 +468,12 @@ fn net_members(s: &NetStats) -> Vec<(&'static str, u64)> {
     members
 }
 
-fn push_failure_aggregate(out: &mut String, agg: &FailureAggregate, net: &NetStats) {
+fn push_failure_aggregate(
+    out: &mut String,
+    agg: &FailureAggregate,
+    net: &NetStats,
+    mode: ReportMode,
+) {
     let overflow = agg.overflow();
     let _ = write!(
         out,
@@ -495,7 +505,7 @@ fn push_failure_aggregate(out: &mut String, agg: &FailureAggregate, net: &NetSta
              \"consumed_bits_total\": {}, \"abandoned_bits_total\": {}, \"samples\": [",
             key.kind,
             key.cause,
-            ascii(&key.group_path),
+            ascii(mode.label(&key.group_path)),
             key.function_count,
             Optional(key.record_handle),
             key.consumed_bits,
@@ -529,8 +539,8 @@ fn push_failure_aggregate(out: &mut String, agg: &FailureAggregate, net: &NetSta
 #[cfg(test)]
 mod tests {
     use super::{
-        NetStats, Optional, build_label, json_destination, net_members, publish_json_file,
-        write_json_file,
+        NetStats, Optional, ReportMode, build_label, json_destination, net_members,
+        publish_json_file, write_json_file,
     };
 
     /// Ensure the diagnostics append their own counts without changing
@@ -665,7 +675,12 @@ mod tests {
         fs::write(&hidden, &replay).unwrap();
         fs::hard_link(&second, &hard).unwrap();
         let refuse = |target: &std::path::Path, reason: &str| {
-            let e = super::run(input.to_str().unwrap(), target.to_str(), false).unwrap_err();
+            let e = super::run(
+                input.to_str().unwrap(),
+                target.to_str(),
+                ReportMode::Standard,
+            )
+            .unwrap_err();
             assert!(e.to_string().contains(reason), "{e}");
         };
         refuse(&second, "replay path");
@@ -716,7 +731,12 @@ mod tests {
         std::fs::write(&target, b"previous report").unwrap();
         std::os::unix::fs::symlink(&target, &link).unwrap();
 
-        super::run(source.to_str().unwrap(), link.to_str(), false).unwrap();
+        super::run(
+            source.to_str().unwrap(),
+            link.to_str(),
+            ReportMode::Standard,
+        )
+        .unwrap();
 
         assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
         assert_eq!(std::fs::read_link(&link).unwrap(), target);
@@ -746,9 +766,13 @@ mod tests {
         symlink(&fifo, &to_fifo).unwrap();
 
         for destination in [&directory, &fifo, &to_directory, &to_fifo] {
-            let error = super::run(source.to_str().unwrap(), destination.to_str(), false)
-                .unwrap_err()
-                .to_string();
+            let error = super::run(
+                source.to_str().unwrap(),
+                destination.to_str(),
+                ReportMode::Standard,
+            )
+            .unwrap_err()
+            .to_string();
             assert!(
                 error.contains("not a regular file"),
                 "{destination:?}: {error}"
@@ -768,9 +792,13 @@ mod tests {
         let link = dir.join("link.json");
         std::os::unix::fs::symlink(&missing, &link).unwrap();
 
-        let error = super::run(source.to_str().unwrap(), link.to_str(), false)
-            .unwrap_err()
-            .to_string();
+        let error = super::run(
+            source.to_str().unwrap(),
+            link.to_str(),
+            ReportMode::Standard,
+        )
+        .unwrap_err()
+        .to_string();
 
         assert!(error.contains("link to nothing"), "{error}");
         assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());

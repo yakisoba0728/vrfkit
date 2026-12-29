@@ -175,7 +175,33 @@ def failure_signature(case, name):
     return b"VERDICT: FAIL"
 
 
-def native(program, work, case, source):
+def check_redacted_path(program, work, original, raw_diag):
+    """Check direct arguments without the exemptions of the private probe."""
+    for command in ("validate", "diag"):
+        result = run(
+            work, [program, command, original, "--redact-identifiers"], "redacted direct path"
+        )
+        safe(result.stdout, command + "/redacted-stdout")
+        safe(result.stderr, command + "/redacted-stderr")
+        require(result.stderr.startswith(b"reading [redacted]..."), command + "/redacted-path")
+        require(b"branch:" not in result.stderr.lower(), command + "/redacted-branch")
+        if command == "validate":
+            require(b"Branch:" not in result.stdout, "validate/redacted-branch")
+            require(b"VERDICT: PASS" in result.stdout, "expected a public verdict")
+        else:
+            doc = decode(result.stdout)
+            safe(json.dumps(doc).encode(), "diag/redacted-strings")
+            require(doc.get("schema_version") == 4, "expected diagnostic schema v4")
+            # Redaction preserves every aggregate, including the S5 failure cell.
+            expected = decode(raw_diag)
+            expected["file"] = expected["branch"] = "[redacted]"
+            for stream in ("main", "checkpoint"):
+                for cell in expected["failures"][stream]["cells"]:
+                    cell["group_path"] = "[redacted]"
+            require(doc == expected, "diag/redacted-labels-and-counts")
+
+
+def native(program, work, case, source, *, legacy_aliases=False):
     label = case + "/CLI"
     rejected = CONTROLS.get(case, [])
     public = work / "input.vrf"
@@ -185,8 +211,7 @@ def native(program, work, case, source):
     require(public.read_bytes() == original.read_bytes(), label + "/alias fidelity")
 
     def read(name, *args):
-        # diag publishes its input argument in JSON. Both diag and validate
-        # echo it to stderr. Supply a neutral relative filename at the source.
+        # Preserve neutral aliases for unflagged reports, including older CLIs.
         filename = public.name if name in ("diag", "validate") else str(original)
         result = run(
             work, [program, name, filename, *args], label + "/" + name, int(name in rejected)
@@ -297,6 +322,8 @@ def native(program, work, case, source):
         check(label + "/retained-verdict", decode(game)["coverage"]["block_verdict"], "failed")
     if case == "clip":
         check(label + "/clip", [r["round_number"] for r in decode(game)["rounds"]], [7])
+    if case in ("s5", "s8") and not legacy_aliases:
+        check_redacted_path(program, work, original, diag)
     if case == "s8":
         count = raw_filename_probe(program, work, original)
         print(
@@ -700,7 +727,7 @@ def valplay(case, work, out):
         check(case + "/V/poses", [r["position"]["x"] for r in moves], [0, 100, 0, 100])
 
 
-def main(generator, program):
+def main(generator, program, *, legacy_aliases=False):
     os.umask(0o077)
     with tempfile.TemporaryDirectory(prefix=PATH_MARK + "-") as tmp:
         root = Path(tmp)
@@ -716,7 +743,7 @@ def main(generator, program):
         for case in (*CASES, *CONTROLS):
             work = root / case
             work.mkdir(mode=0o700)
-            out = native(program, work, case, paths[case])
+            out = native(program, work, case, paths[case], legacy_aliases=legacy_aliases)
             if out is not None:
                 if case in CASES:
                     check_parquet(case, out)
@@ -732,4 +759,7 @@ def main(generator, program):
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--audit-raw-paths"]:
         raise SystemExit(audit_raw_paths(*(Path(arg).resolve() for arg in sys.argv[2:])))
-    main(*(Path(arg).resolve() for arg in sys.argv[1:]))
+    # Never infer legacy mode from a failed redaction check in the current CLI.
+    legacy = sys.argv[1:2] == ["--legacy-aliases"]
+    args = sys.argv[2:] if legacy else sys.argv[1:]
+    main(*(Path(arg).resolve() for arg in args), legacy_aliases=legacy)

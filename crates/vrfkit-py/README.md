@@ -1,6 +1,6 @@
 # vrfkit-py
 
-Read VALORANT replays in process from standard CPython 3.11–3.14 with the GIL.
+Read VALORANT replays in process from standard CPython 3.11 through 3.14 with the GIL.
 The wheel contains the Rust reader. It needs no CLI, temporary export directory,
 PyArrow, NumPy or Python runtime dependencies.
 
@@ -97,8 +97,8 @@ python -I -m unittest discover -s crates/vrfkit-py/tests -v
 
 Use an empty wheel directory and a fresh environment. Verify each target
 wheel for ABI symbols, build paths, dependencies and notices before sharing.
-This package currently uses the core export feature to obtain the viewer.
-Parquet is never written. Source distributions and free-threaded Python
+The binding enables only the core `vrfview-gzip` feature. This supplies viewer
+JSON and gzip without Arrow, Parquet or Zstd. Source distributions and free-threaded Python
 are outside the supported build matrix.
 
 Apache-2.0. See LICENSE and NOTICE.md for attribution and third-party terms.

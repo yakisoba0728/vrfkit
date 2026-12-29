@@ -19,6 +19,7 @@ use std::time::Instant;
 
 use vrf_net::stats::{DiagnosticEvent, NetStats, SkipReason};
 
+use crate::cli::ReportMode;
 use crate::error::CliError;
 use crate::pass::{Chunk, Pass, Replay};
 use crate::reader_input::FileInput;
@@ -81,15 +82,16 @@ pub(crate) fn verdict_from_stats(stats: &NetStats, replay_data_trailing_bytes: u
 }
 
 /// Print the verdict and optionally the retained diagnostics.
-pub fn run(path: &str, diagnostics: bool) -> Result<Verdict, CliError> {
+pub fn run(path: &str, mode: ReportMode) -> Result<Verdict, CliError> {
     let start = Instant::now();
 
-    status!("reading {}...", safe(path));
+    status!("reading {}...", safe(mode.label(path)));
     let (preamble, input) = FileInput::open(Path::new(path))?;
     let replay = Replay::new(&preamble);
-    let branch = replay.branch;
-
-    status!("branch: {}", safe(branch));
+    let branch = (mode != ReportMode::Redacted).then_some(replay.branch);
+    if let Some(branch) = branch {
+        status!("branch: {}", safe(branch));
+    }
     status!("validating RepLayout grammar on framed ReplayData content blocks...");
 
     let walk = walk_replay_data(input, &replay)?;
@@ -102,12 +104,16 @@ pub fn run(path: &str, diagnostics: bool) -> Result<Verdict, CliError> {
     writeln!(out)?;
     let verdict = verdict_from_stats(stats, walk.trailing_bytes);
     print_pass_rate(out, stats)?;
-    print_failures(
-        out,
-        walk.pass.channels.stream_failures(),
-        stats,
-        diagnostics,
-    )?;
+    if mode == ReportMode::Redacted {
+        print_skip_breakdown(out, &stats.diagnostics)?;
+    } else {
+        print_failures(
+            out,
+            walk.pass.channels.stream_failures(),
+            stats,
+            mode == ReportMode::Detailed,
+        )?;
+    }
 
     writeln!(out)?;
     writeln!(out, "  Elapsed: {:.2?}", elapsed)?;
@@ -150,10 +156,16 @@ fn walk_replay_data<'a>(input: FileInput, replay: &Replay<'a>) -> Result<Walk<'a
     })
 }
 
-fn print_block_counts(out: &mut dyn Write, branch: &str, stats: &NetStats) -> io::Result<()> {
+fn print_block_counts(
+    out: &mut dyn Write,
+    branch: Option<&str>,
+    stats: &NetStats,
+) -> io::Result<()> {
     writeln!(out)?;
     writeln!(out, "=== Validation Oracle ===")?;
-    writeln!(out, "  Branch:               {}", safe(branch))?;
+    if let Some(branch) = branch {
+        writeln!(out, "  Branch:               {}", safe(branch))?;
+    }
     writeln!(out, "  Total content blocks: {}", stats.content_blocks)?;
     writeln!(out, "    RepLayout:          {}", stats.rep_layout_blocks)?;
     writeln!(

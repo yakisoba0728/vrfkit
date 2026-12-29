@@ -38,6 +38,15 @@ fn help_and_version_exit_zero_on_stdout() {
         let run = vrfkit(&args);
         assert_eq!(run.code, Some(0), "{args:?}: {}", run.stderr);
         assert!(run.stdout.contains("USAGE:"), "{args:?}: {}", run.stdout);
+        for (command, detail) in [
+            ("validate", "--diagnostics"),
+            ("diag", "--include-payloads"),
+        ] {
+            assert!(run.stdout.lines().any(|line| {
+                line.trim_start().starts_with(&format!("vrfkit {command} "))
+                    && line.contains(&format!("[{detail} | {REDACT}]"))
+            }));
+        }
         for command in ["export", "vrfview"] {
             assert_eq!(
                 run.stdout.contains(&format!("vrfkit {command} ")),
@@ -78,6 +87,12 @@ fn an_option_cannot_consume_another_option_or_the_end_marker_as_a_path() {
     let run = vrfkit(&["diag", "--json", "--", "-V"]);
     assert_eq!(run.code, Some(1), "{}", run.stdout);
     assert!(run.stderr.contains("--json requires a file path"));
+
+    // An inline value is still a literal path, even when it spells the new flag.
+    let dir = scratch("cli-messages", "literal-value");
+    let missing = dir.join("missing");
+    let run = vrfkit(&["diag", path_arg(&missing), "--json=--redact-identifiers"]).expect_code(1);
+    assert!(run.stderr.contains(path_arg(&missing)));
 
     if cfg!(feature = "export") {
         let run = vrfkit(&["export", "missing.vrf", "--out", "--cancel-file=cancel"]);
@@ -128,6 +143,8 @@ fn redacted_errors_never_echo_paths_arguments_or_replay_text() {
     for command in [
         &["inspect", "--redact-identifiers"][..],
         &["inspect", "--json", "--redact-identifiers"],
+        &["validate", "--redact-identifiers"],
+        &["diag", "--redact-identifiers"],
         &["gameplay", "--json"],
         &["vrfview"],
         &["vrfview", "--gzip"],
@@ -248,6 +265,175 @@ fn an_export_destination_without_a_name_states_the_rule() {
             "{out}: {stderr}"
         );
         assert!(!stderr.contains("not a filesystem root"), "{out}: {stderr}");
+    }
+}
+
+const REDACT: &str = "--redact-identifiers";
+
+#[track_caller]
+fn public_report(args: &[&str], code: i32) -> Run {
+    let run = vrfkit(args).expect_code(code);
+    for text in [&run.stdout, &run.stderr] {
+        assert!(!text.contains("hidden-"));
+        assert!(!text.contains("++Ares-Core"));
+        assert!(!text.to_ascii_lowercase().contains("branch:"));
+    }
+    run
+}
+
+#[test]
+fn redacted_validation_keeps_all_exit_codes_and_counts_without_event_text() {
+    let dir = scratch("cli-messages", "hidden-directory");
+    let input = dir.join("hidden-input");
+    let path = path_arg(&input);
+    let packet = unresolved_packet();
+    let pass = actor_frame(1.0, &[], 3, "hidden-actor", &[&packet]);
+    let mut fail = pass.clone();
+    fail.extend(frame(2.0, &[], 0, &[&unfinished_partial_packet()]));
+    for (code, data) in [
+        (0, replay_frames(&pass)),
+        (1, replay_frames(&fail)),
+        (2, replay()),
+    ] {
+        fs::write(&input, data).unwrap();
+        let raw = vrfkit(&["validate", path]).expect_code(code);
+        assert!(raw.stderr.contains(path));
+        assert!(raw.stderr.contains("branch:"));
+        assert!(raw.stdout.contains("=== Stream failures"));
+        let run = public_report(&["validate", path, REDACT], code);
+        assert!(run.stderr.starts_with("reading [redacted]..."));
+        assert!(run.stdout.contains("Skip breakdown:"));
+        for detail in ["Stream failures", "Diagnostic Events", "--diagnostics"] {
+            assert!(!run.stdout.contains(detail));
+        }
+        for label in ["VERDICT:", "Total content blocks:", "Unfinished partials:"] {
+            assert_eq!(
+                line_value(&run.stdout, label),
+                line_value(&raw.stdout, label)
+            );
+        }
+    }
+}
+
+#[test]
+fn redacted_diag_masks_file_and_both_wire_groups_on_stdout_and_disk() {
+    let dir = scratch("cli-messages", "hidden-directory");
+    let input = dir.join("hidden-input");
+    let output = dir.join("hidden-report");
+    let packet = unresolved_packet();
+    let frames = |name| actor_frame(1.0, &[], 3, name, &[&packet]);
+    let mut data = replay_frames(&frames("hidden-main"));
+    data.extend(chunk(
+        2,
+        &checkpoint(0, &checkpoint_tables(&frames("hidden-snapshot")), 0),
+    ));
+    fs::write(&input, data).unwrap();
+    let path = path_arg(&input);
+    let raw = vrfkit(&["diag", path, "--include-payloads"]).expect_code(0);
+    for token in [
+        "hidden-input",
+        "hidden-main",
+        "hidden-snapshot",
+        "payload_hex",
+    ] {
+        assert!(raw.stdout.contains(token), "{token}");
+    }
+    assert!(raw.stderr.contains(path));
+    let diag = public_report(&["diag", REDACT, path], 0);
+    assert!(diag.stderr.starts_with("reading [redacted]..."));
+    assert_eq!(json_u64(&diag.stdout, "schema_version"), 4);
+    assert!(diag.stdout.contains("\"file\": \"[redacted]\""));
+    assert!(diag.stdout.contains("\"branch\": \"[redacted]\""));
+    assert!(diag.stdout.contains("\"include_payloads\": false"));
+    assert!(!diag.stdout.contains("payload_hex"));
+    let (main, snapshot) = diag.stdout.split_once("\"checkpoint\": ").unwrap();
+    for stream in [main, snapshot] {
+        assert_eq!(json_u64(stream, "total_failures"), 1);
+        assert!(stream.contains("\"group_path\": \"[redacted]\""));
+        assert!(stream.contains("\"payloads_included\": false"));
+        assert!(stream.contains("\"samples\": []"));
+    }
+    let saved = public_report(&["diag", path, REDACT, "--json", path_arg(&output)], 0);
+    assert!(saved.stdout.is_empty());
+    assert_eq!(
+        fs::read_to_string(&output).unwrap().trim(),
+        diag.stdout.trim()
+    );
+}
+
+#[test]
+fn redacted_reports_reject_raw_options_and_hide_dispatch_errors() {
+    let dir = scratch("cli-messages", "hidden-directory");
+    let input = dir.join("hidden-input");
+    fs::write(&input, replay()).unwrap();
+    let path = path_arg(&input);
+    let blocked = dir.join("hidden-missing-directory").join("hidden-output");
+    for (args, expected) in [
+        (
+            vec!["diag", path, "--json", path_arg(&blocked), REDACT],
+            "I/O error: replay or output unavailable",
+        ),
+        (
+            vec!["diag", path, "--json", path, REDACT],
+            "invalid command options",
+        ),
+        (
+            vec!["diag", path, "--json", REDACT],
+            "--json requires a file path",
+        ),
+        (
+            vec!["diag", path, REDACT, REDACT],
+            "duplicate option: --redact-identifiers",
+        ),
+    ] {
+        let run = public_report(&args, 1);
+        assert!(run.stdout.is_empty());
+        assert_eq!(run.stderr, format!("error: {expected}\n"));
+    }
+    for (command, detail) in [
+        ("validate", "--diagnostics"),
+        ("diag", "--include-payloads"),
+    ] {
+        for args in [
+            [command, path, detail, REDACT],
+            [command, REDACT, detail, path],
+        ] {
+            let run = public_report(&args, 1);
+            assert!(run.stdout.is_empty());
+            assert_eq!(
+                run.stderr,
+                format!("error: {REDACT} conflicts with {detail}\n")
+            );
+        }
+        public_report(&[command, "--hidden-option", path, REDACT], 1);
+    }
+    assert_eq!(fs::read(&input).unwrap(), replay());
+
+    let output = dir.join("hidden-report");
+    fs::write(&output, b"previous").unwrap();
+    let mut truncated = Vec::new();
+    add_fstring(&mut truncated, "hidden-checkpoint");
+    for (body, id, category) in [
+        (truncated, "hidden-checkpoint", "invalid replay checkpoint"),
+        (
+            checkpoint(7, &[3], 0),
+            "checkpoint7",
+            "invalid checkpoint schema",
+        ),
+    ] {
+        let mut damaged = replay();
+        damaged.extend(chunk(2, &body));
+        fs::write(&input, damaged).unwrap();
+        let raw = vrfkit(&["diag", path]).expect_code(1);
+        assert!(raw.stderr.contains(id));
+        let run = public_report(
+            &["diag", REDACT, "--json", path_arg(&output), "--", path],
+            1,
+        );
+        assert!(run.stdout.is_empty());
+        assert!(!run.stderr.contains(id));
+        assert!(run.stderr.ends_with(&format!("error: {category}\n")));
+        assert_eq!(fs::read(&output).unwrap(), b"previous");
     }
 }
 

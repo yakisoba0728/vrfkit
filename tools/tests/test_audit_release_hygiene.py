@@ -1,7 +1,9 @@
 """Synthetic privacy canaries and independent mutations of the tracked notices."""
 import contextlib
 import io
+import json
 import subprocess
+import tomllib
 import unittest
 from unittest.mock import patch
 
@@ -101,6 +103,39 @@ class LicenseTests(unittest.TestCase):
 
     def test_current_notices_and_local_manifests_agree(self):
         self.assertEqual(audit.licenses(self.files), [])
+
+    def test_standalone_locks_must_match_local_packages_and_manifest_roots(self):
+        self.assertEqual(len(audit.STANDALONE_ROOTS), 4)
+        for directory in sorted(audit.STANDALONE_ROOTS):
+            key = directory + "/Cargo.lock"
+            with self.subTest(directory=directory):
+                self.assertIn("local-lock", audit.licenses({k: v for k, v in self.files.items() if k != key}))
+                changed = self.files[key].replace('name = "vrfkit"', 'name = "stale-reader"')
+                self.assertIn("local-lock", audit.licenses({**self.files, key: changed}))
+                extra = self.files[key] + '\n[[package]]\nname = "unknown"\nversion = "1.0.0"\n'
+                self.assertIn("local-lock", audit.licenses({**self.files, key: extra}))
+        extra = {**self.files, "crates/unexpected/Cargo.lock": self.files["Cargo.lock"]}
+        self.assertIn("local-lock", audit.licenses(extra))
+
+    def test_graph_resolves_every_lock_and_rejects_cargo_drift(self):
+        def metadata(command, *, cwd, capture_output):
+            self.assertTrue(capture_output)
+            self.assertIn("--locked", command)
+            self.assertIn("--all-features", command)
+            key = (cwd / "Cargo.lock").relative_to(REPO).as_posix()
+            rows = tomllib.loads(self.files[key])["package"]
+            data = {"packages": rows, "workspace_root": str(cwd), "workspace_members": ["member"]}
+            return subprocess.CompletedProcess(command, 0, json.dumps(data).encode())
+
+        with patch.object(subprocess, "run", side_effect=metadata) as cargo:
+            self.assertEqual(audit.check_locks(REPO, self.files), [])
+            self.assertEqual({call.kwargs["cwd"] for call in cargo.call_args_list},
+                             {REPO} | {REPO / d for d in audit.STANDALONE_ROOTS})
+            key = "crates/vrfkit-py/Cargo.lock"
+            changed = self.files[key].replace('name = "pyo3"', 'name = "unresolved"')
+            self.assertEqual(audit.check_locks(REPO, {**self.files, key: changed}), ["locked-dependency-graph"])
+        with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 1)):
+            self.assertEqual(audit.check_locks(REPO, self.files), ["locked-dependency-graph"])
 
     def test_license_and_source_notice_changes_fail(self):
         for key in ("LICENSE", "crates/vrfkit/LICENSE", "crates/vrfkit/NOTICE.md", "vendor/oozextract/LICENSE"):
