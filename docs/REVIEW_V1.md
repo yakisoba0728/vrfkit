@@ -1,0 +1,200 @@
+# Review v1 and the viewer bridge
+
+Review is an optional evidence layer in a redacted vrfview v1 bundle.
+A native viewer bundle can be valid without it. Use strict validation for
+producers, archival comparisons and release gates. Use inspection when a
+viewer needs the surviving portion of a damaged extension.
+
+```sh
+python3 -B -S -m vrfkit_tools review viewer.json --round-trip
+python3 -B -S -m vrfkit_tools review enriched.json --profile V1_20_BRIDGE --require-review
+python3 -B -S -m vrfkit_tools review enriched.json --inspect
+```
+
+## Closed profiles
+
+The integer `review.revision` is 1 for both profiles. Choose the profile
+from **coverage keys**. A valid sparse document can have many unavailable
+families and no populated arrays.
+
+| Profile | Complete family vocabulary |
+| --- | --- |
+| `V1_16` | `wallPaths`, `gunRequests`, `weaponDrops`, `weaponPickups`, `transfers`, `ultSteps`, `ultUses`, `orbPickups`, `skillLineage`, `activeEffects`, `transitions`, `votes`, `timeouts`, `timerPauses`, `matchEnd`, `spikeClocks` |
+| `V1_20_BRIDGE` | All 16 plus `deathSpots`, `lastSeen`, `forecasts` and `projectileRuns`. Live bridge packs use this profile even if `lastSeen` is unavailable. |
+| `AUTO` | Resolve a complete profile by the rule below, or accept a core-only document when review is optional. |
+
+1. Remove the known viewer core keys from both `provenance.layers` and
+   `provenance.counts`. Separate nested counts `wallVertices` for
+   `wallPaths`, `spottedTargets` for `deathSpots` and `forecastPoints` for
+   `forecasts`. These never add families.
+2. Require the two remaining key sets to be identical and exactly one of
+   the two complete vocabularies. Reject unknown keys, mixed sets, a wrong
+   explicit profile or spatial nested counts under the 16-family profile.
+3. If there is no `review` and neither set declares coverage, allow core
+   only unless `--require-review` is set. Orphan nested counts fail.
+   If coverage exists without `review`, require zero counts and only
+   `partial` or `unavailable` states throughout. A declared `empty` array
+   still needs its witness.
+4. Validate the revision, fields, counts, source links and diagnostics
+   together. A claim of `present` needs rows. `empty` means checked and
+   empty. `partial` marks known incompleteness. `unavailable` carries no
+   payload. Preserve missing evidence in downstream reports.
+
+For example, if `layers` has all 20 keys and `counts` has only 16, the
+document fails even when all four extra arrays are empty. An explicit
+profile cannot repair that disagreement. `matchEnd` is a singleton,
+counted as zero or one. The nested totals must match the samples actually
+observed. Diagnostics use the known family and loss vocabulary
+(`Rejected`, `Unsupported`, `Conflict`, `Ambiguous`, `NoLink`). A positive
+loss count must agree with partial or unavailable coverage.
+
+## Limits and inspection
+
+| Resource | Inclusive limit |
+| --- | ---: |
+| Decoded bundle | 256 MiB |
+| Receipt | 128 MiB |
+| Review records | 65,536 |
+| Review samples | 262,144 |
+| Samples per bounded piece | 8,192 |
+| Consecutive projectile sample gap | 150 ms |
+
+Reject duplicate JSON keys, nonfinite values, unsafe numeric ranges and
+inconsistent links. Honor round boundaries and reveal times. An ordinal
+must address the original sequence and respect its family-specific base.
+Forecast offsets start at zero seconds and increase. A projectile run
+starts at its recorded time, advances strictly, stays in its segment and
+has no gap over 150 ms. Run ordinals follow the positions reserved for
+forecasts. Never fill holes by sorting or renumbering.
+
+Strict mode fails on malformed families, lost links or inconsistent
+coverage. `--round-trip` checks equivalent plain and gzip JSON transfers.
+It does not repair data. `--inspect` checks the core first, then admits
+whole families in dependency order. When a family is malformed, inspection
+quarantines it and restores that family's tentative row and sample budget.
+Surviving indices remain stable. A missing linked family may cause a link
+to be dropped with a warning. An out-of-range ordinal cannot be redirected
+to a convenient neighbor. Coverage warnings may accompany retained data.
+Inspection cannot be combined with `--require-review` or `--round-trip`.
+
+```python
+from vrfkit_tools import review
+
+bundle = review.load_bundle("enriched.json")
+result = review.validate_review(bundle, profile=review.AUTO, inspect=True)
+print(result.records, result.samples, result.quarantined)
+for family, reason in result.warnings:
+    print(family, reason)
+```
+
+Use the detached `result.review` and warnings. Keep the original for
+independent verification. For a narrow text projection use
+`vrfkit-tools review gameplay.json --gameplay-text`. Do not publish
+untrusted labels or player strings.
+
+## Proving origin
+
+Structure alone cannot prove a main-stream origin. Produce three documents
+from the same replay and producer settings.
+
+| Artifact | Production |
+| --- | --- |
+| `enriched.json` | Pack a checkpoint-enabled export with review on. |
+| `core.json` | Pack the same export with review off. |
+| `main-review.json` | Pack an independent main-only export with review on. |
+
+```sh
+vrfkit-tools review enriched.json --core core.json --main-only main-review.json --round-trip
+vrfkit export --out main -- match.vrf
+vrfkit export --out saved --checkpoints -- match.vrf
+vrfkit-tools review saved --check-exports main --tools tools --round-trip
+```
+
+The first check uses `review.check_producer`. Removing review and its
+associated provenance must leave the same core. The independent redacted
+main result must agree on content, build, version, sample rate, roster,
+coverage, diagnostics and extractor witnesses, allowing only the defined
+manifest scope differences. The second route uses `review.check_exports`,
+checks the independent exports, makes a verified main-only control and
+runs the trusted packer. Use a trusted `--tools` directory supplied by the
+caller. Reject links and evidence-supplied executable paths.
+
+Install the Parquet extra and the Python bridge from
+[vrfview at e1359b63](https://github.com/yakisoba0728/vrfview/tree/e1359b63d851858e70c50cac4d01bf58a23dbc8b).
+Its `python/vrfview_bridge` views, review receipts, adapter and packer are
+the consumer contract. A failed control is a failed producer check.
+Inspection warnings do not satisfy it.
+
+## Bridge adapters
+
+Exactly 24 generated Python files live in `tools/`. They are compatibility
+entry points for the pinned bridge. Use the [package CLI](USAGE.md#python-commands)
+for analysis. The first 18 are subprocesses. File producers take
+`--export ROOT --out FILE`. Directory producers take
+`--export-dir ROOT --out-dir DIR` and write named NDJSON streams plus
+`receipt.json`, including valid empty streams.
+
+| File under `tools/` | Output | Additional contract |
+| --- | --- | --- |
+| `extract_rounds.py` | Parquet | Round boundaries and results |
+| `extract_spike_carrier.py` | Parquet | Carrier evidence |
+| `extract_active_effects.py` | Parquet | Also supply `--tracks FILE` |
+| `extract_damage_events.py` | Parquet | Damage observations |
+| `extract_map_targeting.py` | JSON | `--recover-unresolved` only with checkpoints |
+| `extract_spike_interactions.py` | JSON | Interaction evidence |
+| `extract_engagements.py` | Directory | Engagement streams |
+| `extract_ability_resources.py` | Directory | Resource streams |
+| `extract_lives.py` | Directory | Life intervals |
+| `extract_firing.py` | Directory | Shot evidence |
+| `extract_blinds.py` | Directory | Blind evidence |
+| `extract_armor.py` | Directory | Requires checkpoint fields |
+| `extract_patch_geometry.py` | Directory | Requires checkpoint fields |
+| `extract_ground_volumes.py` | Directory | Requires checkpoint fields |
+| `extract_cellular_patches.py` | Directory | Requires checkpoint fields |
+| `extract_wall_paths.py` | JSON | Review wall pieces |
+| `extract_match_observations.py` | JSON | Review match evidence and source map |
+| `extract_ultimate_balance.py` | Directory | Writes, balances, uses, spans, empty snapshots and source map |
+
+The other six expose `build(root: Path, ...)` with attribute-bearing
+objects to `python -I -B review_adapter.py NAME TOOLS ROOT DEST`. The
+consumer supplies these keyword arguments. Preserve object methods,
+equality, hashable keys, physical order and refusals.
+
+| File under `tools/` | Adapter arguments | Evidence |
+| --- | --- | --- |
+| `extract_item_custody.py` | `with_inputs=False`, `with_combat=False` | Edges, receipts, releases, `unconfirmed()` |
+| `ultimate_evidence.py` | `with_combat=False` | Orbs, reciprocal holds, `twin()`, pickups |
+| `ability_lineage.py` | No extra arguments | Lifetimes, `includes()`, ordered observations |
+| `extract_effect_phases.py` | `with_blinds=False`, `with_effects=False`, `with_programs=False` | Named parameters, spans, clocks, anchors |
+| `combat_evidence.py` | `with_effects=False` | `confirmed_alarms()`, sightings and invalid signals |
+| `projectile_contacts.py` | `with_placements=False` | `PATH`, `STOP`, plans, paths, stops and movement |
+
+Last-seen evidence reuses the rounds and spike inputs. There is no
+additional adapter or package initializer in `tools/`.
+
+### Provenance and regeneration
+
+The adapters resolve the adjacent package from `__file__`, independently
+of the working directory and `PYTHONPATH`. Their shared template avoids
+sibling imports. The pinned SHA-256 covers sorted, length-framed relative
+paths and bytes of package sources and runtime data, excluding adapters
+and caches. Verify before import and again before publishing or returning.
+Changed content, links, shadowed modules and stale executable artifacts
+must fail closed.
+
+For the match and ultimate-balance source map, the visible key is the
+adapter basename and the value is SHA-256 of its raw bytes. Keep that
+separate from the package pin. Verify the manifest and `actors`, `fields`,
+`events` and `net_guids` Parquet hashes before and after the call. Use
+verified main-only copies for spatial producers. Check output hashes and
+receipt witnesses, including for zero rows. Reject changed inputs,
+malformed receipts, missing witnesses or duplicate keys.
+
+After changing a package source or catalog, regenerate all adapters from
+the template and check for drift. Coordinate the write with the bridge
+owner.
+
+```sh
+python3 -B -m vrfkit_tools audit shims --write
+python3 -B -m vrfkit_tools audit shims --check
+```
