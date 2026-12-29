@@ -275,6 +275,28 @@ class CounterGroups(unittest.TestCase):
         g, = p._groups(b)
         self.assertIsNone(g.later_moving)
 
+    def test_precalculated_counter_requires_width_outer_declaration_and_projection(self):
+        crc = 4158096383
+        for path in p.CURVES:
+            for outer, declaration, size, projected, valid in (
+                    (130, crc, 32, None, True),
+                    (130, crc, 32, 1, True),
+                    (130, crc, 31, None, False),
+                    (132, crc, 32, None, False),
+                    (130, crc + 1, 32, None, False),
+                    (130, crc, 32, 2, False)):
+                with self.subTest(path=path, outer=outer, crc=declaration, bits=size, value=projected):
+                    b = p._Reader(setup(path=path))
+                    b.roster.registry[200] = "PrecalculatedProjectileMovement", outer
+                    b.roster.declared[p.PRECALC] = {7: ("NumCollisions", declaration)}
+                    row = field_row(time_ms=1010, packet_id=120, actor_net_guid=130, channel_index=4,
+                                    object_net_guid=200, group_path=p.PRECALC, handle=7,
+                                    field_name="NumCollisions", compatible_checksum=crc, value_i64=projected,
+                                    raw_bits=struct.pack("<I", 1), bit_count=size)
+                    b.observe("NumCollisions", [(0, row)])
+                    self.assertEqual(len(b.refused), int(not valid))
+                    self.assertEqual([(c.count, c.delta) for c in b.counters], [(1, None)] if valid else [])
+
     def test_component_switch_decrease_and_corrupt_predecessor_break_deltas(self):
         b = p._Reader(setup())
         b.roster.declared[p.SPEED] = {7: ("NumCollisions", 4158096383)}

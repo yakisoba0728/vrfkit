@@ -275,6 +275,41 @@ fn counter_decreases_component_switches_and_refusals_break_unit_increments() {
 }
 
 #[test]
+fn precalculated_collision_counter_needs_its_own_declaration_and_component() {
+    const CRC: u32 = 4158096383;
+    for (outer, declaration, width, projected, issue) in [
+        (130, CRC, 32, None, None),
+        (130, CRC, 32, Some(1), None),
+        (130, CRC, 31, None, Some(Issue::Window)),
+        (132, CRC, 32, None, Some(Issue::Component)),
+        (130, CRC + 1, 32, None, Some(Issue::Declaration)),
+        (130, CRC, 32, Some(2), Some(Issue::Projection)),
+    ] {
+        let mut cache = NetGuidCache::new();
+        group(&mut cache, 1, PRECALC, &[(7, "NumCollisions", declaration)]);
+        subobject(&mut cache, 6, outer, "PrecalculatedProjectileMovement");
+        let mut counter = row(
+            130,
+            Some(6),
+            PRECALC,
+            (7, "NumCollisions", Some(CRC)),
+            1_u32.to_le_bytes().to_vec(),
+        );
+        counter.bit_count = width;
+        if let Some(n) = projected {
+            counter.value = FieldValue::I64(n);
+        }
+        let h = query(&cache, &[open(130, CURVE)], &[counter], "13.11");
+        assert_eq!(h.refused.len(), usize::from(issue.is_some()));
+        assert_eq!(h.refused.first().map(|r| r.issue), issue);
+        assert_eq!(h.collisions.len(), usize::from(issue.is_none()));
+        if let Some(c) = h.collisions.first() {
+            assert_eq!((c.count, c.delta()), (1, None));
+        }
+    }
+}
+
+#[test]
 fn trail_handle_changes_between_legacy_and_modern_builds() {
     let mut c = NetGuidCache::new();
     let fields = [
