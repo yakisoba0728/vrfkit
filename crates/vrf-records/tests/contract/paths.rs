@@ -262,6 +262,43 @@ fn rpc_arguments_need_a_unique_live_declaration_and_their_own_handle() {
 }
 
 #[test]
+fn inherited_function_candidates_follow_edits_and_check_the_full_suffix() {
+    fn resolve(registry: &Registry, name: &str) -> Option<u32> {
+        registry.rpc_parameter_group("Child_ClassNetCache", name, |_, group| {
+            group.path_name_index
+        })
+    }
+
+    let mut registry = Registry::new();
+    assert_eq!(resolve(&registry, "Scope:Fire"), None);
+    declare(&mut registry, 1, "Base:Scope:Fire", 0);
+    declare(&mut registry, 2, "Other:Fire", 0);
+    assert_eq!(resolve(&registry, "Fire"), None);
+    assert_eq!(resolve(&registry, "Scope:Fire"), Some(1));
+    assert_eq!(resolve(&registry, "cope:Fire"), None);
+    declare(&mut registry, 2, "Other:Scope:Fire", 0);
+    assert_eq!(resolve(&registry, "Scope:Fire"), None);
+    declare(&mut registry, 3, "Child:Scope:Fire", 0);
+    assert_eq!(resolve(&registry, "Scope:Fire"), Some(3));
+    declare(&mut registry, 3, "Child:Stop", 0);
+    declare(&mut registry, 1, "Base:Stop", 0);
+    assert_eq!(resolve(&registry, "Scope:Fire"), Some(2));
+    assert_eq!(resolve(&registry, "Stop"), Some(3));
+
+    registry.release_group_lookup_tables();
+    // Suffix fallback still sees the retained declarations. Direct keys
+    // remain absent until a successful write rebuilds the released index.
+    assert_eq!(resolve(&registry, "Scope:Fire"), Some(2));
+    assert_eq!(resolve(&registry, "Stop"), None);
+    declare(&mut registry, 1, "Base:Stop", 0);
+    assert_eq!(resolve(&registry, "Stop"), Some(3));
+    registry.reset();
+    assert_eq!(resolve(&registry, "Fire"), None);
+    declare(&mut registry, 7, "New:Fire", 0);
+    assert_eq!(resolve(&registry, "Fire"), Some(7));
+}
+
+#[test]
 fn unicode_aliases_and_function_names_cross_the_inline_key_buffer() {
     for n in [120, 127, 128, 129, 223, 255, 256, 257, 512] {
         let mut registry = Registry::new();

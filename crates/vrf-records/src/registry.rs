@@ -8,8 +8,8 @@ mod index;
 mod resolve;
 
 use crate::policy::{Result, admit};
-use crate::{FxHashMap, NetFieldExportGroup, PacketSchema, SchemaLimits};
-use guids::Mapping;
+use crate::{NetFieldExportGroup, PacketSchema, SchemaLimits};
+use guids::Guids;
 use index::Indexes;
 use std::fmt;
 
@@ -58,7 +58,7 @@ pub struct Registry {
     limits: SchemaLimits,
     groups: Vec<NetFieldExportGroup>,
     index: Indexes,
-    guids: FxHashMap<u32, Mapping>,
+    guids: Guids,
     usage: Usage,
     changes: Changes,
     losses: Losses,
@@ -163,13 +163,17 @@ impl Registry {
 
     #[must_use]
     pub fn group_index_by_path(&self, path: &str) -> Option<usize> {
-        self.index.path(path)
+        self.index.path(&self.groups, path)
     }
 
     /// Full or aliased path. For exact spelling use [PacketSchema::group].
     #[must_use]
     pub fn get_group_by_path(&self, path: &str) -> Option<&NetFieldExportGroup> {
-        self.groups.get(self.index.path(path)?)
+        self.groups.get(self.index.path(&self.groups, path)?)
+    }
+
+    pub(crate) fn exact_group(&self, path: &str) -> Option<&NetFieldExportGroup> {
+        self.groups.get(self.index.exact(&self.groups, path)?)
     }
 
     #[must_use]
@@ -207,7 +211,7 @@ impl Registry {
     }
 
     pub fn release_guid_lookup_tables(&mut self) {
-        self.guids = FxHashMap::default();
+        self.guids = Guids::default();
         self.usage.strings -= self.usage.guid_bytes;
         self.usage.guid_bytes = 0;
         self.changes.revisions = self.changes.revisions.wrapping_add(1);

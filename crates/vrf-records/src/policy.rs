@@ -145,12 +145,14 @@ pub(crate) type Result<T> = std::result::Result<T, SchemaError>;
 
 /// A checked-add overflow always fails, even under an unlimited policy.
 pub(crate) fn admit(resource: &'static str, size: Option<usize>, limit: usize) -> Result<usize> {
-    size.filter(|&n| n <= limit)
-        .ok_or(SchemaError::ResourceLimit {
+    match size {
+        Some(n) if n <= limit => Ok(n),
+        _ => Err(SchemaError::ResourceLimit {
             resource,
             requested: size.unwrap_or(usize::MAX),
             limit,
-        })
+        }),
+    }
 }
 
 #[cfg(test)]

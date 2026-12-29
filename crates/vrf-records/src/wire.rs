@@ -14,7 +14,19 @@ use vrf_base::{Cursor, Fault, MAX_ARCHIVE_FSTRING_BYTES};
 mod tests;
 
 pub(crate) const MAX_FIELDS_PER_GROUP: u32 = 65_536;
+pub(crate) const SHORT_TEXT: usize = 256;
 const MAX_OBJECT_DEPTH: u32 = 16;
+
+/// Read two adjacent packed integers using the base cursor's combined load.
+/// The field-header reader subtracts one from a nonzero first word and
+/// stops at zero. Undo that convention for plain word pairs.
+#[inline]
+pub(crate) fn packed_pair(reader: &mut Cursor<'_>) -> std::result::Result<(u32, u32), Fault> {
+    match reader.read_packed_field_header()? {
+        Some((adjusted, second)) => Ok((adjusted + 1, second)),
+        None => Ok((0, reader.packed()?)),
+    }
+}
 
 /// Counts include empty commands and payloads with no new registrations.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -92,9 +104,13 @@ pub fn read_net_field_exports_with(
     mut observe: impl FnMut(FieldExportCommand<'_>),
 ) -> Result<u32> {
     let count = reader.packed()?;
+    if count == 0 {
+        return Ok(0);
+    }
+    let mut scratch = [0; SHORT_TEXT];
     for command_index in 0..count {
-        let number = reader.packed()?;
-        let (position, declared_slots) = match reader.packed()? {
+        let (number, exported) = packed_pair(reader)?;
+        let (position, declared_slots) = match exported {
             0 => {
                 let position = registry
                     .group_position(number)
@@ -102,7 +118,7 @@ pub fn read_net_field_exports_with(
                 (position, None)
             }
             1 => {
-                let path = text(reader, MAX_ARCHIVE_FSTRING_BYTES)?;
+                let path = text(reader, MAX_ARCHIVE_FSTRING_BYTES, &mut scratch)?;
                 let slots = reader.packed()?;
                 if slots > MAX_FIELDS_PER_GROUP {
                     return Err(SchemaError::FieldCountOverflow {
@@ -123,7 +139,7 @@ pub fn read_net_field_exports_with(
         let field = if reader.read_u8()? == 0 {
             None
         } else {
-            Some(live_field(reader, group)?)
+            Some(live_field(reader, group, &mut scratch)?)
         };
         observe(FieldExportCommand {
             command_index,
@@ -143,10 +159,11 @@ pub fn read_net_field_exports_with(
 fn live_field<'a>(
     reader: &mut Cursor<'_>,
     group: &'a NetFieldExportGroup,
+    scratch: &mut [u8],
 ) -> Result<Cow<'a, NetFieldExport>> {
     let handle = reader.packed()?;
     let compatible_checksum = reader.read_u32()?;
-    let name = archive_name(reader)?.rendered;
+    let name = archive_name(reader, scratch)?.rendered;
     if let Some(old) = group.get_field(handle) {
         if old.handle == handle
             && old.compatible_checksum == compatible_checksum
@@ -201,12 +218,12 @@ pub fn load_object(
     )
 }
 
-fn object<'a>(
-    reader: &mut Cursor<'a>,
+fn object(
+    reader: &mut Cursor<'_>,
     exporting: bool,
     limit: i64,
     depth: u32,
-    register: &mut impl FnMut(u32, Cow<'a, str>, NetGuid),
+    register: &mut impl FnMut(u32, Cow<'_, str>, NetGuid),
 ) -> Result<NetGuid> {
     // Headers arrive child first. Unwind the bounded stack to read names
     // and checksums in the opposite order, without recursive stack frames.
@@ -229,8 +246,9 @@ fn object<'a>(
         pending.push((guid, flags));
         level += 1;
     };
+    let mut scratch = [0; SHORT_TEXT];
     while let Some((id, flags)) = pending.pop() {
-        let path = text(reader, limit)?;
+        let path = text(reader, limit, &mut scratch)?;
         if flags.contains(ExportFlags::HAS_NETWORK_CHECKSUM) {
             reader.read_u32()?;
         }
@@ -240,19 +258,36 @@ fn object<'a>(
     Ok(outer)
 }
 
-/// Borrow aligned UTF-8 directly when the whole body is in bounds. The
-/// shared base reader handles wide strings, bit offsets and length faults.
-pub(crate) fn text<'a>(reader: &mut Cursor<'a>, limit: i64) -> Result<Cow<'a, str>> {
+/// Borrow aligned UTF-8 directly. Short UTF-16LE names consisting of ASCII
+/// units can borrow the caller's scratch until registration. The base reader
+/// handles all other wide strings, bit offsets and length faults.
+pub(crate) fn text<'a, 'wire: 'a>(
+    reader: &mut Cursor<'wire>,
+    limit: i64,
+    scratch: &'a mut [u8],
+) -> Result<Cow<'a, str>> {
     let aligned = reader
         .remaining_span()
         .as_bytes()
         .and_then(|bytes| bytes.split_first_chunk::<4>());
     if let Some((size, bytes)) = aligned {
         let n = i32::from_le_bytes(*size);
-        if n >= 0 && i64::from(n) <= limit {
-            if let Some(raw) = bytes.get(..n as usize) {
+        let len = if n < 0 {
+            -2 * i64::from(n)
+        } else {
+            i64::from(n)
+        };
+        if len <= limit && len as u64 <= bytes.len() as u64 {
+            let raw = &bytes[..len as usize];
+            if n < 0 {
+                let content = raw.strip_suffix(&[0, 0]).unwrap_or(raw);
+                if let Some(value) = narrow_ascii(content, scratch) {
+                    reader.skip_bits((4 + len as u64) * 8)?;
+                    return Ok(Cow::Borrowed(value));
+                }
+            } else {
                 let position = reader.bit_pos();
-                reader.skip_bits((4 + n as u64) * 8)?;
+                reader.skip_bits((4 + len as u64) * 8)?;
                 let content = raw.strip_suffix(&[0]).unwrap_or(raw);
                 let value =
                     std::str::from_utf8(content).map_err(|_| Fault::InvalidString { position })?;
@@ -261,6 +296,22 @@ pub(crate) fn text<'a>(reader: &mut Cursor<'a>, limit: i64) -> Result<Cow<'a, st
         }
     }
     Ok(Cow::Owned(reader.read_fstring(limit)?))
+}
+
+fn narrow_ascii<'a>(wide: &[u8], scratch: &'a mut [u8]) -> Option<&'a str> {
+    let out = scratch.get_mut(..wide.len() / 2)?;
+    // Reduce all bits in one pass so that the loop can also narrow in
+    // parallel. A single high bit sends the original input to the decoder.
+    let mut used = 0;
+    for (byte, unit) in out.iter_mut().zip(wide.chunks_exact(2)) {
+        let word = u16::from_le_bytes([unit[0], unit[1]]);
+        *byte = word as u8;
+        used |= word;
+    }
+    if used > 0x7f {
+        return None;
+    }
+    std::str::from_utf8(out).ok()
 }
 
 pub(crate) struct ArchiveName<'a> {
@@ -282,7 +333,10 @@ impl ArchiveName<'_> {
     }
 }
 
-pub(crate) fn archive_name<'a>(reader: &mut Cursor<'a>) -> Result<ArchiveName<'a>> {
+pub(crate) fn archive_name<'a, 'wire: 'a>(
+    reader: &mut Cursor<'wire>,
+    scratch: &'a mut [u8],
+) -> Result<ArchiveName<'a>> {
     let kind = reader.read_u8()?;
     if kind != 0 {
         let index = reader.packed()?;
@@ -291,7 +345,7 @@ pub(crate) fn archive_name<'a>(reader: &mut Cursor<'a>) -> Result<ArchiveName<'a
             form: NameForm::Indexed(kind, index),
         });
     }
-    let mut rendered = text(reader, MAX_ARCHIVE_FSTRING_BYTES)?;
+    let mut rendered = text(reader, MAX_ARCHIVE_FSTRING_BYTES, scratch)?;
     let end = rendered.len();
     let number = reader.read_i32()?;
     if number != 0 {
