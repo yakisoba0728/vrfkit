@@ -74,7 +74,9 @@ impl EffectMemo {
             .lookup(kind, raw, bits)
             .and_then(|hit| hit.json.as_ref())
         {
-            let mut text = payloads.text.pop().unwrap_or_default();
+            let mut text = payloads.text[json.len() / TEXT_BUCKET_BYTES]
+                .pop()
+                .unwrap_or_default();
             text.clone_from(json);
             return Ok(text);
         }
@@ -1002,6 +1004,7 @@ fn exact_array_values(
 }
 
 type RawBits = SmallVec<[u8; 16]>;
+const TEXT_BUCKET_BYTES: usize = 32;
 
 /// Reuse short out-of-line payloads after a reader callback returns. Table
 /// writers move rows out of the packet, leaving nothing to recycle. Keep at
@@ -1009,8 +1012,9 @@ type RawBits = SmallVec<[u8; 16]>;
 #[derive(Debug, Default)]
 pub(super) struct PayloadPool {
     sizes: [Vec<RawBits>; 32],
-    // Cache hits still need owned JSON. Keep up to 16 short string buffers.
-    text: Vec<String>,
+    // Cache hits still need owned JSON. Group spare strings by capacity so
+    // long effects don't repeatedly grow buffers from much shorter fields.
+    text: [Vec<String>; EffectMemo::MAX_JSON_BYTES / TEXT_BUCKET_BYTES + 1],
 }
 
 impl PayloadPool {
@@ -1023,9 +1027,12 @@ impl PayloadPool {
         // in wire order. Writers have already taken their rows.
         while let Some(row) = fields.pop() {
             if let FieldValue::Str(mut text) = row.value {
-                if self.text.len() < 16 && text.capacity() <= EffectMemo::MAX_JSON_BYTES {
-                    text.clear();
-                    self.text.push(text);
+                if text.capacity() <= EffectMemo::MAX_JSON_BYTES {
+                    let bucket = &mut self.text[text.capacity() / TEXT_BUCKET_BYTES];
+                    if bucket.len() < 4 {
+                        text.clear();
+                        bucket.push(text);
+                    }
                 }
             }
             let Some(raw) = row.raw_bits else { continue };
@@ -1693,7 +1700,7 @@ mod tests {
         body.truncate(bits as usize);
         let (mut rows, _, _) = parse_both("PlayEffect", "FloatValues", &body);
         let mut field = rows.fields.pop().unwrap();
-        field.value = vrf_export::FieldValue::Str("old".repeat(20));
+        field.value = vrf_export::FieldValue::Str("old".repeat(9));
         let pool = &mut rows.payloads;
         let mut fields = vec![field.clone(); 24];
         for row in &mut fields {
@@ -1702,26 +1709,31 @@ mod tests {
         pool.recycle(&mut fields);
         assert!(fields.is_empty());
         assert_eq!(pool.bucket(24).unwrap().len(), 8);
-        assert_eq!(pool.text.len(), 16);
-        let spare = pool.text.last().unwrap().as_ptr();
+        assert_eq!(pool.text[0].len(), 4);
+        let spare = pool.text[0].last().unwrap().as_ptr();
+        for len in [super::TEXT_BUCKET_BYTES, EffectMemo::MAX_JSON_BYTES] {
+            field.value = vrf_export::FieldValue::Str("x".repeat(len));
+            pool.recycle(&mut vec![field.clone()]);
+            assert_eq!(pool.text[len / super::TEXT_BUCKET_BYTES].len(), 1);
+        }
 
         let mut memo = EffectMemo::default();
         let fresh = memo
             .decode(pool, EffectArrayKind::Float, &raw, bits)
             .unwrap();
-        assert_eq!(pool.text.len(), 16);
+        assert_eq!(pool.text[0].len(), 4);
         let hit = memo
             .decode(pool, EffectArrayKind::Float, &raw, bits)
             .unwrap();
         assert_eq!(hit.as_ptr(), spare);
         assert_eq!(hit, fresh);
-        assert_eq!(pool.text.len(), 15);
+        assert_eq!(pool.text[0].len(), 3);
 
         field.raw_bits = Some(smallvec::smallvec![0; 49]);
         field.value = vrf_export::FieldValue::Str("x".repeat(EffectMemo::MAX_JSON_BYTES + 1));
         pool.recycle(&mut vec![field]);
         assert!(pool.bucket(49).is_none());
-        assert_eq!(pool.text.len(), 15);
+        assert_eq!(pool.text.iter().map(Vec::len).sum::<usize>(), 5);
     }
 
     #[test]
