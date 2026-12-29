@@ -1,0 +1,201 @@
+#![forbid(unsafe_code)]
+
+use super::*;
+use serde_json::{Value, json};
+use std::fs;
+use std::mem::{align_of, offset_of, size_of};
+use vrf_testkit::{
+    Build, Header, Info, Replay, TestDir,
+    actor::Actor,
+    effects,
+    event::EventKind,
+    frame::{Frame, frame},
+    movement::viewer_replay,
+    packet::{unfinished_partial_packet, unresolved_packet},
+    replication::{float, layout},
+    schema::{Group, Guid, Snapshot},
+};
+
+fn document(result: Output) -> Value {
+    let bytes = result.expect("expected a JSON report");
+    assert!(!bytes.contains(&0));
+    assert_eq!(bytes.last(), Some(&b'}'));
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+#[test]
+fn native_layout_and_codes_match_abi_one() {
+    assert_eq!(vrfkit_abi_version(), 1);
+    assert_eq!(size_of::<VrfkitStatus>(), 4);
+    assert_eq!(size_of::<VrfkitBuffer>(), 2 * size_of::<usize>());
+    assert_eq!(align_of::<VrfkitBuffer>(), align_of::<usize>());
+    assert_eq!(offset_of!(VrfkitBuffer, ptr), 0);
+    assert_eq!(offset_of!(VrfkitBuffer, len), size_of::<*mut u8>());
+    assert_eq!(
+        [
+            VRFKIT_STATUS_OK,
+            VRFKIT_STATUS_NULL_POINTER,
+            VRFKIT_STATUS_INVALID_UTF8,
+            VRFKIT_STATUS_INVALID_RATE,
+            VRFKIT_STATUS_IO,
+            VRFKIT_STATUS_REPLAY,
+            VRFKIT_STATUS_SERIALIZATION,
+            VRFKIT_STATUS_INTERNAL_PANIC,
+        ],
+        [0, 1, 2, 3, 4, 5, 6, 7]
+    );
+}
+
+#[test]
+fn inspection_exposes_only_the_requested_identifiers() {
+    let dir = TestDir::temp();
+    let path = dir.join("test-\u{ac00}");
+    let info = Info {
+        friendly_name: "synthetic \"text\"\nvalue",
+        timestamp: i64::MAX,
+        compressed: true,
+        encrypted: true,
+        encryption_key: b"unused",
+        ..Info::default()
+    };
+    let header = Header::for_build(Build::V1311);
+    let mut input = Replay::from_parts(&info, &header);
+    input.checkpoint(0, 500, &[7]).checkpoint(1, 1000, &[9]);
+    fs::write(&path, input.finish()).unwrap();
+    let path = path.to_str().unwrap();
+    let mut expected = json!({
+        "schema_version": 1,
+        "checkpoint_count": 2,
+        "replay_info": {
+            "length_in_ms": 60000, "compressed": true, "encrypted": true,
+            "friendly_name": info.friendly_name, "timestamp_ticks": i64::MAX,
+        },
+        "header": {
+            "network_version": 19,
+            "replay_version": {
+                "major": 13, "minor": 11, "patch": 0,
+                "changelist": 123456, "branch": header.branch,
+            }
+        }
+    });
+    assert_eq!(document(replay::inspect(path, false)), expected);
+    expected["replay_info"]["friendly_name"] = Value::Null;
+    expected["replay_info"]["timestamp_ticks"] = Value::Null;
+    expected["header"]["replay_version"]["branch"] = Value::Null;
+    assert_eq!(document(replay::inspect(path, true)), expected);
+}
+
+#[test]
+fn validation_returns_a_report_for_each_verdict() {
+    let dir = TestDir::temp();
+    let path = dir.join("synthetic.vrf");
+    let path = path.to_str().unwrap();
+    let good = unresolved_packet();
+    let packets = [good.as_slice(), &[0]]; // Second packet lacks its terminator.
+    let verdicts = ["no_content_blocks", "passed", "failed"];
+    for (count, expected) in verdicts.into_iter().enumerate() {
+        let mut input = Replay::default();
+        input.data(0, 1000, &frame(1.0, &[], 0, &packets[..count]));
+        fs::write(path, input.finish()).unwrap();
+        let report = document(replay::validate(path));
+        assert_eq!(report["block_verdict"], expected);
+        assert_eq!(report["packets"], count);
+        assert_eq!(report["frames"], 1);
+    }
+}
+
+#[test]
+fn movement_and_roster_data_are_excluded_from_the_validation_projection() {
+    let dir = TestDir::temp();
+    let path = dir.join("synthetic.vrf");
+    fs::write(&path, viewer_replay(Build::V1311)).unwrap();
+    assert_eq!(
+        document(replay::validate(path.to_str().unwrap())),
+        json!({
+            "schema_version": 1, "block_verdict": "passed",
+            "decode_errors": 0, "partial_rows": 0, "packets": 2, "frames": 2,
+            "replay_data_chunks": 1, "skipped_checkpoints": 0,
+            "unknown_chunks": 0, "event_chunks": 1,
+        })
+    );
+}
+
+#[test]
+fn main_stream_counts_include_overlay_errors_and_final_partial_drain() {
+    let dir = TestDir::temp();
+    let path = dir.join("synthetic.vrf");
+    let actor = Actor::new(Build::V1311, 3, 5);
+    let class = "/Script/Test.Binding";
+    let schema = Snapshot {
+        guids: vec![Guid::new(actor.guid, 0, class)],
+        groups: vec![
+            Group::cache(1, class, 2).field(1, "Notify", 7),
+            Group::new(2, format!("{class}:Notify"), 2).field(1, "FloatValues", 13),
+        ],
+    };
+    let mut truncated = effects::array(&[effects::pair(1, 2, &float(1.5))]);
+    truncated.pop();
+    let call = actor.calls(2, &[(1, layout(&[(1, truncated)]))]);
+    let bytes = Frame::new(1.0)
+        .schema(&schema)
+        .bunch(actor.open(None, &call))
+        .packet(unfinished_partial_packet())
+        .encode();
+    let mut input = Replay::stored(actor.build);
+    input
+        .data(0, 1000, &bytes)
+        .checkpoint(0, 1000, &[0])
+        .push_chunk(400, &[7])
+        .event(&EventKind::SpikePlanted.at(1001));
+    fs::write(&path, input.finish()).unwrap();
+    assert_eq!(
+        document(replay::validate(path.to_str().unwrap())),
+        json!({
+            "schema_version": 1, "block_verdict": "failed",
+            "decode_errors": 1, "partial_rows": 1, "packets": 2, "frames": 1,
+            "replay_data_chunks": 1, "skipped_checkpoints": 1,
+            "unknown_chunks": 1, "event_chunks": 1,
+        })
+    );
+}
+
+#[test]
+fn inspection_checks_checkpoint_headers_while_validation_skips_them() {
+    let dir = TestDir::temp();
+    let path = dir.join("synthetic.vrf");
+    let path = path.to_str().unwrap();
+    let mut input = Replay::default();
+    input.push_chunk(2, &[1]);
+    fs::write(path, input.finish()).unwrap();
+    assert_eq!(replay::inspect(path, true), Err(VRFKIT_STATUS_REPLAY));
+    let report = document(replay::validate(path));
+    assert_eq!(report["skipped_checkpoints"], 1);
+    assert_eq!(report["block_verdict"], "no_content_blocks");
+}
+
+#[test]
+fn input_and_rate_errors_precede_unavailable_readers() {
+    let dir = TestDir::temp();
+    let path = dir.join("synthetic.vrf");
+    let path = path.to_str().unwrap();
+    for gzip in [false, true] {
+        for hz in [1001, u16::MAX] {
+            assert_eq!(
+                replay::viewer(path, hz, gzip),
+                Err(VRFKIT_STATUS_INVALID_RATE)
+            );
+        }
+        for hz in [0, 1, 12, 1000] {
+            assert_eq!(replay::viewer(path, hz, gzip), Err(VRFKIT_STATUS_IO));
+        }
+    }
+    assert_eq!(replay::inspect(path, false), Err(VRFKIT_STATUS_IO));
+    assert_eq!(replay::validate(path), Err(VRFKIT_STATUS_IO));
+    assert_eq!(replay::gameplay(path), Err(VRFKIT_STATUS_IO));
+    fs::write(path, Replay::default().finish()).unwrap();
+    assert_eq!(replay::gameplay(path), Err(VRFKIT_STATUS_INTERNAL_PANIC));
+    assert_eq!(
+        replay::viewer(path, 12, true),
+        Err(VRFKIT_STATUS_INTERNAL_PANIC)
+    );
+}
