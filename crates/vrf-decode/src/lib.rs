@@ -35,3 +35,8 @@ pub fn is_zero_padded(raw: &[u8], bits: u32) -> bool {
         && (bits % 8 == 0 || raw.last().is_some_and(|b| b >> (bits % 8) == 0))
 }
 pub mod cnc;
+pub mod connection_status;
+pub mod fastarray;
+pub mod replicated;
+pub mod structs;
+pub mod unique_net_id;
