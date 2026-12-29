@@ -1,0 +1,28 @@
+[workspace]
+resolver = "3"
+
+[package]
+name = "vrfkit-py"
+version = "0.1.0-alpha.1"
+description = "Python SDK for the vrfkit native replay reader"
+edition = "2024"
+rust-version = "1.86"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+name = "_native"
+
+[dependencies]
+vrfkit = { path = "../vrfkit", default-features = false, features = ["vrfview-gzip"] }
+pyo3 = { version = "=0.29.3", features = ["abi3-py311"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = 3
+codegen-units = 1
+lto = "fat"
+debug = 1
+panic = "unwind"
+strip = "symbols"

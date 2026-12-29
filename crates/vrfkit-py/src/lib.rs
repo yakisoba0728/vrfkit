@@ -1,0 +1,87 @@
+#![forbid(unsafe_code)]
+//! In-process CPython adapter. Python handles protocol normalization and models.
+
+mod error;
+// Wave 3C hook: remove this path attribute and preview.rs to select game.rs
+// as soon as the shared MatchSummary and EventStream are exported.
+#[path = "preview.rs"]
+mod game;
+mod input;
+mod projection;
+mod report;
+mod stream;
+
+use pyo3::{
+    prelude::*,
+    types::{PyBytes, PyTuple},
+};
+use vrfkit::{BuildId, Route};
+
+#[pyfunction]
+fn supported_routes(py: Python<'_>) -> PyResult<Bound<'_, PyTuple>> {
+    PyTuple::new(py, Route::all().map(Route::name))
+}
+
+#[pyfunction]
+fn supported_builds(py: Python<'_>) -> PyResult<Bound<'_, PyTuple>> {
+    PyTuple::new(py, BuildId::ALL.into_iter().map(BuildId::branch))
+}
+
+#[pyfunction]
+fn validate_json(source: &Bound<'_, PyAny>, limit: u64) -> PyResult<String> {
+    input::run(source.py(), source, limit, report::validate)
+}
+
+#[pyfunction]
+fn inspect_json(source: &Bound<'_, PyAny>, limit: u64, redact: bool) -> PyResult<String> {
+    input::run(source.py(), source, limit, |data| {
+        report::inspect(data, redact)
+    })
+}
+
+#[pyfunction]
+fn gameplay_json(source: &Bound<'_, PyAny>, limit: u64) -> PyResult<String> {
+    input::run(source.py(), source, limit, |data| {
+        data.buffered(game::gameplay)
+    })
+}
+
+#[pyfunction]
+fn to_vrfview_bytes<'py>(
+    source: &Bound<'py, PyAny>,
+    limit: u64,
+    hz: u16,
+    gzip: bool,
+) -> PyResult<Bound<'py, PyBytes>> {
+    let py = source.py();
+    if hz > 1000 {
+        return Err(error::input());
+    }
+    let output = input::run(py, source, limit, |data| {
+        data.buffered(|bytes| projection::viewer(bytes, hz, gzip))
+    })?;
+    PyBytes::new_with(py, output.len(), |buffer| {
+        buffer.copy_from_slice(&output);
+        Ok(())
+    })
+}
+
+#[pymodule(gil_used = true)]
+fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add("VERSION", env!("CARGO_PKG_VERSION"))?;
+    m.add("BINDING_API", 1u8)?;
+    m.add("GAMEPLAY_AVAILABLE", game::AVAILABLE)?;
+    m.add("VIEWER_AVAILABLE", projection::AVAILABLE)?;
+    m.add("MAX_INPUT_BYTES", input::MAX_INPUT_BYTES)?;
+    error::install(m)?;
+    m.add_function(wrap_pyfunction!(supported_routes, m)?)?;
+    m.add_function(wrap_pyfunction!(supported_builds, m)?)?;
+    m.add_function(wrap_pyfunction!(validate_json, m)?)?;
+    m.add_function(wrap_pyfunction!(inspect_json, m)?)?;
+    m.add_function(wrap_pyfunction!(gameplay_json, m)?)?;
+    m.add_function(wrap_pyfunction!(stream::stream_gameplay, m)?)?;
+    m.add_function(wrap_pyfunction!(to_vrfview_bytes, m)?)
+}
+
+#[cfg(test)]
+mod tests;

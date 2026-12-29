@@ -1,0 +1,223 @@
+"""Run with an installed wheel from an unrelated working directory."""
+
+import ast
+import inspect
+import json
+import os
+import tempfile
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from importlib import metadata, resources
+from pathlib import Path
+
+import vrfkit as sdk
+from fixtures import BRANCH, PRIVATE, chunk, data, event, preamble, words
+
+
+def stream(source, **options):
+    return sdk.stream_gameplay(source, lambda e: None, **options)
+
+
+READ = (sdk.inspect, sdk.inspect_json, sdk.validate, stream, sdk.gameplay,
+        sdk.gameplay_json, sdk.to_vrfview_bytes)
+
+
+class Wheel(unittest.TestCase):
+    def test_abi(self):
+        self.assertEqual(metadata.version("vrfkit-py"), sdk.version())
+        self.assertEqual(sdk.version(), "0.1.0a1")
+        info = sdk.abi_info()
+        self.assertEqual((info["binding_api"], info["python_abi"]), (1, "cp311-abi3"))
+        self.assertEqual(info["max_input_bytes"], 256 << 20)
+        self.assertIn(BRANCH, info["supported_builds"])
+        self.assertGreaterEqual(len(info["supported_builds"]), 29)
+        info.clear()
+        self.assertEqual(sdk.abi_info()["gameplay_version"], 1)
+        routes = sdk.supported_routes()
+        self.assertIsInstance(routes, tuple)
+        self.assertEqual(len(routes), len(set(routes)))
+        self.assertTrue({"RoundResults", "TrackedRewards"}.issubset(routes))
+
+    def test_stub(self):
+        root = resources.files(sdk)
+        self.assertTrue(root.joinpath("py.typed").is_file())
+        tree = ast.parse(root.joinpath("__init__.pyi").read_text(encoding="ascii"))
+        exports = next(node.value for node in tree.body if isinstance(node, ast.Assign)
+                       and node.targets[0].id == "__all__")
+        self.assertEqual(ast.literal_eval(exports), sdk.__all__)
+        public = {"MAX_INPUT_BYTES"}
+        for node in tree.body:
+            if isinstance(node, ast.ClassDef):
+                public.add(node.name)
+            if isinstance(node, ast.FunctionDef):
+                public.add(node.name)
+                sig = inspect.signature(getattr(sdk, node.name))
+                args = node.args.args + node.args.kwonlyargs
+                self.assertEqual(list(sig.parameters), [a.arg for a in args])
+                self.assertTrue(node.returns and all(a.annotation for a in args))
+                self.assertEqual([p.name for p in sig.parameters.values() if p.kind == p.KEYWORD_ONLY],
+                                 [a.arg for a in node.args.kwonlyargs])
+                if "max_input_bytes" in sig.parameters:
+                    self.assertEqual(sig.parameters["max_input_bytes"].default, sdk.MAX_INPUT_BYTES)
+        self.assertEqual(set(sdk.__all__), public)
+
+
+class Reports(unittest.TestCase):
+    def test_gameplay_contract(self):
+        raw = preamble() + data()
+        if "gameplay" in sdk.abi_info()["pending"]:
+            with self.assertRaisesRegex(sdk.VrfDecodeError, "projection unavailable"):
+                sdk.gameplay(raw)
+            return
+        text = sdk.gameplay_json(raw)
+        self.assertTrue(text.endswith("\n"))
+        self.assertEqual(text, sdk.gameplay_json(raw, redact_identifiers=False))
+        self.assertEqual(json.loads(text), sdk.gameplay(raw))
+        self.assertEqual(json.loads(text)["coverage"]["block_verdict"], "passed")
+
+    def test_viewer_requires_evidence(self):
+        for hz in (0, 12, 1000):
+            for gzip in (False, True):
+                with self.assertRaises(sdk.VrfDecodeError):
+                    sdk.to_vrfview_bytes(preamble(), sample_hz=hz, gzip=gzip)
+
+    def test_allowlist(self):
+        encoded = preamble() + chunk(1, b"abc") + chunk(2) + chunk(0) + chunk(8) + event()
+        report = sdk.inspect_json(encoded)
+        self.assertTrue(report.endswith("\n"))
+        self.assertNotIn(PRIVATE, report)
+        doc = sdk.inspect(encoded)
+        self.assertEqual(json.loads(report), doc)
+        self.assertEqual(doc["file_size_bytes"], len(encoded))
+        self.assertEqual(doc["chunks"], dict(header_extra=1, replay_data=dict(bytes=3, count=1),
+                                             unknown=1, event=1, checkpoint=1))
+        for section, keys in (("replay_info", ["timestamp_ticks", "friendly_name"]),
+                              ("header", ["guid", "platform"])):
+            for key in keys:
+                self.assertIsNone(doc[section][key])
+        self.assertEqual(doc["header"]["replay_version"]["branch"], BRANCH)
+        explicit = sdk.inspect(encoded, redact_identifiers=False)
+        self.assertEqual(explicit["replay_info"]["friendly_name"], PRIVATE)
+        self.assertEqual(explicit["replay_info"]["timestamp_ticks"], 123)
+        self.assertEqual(explicit["header"]["guid"], [3, 4, 5, 6])
+        self.assertEqual(explicit["header"]["platform"], PRIVATE)
+        self.assertEqual(explicit["header"]["game_specific_data_lengths"], [len(PRIVATE)])
+        self.assertEqual(set(explicit["header"]), {"network_version", "network_checksum", "guid",
+                         "engine_network_protocol_version", "game_network_protocol_version",
+                         "replay_version", "platform", "trailing_bytes", "game_specific_data_lengths"})
+
+    def test_unknown_build(self):
+        raw = preamble(PRIVATE)
+        self.assertIsNone(sdk.inspect(raw)["header"]["replay_version"]["branch"])
+        self.assertEqual(sdk.inspect(raw, redact_identifiers=False)["header"]["replay_version"]["branch"],
+                         PRIVATE)
+        for read in (sdk.validate, stream, sdk.gameplay_json, sdk.to_vrfview_bytes):
+            with self.assertRaises(sdk.VrfUnsupportedVersionError):
+                read(raw)
+
+    def test_verdict_and_scope(self):
+        for extra, code, label in [(b"", 2, "no_content_blocks"), (data(), 0, "passed"),
+                                   (data(b"x"), 1, "failed")]:
+            result = sdk.validate(preamble() + extra)
+            self.assertEqual((result["exit_code"], result["verdict"], result["passed"]),
+                             (code, label, code == 0))
+            self.assertEqual(result["replay_data_trailing_bytes"], int(code == 1))
+        malformed_event = chunk(3, b"x")
+        raw = preamble() + malformed_event + data() + chunk(2) + chunk(16)
+        self.assertEqual(sdk.inspect(raw)["chunks"]["event"], 1)
+        result = sdk.validate(raw)
+        self.assertEqual(result["content_blocks"], 1)
+        self.assertEqual(result["skipped_checkpoints"], 1)
+        self.assertEqual(result["unknown_chunks"], 1)
+        with self.assertRaises(sdk.VrfContainerError):
+            stream(raw)
+
+    def test_consistent_inputs(self):
+        raw = preamble() + event() + data()
+
+        class FileName:
+            def __fspath__(self):
+                return os.fsencode(path)
+
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "\ud14c\uc2a4\ud2b8"
+            path.write_bytes(raw)
+            interleaved = bytearray(len(raw) * 2)
+            interleaved[::2] = raw
+            for read in (sdk.inspect_json, sdk.inspect, sdk.validate, stream):
+                expected = read(raw)
+                for source in [path, str(path), FileName(), memoryview(interleaved)[::2],
+                               bytearray(raw), memoryview(raw[::-1])[::-1]]:
+                    with self.subTest(read=read.__name__, source=type(source).__name__):
+                        self.assertEqual(read(source, max_input_bytes=len(raw)), expected)
+                        with self.assertRaises(sdk.VrfLimitError):
+                            read(source, max_input_bytes=len(raw) - 1)
+                with self.assertRaises(sdk.VrfContainerError):
+                    read(os.fsencode(path))
+
+    def test_concurrent_reads(self):
+        raw = preamble() + data()
+        with ThreadPoolExecutor(4) as pool:
+            results = list(pool.map(sdk.validate, [raw] * 32))
+        self.assertEqual(results, [sdk.validate(raw)] * len(results))
+
+
+class Failure(unittest.TestCase):
+    def check(self, kind, call, *args, **kwargs):
+        with self.assertRaises(kind) as caught:
+            call(*args, **kwargs)
+        error = caught.exception
+        self.assertIsInstance(error, sdk.VrfError)
+        self.assertIsNone(error.__context__)
+        self.assertIsNone(error.__cause__)
+        self.assertNotIn(PRIVATE, repr(error))
+        self.assertEqual(error.args, (str(error),))
+
+    def test_protocols_and_limits(self):
+        class Broken:
+            def __fspath__(self):
+                raise ValueError(PRIVATE)
+
+        released = memoryview(b"x")
+        released.release()
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / PRIVATE
+            for call in READ:
+                for source in (Broken(), path, folder, released, None, b"", "", PRIVATE + "\0"):
+                    self.check(sdk.VrfInputError, call, source)
+                for limit in (True, -2, None, 1.0, 0, sdk.MAX_INPUT_BYTES + 1, 2**100):
+                    self.check(sdk.VrfInputError, call, b"x", max_input_bytes=limit)
+                self.check(sdk.VrfLimitError, call, memoryview(bytearray(8)).cast("I"), max_input_bytes=4)
+            path.touch()
+            for call in READ:
+                self.check(sdk.VrfInputError, call, path)
+            with path.open("wb") as handle:
+                handle.truncate(sdk.MAX_INPUT_BYTES + 1)
+            for call in READ:
+                self.check(sdk.VrfLimitError, call, path)
+
+    def test_structural_errors(self):
+        raw = preamble()
+        for read in READ:
+            for invalid in (b"x", raw[:-1], raw + b"x", raw + words(1, 0xFFFFFFFF), raw + event()[:-1]):
+                self.check(sdk.VrfContainerError, read, invalid)
+            self.check(sdk.VrfUnsupportedVersionError, read, raw[:4] + words(8) + raw[8:])
+        self.check(sdk.VrfContainerError, sdk.validate, raw + chunk(1, b"x"))
+        self.check(sdk.VrfLimitError, sdk.validate, raw + chunk(1, words(0, 1, 0, (256 << 20) + 1)))
+
+    def test_codec_diagnostic(self):
+        body = bytes.fromhex("0c 0a 00 00 07 88 00 05") + bytes(5)
+        archive = words(64, len(body)) + body
+        raw = preamble(compressed=True) + chunk(1, words(0, 1000, len(archive), 64) + archive)
+        for call in (sdk.validate, stream, sdk.gameplay_json, sdk.to_vrfview_bytes):
+            with self.assertRaisesRegex(sdk.VrfContainerError, "^invalid replay container$"):
+                call(raw)
+
+    def test_options(self):
+        for invalid in (True, -1, 1001, 1.5, "12", None):
+            self.check(sdk.VrfInputError, sdk.to_vrfview_bytes, b"x", sample_hz=invalid)
+        for invalid in (1, None, "false"):
+            self.check(sdk.VrfInputError, sdk.to_vrfview_bytes, b"x", gzip=invalid)
+            for call in (sdk.inspect, sdk.gameplay):
+                self.check(sdk.VrfInputError, call, b"x", redact_identifiers=invalid)
+        self.check(sdk.VrfInputError, sdk.stream_gameplay, b"x", 0)
