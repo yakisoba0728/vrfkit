@@ -78,7 +78,7 @@ impl Decoder {
     }
 }
 
-fn placement<'a>(schema: PacketSchema<'a>, id: u32, source: RoleSource) -> Option<&'a str> {
+fn placement(schema: PacketSchema<'_>, id: u32, source: RoleSource) -> Option<&str> {
     let (name, Some(level)) = schema.guid(id)? else {
         return None;
     };
