@@ -1,0 +1,70 @@
+import math
+import random
+import unittest
+
+from tests.support.evidence import Window, delta, packed, ref
+from vrfkit_tools import wire
+
+
+class WireTests(unittest.TestCase):
+    def test_all_alignments_and_widths(self):
+        rng = random.Random(207)
+        for shift in range(8):
+            items = [(rng.getrandbits(k), k) for k in range(65)]
+            data = Window().put(0, shift)
+            for value, width in items:
+                data.put(value, width)
+            bits = wire.ExactBits(*data.done())
+            bits.read(shift)
+            for value, width in items:
+                self.assertEqual(bits.read(width), value)
+            bits.finish()
+            with self.assertRaises(wire.WireError):
+                bits.read(1)
+
+    def test_bounds_and_minimal_packing(self):
+        for value in (0, 1, 127, 128, 16777216, 4294967295):
+            raw, size = ref(value)
+            self.assertEqual(wire.packed_guid(value), raw)
+            bits = wire.ExactBits(*Window().put(1, 3).raw(raw).put(7, 3).done())
+            bits.take(3)
+            part = bits.take(size)
+            self.assertEqual(part.packed(), value)
+            part.finish()
+            self.assertEqual(bits.read(3), 7)
+        for invalid in (b"\1", b"\1\0", b"\1" * 5, b"\1" * 4 + b"\x20"):
+            with self.assertRaises(wire.WireError):
+                wire.ExactBits(invalid, len(invalid) * 8).packed()
+        for width in (True, -1, None, 1.0, 65):
+            with self.assertRaises(wire.WireError):
+                wire.Bits(bytes(16), 128).read(width)
+
+    def test_sparse_array_loses_neither_empty_members_nor_bit_boundaries(self):
+        value = delta((7, [(2, (b"", 0)), (1, (b"\x07", 3))]), (1, [(5, ref(400))]))
+        parsed = wire.parse_array(*value, canonical=True)
+        self.assertEqual((parsed.capacity, parsed.elements), (8, 2))
+        self.assertEqual(parsed.leaves[:2], [(7, 2, 0, b""), (7, 1, 3, b"\x07")])
+        self.assertEqual(wire.exact_ref(parsed.leaves[-1].payload, 16), 400)
+        for invalid in (delta((1, []), (1, [])), delta((0, [(1, ref(1)), (1, ref(2))])),
+                        (value[0][:-1], value[1] - 8), Window().packed(4097, 0).done()):
+            with self.assertRaises(wire.InputError):
+                wire.parse_array(*invalid, canonical=True)
+
+    def test_fastarray_and_strings(self):
+        data = Window().put(1, 1).raw(packed("5i", 9, -1, 1, 0, 42)[0])
+        self.assertEqual(wire.fastarray_header(wire.Bits(*data.done())), (9, -1, [42], 0))
+        with self.assertRaises(wire.InputError):
+            wire.fastarray_header(wire.Bits(*data.done()), max_items=0)
+        theme = Window().put(1, 1).put(-2, 32).raw("K\0".encode("utf-16-le"))
+        self.assertEqual(wire.weapon_theme(*theme.done()), "K")
+
+    def test_no_projection_can_mask_a_disagreement(self):
+        row = dict(value_i64=5, bit_count=8, raw_bits=b"\x0a")
+        self.assertEqual(wire.optional_scalar(row, "ref"), (5, False))
+        self.assertEqual(wire.optional_scalar(dict(row, value_i64=None), "ref"), (5, True))
+        for edit in (dict(value_i64=4), dict(value_bool=False), dict(value_i64=5.0), dict(bit_count=7)):
+            with self.assertRaises(wire.InputError):
+                wire.optional_scalar(row | edit, "ref")
+        xyz = packed("3d", 1, -0.0, 2)
+        self.assertEqual(wire.vector_double("(1,0,2)", *xyz), (None, "disagree"))
+        self.assertEqual(wire.vector_double(None, *packed("3d", math.inf, 0, 0)), (None, "nonfinite"))

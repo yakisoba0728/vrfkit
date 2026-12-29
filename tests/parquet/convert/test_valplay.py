@@ -1,0 +1,229 @@
+"""Bundle v2 field shapes, upstream counts, event ordering, and safe replacement."""
+from __future__ import annotations
+
+import json
+import math
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from tests.support.evidence import actor, export, field, write
+from tests.support.firing import firing_export, samples
+from tests.support.match import observed
+from tests.support.valplay import CACHE, damage, direct_shot, rpc, tied
+from vrfkit_tools.convert import _bundle_io, valplay, valplay_bundle, valplay_events, valplay_movement
+from vrfkit_tools.wire import InputError
+
+
+class Bundle(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name) / "input"
+        self.out = self.root.parent / "bundle"
+
+    def read(self, **options):
+        tied(self.root, **options)
+        return valplay_bundle(self.root, out=self.out)
+
+    def lines(self, name="events"):
+        return [json.loads(line) for line in (self.out / (name + ".ndjson")).read_bytes().splitlines()]
+
+    def manifest(self):
+        return json.loads((self.out / "manifest.json").read_bytes())
+
+    def contents(self):
+        return {path.name: path.read_bytes() for path in self.out.iterdir()}
+
+    def test_ties_and_privacy(self):
+        result = self.read()
+        records = self.lines()
+        self.assertEqual(len(records), result["events_written"])
+        self.assertEqual([row["type"] for row in records[:6]],
+                         ["actor_spawned", "export_group_received", "export_group_received",
+                          "rpc_received", "rpc_received", "server_timeline_event"])
+        self.assertEqual(records[0]["replication_class_path"], "/Test/Actor")
+        self.assertEqual(records[0]["location"], dict(x=None, y=2, z=None))
+        self.assertIsNone(records[0]["rotation"])
+        self.assertEqual(records[1]["object_net_guid"], 4)
+        self.assertEqual(records[2]["object_net_guid"], 22)
+        self.assertEqual(records[1]["payload"], dict(Health=100, IsReady=True))
+        self.assertEqual([r["payload"]["Value"] for r in records[3:5]], [42, 18])
+        self.assertEqual(records[5]["payload_tag"], 2)
+        self.assertEqual((records[-2]["word0"], records[-2]["word1"]), (4, 6))
+        self.assertNotIn("payload_name", records[-2])
+        self.assertEqual(records[-1]["type"], "actor_dormant")
+        self.assertNotIn(b"excluded", b"".join(self.contents().values()))
+        info = self.manifest()
+        self.assertEqual(len(info["level_names_and_times"]), 2)
+        self.assertEqual(info["adapter"]["field_rows_unresolved_class_net_cache"], 1)
+        self.assertEqual(set(info["adapter"]["losses"]), set(valplay.LOSSES))
+        self.assertEqual(result["tally"].total, 0)
+
+    def test_split_batches_and_late_duplicate(self):
+        self.read()
+        expected = self.contents()
+        for size in (1, 2, 4, 7):
+            with patch.object(valplay_events, "FIELD_BATCH_ROWS", size), patch.object(valplay_movement, "BATCH_ROWS", size):
+                valplay_bundle(self.root, out=self.out)
+                self.assertEqual(self.contents(), expected)
+        with patch.object(valplay_events, "FIELD_BATCH_ROWS", 1):
+            result = self.read(shuffled=True)
+            self.assertEqual(self.lines()[1]["payload"]["Health"], 90)
+            self.assertEqual(result["tally"]["property_key_collisions"], 1)
+
+    def test_movement_collapse_and_rounding(self):
+        result = self.read()
+        self.assertEqual(result["movement_written"], 2)
+        first, last = self.lines("movement")
+        self.assertEqual(first["shooter_character_net_guid"], 14)
+        self.assertEqual(last["position"]["x"], 2382.2)
+        self.assertEqual(last["yaw"], 0.10000000149011612)
+        self.assertEqual(self.manifest()["adapter"]["movement_rows_read"], 3)
+
+    def test_absent_and_inconsistent_counts(self):
+        info = dict(quality=dict(net_guid_rows=1, movement_rows=True))
+        result = self.read(metadata=info)
+        checks = self.manifest()["adapter"]["upstream_row_counts"]
+        self.assertFalse(checks["movement_rows"]["agrees"])
+        self.assertIsNone(checks["event_rows"]["agrees"])
+        self.assertEqual(result["tally"]["upstream_row_count_disagreement"], 2)
+        self.read(metadata=dict(quality=None))
+        self.assertIsNone(self.manifest()["quality"])
+
+    def test_empty_bundle(self):
+        export(self.root)
+        result = valplay_bundle(self.root, output_dir=self.out)
+        self.assertEqual(set(self.contents()), set(_bundle_io.FILES))
+        self.assertEqual(result["events_written"], 0)
+        self.assertEqual(result["movement_written"], 0)
+        self.assertEqual(result["tally"].total, 0)
+        self.assertFalse(self.contents()["events.ndjson"])
+
+    def test_server_event_words_are_selected_independently(self):
+        events = [observed("spikePlanted", 150, 6, word0=4, word1=12), observed("roundStarted", 150, 7, time2=151),
+                  observed("characterDeath", 600, 4, 8, group_alias="excluded")]
+        events[2].update(group="unrecognized")
+        self.read(events=events)
+        rows = [r for r in self.lines() if r["type"] == "server_timeline_event"]
+        self.assertEqual(len(rows), 3)
+        self.assertNotIn("word0", rows[0])
+        self.assertNotIn("payload_tag", rows[1])
+        self.assertEqual(rows[1]["word0"], 7)
+        self.assertTrue(set(rows[2]).isdisjoint({"payload_tag", "payload_seconds", "payload_name", "word0", "word1"}))
+
+    def test_unknown_lifecycle_and_regression(self):
+        self.read()
+        write(self.root, "actors", [actor(4, "/Test", time=100), actor(4, None, 10, "other", packet_id=400)])
+        report = valplay_bundle(self.root, out=self.out)
+        self.assertEqual(self.lines()[-1]["type"], "actor_lifecycle_unknown")
+        self.assertEqual(report["tally"]["unknown_actor_lifecycle_events"], 1)
+        self.assertEqual(report["tally"]["events_time_ms_regressions"], 1)
+
+    def test_partial_shot_and_damage(self):
+        report = self.read(props=direct_shot(origin=(1, 2, 3)) + damage())
+        rows = self.lines()
+        at = next(i for i, r in enumerate(rows) if r["type"] == "valorant_shot_received")
+        shot = rows[at]["shot"]
+        self.assertEqual(shot["location"], dict(x=1, y=2, z=3))
+        self.assertEqual(shot["rotation"], dict(pitch=0, yaw=0, roll=0))
+        self.assertEqual(shot["alliance_filter"], "alliance_any")
+        self.assertEqual(rows[at + 1]["type"], "rpc_received")
+        self.assertIn("Data", rows[at + 1]["payload"]["248"])
+        hit = rows[at + 2]["payload"]
+        self.assertEqual(hit["EquippableUsed"]["NetGuid"], 18)
+        self.assertEqual(hit["DamageOrigin"], dict(x=2, y=3, z=4))
+        self.assertEqual(hit["RegionalDamage"], "regional_damage__headshot")
+        self.assertTrue(hit["DamageKilledTarget"])
+        self.assertIsNone(hit["DamagedBone"])
+        self.assertEqual(hit["LifeChangeEvents"]["TypeName"], "LifeChangeEvents")
+        self.assertEqual(report["tally"]["empty_gameplay_tag_table"], 1)
+        self.assertEqual(report["tally"]["damaged_bone_undecoded"], 1)
+
+    def test_firing_state_join(self):
+        firing_export(self.root, fields=direct_shot(count=2), state="ZoomedFiringState")
+        valplay_bundle(self.root, out=self.out)
+        shot, = [r["shot"] for r in self.lines() if r["type"] == "valorant_shot_received"]
+        self.assertEqual(shot["fire_mode"], "alternate")
+        self.assertEqual(shot["num_projectiles"], 2)
+        self.assertEqual(len(shot["attack_vectors"]), 2)
+        self.assertEqual(shot["equippable"]["net_guid"], 10)
+        self.assertEqual(shot["ammo_remaining"], 8)
+        self.assertEqual(shot["firing_player_state"], 6)
+
+    def test_missing_blobs_and_unnamed_calls(self):
+        rows = [rpc("Data[0].Field", 3), field(None, 100, 4, group=CACHE, handle=30),
+                field("RoundInfos[0].Money", 100, 4, 0), field(None, 100, 4), field("empty", 100, 4)]
+        report = self.read(props=rows)
+        for key, expected in {"raw_blobs_unavailable": 2, "unnamed_rpc_invocations": 1, "unnamed_rpc_rows": 1,
+                              "empty_property_rows": 1, "unnamed_property_rows": 1}.items():
+            self.assertEqual(report["tally"][key], expected)
+
+    def test_nonfinite_loss_is_explicit_and_counts_survivors_only(self):
+        move = samples()[0]
+        report = self.read(props=[field("Sentinel", 180, 4, math.inf), field("Literal", 180, 4, "NaN")],
+                           movement=[dict(move, pos_z=math.nan), move, dict(move, packet_id=501, pos_y=math.nan, yaw=math.inf)])
+        self.assertEqual(report["tally"]["non_finite_event_values"], 1)
+        self.assertEqual(report["tally"]["non_finite_movement_rows"], 1)
+
+    def test_strict_replicated_json(self):
+        for value in ('{"n":1,"n":2}', '{"n":NaN}', "[0]"):
+            with self.assertRaises(InputError):
+                self.read(props=[field("ReplicatedMovement", 100, 4, value)])
+            self.assertFalse(self.out.exists())
+
+    def test_refuse_unrelated_bundle_or_extra_file(self):
+        self.read()
+        before = self.contents()
+        with self.assertRaises(InputError):
+            self.read(metadata=dict(guid=[4, 3, 2, 1]))
+        self.assertEqual(self.contents(), before)
+        (self.out / "other").write_bytes(b"do not replace")
+        with self.assertRaises(InputError):
+            self.read()
+        self.assertEqual((self.out / "other").read_bytes(), b"do not replace")
+
+    def test_failed_publication_recovers_previous_bundle(self):
+        self.read()
+        previous = self.contents()
+        rename = os.replace
+
+        def fail(source, dest):
+            if Path(source).name == "new":
+                raise OSError("simulated publication failure")
+            rename(source, dest)
+
+        with patch.object(os, "replace", fail), self.assertRaises(OSError):
+            self.read(shuffled=True)
+        self.assertEqual(self.contents(), previous)
+        self.assertFalse(list(self.out.parent.glob(".bundle.*")))
+
+    def test_changed_inputs_and_dirty_output_block_commit(self):
+        self.read()
+        before = self.contents()
+        convert = valplay._convert
+
+        def interrupted(*args):
+            result = convert(*args)
+            (self.root / "events.parquet").touch()
+            (self.root / "events.parquet").write_bytes(b"changed")
+            return result
+
+        with patch.object(valplay, "_convert", interrupted), self.assertRaises(InputError):
+            self.read(shuffled=True)
+        self.assertEqual(self.contents(), before)
+        for dest in (self.root, self.root.parent, self.root / "nested"):
+            with self.assertRaises(InputError):
+                valplay_bundle(self.root, out=dest)
+
+    def test_bad_manifest_or_missing_table(self):
+        for bad in ([1, 0], [0, 1, True, 3], [1, 2, 3, -1]):
+            with self.assertRaises(InputError):
+                self.read(metadata={"guid": bad})
+        tied(self.root)
+        (self.root / "movement.parquet").unlink()
+        with self.assertRaises(InputError):
+            valplay_bundle(self.root, out=self.out)
+        self.assertFalse(self.out.exists())
