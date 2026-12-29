@@ -1,0 +1,22 @@
+# Manual review. The generator may update targets.tsv and NOTICE.md only.
+version = 1
+registry = "bc1be3b7d8ef0e825e54f88c3686370f9fb31ceb05d47d9949698f74a335f433"
+texts = "f5c3ddbc17dfa0b20f26929002423eeb5b44246563411cf9e41e41206299c29d"
+sources = "1ce32dceaba5c50035689b33a60bc4e4c823eb6336af1ee859858a406c807742"
+project = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+vendor = "55610df9a06c4c335282dc567adea3620aa883a71ee1fa1addf2c27575364066"
+vendor_readme = "6ab51a73718a4de2db918391ae1c41b1fc561f3e37d57dea1876da6068e812fc"
+
+# These packages are specific to the standalone Python SDK. Their .crate
+# archives were checked against the crates.io index ahead of SDK integration.
+sdk_only = [
+    "heck", "portable-atomic", "pyo3", "pyo3-build-config", "pyo3-ffi",
+    "pyo3-macros", "pyo3-macros-backend", "target-lexicon",
+]
+
+# Additional sources outside the Cargo resolution. See README.md.
+[origins]
+rust_1_86_library_html = "51bd8b70710bb391f64a92a9ba55a2f4425950eeea4793a9c2877a76fce3fa3f"
+wasm_bindgen_cli_0_2_126 = "8e2ebf6eef87c34e662347f1dddfbea541304bb7294711ed2c2acd8746cc5b50"
+wasm_bindgen_cli_support_0_2_126 = "80c3e3bac5bcdc2a15ba22862e2cb7c0d1beddf9d46dd320bec1f6ae82f2da53"
+oozextract_0_5_4 = "0e0296c8b223f00ed2bc0556de95d20a20a536fd5b79a1b0b59ff579972a5577"

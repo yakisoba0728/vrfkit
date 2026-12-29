@@ -1,0 +1,29 @@
+text	sha256	source
+arrow-chronoutil	a01a418b6ffb1de8f4c3814e386b35e1a93a14529b68f17d286550f355b298e1	arrow-array 59.1.0 / LICENSE-MIT
+arrow-notice	e5b198d7f809311723889814d99a92f808c69e89a847efa7a7b65270f5fdeae6	Apache Arrow and Parquet 59.1.0 / NOTICE.txt
+bindgen-glue	378f5840b258e2779c39418f3f2d7b2ba96f1c7917dd6be0713f88305dbda397	wasm-bindgen-cli-support 0.2.126 / LICENSE-MIT
+bytes	45f522cacecb1023856e46df79ca625dfc550c94910078bd8aec6e02880b3d42	bytes 1.12.2 / LICENSE
+crunchy	3eab77734a181b2a2e8418af9004f960f715f04aac4d76a26cf774f63a7b13d1	crunchy 0.2.4 / LICENSE
+libm	3823dda7cf046602f4b4e77ec8e227863dc4736037cc85bb33d9f19febe16bb7	libm 0.2.16 / LICENSE.txt
+llvm-exception	e34c58338bd89d43e709e226610d8f32b3e3c47f4ad9a99a8dc1d4ac7842488e	Rust 1.86.0 / licenses/LLVM-exception.txt for target-lexicon
+memchr	0f96a83840e146e43c0ec96a22ec1f392e0680e6c1226e6f3ba87e0740af850f	memchr 2.8.4 / LICENSE-MIT
+miniz	4108245a1f2df9d4e94df8abed5b4ba0759bb2f9b40a6b939f1be141077ae50b	miniz_oxide 0.9.1 / LICENSE
+rust-compiler-builtins	789f172b2ebcfdd6ce9f0ef16763615c07d04fd1e0d352f7ce39c927d308de64	Rust 1.86.0 / compiler_builtins-0.1.146 / LICENSE.txt
+rust-rand	90eb64f0279b0d9432accfa6023ff803bc4965212383697eee27a0f426d5f8d5	Rust 1.86.0 / rand 0.9.0, rand_core 0.9.0 and rand_xorshift 0.4.0 / COPYRIGHT
+rust-unicode	f5062c9a188d81dfe66b56db4182dcf9e4b17c0d9b0d311a8e20b3a1b075c443	Rust 1.86.0 / licenses/Unicode-3.0.txt
+rust-unicode-ident-1.0.16	f7db81051789b729fea528a63ec4c938fdcb93d9d61d97dc8cc2e9df6d47f2a1	Rust 1.86.0 / unicode-ident-1.0.16 / LICENSE-UNICODE
+rust-unicode-width	23860c2a7b5d96b21569afedf033469bab9fe14a1b24a35068b8641c578ce24d	Rust 1.86.0 / unicode-width-0.1.14 / COPYRIGHT
+simd-adler32	42a35170233e83e18856792e748de4c1ce4a63b2afce9a370c89ef3fe23f9f2d	simd-adler32 0.3.10 / LICENSE.md
+slab	8ce0830173fdac609dfb4ea603fdc002c2f4af0dc9b1a005653f5da9cf534b18	slab 0.4.12 / LICENSE
+snap	7ca1297d23644e30bd489193a82a33f324e5fe33f25df4195649b91b883df967	snap 1.1.2 / COPYING
+tiny-keccak	a2010f343487d3f7618affe54f789f5487602331c0a8d03f49e9a7c547cf0499	tiny-keccak 2.0.2 / LICENSE
+twox-hash	f59bcb1c02654665f78a5f290bae76b6358137675f6459f51e6d474a4623d8ea	twox-hash 2.1.5 / LICENSE.txt
+unicode-ident	f7db81051789b729fea528a63ec4c938fdcb93d9d61d97dc8cc2e9df6d47f2a1	unicode-ident 1.0.27 / LICENSE-UNICODE
+valorant-replay-parser	c497ed2c068105b5733ee6f3f70770ebad9be700738e3a0386eb1476bab93800	Michel Giehl / ValorantReplayParser / LICENSE
+vrfkit-mit	5668f10587891c46f2f5e38e9cf5453faeb89650ecb6f09c9ae1667a76040543	vrfkit through v0.2.0 / LICENSE
+wide	c43b9a9b1387ed53d2c49263838261129a010e280e3a174a792242c3e2c98db9	wide 0.7.33 / LICENSE-ZLIB.md
+zmij	23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3	zmij 1.0.23 / LICENSE-MIT
+zstd-bindings	bf7017a73a95ea63bf3716b13ec2bcd79c92942356e3408c6fb66332bad6d977	zstd-sys 2.2.1+zstd.1.6.0 / LICENSE.BSD-3-Clause
+zstd-legacy	982cd76c8a6b5c597aa999be672c4f16b953eb6d074fe29c0a931d7aae2c8fc2	zstd-sys 2.2.1+zstd.1.6.0 / LICENSE.BSD-2-Clause
+zstd-native	7055266497633c9025b777c78eb7235af13922117480ed5c674677adc381c9d8	zstd-sys 2.2.1+zstd.1.6.0 / zstd/LICENSE
+zstd-rs	ce4868c8e4ebe47a7d4b3c93dbf6b802033e5ae2fa7638098173f80836daac60	zstd, zstd-safe and zstd-sys / LICENSE
