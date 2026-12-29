@@ -30,10 +30,7 @@ pub enum Error {
 pub type Result<T> = std::result::Result<T, Error>;
 
 pub(crate) fn window(raw: &[u8], bits: u32) -> Result<Cursor<'_>> {
-    if !crate::is_zero_padded(raw, bits) {
-        return Err(Error::Window);
-    }
-    Ok(Cursor::with_bit_len(raw, bits.into())?)
+    crate::strict::window(raw, bits, Error::Window)
 }
 
 pub(crate) fn end(r: &Cursor<'_>) -> Result<()> {
@@ -57,11 +54,7 @@ pub fn net_guid(raw: &[u8], bits: u32) -> Result<u32> {
 
 #[inline]
 pub(crate) fn small(r: &mut Cursor<'_>, key: u32) -> Result<()> {
-    if key < 128 && u32::from(r.read_u8()?) == key * 2 {
-        Ok(())
-    } else {
-        Err(Error::Layout)
-    }
+    crate::strict::small(r, key, Error::Layout)
 }
 
 pub(crate) fn field<'a>(r: &mut Cursor<'a>, h: u32) -> Result<Cursor<'a>> {
@@ -92,25 +85,15 @@ pub(crate) fn dynamic(r: &mut Cursor<'_>, h: u32) -> Result<u32> {
 /// Dense updates use single-octet count, indices and terminators. The
 /// member reader owns only the contents of an element.
 pub(crate) fn dense<T>(
-    mut r: Cursor<'_>,
+    r: Cursor<'_>,
     range: RangeInclusive<u8>,
     mut row: impl FnMut(&mut Cursor<'_>, &[T]) -> Result<T>,
 ) -> Result<Vec<T>> {
-    let head = r.read_u8()?;
-    let total = head >> 1;
-    if head & 1 != 0 || !range.contains(&total) {
-        return Err(Error::Layout);
-    }
-    let mut result = Vec::with_capacity(usize::from(total));
-    for i in 1..=total {
-        small(&mut r, u32::from(i))?;
-        let entry = row(&mut r, &result)?;
-        small(&mut r, 0)?;
-        result.push(entry);
-    }
-    small(&mut r, 0)?;
-    end(&r)?;
-    Ok(result)
+    crate::strict::array(r, range, Error::Layout, Error::Window, |r, seen, _| {
+        let entry = row(r, seen)?;
+        small(r, 0)?;
+        Ok(entry)
+    })
 }
 
 /// Sparse updates carry physical indices. The element reader closes each

@@ -5,6 +5,8 @@
 mod arrays;
 #[path = "contract/catalog.rs"]
 mod catalog;
+#[path = "contract/effects.rs"]
+mod effects;
 #[path = "contract/fields.rs"]
 mod fields;
 #[path = "contract/movement.rs"]

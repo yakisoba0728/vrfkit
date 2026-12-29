@@ -36,7 +36,15 @@ pub fn is_zero_padded(raw: &[u8], bits: u32) -> bool {
 }
 pub mod cnc;
 pub mod connection_status;
+pub mod effect;
 pub mod fastarray;
 pub mod replicated;
 pub mod structs;
 pub mod unique_net_id;
+pub use effect::{
+    EffectArrayKind, EffectBlobError, decode_effect_blob_json, validate_effect_blob_reader,
+};
+pub mod continuous_effects;
+pub mod gameplay_effects;
+pub mod input_event;
+mod strict;
