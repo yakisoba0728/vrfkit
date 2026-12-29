@@ -5,11 +5,14 @@ from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
-from ..wire import PROPERTY_SUFFIX, InputError, field_scope, is_u32, require_u32_keys
+from ..wire import PROPERTY_SUFFIX, InputError, is_u32, require_u32_keys
 from .reader import Export
 
 MemberMap = dict[int, tuple[str, int]]
 Signature = dict[str, MemberMap]
+_SCOPE = ("checkpoint_index", "checkpoint_id", "path_name_index")
+_GROUP_COLUMNS = (*_SCOPE, "ordinal", "group_path", "declared_slots")
+_MEMBER_COLUMNS = (*_SCOPE, "group_ordinal", "handle", "slot", "rendered_name", "compatible_checksum")
 
 
 def declaration_groups(info: dict, *, allow_missing_fields: bool = False) -> Iterator[tuple[str, list]]:
@@ -60,10 +63,17 @@ def main_declarations(manifest: dict, *, paths: Iterable[str] | None = None) -> 
 
 
 def snapshot_index(row, labels: dict[int, str]) -> int:
-    key = row.get("checkpoint_index")
-    if not is_u32(key) or not field_scope(row, key) or labels.setdefault(key, row["checkpoint_id"]) != row["checkpoint_id"]:
+    key, label = row.get("checkpoint_index"), row.get("checkpoint_id")
+    if not is_u32(key) or not isinstance(label, str) or not label or labels.setdefault(key, label) != label:
         raise InputError("invalid checkpoint_index or conflicting checkpoint_id")
     return key
+
+
+def _scope(i, row, table, labels):
+    if "checkpoint_id" in row:
+        return snapshot_index(row, labels)
+    require_u32_keys(i, row, table, "checkpoint_index")
+    return row["checkpoint_index"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,7 +82,7 @@ class Declarations:
     slots: dict[str, int | None]
 
 
-def checkpoint_groups(export: Export, *, labels=None, allow_missing_checksum=False):
+def checkpoint_groups(export: Export, *, labels=None, allow_missing_checksum=False, paths=None):
     groups, fields = "checkpoint_export_groups", "checkpoint_export_fields"
     if export.has(groups) != export.has(fields):
         raise InputError("checkpoint declaration tables are incomplete")
@@ -80,19 +90,16 @@ def checkpoint_groups(export: Export, *, labels=None, allow_missing_checksum=Fal
         return
     labels = {} if labels is None else labels
 
-    def scope(i, row, table):
-        require_u32_keys(i, row, table, "checkpoint_index")
-        return snapshot_index(row, labels) if "checkpoint_id" in row else row["checkpoint_index"]
-
     registry = {}
-    for i, row in export.records(groups, text=("group_path", "checkpoint_id")):
-        key = scope(i, row, groups), row.get("ordinal")
+    for i, row in export.records(groups, _GROUP_COLUMNS, required=(), text=("group_path", "checkpoint_id")):
+        key = _scope(i, row, groups, labels), row.get("ordinal")
         require_u32_keys(i, row, groups, "ordinal")
         if key in registry or not row.get("group_path"):
             raise InputError("ambiguous checkpoint group")
-        registry[key] = (row, [])
-    for i, row in export.records(fields, text=("rendered_name", "checkpoint_id")):
-        key = scope(i, row, fields), row.get("group_ordinal")
+        wanted = paths is None or row["group_path"] in paths
+        registry[key] = (row, [] if wanted else None)
+    for i, row in export.records(fields, _MEMBER_COLUMNS, required=(), text=("rendered_name", "checkpoint_id")):
+        key = _scope(i, row, fields, labels), row.get("group_ordinal")
         require_u32_keys(i, row, fields, "group_ordinal", "handle")
         if key not in registry:
             raise InputError("orphan checkpoint field")
@@ -103,18 +110,19 @@ def checkpoint_groups(export: Export, *, labels=None, allow_missing_checksum=Fal
             require_u32_keys(i, row, fields, "compatible_checksum")
         if not row.get("rendered_name"):
             raise InputError("missing checkpoint member name")
-        members.append((row["handle"], row["rendered_name"], row.get("compatible_checksum")))
+        # Validate every physical join, including declarations we do not retain.
+        if members is not None:
+            members.append((row["handle"], row["rendered_name"], row.get("compatible_checksum")))
     for (scope_id, _), (record, members) in registry.items():
-        yield scope_id, record["group_path"], record.get("declared_slots"), members
+        if members is not None:
+            yield scope_id, record["group_path"], record.get("declared_slots"), members
 
 
 def read_declarations(export, manifest, paths, *, labels=None):
     wanted = set(paths)
     scopes = {None: Declarations(main_declarations(manifest, paths=wanted), {})}
     rejected = set()
-    for key, group, slots, fields in checkpoint_groups(Export(Path(export), manifest), labels=labels):
-        if group not in wanted:
-            continue
+    for key, group, slots, fields in checkpoint_groups(Export(Path(export), manifest), labels=labels, paths=wanted):
         local = scopes.setdefault(key, Declarations({}, {}))
         if not is_u32(slots) or group in local.members:
             rejected.add(key)
@@ -144,9 +152,9 @@ def resolved_members(export, manifest, path, *, names=None, fallback=None):
         for key, fields in declaration_groups(manifest):
             if key == path:
                 register(None, declaration_members(fields, partial=True))
-    for scope, group, _, members in checkpoint_groups(Export(Path(export), manifest), allow_missing_checksum=True):
-        if group == path:
-            register(scope, members)
+    for scope, _, _, members in checkpoint_groups(Export(Path(export), manifest),
+                                                  allow_missing_checksum=True, paths={path}):
+        register(scope, members)
     main = scopes.get(None, {})
     selected = {h for mapping in scopes.values() for h, (name, _) in mapping.items()
                 if names is None or name in names}
@@ -178,10 +186,7 @@ def registries(source, checkpoint=False, *, labels=None):
             keys = (*keys, "checkpoint_index")
         columns = (*keys, "checkpoint_id") if checkpoint else keys
         for i, row in source.records(table, columns, required=keys, text=("path", "class_path", "event", "checkpoint_id")):
-            scope = None
-            if checkpoint:
-                require_u32_keys(i, row, table, "checkpoint_index")
-                scope = snapshot_index(row, labels) if "checkpoint_id" in row else row["checkpoint_index"]
+            scope = _scope(i, row, table, labels) if checkpoint else None
             require_u32_keys(i, row, table, keys[0])
             guid = row[keys[0]]
             if keys[0] == "net_guid":
@@ -217,21 +222,20 @@ def selected_declarations(source: Export, paths, *, optional_ordinal=False) -> I
     labels, groups = {}, {}
 
     def identity(i, table, row, ordinal):
-        require_u32_keys(i, row, table, "checkpoint_index", "path_name_index", ordinal)
-        if "checkpoint_id" in row:
-            snapshot_index(row, labels)
-        return row["checkpoint_index"], row[ordinal]
+        key = _scope(i, row, table, labels)
+        require_u32_keys(i, row, table, "path_name_index", ordinal)
+        return key, row[ordinal]
 
     g = "path_name_index" if compact else "ordinal"
     f = "path_name_index" if compact else "group_ordinal"
-    for i, row in source.records(tables[0], text=("checkpoint_id", "group_path")):
+    for i, row in source.records(tables[0], _GROUP_COLUMNS, required=(), text=("checkpoint_id", "group_path")):
         key = identity(i, tables[0], row, g)
         if key in groups or row.get("group_path") is None:
             raise InputError("ambiguous checkpoint group")
         if "declared_slots" not in row or (row["declared_slots"] is not None and not is_u32(row["declared_slots"])):
             raise InputError("invalid checkpoint slot count")
         groups[key] = row, []
-    for i, row in source.records(tables[1], text=("checkpoint_id", "rendered_name")):
+    for i, row in source.records(tables[1], _MEMBER_COLUMNS, required=(), text=("checkpoint_id", "rendered_name")):
         key = identity(i, tables[1], row, f)
         require_u32_keys(i, row, tables[1], "handle", "compatible_checksum")
         if "slot" in row:

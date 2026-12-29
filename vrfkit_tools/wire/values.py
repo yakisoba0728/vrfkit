@@ -37,10 +37,12 @@ def require_u32_keys(ordinal: int, row: Row, source: str, *keys: str) -> None:
 
 def require_field_keys(ordinal: int, row: Row, *, optional_clocks: bool = False) -> None:
     for key in ("time_ms", "packet_id", "actor_net_guid", "object_net_guid"):
-        if row.get(key) is None and (key == "object_net_guid" or
-                                     (optional_clocks and key in ("time_ms", "packet_id"))):
+        value = row.get(key)
+        if value is None and (key == "object_net_guid" or
+                              (optional_clocks and key in ("time_ms", "packet_id"))):
             continue
-        require_u32_keys(ordinal, row, "fields", key)
+        if not is_u32(value):
+            raise InputError(f"fields row {ordinal} has invalid {key}")
     if row.get("object_net_guid") and row["object_net_guid"] == row["actor_net_guid"]:
         raise InputError(f"fields row {ordinal} has invalid object_net_guid")
 
@@ -48,13 +50,19 @@ def require_field_keys(ordinal: int, row: Row, *, optional_clocks: bool = False)
 def same_coordinates(row: Row, first: Row, *, same_handle: bool = True) -> bool:
     try:
         require_field_keys(0, row)
-        require_u32_keys(0, row, "fields", "handle", "channel_index")
     except InputError:
         return False
     crc = row.get("compatible_checksum")
+    if (not is_u32(row.get("handle")) or not is_u32(row.get("channel_index"))
+            or not isinstance(row.get("group_path"), str) or crc is not None and not is_u32(crc)):
+        return False
+    if row is first:
+        return True
     keys = COORDINATE_COLUMNS if same_handle else GROUP_COORDINATES
-    return (isinstance(row.get("group_path"), str) and (crc is None or is_u32(crc))
-            and all(row.get(k) == first.get(k) for k in keys))
+    for key in keys:
+        if row.get(key) != first.get(key):
+            return False
+    return True
 
 
 def field_scope(row: Row, scope: int | None) -> bool:

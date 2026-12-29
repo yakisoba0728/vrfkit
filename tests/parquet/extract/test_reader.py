@@ -96,6 +96,24 @@ class ReaderTests(unittest.TestCase):
         with self.assertRaises(InputError), staging(self.root, self.work / "out", self.work / "out"):
             self.fail("repeated destination")
 
+    def test_projected_declarations_still_validate_unselected_physical_joins(self):
+        export(self.root)
+        key = dict(checkpoint_index=0, checkpoint_id="copy")
+        groups = [dict(key, ordinal=i, path_name_index=i, group_path=name, declared_slots=2)
+                  for i, name in enumerate(("/Target", "/Other"))]
+        fields = [dict(key, group_ordinal=i, path_name_index=i, handle=1,
+                       rendered_name="Test", compatible_checksum=3) for i in range(2)]
+        write(self.root, "checkpoint_export_groups", groups)
+        write(self.root, "checkpoint_export_fields", fields)
+        info = Export.open(self.root).info
+        result = read_declarations(self.root, info, ["/Target"])
+        self.assertEqual(result[0].members, {"/Target": {1: ("Test", 3)}})
+        for edit in (dict(checkpoint_id="other"), dict(group_ordinal=3), dict(path_name_index=0),
+                     dict(compatible_checksum=None), dict(rendered_name=None)):
+            write(self.root, "checkpoint_export_fields", [fields[0], fields[1] | edit])
+            with self.subTest(edit=edit), self.assertRaises(InputError):
+                read_declarations(self.root, info, ["/Target"])
+
     def test_json_depth_ignores_quoted_structures_and_limits_nesting(self):
         text = ('"[' + "\\" + '{') * 600
         self.assertEqual(loads(json.dumps({"brackets": text})), {"brackets": text})
