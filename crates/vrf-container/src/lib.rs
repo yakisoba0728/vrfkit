@@ -8,7 +8,8 @@
 //! [ChunkIter], [ChunkReader] or [read_chunk_header].
 //!
 //! Event observations and checkpoint indexing are always available.
-//! The default oodle feature enables compressed archives.
+//! The default oodle feature enables compressed archives. [MermaidPolicy]
+//! chooses checked dictionary history or strict wire resets.
 
 mod archive;
 mod chunk;
@@ -22,13 +23,14 @@ mod preamble;
 mod wire;
 
 pub use archive::{
-    InflateContext, Inflated, MAX_CHUNK_SIZE, MAX_ENCODED_CHUNK_SIZE, ReplayDataMeta,
-    decompress_checkpoint, decompress_checkpoint_into, decompress_checkpoint_with_trailing,
-    decompress_replay_data, decompress_replay_data_into, decompress_replay_data_with_trailing,
-    parse_replay_data_meta, read_checkpoint_into, read_replay_data, read_replay_data_into,
+    InflateContext, Inflated, MAX_CHUNK_SIZE, MAX_ENCODED_CHUNK_SIZE, MermaidPolicy,
+    ReplayDataMeta, decompress_checkpoint, decompress_checkpoint_into,
+    decompress_checkpoint_with_trailing, decompress_replay_data, decompress_replay_data_into,
+    decompress_replay_data_with_trailing, parse_replay_data_meta, read_checkpoint_into,
+    read_replay_data, read_replay_data_into,
 };
 #[cfg(feature = "oodle")]
-pub use archive::{inflate, inflate_reader};
+pub use archive::{inflate, inflate_reader, inflate_reader_with_policy, inflate_with_policy};
 
 pub use chunk::{
     ChunkHeader, ChunkIter, ChunkReader, ChunkType, RawChunk, header, read_chunk_header,

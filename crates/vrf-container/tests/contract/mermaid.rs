@@ -1,15 +1,47 @@
 #![forbid(unsafe_code)]
 
 use super::{Short, archive_bytes, replay_data, structure};
-use vrf_container::{ContainerError as Error, InflateContext, inflate, inflate_reader};
+use vrf_container::{
+    ContainerError as Error, InflateContext, MermaidPolicy, inflate, inflate_reader,
+    inflate_reader_with_policy, inflate_with_policy,
+};
 
 const BLOCK: usize = 256 * 1024;
 const FILL: [u8; 6] = [0x8c, 10, 7, 255, 255, 42];
 
+#[track_caller]
+fn check(input: &[u8], size: usize, expected: Result<&[u8], &str>) {
+    check_as(input, size, None, expected);
+    check_as(input, size, Some(MermaidPolicy::CheckedHistory), expected);
+    check_as(input, size, Some(MermaidPolicy::StrictReset), expected);
+}
+
+#[track_caller]
+fn check_resume(input: &[u8], plain: &[u8]) {
+    check_as(input, plain.len(), None, Ok(plain));
+    check_as(
+        input,
+        plain.len(),
+        Some(MermaidPolicy::CheckedHistory),
+        Ok(plain),
+    );
+    check_as(
+        input,
+        plain.len(),
+        Some(MermaidPolicy::StrictReset),
+        Err("dictionary"),
+    );
+}
+
 /// Assert the same outcome through both envelopes, on slices and readers.
 /// A sentinel after the declared body detects read-ahead across chunks.
 #[track_caller]
-fn check(input: &[u8], size: usize, expected: Result<&[u8], &str>) {
+fn check_as(
+    input: &[u8],
+    size: usize,
+    policy: Option<MermaidPolicy>,
+    expected: Result<&[u8], &str>,
+) {
     let archive = archive_bytes(size as u32, input);
     let replay = replay_data(archive.len() as u32, size as u32, &archive);
     for (mut body, context) in [
@@ -18,7 +50,10 @@ fn check(input: &[u8], size: usize, expected: Result<&[u8], &str>) {
     ] {
         let mut out = vec![77; 1024];
         let len = body.len();
-        let from_slice = inflate(&body, context, &mut out);
+        let from_slice = match policy {
+            Some(mode) => inflate_with_policy(&body, context, mode, &mut out),
+            None => inflate(&body, context, &mut out),
+        };
         match expected {
             Ok(plain) => {
                 let counts = from_slice.as_ref().unwrap();
@@ -46,7 +81,13 @@ fn check(input: &[u8], size: usize, expected: Result<&[u8], &str>) {
         for step in [if len > 512 { 4096 } else { 1 }, usize::MAX] {
             let mut src = Short(&body, step);
             let mut streamed = vec![0xee; size.clamp(1, 4096)];
-            let got = inflate_reader(&mut src, len, context, &mut streamed).map_err(structure);
+            let got = match policy {
+                Some(mode) => {
+                    inflate_reader_with_policy(&mut src, len, context, mode, &mut streamed)
+                }
+                None => inflate_reader(&mut src, len, context, &mut streamed),
+            }
+            .map_err(structure);
             assert_eq!(got, from_slice);
             assert_eq!(src.0, b"later");
             assert!(streamed == out);
@@ -138,12 +179,10 @@ fn reserved_flags_checksum_invalid_fill_and_destination_overflow() {
     check(&[0x0c, 10, 0, 0, 7, 0x88, 0, 5, 0, 0, 0, 0, 0], 64, Err(""));
 }
 
-#[test]
-fn compressed_quanta_can_reference_a_previous_block() {
-    let mut bytes = compressed(BLOCK, 23, true);
+fn history_match(reset: bool) -> Vec<u8> {
     // A mode-one Mermaid match copies 96 bytes from eight bytes back.
     // No first-segment seed is present, so this depends on the first block.
-    let history = quantum(
+    quantum(
         &[
             0x88, 0, 13, // 13-byte mode-one command stream
             0x80, 0, // empty literals
@@ -152,30 +191,151 @@ fn compressed_quanta_can_reference_a_previous_block() {
             0, 0, 0, // no far matches
             5, // length 91 + 5
         ],
-        false,
-    );
+        reset,
+    )
+}
+
+#[test]
+fn compressed_quanta_can_reference_a_previous_block() {
+    let mut bytes = compressed(BLOCK, 23, true);
+    let history = history_match(false);
     check(&history, 96, Err(""));
     bytes.extend(history);
     check(&bytes, BLOCK + 96, Ok(&vec![23; BLOCK + 96]));
 }
 
 #[test]
-fn compression_after_fill_or_stored_needs_a_fresh_dictionary() {
+fn strict_requires_a_reset_and_checked_history_retains_stored_or_fill_data() {
+    assert_eq!(MermaidPolicy::default(), MermaidPolicy::CheckedHistory);
     let mut stored = vec![0xcc, 10];
     stored.resize(BLOCK + 2, 42);
     for previous in [stored, FILL.to_vec()] {
         let mut expected = vec![42; BLOCK];
         expected.extend([12; 87]);
-        let bad = [previous.as_slice(), &compressed(87, 12, false)].concat();
-        check(&bad, expected.len(), Err("dictionary"));
+        let resume = [previous.as_slice(), &compressed(87, 12, false)].concat();
+        check_resume(&resume, &expected);
         let good = [previous.as_slice(), &compressed(87, 12, true)].concat();
         check(&good, expected.len(), Ok(&expected));
+
+        // The following command requires the final eight checked bytes.
+        let dependent = [previous.as_slice(), &history_match(false)].concat();
+        check_resume(&dependent, &vec![42; BLOCK + 96]);
+        let reset = [previous.as_slice(), &history_match(true)].concat();
+        check(&reset, BLOCK + 96, Err(""));
     }
     check(&compressed(80, 94, false), 80, Ok(&[94; 80]));
 }
 
 #[test]
-fn a_decoder_change_does_not_restore_discarded_mermaid_history() {
+fn checked_history_keeps_exact_seed_bytes_between_coded_runs() {
+    // No dictionary can be supplied by a preceding call or by the unused
+    // bytes after the archive. Only this full, preflighted stored block
+    // contains the pattern needed by the final match.
+    let mut stream = compressed(BLOCK, 43, true);
+    stream.extend(compressed(BLOCK, 21, false));
+    let mut plain = vec![43; BLOCK];
+    plain.extend(std::iter::repeat_n(21, BLOCK));
+    let stored: Vec<_> = (0..BLOCK).map(|i| i.wrapping_mul(13) as u8).collect();
+    stream.extend([0x4c, 10]);
+    stream.extend_from_slice(&stored);
+    plain.extend_from_slice(&stored);
+    stream.extend(history_match(false));
+    plain.extend(stored[BLOCK - 8..].iter().copied().cycle().take(96));
+    check_resume(&stream, &plain);
+
+    let archive = archive_bytes(plain.len() as u32, &stream);
+    let mut replay = replay_data(archive.len() as u32, plain.len() as u32, &archive);
+    replay.extend([99; 11]);
+    let mut out = vec![67; plain.len() + 19];
+    assert_eq!(
+        vrf_container::decompress_checkpoint_into(&archive, true, false, &mut out),
+        Ok(0)
+    );
+    assert!(out == plain);
+    assert_eq!(
+        vrf_container::read_replay_data_into(&replay[..], replay.len(), true, false, &mut out)
+            .map_err(structure),
+        Ok(11)
+    );
+    assert!(out == plain);
+
+    let ctx = InflateContext::replay_data(true, false);
+    let mut source = replay.as_slice();
+    let err = inflate_reader_with_policy(
+        &mut source,
+        replay.len(),
+        ctx,
+        MermaidPolicy::StrictReset,
+        &mut out,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("dictionary"));
+    assert!(out.is_empty());
+    assert!(source.is_empty());
+}
+
+#[test]
+fn checked_history_never_skips_validation_of_later_extents() {
+    let mut stream = FILL.to_vec();
+    stream.extend(quantum(&[42], false));
+    stream.extend([0x8c, 10, 0, 0]);
+    for policy in [None, Some(MermaidPolicy::CheckedHistory)] {
+        check_as(&stream, 2 * BLOCK + 1, policy, Err("quantum header"));
+    }
+    check_as(
+        &stream,
+        2 * BLOCK + 1,
+        Some(MermaidPolicy::StrictReset),
+        Err("dictionary"),
+    );
+    let mut valid = FILL.to_vec();
+    valid.extend(history_match(false));
+    valid.push(0);
+    check_as(&valid, BLOCK + 96, None, Err("trailing"));
+}
+
+#[test]
+fn a_short_physical_read_in_a_seed_or_its_successor_clears_output() {
+    use std::io::ErrorKind;
+    use vrf_container::ContainerReadError;
+
+    let mut stream = vec![0xcc, 10];
+    stream.resize(BLOCK + 2, 11);
+    stream.extend(history_match(false));
+    let archive = archive_bytes((BLOCK + 96) as u32, &stream);
+    let replay = replay_data(archive.len() as u32, (BLOCK + 96) as u32, &archive);
+    for (body, context) in [
+        (archive, InflateContext::checkpoint(true, false)),
+        (replay, InflateContext::replay_data(true, false)),
+    ] {
+        let start = body.len() - stream.len() + 2;
+        for end in [
+            start,
+            start + 1,
+            start + BLOCK - 1,
+            start + BLOCK,
+            body.len() - 1,
+        ] {
+            for policy in [MermaidPolicy::StrictReset, MermaidPolicy::CheckedHistory] {
+                let mut out = vec![9; BLOCK + 1024];
+                let result = inflate_reader_with_policy(
+                    Short(&body[..end], 17),
+                    body.len(),
+                    context,
+                    policy,
+                    &mut out,
+                );
+                assert!(
+                    matches!(result, Err(ContainerReadError::Io(e)) if e.kind() == ErrorKind::UnexpectedEof)
+                );
+                assert!(out.is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn a_decoder_change_still_obeys_the_mermaid_history_policy() {
     let mut expected = vec![42; BLOCK];
     expected.extend_from_slice(b"hello");
     for decoder in [6, 12] {
@@ -183,7 +343,7 @@ fn a_decoder_change_does_not_restore_discarded_mermaid_history() {
         coded[1] = decoder;
         let mut prefix = FILL;
         let mixed = [prefix.as_slice(), &coded].concat();
-        check(&mixed, expected.len(), Err("dictionary"));
+        check_resume(&mixed, &expected);
         coded[0] |= 0x80;
         let reset = [prefix.as_slice(), &coded].concat();
         check(&reset, expected.len(), Ok(&expected));
@@ -193,7 +353,7 @@ fn a_decoder_change_does_not_restore_discarded_mermaid_history() {
         let vendor = [prefix.as_slice(), &coded].concat();
         check(&vendor, expected.len(), Ok(&expected));
         let resume = [prefix.as_slice(), &compressed(96, 42, false)].concat();
-        check(&resume, BLOCK + 96, Err("dictionary"));
+        check_resume(&resume, &vec![42; BLOCK + 96]);
         let reset = [prefix.as_slice(), &compressed(96, 42, true)].concat();
         check(&reset, BLOCK + 96, Ok(&vec![42; BLOCK + 96]));
     }
@@ -233,9 +393,6 @@ fn malformed_later_blocks_win_over_an_earlier_codec_failure() {
         let stream = [bad_codec.as_slice(), later].concat();
         check(&stream, BLOCK + 16, Err(reason));
     }
-    let mut stream = FILL.to_vec();
-    stream.extend(compressed(64, 1, false));
-    check(&stream, BLOCK + 64, Err("dictionary"));
 }
 
 #[test]

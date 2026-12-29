@@ -8,7 +8,7 @@
 //! PR #28. Other decoder tags keep the vendored format's own quantum rules.
 
 use crate::archive::grow_output;
-use crate::{ContainerError as Error, ContainerReadError as ReadError};
+use crate::{ContainerError as Error, ContainerReadError as ReadError, MermaidPolicy};
 use std::borrow::Cow;
 use std::io::{BufReader, Read};
 use std::ops::Range;
@@ -25,8 +25,8 @@ fn invalid(message: impl Into<String>) -> Error {
 }
 
 /// A slice needs no copy. For a nonseekable source retain the coded quanta
-/// so preflight and decoding see the same bytes. Raw Mermaid blocks can
-/// bypass this storage entirely because they never enter the codec.
+/// so preflight and decoding see the same bytes. A terminal raw block
+/// cannot seed a later match and can go straight to the output.
 struct Input<'a> {
     source: Option<&'a mut dyn Read>,
     bytes: Cow<'a, [u8]>,
@@ -60,18 +60,25 @@ impl Input<'_> {
         Ok(self.bytes[range].try_into().unwrap())
     }
 
-    fn stored(&mut self, output: usize, dst: Range<usize>, out: &mut Vec<u8>) -> Result<Action> {
+    fn stored(
+        &mut self,
+        output: usize,
+        dst: Range<usize>,
+        policy: MermaidPolicy,
+        out: &mut Vec<u8>,
+    ) -> Result<Action> {
         const SHORT: &str = "incomplete stored Oodle block";
-        if let Some(source) = &mut self.source {
+        if self.source.is_none() || (dst.end < output && policy == MermaidPolicy::CheckedHistory) {
+            self.take(dst.len(), SHORT)?;
+            Ok(Action::Copy)
+        } else {
             self.left = self
                 .left
                 .checked_sub(dst.len())
                 .ok_or_else(|| invalid(SHORT))?;
             grow_output(out, dst.end, output)?;
-            source.read_exact(&mut out[dst])?;
+            self.source.as_mut().unwrap().read_exact(&mut out[dst])?;
             Ok(Action::Staged)
-        } else {
-            Ok(Action::Copy(self.take(dst.len(), SHORT)?))
         }
     }
 }
@@ -79,8 +86,8 @@ impl Input<'_> {
 #[derive(Debug)]
 enum Action {
     /// Encoded block(s), including headers, passed together to the vendor.
-    Codec(Range<usize>),
-    Copy(Range<usize>),
+    Codec,
+    Copy,
     Fill(u8),
     /// A stored block was read directly into the destination.
     Staged,
@@ -88,18 +95,24 @@ enum Action {
 
 #[derive(Debug)]
 struct Run {
+    encoded: Range<usize>,
     write: Range<usize>,
     action: Action,
 }
 
-pub(super) fn decode(input: &[u8], output: usize, out: &mut Vec<u8>) -> Result<usize, Error> {
+pub(super) fn decode(
+    input: &[u8],
+    output: usize,
+    policy: MermaidPolicy,
+    out: &mut Vec<u8>,
+) -> Result<usize, Error> {
     let mut stream = Input {
         source: None,
         bytes: Cow::Borrowed(input),
         cursor: 0,
         left: input.len(),
     };
-    execute(&mut stream, output, out).map_err(|error| match error {
+    execute(&mut stream, output, policy, out).map_err(|error| match error {
         ReadError::Container(e) => e,
         // The borrowed path never calls Read.
         ReadError::Io(e) => invalid(e.to_string()),
@@ -110,6 +123,7 @@ pub(super) fn decode_reader(
     reader: &mut impl Read,
     len: usize,
     output: usize,
+    policy: MermaidPolicy,
     out: &mut Vec<u8>,
 ) -> Result<usize> {
     // Limit before buffering. Even an eager read-ahead cannot cross from
@@ -121,18 +135,29 @@ pub(super) fn decode_reader(
         cursor: 0,
         left: len,
     };
-    execute(&mut stream, output, out)
+    execute(&mut stream, output, policy, out)
 }
 
-fn execute(stream: &mut Input<'_>, output: usize, out: &mut Vec<u8>) -> Result<usize> {
+fn execute(
+    stream: &mut Input<'_>,
+    output: usize,
+    policy: MermaidPolicy,
+    out: &mut Vec<u8>,
+) -> Result<usize> {
     debug_assert!(out.is_empty());
-    let runs = preflight(stream, output, out)?;
+    let runs = preflight(stream, output, policy, out)?;
     grow_output(out, output, output)?;
-    for Run { write, action } in runs {
+    for Run {
+        encoded,
+        write,
+        action,
+    } in runs
+    {
         let dst = &mut out[write];
+        let src = &stream.bytes[encoded];
         match action {
-            Action::Codec(range) => decode_run(&stream.bytes[range], dst)?,
-            Action::Copy(range) => dst.copy_from_slice(&stream.bytes[range]),
+            Action::Codec => decode_run(src, dst)?,
+            Action::Copy => dst.copy_from_slice(&src[src.len() - dst.len()..]),
             Action::Fill(value) => dst.fill(value),
             Action::Staged => {}
         }
@@ -152,7 +177,12 @@ fn block_header(stream: &mut Input<'_>) -> Result<(u8, u8)> {
     Ok((flags, method))
 }
 
-fn preflight(stream: &mut Input<'_>, output: usize, out: &mut Vec<u8>) -> Result<Vec<Run>> {
+fn preflight(
+    stream: &mut Input<'_>,
+    output: usize,
+    policy: MermaidPolicy,
+    out: &mut Vec<u8>,
+) -> Result<Vec<Run>> {
     let blocks = output.div_ceil(BLOCK);
     if stream.left < blocks * 2 {
         return Err(invalid(format!(
@@ -196,36 +226,66 @@ fn preflight(stream: &mut Input<'_>, output: usize, out: &mut Vec<u8>) -> Result
                 large_quantum(stream, write.len())?
             };
             match kind {
-                Quantum::Stored => (stream.stored(output, write.clone(), out)?, false),
+                Quantum::Stored => (stream.stored(output, write.clone(), policy, out)?, false),
                 Quantum::Fill(byte) => (Action::Fill(byte), false),
-                Quantum::Coded => (Action::Codec(block_start..stream.cursor), true),
+                Quantum::Coded => (Action::Codec, true),
             }
         } else {
             // Validate every intervening extent so a later Mermaid header
             // cannot be hidden behind a different decoder tag.
             let coded = vendor_block(stream, method, stored, write.len())?;
-            (Action::Codec(block_start..stream.cursor), coded)
+            (Action::Codec, coded)
         };
-        // A change of tag cannot restore a dictionary lost to a stored
-        // or fill block. Leave purely vendor-managed streams intact.
-        let separate = has_mermaid && coded && reset_required;
-        if separate && !reset {
-            return Err(invalid("Oodle block requires unavailable dictionary history").into());
-        }
+        let mut run = Run {
+            encoded: block_start..stream.cursor,
+            write,
+            action,
+        };
+        let resume = has_mermaid && coded && reset_required;
         reset_required = !coded;
-        if let (false, Some(last), Action::Codec(next)) = (separate, runs.last_mut(), &action) {
-            if let Action::Codec(range) = &mut last.action {
-                range.end = next.end;
-                last.write.end = write.end;
-                continue;
+        if resume {
+            if !reset {
+                if policy == MermaidPolicy::StrictReset {
+                    return Err(
+                        invalid("Oodle block requires unavailable dictionary history").into(),
+                    );
+                }
+                include_history(&mut runs, &mut run, &stream.bytes);
             }
+        } else if matches!(run.action, Action::Codec)
+            && runs
+                .last()
+                .is_some_and(|last| matches!(last.action, Action::Codec))
+        {
+            let last = runs.last_mut().unwrap();
+            last.encoded.end = run.encoded.end;
+            last.write.end = run.write.end;
+            continue;
         }
-        runs.push(Run { write, action });
+        runs.push(run);
     }
     if has_mermaid && stream.left != 0 {
         return Err(invalid("unexpected trailing Oodle data").into());
     }
     Ok(runs)
+}
+
+/// A match may refer to an earlier checked block when there is no reset.
+/// Seed a fresh extractor with that exact encoded prefix, including any
+/// preceding compressed run. The extractor writes each seed into its own
+/// original block extent. No bytes from another archive or unchecked tail
+/// can become dictionary state. Each run is removed at most once.
+fn include_history(runs: &mut Vec<Run>, next: &mut Run, bytes: &[u8]) {
+    while let Some(seed) = runs.pop() {
+        debug_assert!(!matches!(seed.action, Action::Staged));
+        debug_assert_eq!(seed.write.end, next.write.start);
+        debug_assert_eq!(seed.encoded.end, next.encoded.start);
+        next.write.start = seed.write.start;
+        next.encoded.start = seed.encoded.start;
+        if matches!(seed.action, Action::Codec) || bytes[seed.encoded.start] & 0x80 != 0 {
+            break;
+        }
+    }
 }
 
 enum Quantum {
@@ -372,7 +432,13 @@ mod tests {
             cursor: 0,
         };
         let mut out = Vec::new();
-        let runs = preflight(&mut input, 4 * BLOCK + 2, &mut out).unwrap();
+        let runs = preflight(
+            &mut input,
+            4 * BLOCK + 2,
+            MermaidPolicy::CheckedHistory,
+            &mut out,
+        )
+        .unwrap();
         assert_eq!(input.left, 0);
         assert!(out.is_empty());
         assert_eq!(runs.len(), 4);
@@ -380,10 +446,40 @@ mod tests {
         assert_eq!(runs[1].write, 2 * BLOCK..3 * BLOCK);
         assert_eq!(runs[2].write, 3 * BLOCK..4 * BLOCK);
         assert_eq!(runs[3].write, 4 * BLOCK..4 * BLOCK + 2);
-        assert!(matches!(&runs[0].action, Action::Codec(r) if r == &(0..12)));
+        assert!(matches!(runs[0].action, Action::Codec));
+        assert_eq!(runs[0].encoded, 0..12);
         assert!(matches!(runs[1].action, Action::Fill(4)));
-        assert!(matches!(&runs[2].action, Action::Codec(r) if r == &(18..24)));
-        assert!(matches!(&runs[3].action, Action::Copy(r) if r == &(26..28)));
+        assert!(matches!(runs[2].action, Action::Codec));
+        assert_eq!(runs[2].encoded, 18..24);
+        assert!(matches!(runs[3].action, Action::Copy));
+        assert_eq!(runs[3].encoded, 24..28);
+    }
+
+    #[test]
+    fn checked_history_seeds_only_the_verified_prefix_after_a_reset() {
+        let bytes = [
+            0x8c, 10, 0, 0, 0, 1, // earlier compressed block
+            0x8c, 10, 7, 255, 255, 2, // reset with fill
+            0x0c, 10, 7, 255, 255, 3, // another fill
+            0x0c, 10, 0, 0, 0, 4, // no reset
+        ];
+        let plan = |policy| {
+            let mut input = Input {
+                bytes: Cow::Borrowed(&bytes),
+                left: bytes.len(),
+                source: None,
+                cursor: 0,
+            };
+            preflight(&mut input, 3 * BLOCK + 4, policy, &mut Vec::new())
+        };
+        let runs = plan(MermaidPolicy::CheckedHistory).unwrap();
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0].write, 0..BLOCK);
+        assert_eq!(runs[1].write, BLOCK..3 * BLOCK + 4);
+        assert_eq!(runs[1].encoded, 6..24);
+        assert!(matches!(runs[1].action, Action::Codec));
+        let error = plan(MermaidPolicy::StrictReset).unwrap_err();
+        assert!(error.to_string().contains("dictionary"));
     }
 
     #[test]

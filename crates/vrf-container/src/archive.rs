@@ -14,6 +14,18 @@ const MAX_RETAINED: usize = 16 << 20;
 pub const MAX_CHUNK_SIZE: i32 = 256 << 20;
 pub const MAX_ENCODED_CHUNK_SIZE: i32 = MAX_CHUNK_SIZE;
 
+/// Choose how a compressed run may follow stored or fill blocks.
+/// Both modes validate the entire stream before entering the codec.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MermaidPolicy {
+    /// Use only fully checked blocks in this archive as dictionary history
+    /// when the wire omits a reset. This is the replay-compatible default.
+    #[default]
+    CheckedHistory,
+    /// Require an explicit reset bit when compression resumes.
+    StrictReset,
+}
+
 /// A ReplayData input includes its 16-byte metadata. A checkpoint input
 /// begins at the exact archive range returned by the checkpoint parser.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -266,8 +278,19 @@ pub(crate) fn grow_output(out: &mut Vec<u8>, end: usize, limit: usize) -> Result
     Ok(())
 }
 
-/// Decode into reusable caller storage. Errors always leave it empty.
+/// Decode with [MermaidPolicy::CheckedHistory]. Errors leave the output empty.
 pub fn inflate(body: &[u8], context: InflateContext, out: &mut Vec<u8>) -> Result<Inflated, Error> {
+    inflate_with_policy(body, context, MermaidPolicy::default(), out)
+}
+
+/// Decode a complete body into reusable storage under a chosen dictionary
+/// policy. The policy changes neither the archive limits nor tail accounting.
+pub fn inflate_with_policy(
+    body: &[u8],
+    context: InflateContext,
+    policy: MermaidPolicy,
+    out: &mut Vec<u8>,
+) -> Result<Inflated, Error> {
     out.clear();
     let result = (|| {
         let frame = Frame::parse(body, body.len(), context)?;
@@ -275,10 +298,11 @@ pub fn inflate(body: &[u8], context: InflateContext, out: &mut Vec<u8>) -> Resul
         let unread = if frame.compressed {
             #[cfg(feature = "oodle")]
             {
-                crate::codec::decode(input, frame.output, out)?
+                crate::codec::decode(input, frame.output, policy, out)?
             }
             #[cfg(not(feature = "oodle"))]
             {
+                let _ = policy;
                 return Err(Error::OodleUnsupported {
                     needed: frame.output,
                 });
@@ -302,6 +326,18 @@ pub fn inflate_reader(
     context: InflateContext,
     out: &mut Vec<u8>,
 ) -> Result<Inflated, ReadError> {
+    inflate_reader_with_policy(reader, size, context, MermaidPolicy::default(), out)
+}
+
+/// Like [inflate_reader], with an explicit policy for Mermaid dictionary
+/// transitions. The reader is bounded to the supplied body length.
+pub fn inflate_reader_with_policy(
+    reader: impl Read,
+    size: usize,
+    context: InflateContext,
+    policy: MermaidPolicy,
+    out: &mut Vec<u8>,
+) -> Result<Inflated, ReadError> {
     out.clear();
     if size > MAX_ENCODED_CHUNK_SIZE as usize {
         return Err(Error::InvalidChunkSize {
@@ -310,7 +346,7 @@ pub fn inflate_reader(
         .into());
     }
     let mut body = reader.take(size as u64);
-    let result = read_body(&mut body, size, context, out);
+    let result = read_body(&mut body, size, context, policy, out);
     if matches!(result, Err(ReadError::Io(_))) {
         out.clear();
         return result;
@@ -332,6 +368,7 @@ fn read_body(
     reader: &mut impl Read,
     size: usize,
     context: InflateContext,
+    policy: MermaidPolicy,
     out: &mut Vec<u8>,
 ) -> Result<Inflated, ReadError> {
     if context.encrypted() {
@@ -344,10 +381,11 @@ fn read_body(
     let unread = if frame.compressed {
         #[cfg(feature = "oodle")]
         {
-            crate::codec::decode_reader(reader, frame.input.len(), frame.output, out)?
+            crate::codec::decode_reader(reader, frame.input.len(), frame.output, policy, out)?
         }
         #[cfg(not(feature = "oodle"))]
         {
+            let _ = policy;
             return Err(Error::OodleUnsupported {
                 needed: frame.output,
             }
