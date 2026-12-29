@@ -25,7 +25,10 @@ import math
 from pathlib import Path
 import sys
 
-import atomic_io as io
+if __package__:
+    from . import atomic_io as io
+else:
+    import atomic_io as io
 
 TEAMS = ("Blue", "Red")
 ROLES = ("attack", "defense")
@@ -526,7 +529,7 @@ def confirmed(r, report):
 
 
 def summarize(roster, rounds, evidence, awards, report):
-    players = {p: Metrics() for p in sorted(roster)}
+    players = {p: Metrics() for p in roster}
     teams = {t: Metrics() for t in TEAMS}
     seen = set()
     counts = Sample(excluded=awards)
@@ -609,7 +612,8 @@ def read_json(path):
     return doc
 
 
-def match_report(path):
+def read_report(path):
+    """Load the checked streams once for all downstream projections."""
     receipt = read_json(path / "receipt.json")
     require(uint(receipt["schema_version"]) and receipt["schema_version"] == 1
             and receipt["trade_window_ms"] == TRADE_MS)
@@ -627,17 +631,32 @@ def match_report(path):
 
     doc = read_json(checked("match.json"))
     require(uint(doc["schema_version"]) and doc["schema_version"] == 1)
-    roster = indexed(doc["players"], "player_state_net_guid")
     rounds = stream("rounds")
     for compact, r in zip(rows(doc["rounds"]), rounds, strict=True):
         for key in ("round_number", "has_played_result", "result", "winning_team", "attacker_team"):
             require(compact[key] == r[key])
-    records = stream("contacts")
+        # Keep the confirmed-result extensions from match.json.
+        for key, value in compact.items():
+            r.setdefault(key, value)
+    return dict(doc, rounds=rounds, contacts=stream("contacts"), trades=stream("trades"))
+
+
+def match_report(path):
+    return report_metrics(read_report(path))
+
+
+def report_metrics(doc):
+    """Compact summaries lack lineup and combat streams. Keep those rates unknown."""
+    roster = indexed(doc["players"], "player_state_net_guid")
+    rounds = rows(doc["rounds"])
+    records = rows(doc.get("contacts", []))
     require(len({h["damage_row_ordinal"] for h in records}) == len(records))
-    contacts, trades = grouped(records), grouped(stream("trades"))
+    contacts, trades = grouped(records), grouped(doc.get("trades", []))
 
     def evidence(r):
         n = r["round_number"]
+        if "contacts" not in doc:
+            return Evidence({p: row.get("team") for p, row in roster.items()})
         return report_evidence(r, roster, contacts[n], trades[n])
 
     awards = doc["awarded_unplayed"]
@@ -717,6 +736,11 @@ class Input(argparse.Action):
         namespace.sources.append((self.const, values))
 
 
+def document(matches):
+    return {"schema": "vrfkit.tactical_metrics", "schema_version": 1,
+            "definitions": list(DEFINITIONS), "matches": matches}
+
+
 def publish(args):
     inputs = [p for kind, p in args.sources if kind == "gameplay"]
     reports = [p.resolve() for kind, p in args.sources if kind == "report"]
@@ -730,8 +754,7 @@ def publish(args):
         require(not any(io.output_entry(target).is_relative_to(p) for p in reports))
         io.require_regular_output(target)
     matches = [gameplay(read_json(p)) if kind == "gameplay" else match_report(p) for kind, p in args.sources]
-    doc = {"schema": "vrfkit.tactical_metrics", "schema_version": 1,
-           "definitions": list(DEFINITIONS), "matches": matches}
+    doc = document(matches)
     if args.format == "both":
         with io.staged_pair(*targets) as (first, second):
             io.atomic_write_json(first, doc, allow_nan=False)

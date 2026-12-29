@@ -166,6 +166,11 @@ def objects(rows):
     return rows
 
 
+def optional_rows(doc, name):
+    value = doc.get(name)
+    return [] if value is None else objects(value)
+
+
 def document(path):
     require(atomic_io.is_file(path))
     doc = atomic_io.strict_json_loads(path.read_text(encoding="utf-8"))
@@ -176,13 +181,16 @@ def document(path):
 def report_rows(directory, doc, name):
     path = directory / (name + ".ndjson")
     if name == "economy" and atomic_io.path_lexists(directory / "economy.json"):
-        require(name not in doc and not atomic_io.path_lexists(path))
-        rows = objects(document(directory / "economy.json")["round_snapshots"])
+        require(doc.get(name) is None and not atomic_io.path_lexists(path))
+        economy = document(directory / "economy.json")
+        if "build" in economy and "replay_build" in doc:
+            require(economy["build"] == doc["replay_build"])
+        rows = objects(economy["round_snapshots"])
     elif atomic_io.path_lexists(path):
-        require(name not in doc and atomic_io.is_file(path))
+        require(doc.get(name) is None and atomic_io.is_file(path))
         rows = atomic_io.iter_json_objects(path)
     else:
-        rows = objects(doc.get(name, []))
+        rows = optional_rows(doc, name)
     count = 0
     for count, row in enumerate(rows, 1):
         yield row
@@ -248,34 +256,36 @@ def identity(row, role):
     return None
 
 
-def insert_kills(db, match, doc, directory, rounds, slots, teams):
-    if directory:
-        rows = report_rows(directory, doc, "contacts")
+def insert_kills(db, match, doc, contacts, rounds, slots, teams):
+    if contacts is not None:
+        rows = contacts
     else:
         rows = objects(doc.get("deaths", []))
         observations = objects(doc.get("kill_data", []))
 
     ordinal = 0
     for row in rows:
-        if directory:
+        if contacts is not None:
             if not flag(row["fatal"]):
                 continue
             killer = slots.get(number(row.get("killer")))
             victim = slots.get(number(row.get("victim")))
             live, enemy = flag(row.get("live_kill")), flag(row.get("enemy_kill"))
             time = number(row.get("death_ms"))
-            assistants = [a.get("player_state_net_guid") for a in objects(row.get("assists", []))
+            assistants = [a.get("player_state_net_guid") for a in optional_rows(row, "assists")
                           if flag(a.get("confirmed"))]
         else:
             killer = slots.get(identity(row, "killer"))
             victim = slots.get(identity(row, "victim"))
             live = enemy = None
-            if teams.get(killer) and teams.get(victim):
+            if killer is not None and killer == victim:
+                enemy = False
+            elif teams.get(killer) and teams.get(victim):
                 enemy = teams[killer] != teams[victim]
             time = number(row.get("time_ms"))
             index = number(row.get("observation_index"))
             assistants = []
-            if index is not None:
+            if index is not None and row.get("kill_data_status", "matched") == "matched":
                 require(index < len(observations))
                 observation = observations[index]
                 require(number(observation.get("matched_death", ordinal)) == ordinal)
@@ -292,26 +302,35 @@ def insert_kills(db, match, doc, directory, rounds, slots, teams):
 
 def insert_match(db, match, source, report):
     path = source / "match.json" if report else source
-    doc = document(path)
+    insert_document(db, match, document(path), report, source if report else None)
+
+
+def insert_document(db, match, doc, report, directory=None):
+    """Project one input. Directories stream companions, session packs reuse checked rows."""
+    def records(name):
+        if directory is not None:
+            return report_rows(directory, doc, name)
+        return optional_rows(doc, name)
+
     players, rounds = objects(doc["players"]), objects(doc["rounds"])
     db.execute("INSERT INTO matches VALUES (?,?,?,?)",
                (match, "match_report" if report else "gameplay", len(players), len(rounds)))
     slots, teams = insert_players(db, match, players, report)
-    ordinals = insert_rounds(db, match, rounds, report_rows(source, doc, "plants") if report else ())
-    insert_kills(db, match, doc, source if report else None, ordinals, slots, teams)
+    ordinals = insert_rounds(db, match, rounds, records("plants") if report else ())
+    insert_kills(db, match, doc, records("contacts") if report else None, ordinals, slots, teams)
     if report:
-        for i, row in enumerate(report_rows(source, doc, "trades"), 1):
+        for i, row in enumerate(records("trades"), 1):
             db.execute("INSERT INTO trades VALUES (?,?,?,?,?,?,?)",
                        (match, i, ordinals.get(number(row.get("round_number"))),
                         slots.get(number(row.get("lost_player"))), slots.get(number(row.get("traded_player"))),
                         slots.get(number(row.get("reply_player"))), number(row.get("delay_ms"))))
-        for i, row in enumerate(report_rows(source, doc, "economy"), 1):
-            db.execute("INSERT INTO economy VALUES (?,?,?,?,?,?,?,?,?)",
-                       (match, i, ordinals.get(number(row.get("round_number"))),
-                        slots.get(number(row.get("player_state_net_guid"))),
-                        number(row.get("start_money")), number(row.get("end_money")),
-                        number(row.get("start_loadout_value")), number(row.get("end_loadout_value")),
-                        number(row.get("money_low"))))
+    for i, row in enumerate(records("economy"), 1):
+        db.execute("INSERT INTO economy VALUES (?,?,?,?,?,?,?,?,?)",
+                   (match, i, ordinals.get(number(row.get("round_number"))),
+                    slots.get(number(row.get("player_state_net_guid"))),
+                    number(row.get("start_money")), number(row.get("end_money")),
+                    number(row.get("start_loadout_value")), number(row.get("end_loadout_value")),
+                    number(row.get("money_low"))))
 
 
 def write_tables(db, directory, fmt):
@@ -379,7 +398,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         export(args)
-    except (OSError, ValueError, KeyError, OverflowError, sqlite3.Error, csv.Error):
+    except (OSError, ValueError, KeyError, TypeError, RecursionError, OverflowError, sqlite3.Error, csv.Error):
         print("Export failed. Check input documents and output destination.", file=sys.stderr)
         return 1
     return 0

@@ -213,6 +213,22 @@ class SpatialTests(unittest.TestCase):
             self.assertEqual(counts(result["layers"][name]), (0, 1, 0))
         self.assertEqual(counts(layers(gameplay(), side="attack")["deaths"]), (0, 0, 1))
 
+    def test_enriched_report_preserves_impact_and_damage_origin(self):
+        doc = dict(players=[dict(player_state_net_guid=1, team="Blue"),
+                            dict(player_state_net_guid=2, team="Red")],
+                   rounds=[dict(start_ms=10, buy_end_ms=50, post_round_ms=300, attacker_team="Blue")],
+                   contacts=[dict(round_number=0, fatal=True, death_ms=100, killer=1, damager=1, victim=2,
+                                  damage_origin=[100, 20, 0], impact_location=[-100, 40, 0])])
+        data = layers(ma.spatial_input(doc, True))
+        self.assertEqual(data["first_blood"]["centroid_cm"], [100, 20])
+        self.assertEqual(data["first_death"]["centroid_cm"], [-100, 40])
+        doc["contacts"][0]["damager"] = 3
+        self.assertEqual(counts(layers(ma.spatial_input(doc, True))["kills"]), (0, 1, 0))
+
+    def test_no_spatial_evidence_does_not_require_clocks(self):
+        doc = dict(players=[], rounds=[dict(plant_ms=100, plant_site=1)])
+        self.assertIsNone(ma.spatial_input(doc, True))
+
     def test_gameplay_unlocated_and_excluded(self):
         doc = gameplay()
         doc["rounds"][0]["plant_x"] = None
