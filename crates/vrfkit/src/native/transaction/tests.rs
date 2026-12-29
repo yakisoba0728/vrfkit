@@ -1,0 +1,372 @@
+#![forbid(unsafe_code)]
+
+use super::*;
+use vrf_export::{MAIN_TABLES, MANIFEST};
+use vrf_testkit::TestDir;
+
+const OLD: &[u8] = br#"{"source_file":"synthetic","source_size_bytes":0,"replay_build":"test","quality":{"movement_rows":0},"net_field_export_groups":[]}"#;
+
+fn setup(root: &TestDir) -> (PathBuf, PathBuf, Transaction) {
+    let source = root.join("input");
+    let dest = root.join("out");
+    fs::write(&source, b"input").unwrap();
+    fs::create_dir(&dest).unwrap();
+    fs::write(dest.join(MANIFEST), OLD).unwrap();
+    let mut tx = Transaction::begin(&dest, &source, &mut Vec::new()).unwrap();
+    for name in MAIN_TABLES {
+        tx.table(name).unwrap().write_all(b"staged").unwrap();
+    }
+    tx.table(MANIFEST).unwrap().write_all(b"completed").unwrap();
+    (source, dest, tx)
+}
+
+fn contents(dir: &Path) -> Vec<u8> {
+    fs::read(dir.join(MANIFEST)).unwrap()
+}
+
+#[test]
+fn windows_output_names_exclude_devices_streams_and_normalized_aliases() {
+    for bad in [
+        "trailing.",
+        "space ",
+        "data:extra",
+        "CoN.txt",
+        "nul",
+        "LPT1",
+        "com\u{b2}",
+        "COM1 .txt",
+        "LPT\u{b3}.log",
+        "CONIN$",
+        "aux",
+        "conout$",
+        "prn",
+        "wild*",
+    ] {
+        assert!(
+            inventory::check_windows_name(bad.as_ref()).is_err(),
+            "{bad}"
+        );
+    }
+    for allowed in ["output", ".data", "com10", "printer", "console"] {
+        inventory::check_windows_name(allowed.as_ref()).unwrap();
+    }
+}
+
+#[test]
+fn windows_transient_rename_retries_are_bounded_and_only_delay_on_conflict() {
+    let mut waits = Vec::new();
+    let mut attempts = 0;
+    let error = retry_move(
+        || {
+            attempts += 1;
+            Err(io::Error::from_raw_os_error(32))
+        },
+        |delay| waits.push(delay.as_millis()),
+    )
+    .unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(32));
+    assert_eq!(attempts, 7);
+    assert_eq!(waits, [10, 20, 40, 80, 160, 320]);
+    let mut failures = [
+        io::Error::from_raw_os_error(33),
+        ErrorKind::AlreadyExists.into(),
+        ErrorKind::PermissionDenied.into(),
+    ]
+    .into_iter();
+    waits.clear();
+    retry_move(
+        || failures.next().map_or(Ok(()), Err),
+        |d| waits.push(d.as_millis()),
+    )
+    .unwrap();
+    assert_eq!(waits, [10, 20, 40]);
+    let failure = retry_move(
+        || Err(ErrorKind::InvalidInput.into()),
+        |_| panic!("unexpected retry"),
+    );
+    assert_eq!(failure.unwrap_err().kind(), ErrorKind::InvalidInput);
+}
+
+#[test]
+fn failed_move_and_failed_install_keep_the_only_copy_of_each_output() {
+    for fail in [1, 2] {
+        let root = TestDir::temp();
+        let (src, dest, tx) = setup(&root);
+        let stage = tx.path().to_owned();
+        let mut calls = 0;
+        let result = tx.commit_with(
+            ExportRequest::new(&src, &dest),
+            &mut Vec::new(),
+            |a, b| {
+                calls += 1;
+                if calls == fail {
+                    return Err(ErrorKind::PermissionDenied.into());
+                }
+                fs::rename(a, b)
+            },
+            sync_dir,
+        );
+        let message = result.unwrap_err().to_string();
+        assert!(message.contains("completed export kept at"));
+        assert_eq!(calls, if fail == 1 { 1 } else { 3 });
+        assert_eq!(contents(&dest), OLD);
+        assert_eq!(contents(&stage), b"completed");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 3);
+    }
+}
+
+#[test]
+fn rollback_never_replaces_a_newcomer_and_names_both_recovery_paths() {
+    let root = TestDir::temp();
+    let (src, dest, tx) = setup(&root);
+    let stage = tx.path().to_owned();
+    let mut backup = PathBuf::new();
+    let error = tx
+        .commit_with(
+            ExportRequest::new(&src, &dest),
+            &mut Vec::new(),
+            |a, b| {
+                fs::rename(a, b)?;
+                backup = b.to_owned();
+                fs::create_dir(&dest)?;
+                fs::write(dest.join("keep"), b"new owner")
+            },
+            sync_dir,
+        )
+        .unwrap_err();
+    let text = error.to_string();
+    assert!(text.contains(&stage.display().to_string()));
+    assert!(text.contains(&backup.display().to_string()));
+    assert_eq!(contents(&backup), OLD);
+    assert_eq!(contents(&stage), b"completed");
+    assert_eq!(fs::read(dest.join("keep")).unwrap(), b"new owner");
+}
+
+#[test]
+fn rollback_restores_edits_to_the_prior_directory_but_never_installs_a_substitute() {
+    for replace in [false, true] {
+        let root = TestDir::temp();
+        let (src, dest, tx) = setup(&root);
+        let stage = tx.path().to_owned();
+        let original = root.join("moved");
+        let mut aside = PathBuf::new();
+        let error = tx
+            .commit_with(
+                ExportRequest::new(&src, &dest),
+                &mut Vec::new(),
+                |a, b| {
+                    fs::rename(a, b)?;
+                    if a == dest {
+                        aside = b.to_owned();
+                        if replace {
+                            fs::rename(&aside, &original)?;
+                            fs::create_dir(&aside)?;
+                        }
+                        fs::write(aside.join("added"), b"keep")?;
+                    }
+                    Ok(())
+                },
+                sync_dir,
+            )
+            .unwrap_err();
+        assert_eq!(contents(&stage), b"completed");
+        if replace {
+            assert!(!dest.exists());
+            assert!(error.to_string().contains("could not be identified"));
+            assert_eq!(contents(&original), OLD);
+            assert_eq!(fs::read(aside.join("added")).unwrap(), b"keep");
+        } else {
+            assert_eq!(contents(&dest), OLD);
+            assert!(!aside.exists());
+            assert_eq!(fs::read(dest.join("added")).unwrap(), b"keep");
+        }
+    }
+}
+
+#[test]
+fn sync_failures_before_and_after_the_commit_point_preserve_recovery() {
+    for fail_on in 1..=5 {
+        let root = TestDir::temp();
+        let (src, dest, tx) = setup(&root);
+        let stage = tx.path().to_owned();
+        let mut count = 0;
+        let mut err = Vec::new();
+        let mut backup = PathBuf::new();
+        let result = tx.commit_with(
+            ExportRequest::new(&src, &dest),
+            &mut err,
+            |a, b| {
+                if a == dest {
+                    backup = b.to_owned();
+                }
+                fs::rename(a, b)
+            },
+            |dir| {
+                count += 1;
+                assert_eq!(dir, if count == 1 { &stage } else { root.path() });
+                if count == fail_on {
+                    Err(io::Error::other("flush failed"))
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert_eq!(result.is_ok(), fail_on == 5);
+        match fail_on {
+            1..=3 => {
+                assert_eq!(contents(&dest), OLD);
+                assert_eq!(contents(&stage), b"completed");
+            }
+            4 => {
+                assert_eq!(contents(&dest), b"completed");
+                assert_eq!(contents(&backup), OLD);
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains(&backup.display().to_string())
+                );
+            }
+            _ => {
+                assert_eq!(contents(&dest), b"completed");
+                assert!(!backup.exists());
+                assert!(String::from_utf8(err).unwrap().contains("backup removal"));
+            }
+        }
+    }
+}
+
+#[test]
+fn cancellation_after_move_aside_rolls_back_and_cleans_staging() {
+    let root = TestDir::temp();
+    let (src, dest, tx) = setup(&root);
+    let stage = tx.path().to_owned();
+    let cancel = root.join("stop");
+    let error = tx
+        .commit_with(
+            ExportRequest::new(&src, &dest).with_cancel_file(Some(&cancel)),
+            &mut Vec::new(),
+            |a, b| {
+                fs::rename(a, b)?;
+                if a == dest {
+                    fs::write(&cancel, [])?;
+                }
+                Ok(())
+            },
+            sync_dir,
+        )
+        .unwrap_err();
+    assert_eq!(error.to_string(), "export cancelled before publication");
+    assert_eq!(contents(&dest), OLD);
+    assert!(!stage.exists());
+}
+
+#[test]
+fn replacement_of_a_writer_file_or_destination_is_detected() {
+    for target in [
+        "dir",
+        "file",
+        "unknown",
+        "manifest",
+        "extra",
+        "missing",
+        "truncated",
+    ] {
+        let root = TestDir::temp();
+        let (src, dest, tx) = setup(&root);
+        let stage = tx.path().to_owned();
+        let file = stage.join(MAIN_TABLES[0]);
+        match target {
+            "dir" => {
+                fs::rename(&dest, root.join("original")).unwrap();
+                fs::create_dir(&dest).unwrap();
+                fs::write(dest.join(MANIFEST), OLD).unwrap();
+            }
+            "file" => {
+                fs::rename(&file, root.join("original")).unwrap();
+                fs::write(&file, b"staged").unwrap();
+            }
+            "unknown" => fs::write(stage.join("note"), b"keep").unwrap(),
+            "manifest" => fs::write(dest.join(MANIFEST), b"unrelated").unwrap(),
+            "extra" => fs::write(stage.join(CHECKPOINT_TABLES[1]), b"unexpected").unwrap(),
+            "missing" => fs::remove_file(&file).unwrap(),
+            "truncated" => fs::write(&file, b"x").unwrap(),
+            _ => unreachable!(),
+        }
+        let error = tx
+            .commit(ExportRequest::new(&src, &dest), &mut Vec::new())
+            .unwrap_err();
+        assert!(
+            error.to_string().contains(&stage.display().to_string()),
+            "{target}"
+        );
+        assert_eq!(contents(&stage), b"completed");
+        assert_eq!(
+            contents(&dest),
+            if target == "manifest" {
+                b"unrelated"
+            } else {
+                OLD
+            }
+        );
+    }
+}
+
+#[test]
+fn cleanup_cannot_claim_a_file_that_preempted_its_writer() {
+    for name in [MAIN_TABLES[3], CHECKPOINT_TABLES[6], MANIFEST] {
+        let root = TestDir::temp();
+        let mut tx =
+            Transaction::begin(&root.join("tables"), &root.join("input"), &mut Vec::new()).unwrap();
+        let stage = tx.path().to_owned();
+        tx.table(MAIN_TABLES[0]).unwrap().write_all(b"own").unwrap();
+        fs::write(stage.join(name), b"other").unwrap();
+        assert!(tx.table(name).is_err());
+        let mut warnings = Vec::new();
+        tx.discard(&mut warnings);
+        assert!(!warnings.is_empty());
+        assert_eq!(fs::read(stage.join(name)).unwrap(), b"other");
+    }
+}
+
+#[test]
+fn late_foreign_entries_are_never_deleted_on_success_or_abort() {
+    let root = TestDir::temp();
+    let (src, dest, tx) = setup(&root);
+    let stage = tx.path().to_owned();
+    let mut backup = PathBuf::new();
+    let mut err = Vec::new();
+    tx.commit_with(
+        ExportRequest::new(&src, &dest),
+        &mut err,
+        |a, b| {
+            fs::rename(a, b)?;
+            if a == dest {
+                backup = b.to_owned();
+            } else if a == stage {
+                fs::write(backup.join("keep"), b"note")?;
+            }
+            Ok(())
+        },
+        sync_dir,
+    )
+    .unwrap();
+    assert_eq!(contents(&dest), b"completed");
+    assert_eq!(contents(&backup), OLD);
+    assert_eq!(fs::read(backup.join("keep")).unwrap(), b"note");
+    assert!(
+        String::from_utf8(err)
+            .unwrap()
+            .contains("warning: export published")
+    );
+
+    let root = TestDir::temp();
+    let (_, _, mut tx) = setup(&root);
+    let stage = tx.path().to_owned();
+    fs::create_dir(stage.join("foreign")).unwrap();
+    let mut err = Vec::new();
+    tx.discard(&mut err);
+    assert!(!err.is_empty());
+    assert!(stage.join("foreign").is_dir());
+    assert_eq!(contents(&stage), b"completed");
+}
