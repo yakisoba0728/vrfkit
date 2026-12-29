@@ -284,5 +284,5 @@ def publish(root: PathArg, *, out: PathArg, cancel=None, cancel_file=None) -> Pu
             if not report.problems:
                 coverage, files = _tables(folder, data)
                 report = replace(report, metadata=dict(report.metadata, coverage=coverage))
-            sealed = _directory(folder, report, source=source, saved=False, before=before, sources=sources, extra_files=files)
+            sealed = _directory(folder, report, source=source, before=before, sources=sources, extra_files=files)
         return Publication("match_report", Path(out), report.counts, sealed, report.problems)

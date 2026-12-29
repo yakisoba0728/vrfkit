@@ -57,7 +57,12 @@ class SharedExport(unittest.TestCase):
                                     tracks=self.base / "tracks.parquet" if view == "active_effects" else None)
                 self.assertFalse(result.problems)
                 if view in DIRECTORIES:
-                    self.assertTrue(receipt(output)["output_sha256"])
+                    record = receipt(output)
+                    self.assertTrue(record["output_sha256"])
+                    if view in ("ability_resources", "blinds", "lives", "ultimate_balance"):
+                        self.assertIs(record["with_checkpoints"], False)
+                    else:
+                        self.assertNotIn("with_checkpoints", record)
                 elif view in JSON:
                     self.assertIsInstance(json.loads(output.read_bytes()), dict)
                 else:

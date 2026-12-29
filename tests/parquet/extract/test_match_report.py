@@ -12,6 +12,8 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from tests.support.tactics import tactical_export
+from vrfkit_tools.analytics import aggregate_matches, load_match
+from vrfkit_tools.core.errors import ConflictError
 from vrfkit_tools.extract import _match_report as report, match_report
 from vrfkit_tools.parquet._io import MAIN, PACKAGE
 from vrfkit_tools.wire import InputError
@@ -63,6 +65,18 @@ class MatchReportTests(unittest.TestCase):
         self.assertEqual(doc["players"][0]["attacking_rounds"], 1)
         self.assertIsNone(doc["players"][0]["last_score"])
         self.assertEqual(doc["coverage"]["unknown_round_winner"], 1)
+
+    def test_published_receipt_can_be_pooled_without_relaxing_the_schema(self):
+        match_report(self.root, out=self.out)
+        source = self.out / "receipt.json"
+        receipt = json.loads(source.read_bytes())
+        self.assertNotIn("with_checkpoints", receipt)
+        totals = aggregate_matches([self.out, load_match(self.out)])["totals"]
+        self.assertEqual((totals["confirmed"], totals["distinct"], totals["duplicates"]), (1, 1, 1))
+        receipt["with_checkpoints"] = False
+        source.write_text(json.dumps(receipt), encoding="utf-8")
+        with self.assertRaises(ConflictError):
+            aggregate_matches(self.out)
 
     def test_withholding_preserves_only_diagnostic_streams(self):
         result = match_report(tactical_export(self.root, bad=True), out=self.out)
