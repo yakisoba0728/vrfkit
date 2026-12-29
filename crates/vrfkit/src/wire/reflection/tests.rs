@@ -1,3 +1,5 @@
+#[path = "tests/analytics.rs"]
+mod analytics_tests;
 #[path = "tests/casts.rs"]
 mod cast_tests;
 #[path = "tests/points.rs"]

@@ -786,3 +786,96 @@ fn map_click_expansion_is_checked_but_never_counted_twice() {
 
 #[path = "../tests/dormant.rs"]
 mod dormant;
+
+#[test]
+fn gun_state_labels_need_original_invocations_and_consistent_gun_and_payer() {
+    use crate::wire::reflection::analytics::{Metric, RequestCounts, RequestMethod};
+    let mut counts = RequestCounts::default();
+    for (name, method, asset, payer, code) in [
+        (
+            "NetMulticastCancelGunRequest",
+            RequestMethod::Cancel,
+            0,
+            None,
+            0,
+        ),
+        (
+            "NetMulticastMakeGunRequest",
+            RequestMethod::Make,
+            9,
+            None,
+            1,
+        ),
+        (
+            "NetMulticastFulfillGunRequest",
+            RequestMethod::Fulfill,
+            9,
+            Some(8),
+            1,
+        ),
+    ] {
+        let mut probes = vec![
+            (asset, payer, code, true),
+            (asset, payer, 1 - code, false),
+            (asset, payer, 2, false),
+            (asset, payer, 3, false),
+            (if asset == 0 { 9 } else { 0 }, payer, code, false),
+        ];
+        if payer.is_some() {
+            probes.push((asset, Some(0), code, false));
+        }
+        for (asset, payer, raw, consistent) in probes {
+            let mut f = Fixture::current(name, Body::Parameters);
+            f.rows[0].raw_bits.as_mut().unwrap()[0] = asset << 1;
+            f.rows[1].raw_bits.as_mut().unwrap()[0] = raw;
+            let mut frame = BitWriter::new();
+            frame
+                .bit(false)
+                .int_packed(1)
+                .int_packed(8)
+                .int_packed(asset.into())
+                .int_packed(2)
+                .int_packed(2)
+                .bits(raw.into(), 2);
+            if let Some(player) = payer {
+                f.rows[2].raw_bits.as_mut().unwrap()[0] = player << 1;
+                frame.int_packed(3).int_packed(8).int_packed(player.into());
+            }
+            frame.int_packed(0);
+            f.bits = frame;
+            let sample = f
+                .decoder
+                .analytics(PacketSchema(&f.cache), &f.rows[1], Scope::Main)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                (sample[0].metric, sample[0].raw, sample[0].label),
+                (Metric::RequestState, raw.into(), None)
+            );
+            let call = f.read().unwrap();
+            let observed = counts.observe(&call).unwrap();
+            let expected = consistent.then_some(if asset == 0 {
+                "requested_gun_cleared"
+            } else {
+                "requested_gun_present"
+            });
+            assert_eq!(
+                (observed.method, observed.raw, observed.label),
+                (method, raw, expected)
+            );
+            assert_eq!(
+                counts.observations[&(method, raw, asset != 0, payer.is_some())],
+                1
+            );
+            f.bits.bit(false);
+            assert!(f.read().is_err());
+            f.rows[1].compatible_checksum = Some(324659959);
+            assert!(
+                f.decoder
+                    .analytics(PacketSchema(&f.cache), &f.rows[1], Scope::Checkpoint)
+                    .is_none()
+            );
+        }
+    }
+    assert_eq!(counts.observations.values().sum::<u64>(), 16);
+}

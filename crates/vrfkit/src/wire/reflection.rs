@@ -12,6 +12,7 @@
 //! keep the exact declaration, including enclosing group sizes. Only
 //! transmitted children require a live export. A clear can precede them.
 
+pub mod analytics;
 mod arrays;
 mod calls;
 mod ground;
