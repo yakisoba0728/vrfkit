@@ -40,10 +40,16 @@ impl<'a> BitSpan<'a> {
     }
 
     pub const fn from_bytes(data: &'a [u8]) -> Self {
+        let bytes = data.len() as u64;
+        let whole = if bytes > u64::MAX / 8 {
+            u64::MAX / 8
+        } else {
+            bytes
+        };
         Self {
             data,
             start: 0,
-            end: (data.len() as u64).saturating_mul(8),
+            end: whole * 8,
         }
     }
 
@@ -73,13 +79,12 @@ impl<'a> BitSpan<'a> {
     /// both values have been checked against the original extent.
     #[inline]
     pub fn slice(self, offset: u64, bit_len: u64) -> Result<Self, Fault> {
-        let available = self
-            .bit_len()
-            .checked_sub(offset)
-            .ok_or(Fault::InvalidBitLength {
+        let Some(available) = self.bit_len().checked_sub(offset) else {
+            return Err(Fault::InvalidBitLength {
                 requested: offset,
                 available: self.bit_len(),
-            })?;
+            });
+        };
         if bit_len > available {
             return Err(Fault::InvalidBitLength {
                 requested: bit_len,
@@ -126,17 +131,17 @@ impl<'a> BitSpan<'a> {
         Ok(())
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn pack(self, dst: &mut [u8]) {
         debug_assert_eq!(dst.len(), self.byte_len());
         if dst.is_empty() {
             return;
         }
-        let src = &self.data[(self.start / 8) as usize..];
+        let base = (self.start / 8) as usize;
         let shift = (self.start & 7) as u32;
         let len = self.bit_len();
         if shift == 0 {
-            dst.copy_from_slice(&src[..dst.len()]);
+            dst.copy_from_slice(&self.data[base..base + dst.len()]);
             if len & 7 != 0 {
                 dst[dst.len() - 1] &= (1 << (len & 7)) - 1;
             }
@@ -145,11 +150,15 @@ impl<'a> BitSpan<'a> {
 
         let full = (len / 64) as usize * 8;
         let (words, tail) = dst.split_at_mut(full);
-        for (slot, word) in words.chunks_exact_mut(8).zip(shifted(&src[..=full], shift)) {
+        let end = base + full;
+        for (slot, word) in words
+            .chunks_exact_mut(8)
+            .zip(shifted(&self.data[base..=end], shift))
+        {
             slot.copy_from_slice(&word.to_le_bytes());
         }
         if !tail.is_empty() {
-            let last = extract(src, full, shift, (len & 63) as u32).to_le_bytes();
+            let last = extract(self.data, end, shift, (len & 63) as u32).to_le_bytes();
             tail.copy_from_slice(&last[..tail.len()]);
         }
     }
@@ -186,11 +195,10 @@ impl<'a> BitSpan<'a> {
 
 #[inline]
 pub(crate) fn check_capacity(bytes: usize, requested: u64) -> Result<(), Fault> {
-    let available = (bytes as u64).saturating_mul(8);
-    if requested > available {
+    if requested.div_ceil(8) > bytes as u64 {
         Err(Fault::InvalidBitLength {
             requested,
-            available,
+            available: (bytes as u64).saturating_mul(8),
         })
     } else {
         Ok(())
@@ -198,7 +206,7 @@ pub(crate) fn check_capacity(bytes: usize, requested: u64) -> Result<(), Fault> 
 }
 
 // The byte following each full word supplies its missing high bits.
-// Use a second overlapping word load so the loop can be vectorized.
+// Overlapping word loads allow the compiler to vectorize the loop.
 #[inline]
 fn shifted(src: &[u8], shift: u32) -> impl Iterator<Item = u64> {
     src.chunks_exact(8)
@@ -211,11 +219,16 @@ fn shifted(src: &[u8], shift: u32) -> impl Iterator<Item = u64> {
 }
 
 /// Width is in 1..=64 and the caller checked the bit extent.
-#[inline]
+#[inline(always)]
 pub(crate) fn extract(data: &[u8], byte: usize, shift: u32, width: u32) -> u64 {
+    // An aligned byte needs no lookahead, even at the end of a span.
+    if width == 8 && shift == 0 {
+        return u64::from(data[byte]);
+    }
     let mut value = word(data, byte) >> shift;
     if width + shift > 64 {
-        value |= u64::from(data[byte + 8]) << (64 - shift);
+        let hi = u64::from(data.get(byte + 8).copied().unwrap_or_default());
+        value |= hi << (64 - shift);
     }
     value & (u64::MAX >> (64 - width))
 }
@@ -230,18 +243,20 @@ pub(crate) fn word(data: &[u8], byte: usize) -> u64 {
     }
 }
 
+#[cold]
 #[inline(never)]
 fn tail_word(data: &[u8], byte: usize) -> u64 {
-    let n = data.len() - byte;
-    if n == 0 {
+    let remaining = data.get(byte..).unwrap_or_default();
+    if remaining.is_empty() {
         return 0;
     }
     if let Some(last) = data.last_chunk() {
-        return u64::from_le_bytes(*last) >> ((8 - n) * 8);
+        return u64::from_le_bytes(*last) >> ((8 - remaining.len()) * 8);
     }
-    let mut padded = [0; 8];
-    padded[..n].copy_from_slice(&data[byte..]);
-    u64::from_le_bytes(padded)
+    remaining
+        .iter()
+        .rev()
+        .fold(0, |word, &next| word << 8 | u64::from(next))
 }
 
 #[cfg(test)]

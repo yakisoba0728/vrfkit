@@ -113,7 +113,15 @@ impl<'a> Cursor<'a> {
         self.require(1)?;
         let bit = self.at;
         self.at += 1;
-        Ok(self.span.data[(bit >> 3) as usize] & (1 << (bit & 7)) != 0)
+        // A valid span always contains this byte. A zero-padded load keeps
+        // the only failure edge at the explicit logical check above.
+        let byte = self
+            .span
+            .data
+            .get((bit >> 3) as usize)
+            .copied()
+            .unwrap_or_default();
+        Ok((u64::from(byte) >> (bit & 7)) & 1 != 0)
     }
 
     /// Up to 64 bits, little-endian. Width zero leaves the cursor in place.
@@ -203,7 +211,7 @@ impl<'a> Cursor<'a> {
         Ok(())
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn copy_bits_to(&mut self, dst: &mut [u8], count: u64) -> Result<(), Fault> {
         check_capacity(dst.len(), count)?;
         let bits = self.take(count)?;
@@ -234,7 +242,8 @@ impl<'a> Cursor<'a> {
 
 #[inline]
 fn byte_bits(count: usize) -> Result<u64, Fault> {
-    (count as u64)
-        .checked_mul(8)
-        .ok_or(Fault::InvalidByteLength { count })
+    match (count as u64).checked_mul(8) {
+        Some(bits) => Ok(bits),
+        None => Err(Fault::InvalidByteLength { count }),
+    }
 }

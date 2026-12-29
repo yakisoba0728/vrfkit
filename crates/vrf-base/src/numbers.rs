@@ -9,16 +9,22 @@ impl Cursor<'_> {
     /// non-power of two only some prefixes have room for a final bit.
     #[inline]
     pub fn read_uint(&mut self, max: u32) -> Result<u32, Fault> {
-        let width = max
-            .checked_ilog2()
-            .ok_or(Fault::InvalidSerializedIntMax { max })?;
-        let low = self.read_bits(width)? as u32;
-        let high = 1 << width;
-        if low < max - high && self.read_bit()? {
-            Ok(low | high)
-        } else {
-            Ok(low)
+        let Some(width) = max.checked_ilog2() else {
+            return Err(Fault::InvalidSerializedIntMax { max });
+        };
+        if width == 0 {
+            return Ok(0);
         }
+        // The low part and optional high bit always fit in one lookahead.
+        // Commit the low part first, even on a truncated high bit.
+        self.require(width.into())?;
+        let raw = self.lookahead() as u32;
+        let high = 1u32 << width;
+        let low = raw & (high - 1);
+        self.at += u64::from(width);
+        let more = u32::from(low < max - high);
+        self.skip_bits(more.into())?;
+        Ok(low | (raw & high & more.wrapping_neg()))
     }
 
     #[inline]
@@ -32,11 +38,6 @@ impl Cursor<'_> {
     pub fn packed(&mut self) -> Result<u32, Fault> {
         let raw = self.lookahead();
         let remaining = self.remaining();
-        if raw & 1 == 0 && remaining >= 8 {
-            self.at += 8;
-            return Ok((raw as u8 >> 1).into());
-        }
-
         // The sentinel stops the scan at the fifth byte. That byte has
         // only four usable payload bits and is validated separately.
         let last = ((!raw & 0x0101_0101) | (1 << 32)).trailing_zeros();
@@ -50,28 +51,25 @@ impl Cursor<'_> {
             });
         }
         self.at += size;
-        let first = (raw >> 1) as u32 & 0x7f;
-        let pair = first | ((raw >> 2) as u32 & 0x3f80);
-        let triple = pair | ((raw >> 3) as u32 & 0x1f_c000);
-        let four = triple | ((raw >> 4) as u32 & 0x0fe0_0000);
-        match last {
-            8 => Ok(pair),
-            16 => Ok(triple),
-            24 => Ok(four),
-            _ => {
-                let final_byte = (raw >> 32) as u8;
-                if final_byte & 1 != 0 {
-                    Err(Fault::MalformedIntPacked {
-                        position: self.bit_pos() - 40,
-                    })
-                } else if final_byte > 30 {
-                    Err(Fault::IntPackedOverflow {
-                        position: self.bit_pos() - 40,
-                    })
-                } else {
-                    Ok(four | (u32::from(final_byte) << 27))
-                }
-            }
+        // Remove continuation bits in pairs, then join the two pairs.
+        let lanes = (raw as u32 >> 1) & 0x7f7f_7f7f;
+        let pairs = (lanes & 0x007f_007f) | ((lanes >> 1) & 0x3f80_3f80);
+        let four = (pairs & 0x3fff) | ((pairs >> 2) & 0x0fff_c000);
+        if last < 32 {
+            let unused = 32 - (last / 8 + 1) * 7;
+            return Ok(four & (u32::MAX >> unused));
+        }
+        let final_byte = (raw >> 32) as u8;
+        if final_byte & 1 != 0 {
+            Err(Fault::MalformedIntPacked {
+                position: self.bit_pos() - 40,
+            })
+        } else if final_byte > 30 {
+            Err(Fault::IntPackedOverflow {
+                position: self.bit_pos() - 40,
+            })
+        } else {
+            Ok(four | (u32::from(final_byte) << 27))
         }
     }
 
@@ -93,30 +91,22 @@ impl Cursor<'_> {
     /// A zero terminator has no length. The payload remains unread.
     #[inline]
     pub fn read_packed_field_header(&mut self) -> Result<Option<(u32, u32)>, Fault> {
-        let bits = self.lookahead();
-        let left = self.remaining();
-        let first = bits as u8;
-        if first & 1 == 0 && left >= 8 {
-            if first == 0 {
-                self.at += 8;
-                return Ok(None);
-            }
-            let handle = u32::from(first / 2) - 1;
-            let width = (bits as u32 >> 9) & 127;
-            match bits as u32 & 0x10100 {
-                0 | 0x10000 if left >= 16 => {
-                    self.at += 16;
-                    return Ok(Some((handle, width)));
-                }
-                0x100 if left >= 24 => {
-                    self.at += 24;
-                    let extra = (bits as u32 >> 10) & 0x3f80;
-                    return Ok(Some((handle, width | extra)));
-                }
-                _ => {}
-            }
+        let raw = self.lookahead() as u32;
+        let handle_bits = 8 + (raw & 1) * 8;
+        let second = raw >> handle_bits;
+        let total = u64::from(handle_bits + 8 + (second & 1) * 8);
+        // Two groups each cover most handles and widths. Fall back for
+        // longer groups, a terminator or a partial header.
+        if raw & 0x101 == 0x101 || second & 0x101 == 0x101 || self.remaining() < total {
+            return self.long_header();
         }
-        self.long_header()
+        let handle = two_groups(raw);
+        if handle == 0 {
+            self.at += u64::from(handle_bits);
+            return Ok(None);
+        }
+        self.at += total;
+        Ok(Some((handle - 1, two_groups(second))))
     }
 
     #[inline(never)]
@@ -140,7 +130,7 @@ impl Cursor<'_> {
 
     /// A 7-bit header holds the component width and a scaling flag. A zero
     /// width selects full precision components, with that flag selecting f64.
-    #[inline]
+    #[inline(always)]
     pub fn read_packed_vector(&mut self, scale: u32) -> Result<[f64; 3], Fault> {
         self.vector::<false>(scale)
     }
@@ -151,7 +141,7 @@ impl Cursor<'_> {
     }
 
     /// Retain f64 precision while rejecting non-finite f32 projections.
-    #[inline]
+    #[inline(always)]
     pub fn read_quantized_vector_for_f32(&mut self, scale: u32) -> Result<[f64; 3], Fault> {
         self.vector::<true>(scale)
     }
@@ -161,35 +151,42 @@ impl Cursor<'_> {
         if scale == 0 {
             return Err(Fault::InvalidVectorScale { scale });
         }
-        let (values, scaled) = if let Some(pair) = self.short_vector() {
-            pair
-        } else {
-            let position = self.bit_pos();
-            let header = self.read_bits(7)? as u32;
-            let width = header & 63;
-            let scaled = header >= 64;
-            let values = match width {
-                0 => {
-                    let xyz = if scaled {
-                        self.read_vector()?
-                    } else {
-                        self.read_vector_f32()?.map(f64::from)
-                    };
-                    if FINITE && xyz.iter().any(|&v| !(v as f32).is_finite()) {
-                        return Err(Fault::InvalidVectorComponent { position });
-                    }
-                    return Ok(xyz);
+        if let Some((values, scaled)) = self.short_vector() {
+            return Ok(if scaled {
+                values.map(|v| v as f64 / f64::from(scale))
+            } else {
+                values.map(|v| v as f64)
+            });
+        }
+        self.wide_vector::<FINITE>(scale)
+    }
+
+    #[inline(never)]
+    fn wide_vector<const FINITE: bool>(&mut self, scale: u32) -> Result<[f64; 3], Fault> {
+        let position = self.bit_pos();
+        let header = self.read_bits(7)? as u32;
+        let width = header & 63;
+        let scaled = header >= 64;
+        let values = match width {
+            0 => {
+                let xyz = if scaled {
+                    self.read_vector()?
+                } else {
+                    self.read_vector_f32()?.map(f64::from)
+                };
+                if FINITE && xyz.iter().any(|&v| !(v as f32).is_finite()) {
+                    return Err(Fault::InvalidVectorComponent { position });
                 }
-                // Small triples are atomic on truncation. Larger triples
-                // commit complete components one at a time.
-                1..=21 => triple(self.read_bits(3 * width)?, width),
-                _ => [
-                    self.read_signed_bits(width)?,
-                    self.read_signed_bits(width)?,
-                    self.read_signed_bits(width)?,
-                ],
-            };
-            (values, scaled)
+                return Ok(xyz);
+            }
+            // Small triples are atomic on truncation. Larger triples
+            // commit complete components one at a time.
+            1..=21 => triple(self.read_bits(3 * width)?, width),
+            _ => [
+                self.read_signed_bits(width)?,
+                self.read_signed_bits(width)?,
+                self.read_signed_bits(width)?,
+            ],
         };
         if scaled {
             Ok(values.map(|v| v as f64 / f64::from(scale)))
@@ -211,8 +208,8 @@ impl Cursor<'_> {
         if width.wrapping_sub(1) >= 21 || total > self.remaining() {
             return None;
         }
-        let hi = u64::from_le_bytes(*bytes.last_chunk()?);
-        let packed = (lo >> (off + 7)) | (hi << (9 - off));
+        let hi = u16::from_le_bytes(*bytes.last_chunk()?);
+        let packed = (lo >> (off + 7)) | (u64::from(hi) << (57 - off));
         self.at += total;
         Some((triple(packed, width), header & 64 != 0))
     }
@@ -221,9 +218,9 @@ impl Cursor<'_> {
     /// presence bit. An absent angle is exactly zero.
     #[inline]
     pub fn read_rotator(&mut self, width: u32) -> Result<[f32; 3], Fault> {
-        let steps = 1u32
-            .checked_shl(width)
-            .ok_or(Fault::InvalidRotatorWidth { width })?;
+        let Some(steps) = 1u32.checked_shl(width) else {
+            return Err(Fault::InvalidRotatorWidth { width });
+        };
         let degrees = 360.0 / steps as f32;
         let mut result = [0.0; 3];
         for value in &mut result {
@@ -242,6 +239,14 @@ impl Cursor<'_> {
 
 #[inline]
 fn triple(raw: u64, width: u32) -> [i64; 3] {
-    let shift = 64 - width;
-    [raw, raw >> width, raw >> (2 * width)].map(|v| ((v << shift) as i64) >> shift)
+    let bound = 1i64 << width;
+    let sign = bound / 2;
+    let mask = bound - 1;
+    [raw, raw >> width, raw >> (2 * width)].map(|v| ((v as i64 & mask) ^ sign) - sign)
+}
+
+#[inline]
+fn two_groups(raw: u32) -> u32 {
+    let high = (raw >> 2) & 0x3f80;
+    ((raw >> 1) & 0x7f) | (high & (raw & 1).wrapping_neg())
 }

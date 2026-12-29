@@ -60,6 +60,13 @@ fn packed_headers_and_error_precedence_match_a_byte_loop() {
             [1, 0, 0, 0, 0],
             [7, 7, 2, 1, 0],
             [2, 1, 1, 1, 1],
+            // Exercise the two-group paths with both a complete header
+            // and a high group that is present but redundant.
+            [255, 254, 255, 254, 1],
+            [1, 2, 0, 255, 1],
+            [255, 0, 1, 0, 2],
+            [1, 0, 255, 255, 3],
+            [2, 255, 254, 255, 0],
         ] {
             check_packed(&input, shift);
         }
@@ -92,6 +99,46 @@ fn serialize_int_matches_the_incremental_ue_rule() {
         })
     );
     assert_eq!(c.bit_pos(), 1);
+    assert_eq!(c.read_uint(1), Ok(0));
+    assert_eq!(
+        c.read_uint(0),
+        Err(Fault::InvalidSerializedIntMax { max: 0 })
+    );
+    assert_eq!(c.bit_pos(), 1);
+}
+
+#[test]
+fn bounded_integers_check_both_commits_inside_unaligned_windows() {
+    for bit in 1u32..=31 {
+        let max = (1u32 << bit) + 1;
+        for off in 0..8 {
+            let data = super::offset(&(1u32 << bit).to_le_bytes(), off);
+            let span = BitSpan::new(&data, off as u64, u64::from(bit + 1)).unwrap();
+            let mut low = span.slice(0, u64::from(bit - 1)).unwrap().cursor();
+            assert_eq!(
+                low.read_uint(max),
+                Err(Fault::Eof {
+                    position: 0,
+                    length: u64::from(bit - 1),
+                    requested: u64::from(bit)
+                })
+            );
+            assert_eq!(low.bit_pos(), 0);
+            let mut high = span.slice(0, u64::from(bit)).unwrap().cursor();
+            assert_eq!(
+                high.read_uint(max),
+                Err(Fault::Eof {
+                    position: u64::from(bit),
+                    length: u64::from(bit),
+                    requested: 1
+                })
+            );
+            assert!(high.at_end());
+            let mut full = span.cursor();
+            assert_eq!(full.read_uint(max), Ok(1 << bit));
+            assert!(full.at_end());
+        }
+    }
 }
 
 fn fields(fields: &[(u64, u32)]) -> Vec<u8> {
