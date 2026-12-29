@@ -245,3 +245,95 @@ fn hard_capacity_and_soft_header_losses_keep_distinct_counts() {
         assert!(report.failure.is_none());
     }
 }
+
+#[test]
+fn movement_admission_requires_six_slots_and_the_exact_optional_flag() {
+    use super::support::registry;
+    use vrf_testkit::schema::{ExportField, Snapshot};
+    let admits = |s: Snapshot| movement::parameters_match(registry(s).packet_schema());
+    let mut setup = vrf_testkit::movement::schema(1, 3);
+    assert!(!admits(Snapshot::default()));
+    assert!(admits(setup.clone()));
+    let mut flag = ExportField::new(0, "bIsReplayFastForwardImportant", 3_506_147_445);
+    setup.groups[1].fields.insert(0, flag.clone());
+    assert!(admits(setup.clone()));
+    for h in 0..=3 {
+        let mut bad = setup.clone();
+        bad.groups[1].fields.get_mut(&h).unwrap().checksum ^= 1;
+        assert!(!admits(bad));
+        let mut hole = setup.clone();
+        hole.groups[1].fields.remove(&h);
+        assert_eq!(admits(hole), h == 0);
+    }
+    for h in [4, 5] {
+        let mut extra = setup.clone();
+        flag.handle = h;
+        extra.groups[1].fields.insert(h, flag.clone());
+        assert!(!admits(extra));
+    }
+    for slots in [5, 7] {
+        setup.groups[1].slots = slots;
+        assert!(!admits(setup.clone()));
+    }
+}
+
+#[test]
+fn long_edit_indices_and_nonminimal_guid_headers_preserve_the_same_sample() {
+    let character = 0xfe12_3401;
+    let update = Update::new(character, [sample()]);
+    let reference = walk(&rpc(1, &[(0, update.clone())], None)).1[0];
+    for capacity in [1, 127, 128, 256] {
+        for header in [&[6, 64][..], &[7, 0, 64], &[6, 65, 0], &[7, 0, 65, 0]] {
+            let mut edit = vec![];
+            edit.int_packed(capacity)
+                .int_packed(capacity)
+                .bytes(header)
+                .u32(character)
+                .field(3, &update.component())
+                .int_packed(0)
+                .int_packed(0);
+            let (report, rows) = walk(&layout(&[(1, edit)]));
+            assert!(!report.requires_raw());
+            assert_eq!(
+                rows,
+                [(
+                    reference.0,
+                    MovementContext {
+                        update_index: capacity - 1,
+                        ..reference.1
+                    },
+                    reference.2
+                )]
+            );
+        }
+    }
+}
+
+#[test]
+fn an_input_boundary_cannot_wrap_past_the_physical_move_section() {
+    // Repeat exactly one full marker cycle so the sequence remains valid.
+    let cycle = Update::new(6, [sample(); 7]).component();
+    let bytes = cycle.finish().0;
+    let end = cycle.len() - 8 - usize::from(*bytes.last().unwrap()) - 35;
+    let mut data = cycle[32..40].to_vec();
+    let mut samples = 0;
+    while data.len() < 65536 {
+        data.extend_from_slice(&cycle[40..end]);
+        samples += 7;
+    }
+    let wrapped = (data.len() + 3 + 16 + 8) as u16;
+    data.bits(0, 3).u16(wrapped).u8(0xa3).u8(0xa4);
+    let n = data.len().div_ceil(8);
+    let pad = n * 8 - data.len();
+    let mut body = vec![];
+    body.u32(n as u32)
+        .extend_bits(&data)
+        .repeat(false, pad)
+        .u8(pad as u8);
+    let edits = array(1, &[(0, vec![(2, uint(6, 32)), (3, body)])]);
+    let (report, rows) = walk(&layout(&[(1, edits)]));
+    assert_eq!(rows.len(), samples);
+    assert_eq!(report.counts.component_errors, 1);
+    assert_eq!(report.counts.component_input_headers, 0);
+    assert_eq!(report.counts.component_discrepancy_headers, 0);
+}
