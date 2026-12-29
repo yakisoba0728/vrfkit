@@ -30,7 +30,10 @@ pub use archive::{
     read_replay_data, read_replay_data_into,
 };
 #[cfg(feature = "oodle")]
-pub use archive::{inflate, inflate_reader, inflate_reader_with_policy, inflate_with_policy};
+pub use archive::{
+    inflate, inflate_reader, inflate_reader_with_policy, inflate_seek, inflate_seek_with_policy,
+    inflate_with_policy,
+};
 
 pub use chunk::{
     ChunkHeader, ChunkIter, ChunkReader, ChunkType, RawChunk, header, read_chunk_header,

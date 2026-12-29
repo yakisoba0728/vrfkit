@@ -1,12 +1,17 @@
 #![forbid(unsafe_code)]
 
-//! Archive envelopes and exact output accounting. Both public input paths
+//! Archive envelopes and exact output accounting. All public input paths
 //! make their decisions from the same bounded prefix before touching a body.
 
 use crate::wire::word;
 use crate::{ContainerError as Error, ContainerReadError as ReadError};
 use std::io::{self, Read};
 use std::ops::Range;
+
+#[cfg(feature = "oodle")]
+mod seek;
+#[cfg(feature = "oodle")]
+pub use seek::{inflate_seek, inflate_seek_with_policy};
 
 const META: usize = 16;
 const SIZES: usize = 8;
@@ -339,12 +344,7 @@ pub fn inflate_reader_with_policy(
     out: &mut Vec<u8>,
 ) -> Result<Inflated, ReadError> {
     out.clear();
-    if size > MAX_ENCODED_CHUNK_SIZE as usize {
-        return Err(Error::InvalidChunkSize {
-            size: i32::try_from(size).unwrap_or(i32::MAX),
-        }
-        .into());
-    }
+    check_body_size(size)?;
     let mut body = reader.take(size as u64);
     let result = read_body(&mut body, size, context, policy, out);
     if matches!(result, Err(ReadError::Io(_))) {
@@ -364,6 +364,29 @@ pub fn inflate_reader_with_policy(
     result.inspect_err(|_| out.clear())
 }
 
+fn check_body_size(size: usize) -> Result<(), Error> {
+    if size > MAX_ENCODED_CHUNK_SIZE as usize {
+        return Err(Error::InvalidChunkSize {
+            size: i32::try_from(size).unwrap_or(i32::MAX),
+        });
+    }
+    Ok(())
+}
+
+fn read_frame(
+    reader: &mut impl Read,
+    size: usize,
+    context: InflateContext,
+) -> Result<Frame, ReadError> {
+    if context.encrypted() {
+        return Err(Error::EncryptedNotSupported.into());
+    }
+    let mut header = [0; META + SIZES];
+    let prefix = &mut header[..size.min(context.prefix())];
+    reader.read_exact(prefix)?;
+    Ok(Frame::parse(prefix, size, context)?)
+}
+
 fn read_body(
     reader: &mut impl Read,
     size: usize,
@@ -371,13 +394,7 @@ fn read_body(
     policy: MermaidPolicy,
     out: &mut Vec<u8>,
 ) -> Result<Inflated, ReadError> {
-    if context.encrypted() {
-        return Err(Error::EncryptedNotSupported.into());
-    }
-    let mut header = [0; META + SIZES];
-    let prefix = &mut header[..size.min(context.prefix())];
-    reader.read_exact(prefix)?;
-    let frame = Frame::parse(prefix, size, context)?;
+    let frame = read_frame(reader, size, context)?;
     let unread = if frame.compressed {
         #[cfg(feature = "oodle")]
         {

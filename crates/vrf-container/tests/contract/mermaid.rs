@@ -3,7 +3,7 @@
 use super::{Short, archive_bytes, replay_data, structure};
 use vrf_container::{
     ContainerError as Error, InflateContext, MermaidPolicy, inflate, inflate_reader,
-    inflate_reader_with_policy, inflate_with_policy,
+    inflate_reader_with_policy, inflate_seek, inflate_seek_with_policy, inflate_with_policy,
 };
 
 const BLOCK: usize = 256 * 1024;
@@ -78,6 +78,17 @@ fn check_as(
             }
         }
         body.extend_from_slice(b"later");
+        let mut file = std::io::Cursor::new([&b"start"[..], &body].concat());
+        file.set_position(5);
+        let mut indexed = vec![21; 256];
+        let got = match policy {
+            Some(mode) => inflate_seek_with_policy(&mut file, len, context, mode, &mut indexed),
+            None => inflate_seek(&mut file, len, context, &mut indexed),
+        }
+        .map_err(structure);
+        assert_eq!(got, from_slice);
+        assert_eq!(file.position(), len as u64 + 5);
+        assert!(indexed == out);
         for step in [if len > 512 { 4096 } else { 1 }, usize::MAX] {
             let mut src = Short(&body, step);
             let mut streamed = vec![0xee; size.clamp(1, 4096)];

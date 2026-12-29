@@ -16,6 +16,9 @@ mod events;
 mod mermaid;
 #[path = "contract/metadata.rs"]
 mod metadata;
+#[cfg(feature = "oodle")]
+#[path = "contract/seek.rs"]
+mod seek;
 
 fn words(values: &[u32]) -> Vec<u8> {
     values.iter().flat_map(|n| n.to_le_bytes()).collect()

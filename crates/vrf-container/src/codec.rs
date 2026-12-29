@@ -9,10 +9,11 @@
 
 use crate::archive::grow_output;
 use crate::{ContainerError as Error, ContainerReadError as ReadError, MermaidPolicy};
-use std::borrow::Cow;
-use std::io::{BufReader, Read};
+use std::io::{BufReader, Read, Seek};
 use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+
+mod seek;
 
 const BLOCK: usize = 1 << 18;
 const SMALL: usize = 1 << 14;
@@ -28,10 +29,15 @@ fn invalid(message: impl Into<String>) -> Error {
 /// so preflight and decoding see the same bytes. A terminal raw block
 /// cannot seed a later match and can go straight to the output.
 struct Input<'a> {
-    source: Option<&'a mut dyn Read>,
-    bytes: Cow<'a, [u8]>,
+    source: Source<'a>,
     cursor: usize,
     left: usize,
+}
+
+enum Source<'a> {
+    Slice(&'a [u8]),
+    Forward(&'a mut dyn Read, Vec<u8>),
+    Indexed(seek::Index<'a>),
 }
 
 impl Input<'_> {
@@ -41,8 +47,7 @@ impl Input<'_> {
         self.left = self.left.checked_sub(n).ok_or_else(|| invalid(error))?;
         let start = self.cursor;
         self.cursor += n;
-        if let Some(source) = &mut self.source {
-            let bytes = self.bytes.to_mut();
+        if let Source::Forward(source, bytes) = &mut self.source {
             if bytes.capacity() < self.cursor {
                 let grow = bytes.capacity().max(4096).min(n + self.left);
                 bytes
@@ -57,7 +62,12 @@ impl Input<'_> {
 
     fn number<const N: usize>(&mut self, error: &'static str) -> Result<[u8; N]> {
         let range = self.take(N, error)?;
-        Ok(self.bytes[range].try_into().unwrap())
+        let bytes = match &mut self.source {
+            Source::Slice(data) => &data[range],
+            Source::Forward(_, data) => &data[range],
+            Source::Indexed(index) => return Ok(index.capture(range.start, self.left)?),
+        };
+        Ok(bytes.try_into().unwrap())
     }
 
     fn stored(
@@ -68,17 +78,21 @@ impl Input<'_> {
         out: &mut Vec<u8>,
     ) -> Result<Action> {
         const SHORT: &str = "incomplete stored Oodle block";
-        if self.source.is_none() || (dst.end < output && policy == MermaidPolicy::CheckedHistory) {
-            self.take(dst.len(), SHORT)?;
-            Ok(Action::Copy)
-        } else {
-            self.left = self
-                .left
-                .checked_sub(dst.len())
-                .ok_or_else(|| invalid(SHORT))?;
-            grow_output(out, dst.end, output)?;
-            self.source.as_mut().unwrap().read_exact(&mut out[dst])?;
-            Ok(Action::Staged)
+        let can_seed = dst.end < output && policy == MermaidPolicy::CheckedHistory;
+        match &mut self.source {
+            Source::Forward(source, _) if !can_seed => {
+                self.left = self
+                    .left
+                    .checked_sub(dst.len())
+                    .ok_or_else(|| invalid(SHORT))?;
+                grow_output(out, dst.end, output)?;
+                source.read_exact(&mut out[dst])?;
+                Ok(Action::Staged)
+            }
+            _ => {
+                self.take(dst.len(), SHORT)?;
+                Ok(Action::Copy)
+            }
         }
     }
 }
@@ -98,6 +112,7 @@ struct Run {
     encoded: Range<usize>,
     write: Range<usize>,
     action: Action,
+    reset: bool,
 }
 
 pub(super) fn decode(
@@ -107,8 +122,7 @@ pub(super) fn decode(
     out: &mut Vec<u8>,
 ) -> Result<usize, Error> {
     let mut stream = Input {
-        source: None,
-        bytes: Cow::Borrowed(input),
+        source: Source::Slice(input),
         cursor: 0,
         left: input.len(),
     };
@@ -130,8 +144,23 @@ pub(super) fn decode_reader(
     // the declared codec stream into its outer trailer.
     let mut source = BufReader::new(reader.take(len as u64));
     let mut stream = Input {
-        source: Some(&mut source),
-        bytes: Cow::Owned(Vec::new()),
+        source: Source::Forward(&mut source, Vec::new()),
+        cursor: 0,
+        left: len,
+    };
+    execute(&mut stream, output, policy, out)
+}
+
+pub(super) fn decode_seek(
+    reader: &mut (impl Read + Seek),
+    base: u64,
+    len: usize,
+    output: usize,
+    policy: MermaidPolicy,
+    out: &mut Vec<u8>,
+) -> Result<usize> {
+    let mut stream = Input {
+        source: Source::Indexed(seek::Index::new(reader, base)),
         cursor: 0,
         left: len,
     };
@@ -147,15 +176,17 @@ fn execute(
     debug_assert!(out.is_empty());
     let runs = preflight(stream, output, policy, out)?;
     grow_output(out, output, output)?;
-    for Run {
-        encoded,
-        write,
-        action,
-    } in runs
-    {
-        let dst = &mut out[write];
-        let src = &stream.bytes[encoded];
-        match action {
+    for run in runs {
+        let dst = &mut out[run.write];
+        let src = match &mut stream.source {
+            Source::Slice(bytes) => &bytes[run.encoded],
+            Source::Forward(_, bytes) => &bytes[run.encoded],
+            Source::Indexed(index) => {
+                index.execute(run.encoded, run.action, dst)?;
+                continue;
+            }
+        };
+        match run.action {
             Action::Codec => decode_run(src, dst)?,
             Action::Copy => dst.copy_from_slice(&src[src.len() - dst.len()..]),
             Action::Fill(value) => dst.fill(value),
@@ -240,6 +271,7 @@ fn preflight(
             encoded: block_start..stream.cursor,
             write,
             action,
+            reset,
         };
         let resume = has_mermaid && coded && reset_required;
         reset_required = !coded;
@@ -250,17 +282,14 @@ fn preflight(
                         invalid("Oodle block requires unavailable dictionary history").into(),
                     );
                 }
-                include_history(&mut runs, &mut run, &stream.bytes);
+                include_history(&mut runs, &mut run);
             }
-        } else if matches!(run.action, Action::Codec)
-            && runs
-                .last()
-                .is_some_and(|last| matches!(last.action, Action::Codec))
-        {
-            let last = runs.last_mut().unwrap();
-            last.encoded.end = run.encoded.end;
-            last.write.end = run.write.end;
-            continue;
+        } else if let (Action::Codec, Some(last)) = (&run.action, runs.last_mut()) {
+            if matches!(last.action, Action::Codec) {
+                last.encoded.end = run.encoded.end;
+                last.write.end = run.write.end;
+                continue;
+            }
         }
         runs.push(run);
     }
@@ -275,14 +304,15 @@ fn preflight(
 /// preceding compressed run. The extractor writes each seed into its own
 /// original block extent. No bytes from another archive or unchecked tail
 /// can become dictionary state. Each run is removed at most once.
-fn include_history(runs: &mut Vec<Run>, next: &mut Run, bytes: &[u8]) {
+fn include_history(runs: &mut Vec<Run>, next: &mut Run) {
     while let Some(seed) = runs.pop() {
         debug_assert!(!matches!(seed.action, Action::Staged));
         debug_assert_eq!(seed.write.end, next.write.start);
         debug_assert_eq!(seed.encoded.end, next.encoded.start);
         next.write.start = seed.write.start;
         next.encoded.start = seed.encoded.start;
-        if matches!(seed.action, Action::Codec) || bytes[seed.encoded.start] & 0x80 != 0 {
+        next.reset = seed.reset;
+        if matches!(seed.action, Action::Codec) || seed.reset {
             break;
         }
     }
@@ -426,9 +456,8 @@ mod tests {
             0, 3, 0x4c, 10, 5, 6,
         ];
         let mut input = Input {
-            bytes: Cow::Borrowed(&bytes),
+            source: Source::Slice(&bytes),
             left: bytes.len(),
-            source: None,
             cursor: 0,
         };
         let mut out = Vec::new();
@@ -465,9 +494,8 @@ mod tests {
         ];
         let plan = |policy| {
             let mut input = Input {
-                bytes: Cow::Borrowed(&bytes),
+                source: Source::Slice(&bytes),
                 left: bytes.len(),
-                source: None,
                 cursor: 0,
             };
             preflight(&mut input, 3 * BLOCK + 4, policy, &mut Vec::new())
