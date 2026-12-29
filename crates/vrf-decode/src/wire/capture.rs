@@ -160,7 +160,9 @@ impl Capture {
         payload: &Cursor<'p>,
     ) -> Option<Call<'p>> {
         let routes = self.routes();
-        if routes.is_empty() {
+        // Gameplay requests only parent properties. No receiver, including
+        // a reserved handle with a missing name, can contribute a call.
+        if routes.is_empty() || routes == Routes::GAMEPLAY {
             return None;
         }
         let name = name.unwrap_or_default();
@@ -300,6 +302,11 @@ impl Capture {
         group: &str,
         handle: u32,
     ) {
+        // Neither built-in selection observes individual RPC arguments.
+        // Leave the prefix untouched for the next block or complete call.
+        if matches!(self.routes(), Routes::GAMEPLAY | Routes::VIEW) {
+            return;
+        }
         let Some((row, prefix)) = fields.split_last() else {
             return;
         };

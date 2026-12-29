@@ -37,6 +37,32 @@ fn partial_recovery_keeps_physical_order_before_implicit_termination() {
 }
 
 #[test]
+fn unique_handles_preserve_order_across_sparse_and_dense_slots() {
+    let handles = [64, 63, u32::MAX - 1, 0, 127, 1];
+    let mut decoder = StructArrayDecoder::default();
+    for duplicate in [None, Some(0), Some(63), Some(64), Some(u32::MAX - 1)] {
+        let fields = handles
+            .into_iter()
+            .chain(duplicate)
+            .map(|h| (h, guid(3)))
+            .collect();
+        let (data, n) = array(11, &[(10, fields), (9, vec![(64, guid(4))])]).finish();
+        let mut stats = ArrayDecodeStats::default();
+        let rows = decoder.decode_unique(&data, n, None, &[], &mut stats);
+        assert_eq!(rows.is_none(), duplicate.is_some());
+        assert!(stats.is_clean());
+        let rows = decoder.decode(&data, n, None, &[], &mut stats);
+        assert!(
+            rows.iter()
+                .map(|r| r.handle)
+                .eq(handles.into_iter().chain(duplicate).chain([64]))
+        );
+        assert_eq!(rows[0].path, "[10]._h64");
+        assert_eq!(rows.last().unwrap().path, "[9]._h64");
+    }
+}
+
+#[test]
 fn containers_keep_schema_labels_while_live_names_win_for_leaves() {
     let nested = array(1, &[(0, vec![(14, uint(15, 4)), (15, vec![])])]);
     let (bytes, n) = array(3, &[(2, vec![(13, nested)])]).finish();
@@ -54,6 +80,9 @@ fn containers_keep_schema_labels_while_live_names_win_for_leaves() {
             &names,
             &mut s,
             |m| {
+                if m.handle == 14 {
+                    assert_eq!(m.schema_name, ABILITY_EFFECTS_SCHEMA.name(14));
+                }
                 seen.push((m.is_array, m.depth, m.handle));
                 true
             },

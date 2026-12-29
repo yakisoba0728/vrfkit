@@ -86,6 +86,24 @@ pub fn decode_span(field_type: FieldType, span: BitSpan<'_>) -> Result<DecodedVa
 
 #[inline]
 pub fn validate_field_reader(field_type: FieldType, reader: Cursor<'_>) -> Result<(), DecodeError> {
+    // These exact widths accept every bit pattern. Use the normal reader
+    // for all other lengths to preserve partial-read offsets and residuals.
+    use FieldType::*;
+    if matches!(
+        (field_type, reader.remaining()),
+        (Bool, 1)
+            | (Byte | EnumByte, 1..=8)
+            | (EnumRemainingBits, 0..=32)
+            | (Int32 | UInt32 | Float, 32)
+            | (Int64 | Double, 64)
+            | (Guid, 128)
+            | (VectorFloat, 96)
+            | (VectorDouble, 192)
+            | (VectorNetQuantizeNormal, 48)
+            | (Transform, 320)
+    ) {
+        return Ok(());
+    }
     read::<false>(field_type, reader.remaining_span().cursor()).map(drop)
 }
 
@@ -137,11 +155,15 @@ fn id<const KEEP: bool>(input: &mut Cursor<'_>) -> Result<String, Fault> {
     }
     let kind = input.read_terminated_fstring(65536)?;
     let id = input.read_terminated_fstring(65536)?;
-    Ok(format!(
+    let mut output = String::with_capacity(34 + kind.len() + id.len());
+    write!(
+        output,
         r#"{{"prefix":{prefix},"type":{},"id":{}}}"#,
         verbatim(&kind),
         verbatim(&id)
-    ))
+    )
+    .expect("string output");
+    Ok(output)
 }
 
 fn bytes<const KEEP: bool>(input: &mut Cursor<'_>, max: u32) -> Result<String, DecodeError> {
@@ -163,8 +185,14 @@ fn bytes<const KEEP: bool>(input: &mut Cursor<'_>, max: u32) -> Result<String, D
         return Ok(String::new());
     }
     let mut output = String::with_capacity((declared as usize).saturating_mul(2));
-    for _ in 0..declared {
-        output.extend(vrf_base::json::hex_digits(&[input.read_u8()?]));
+    let span = input.take(width)?;
+    if let Some(bytes) = span.as_bytes() {
+        output.extend(vrf_base::json::hex_digits(bytes));
+    } else {
+        let mut bytes = span.cursor();
+        for _ in 0..declared {
+            output.extend(vrf_base::json::hex_digits(&[bytes.read_u8()?]));
+        }
     }
     Ok(output)
 }

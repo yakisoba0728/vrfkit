@@ -13,9 +13,11 @@ impl From<Fault> for Incomplete {
     }
 }
 
-impl<F: FnMut(MovementMoveRaw, MovementContext)> Batch<F> {
+impl<F: FnMut(MovementMoveRaw, MovementContext), const ROWS: bool, const WIRE: bool>
+    Batch<F, ROWS, WIRE>
+{
     #[inline]
-    pub(super) fn component<const WIRE: bool>(
+    pub(super) fn component(
         &mut self,
         mut envelope: Cursor<'_>,
         guid: u32,
@@ -45,18 +47,19 @@ impl<F: FnMut(MovementMoveRaw, MovementContext)> Batch<F> {
         }
         let mut expected = 1;
         loop {
-            // A legal section always includes its 24-bit footer. A terminal
-            // marker may be followed by just those 24 bits.
+            // A move needs at least the header and 48 rotation bits.
+            // At either legal terminal size, read the marker and footer
+            // together, without speculatively decoding another move.
+            if payload.remaining() <= 35 {
+                break;
+            }
             let mut look = payload.clone();
-            let header = match look.read_bits(28) {
-                Ok(word) if word & 7 == expected => {
-                    payload = look;
-                    word >> 3
-                }
-                _ if payload.read_bits(3)? == 0 => break,
-                _ => return Err(Incomplete),
-            };
-            let sample = read_move::<WIRE>(&mut payload, header, guid)?;
+            let word = look.read_bits(28)?;
+            if word & 7 != expected {
+                break;
+            }
+            payload = look;
+            let sample = read_move::<ROWS, WIRE>(&mut payload, word >> 3, guid)?;
             // Commit before the next marker or footer is inspected. Their
             // absence cannot retract a complete move with a clear sentinel.
             if payload.read_bit()? {
@@ -70,20 +73,28 @@ impl<F: FnMut(MovementMoveRaw, MovementContext)> Batch<F> {
         self.footer(payload)
     }
 
-    #[inline]
+    #[inline(always)]
     fn footer(&mut self, mut input: Cursor<'_>) -> Result<(), Incomplete> {
-        // This boundary is absolute within the logical component window and
-        // must be checked in full precision before incrementing header counts.
-        let end = u64::from(input.read_u16()?);
-        if end < input.bit_pos() + 8 || end > input.len_bits() || input.read_u8()? != 0xa3 {
+        // Marker (3), absolute end (16), input tag (8), optional discrepancy
+        // tag (8). Keep the full position and count each valid prefix even
+        // when the next tag or final length is wrong.
+        let remaining = input.remaining();
+        let boundary = input.bit_pos() + 27;
+        let word = if remaining >= 35 {
+            input.read_bits(35)?
+        } else {
+            input.read_bits(27)?
+        };
+        let end = u64::from((word >> 3) as u16);
+        if word & 7 != 0 || end < boundary || end > input.len_bits() || (word >> 19) as u8 != 0xa3 {
             return Err(Incomplete);
         }
         self.counts.component_input_headers += 1;
-        if end != input.bit_pos() {
+        if end != boundary {
             return Err(Incomplete);
         }
-        if !input.at_end() {
-            if input.read_u8()? != 0xa4 {
+        if remaining != 27 {
+            if word >> 27 != 0xa4 {
                 return Err(Incomplete);
             }
             self.counts.component_discrepancy_headers += 1;
@@ -92,8 +103,27 @@ impl<F: FnMut(MovementMoveRaw, MovementContext)> Batch<F> {
     }
 }
 
-#[inline]
-fn read_move<const WIRE: bool>(
+// Every signed integer component (at most 63 bits) has a finite f32
+// projection at either movement scale. In counts mode only the bounded
+// extent matters. Width zero selects IEEE floats, which still need the
+// normal finite checks. All read failures abandon just this component.
+#[inline(always)]
+fn vector<const ROWS: bool>(input: &mut Cursor<'_>, scale: u32) -> Result<[f64; 3], Incomplete> {
+    if !ROWS {
+        let mut header = input.clone();
+        let width = header.read_bits(7)? & 63;
+        if width != 0 {
+            input.skip_bits(7 + 3 * width)?;
+            return Ok([0.; 3]);
+        }
+    }
+    Ok(input.read_quantized_vector_for_f32(scale)?)
+}
+
+// Counts mode discards the sample. Inlining lets the compiler remove the
+// coordinate conversions while retaining the checks on full-width vectors.
+#[inline(always)]
+fn read_move<const ROWS: bool, const WIRE: bool>(
     input: &mut Cursor<'_>,
     header: u64,
     guid: u32,
@@ -106,7 +136,7 @@ fn read_move<const WIRE: bool>(
         0
     };
     let timestamp = input.packed()?;
-    let [pos_x, pos_y, pos_z] = input.read_quantized_vector_for_f32(100)?;
+    let [pos_x, pos_y, pos_z] = vector::<ROWS>(input, 100)?;
 
     // Presence, optional byte, flag48, pitch, yaw, and one variant flag.
     // Both variants have a following bit, whose meaning depends on bit 0
@@ -122,7 +152,7 @@ fn read_move<const WIRE: bool>(
     };
     let variant_flag = angles & (1 << 33) != 0;
     let [vel_x, vel_y, vel_z] = if moving {
-        input.read_quantized_vector_for_f32(10)?
+        vector::<ROWS>(input, 10)?
     } else {
         if variant_flag {
             return Err(Incomplete);

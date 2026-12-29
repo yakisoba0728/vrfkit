@@ -5,7 +5,6 @@
 //! scoped, inherited and checksum fallbacks always come from the catalog.
 
 use super::{FieldType, Origin, OverlayEntry, OverlayHandleEntry, OverlayResolution};
-use smallvec::SmallVec;
 use std::{
     hash::{Hash, Hasher},
     sync::OnceLock,
@@ -33,12 +32,32 @@ impl GroupHashState {
     }
 }
 
-type Buckets = FxHashMap<u64, SmallVec<[usize; 1]>>;
+// Store one ordinal per hash in the common case. Only repeated descriptors
+// and hash collisions need a list, in the original declaration order.
+#[derive(Clone, Debug, Default)]
+struct Buckets {
+    first: FxHashMap<u64, usize>,
+    more: FxHashMap<u64, Vec<usize>>,
+}
+
+impl Buckets {
+    fn insert(&mut self, key: u64, i: usize) {
+        self.first
+            .entry(key)
+            .and_modify(|_| self.more.entry(key).or_default().push(i))
+            .or_insert(i);
+    }
+
+    fn candidates(&self, key: u64) -> Option<impl Iterator<Item = usize> + '_> {
+        let first = *self.first.get(&key)?;
+        let extra = self.more.get(&key).map_or(&[][..], Vec::as_slice);
+        Some(std::iter::once(first).chain(extra.iter().copied()))
+    }
+}
 
 #[derive(Clone, Debug, Default)]
 struct Index {
-    exact: Buckets,
-    stripped: Buckets,
+    names: Buckets,
     handles: Buckets,
 }
 
@@ -83,54 +102,60 @@ impl OverlayTable {
     fn index(&self) -> &Index {
         self.index.get_or_init(|| {
             let mut index = Index::default();
-            index.exact.reserve(self.entries.len());
-            index.handles.reserve(self.handles.len());
+            let aliases = self
+                .entries
+                .iter()
+                .filter(|e| e.field_name.starts_with('b'))
+                .count();
+            index.names.first.reserve(self.entries.len() + aliases);
+            index.handles.first.reserve(self.handles.len());
             for (i, d) in self.entries.iter().enumerate() {
                 let prefix = group_hash_state(d.group_path);
-                index
-                    .exact
-                    .entry(prefix.key(d.field_name))
-                    .or_default()
-                    .push(i);
+                index.names.insert(prefix.key(d.field_name), i);
                 if let Some(short) = d.field_name.strip_prefix('b') {
-                    index.stripped.entry(prefix.key(short)).or_default().push(i);
+                    index.names.insert(prefix.key(short), i);
                 }
             }
             for (i, d) in self.handles.iter().enumerate() {
                 index
                     .handles
-                    .entry(group_hash_state(d.group_path).key(d.handle))
-                    .or_default()
-                    .push(i);
+                    .insert(group_hash_state(d.group_path).key(d.handle), i);
             }
             index
         })
     }
 
-    fn by_name(&self, group: &str, key: u64, name: &str, stripped: bool) -> Option<FieldType> {
-        let index = self.index();
-        let fields = if stripped {
-            &index.stripped
-        } else {
-            &index.exact
-        };
-        fields.get(&key)?.iter().find_map(|&i| {
-            let e = self.entries[i];
-            let label = if stripped {
-                e.field_name.strip_prefix('b')?
-            } else {
-                e.field_name
-            };
-            (label == name && e.group_path == group).then_some(e.field_type)
-        })
+    // One probe covers exact and boolean-prefix spellings. A short name
+    // can precede an exact hit, so retain only the first fallback and keep
+    // checking both original strings even when the hashes agree.
+    fn by_name(
+        &self,
+        group: &str,
+        key: u64,
+        name: &str,
+        allow_prefix: bool,
+    ) -> Option<(FieldType, Origin)> {
+        let mut fallback = None;
+        for i in self.index().names.candidates(key)? {
+            let e = &self.entries[i];
+            if e.group_path != group {
+                continue;
+            }
+            if e.field_name == name {
+                return Some((e.field_type, Origin::Name));
+            }
+            if allow_prefix && fallback.is_none() && e.field_name.strip_prefix('b') == Some(name) {
+                fallback = Some((e.field_type, Origin::BooleanPrefix));
+            }
+        }
+        fallback
     }
 
     fn by_handle(&self, group: &str, state: GroupHashState, handle: u32) -> Option<&'static str> {
         self.index()
             .handles
-            .get(&state.key(handle))?
-            .iter()
-            .find_map(|&i| {
+            .candidates(state.key(handle))?
+            .find_map(|i| {
                 let e = self.handles[i];
                 (e.handle == handle && e.group_path == group).then_some(e.field_name)
             })
@@ -138,6 +163,7 @@ impl OverlayTable {
 
     pub fn lookup(&self, group: &str, name: &str) -> Option<FieldType> {
         self.by_name(group, group_hash_state(group).key(name), name, false)
+            .map(|v| v.0)
     }
 
     pub fn lookup_handle(&self, group: &str, h: u32) -> Option<&'static str> {
@@ -163,16 +189,22 @@ impl OverlayTable {
         crc: Option<u32>,
     ) -> OverlayResolution {
         let mut decision = OverlayResolution::default();
+        decision.entry = self.direct(group, state, name, handle, &mut decision.handle_conflict);
+        if decision.entry.is_some() {
+            return decision;
+        }
         let canonical = overlay::canonical_group(group);
-        let mut next = Some((group, state));
-        while let Some((path, prefix)) = next.take() {
-            decision.entry = self.direct(path, prefix, name, handle, &mut decision.handle_conflict);
+        if canonical != group {
+            decision.entry = self.direct(
+                canonical,
+                group_hash_state(canonical),
+                name,
+                handle,
+                &mut decision.handle_conflict,
+            );
             if decision.entry.is_some() {
-                decision.aliased = path != group;
+                decision.aliased = true;
                 return decision;
-            }
-            if path != canonical {
-                next = Some((canonical, group_hash_state(canonical)));
             }
         }
         if let Some(label) = name {
@@ -201,11 +233,8 @@ impl OverlayTable {
         conflict: &mut bool,
     ) -> Option<(FieldType, Origin)> {
         if let Some(name) = name {
-            let key = state.key(name);
-            for (stripped, origin) in [(false, Origin::Name), (true, Origin::BooleanPrefix)] {
-                if let Some(ty) = self.by_name(group, key, name, stripped) {
-                    return Some((ty, origin));
-                }
+            if let Some(entry) = self.by_name(group, state.key(name), name, true) {
+                return Some(entry);
             }
         }
         let declared = self.by_handle(group, state, h?)?;
@@ -216,7 +245,7 @@ impl OverlayTable {
             return None;
         }
         Some((
-            self.by_name(group, state.key(declared), declared, false)?,
+            self.by_name(group, state.key(declared), declared, false)?.0,
             Origin::Handle(declared),
         ))
     }

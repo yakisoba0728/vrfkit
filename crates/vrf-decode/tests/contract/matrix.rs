@@ -12,7 +12,7 @@ use vrf_decode::{
     BuildId, Scope,
     reflection::{Decoder, MethodCall, Name},
 };
-use vrf_records::{FieldRecord, Registry};
+use vrf_records::{FieldRecord, FieldValue, Registry};
 use vrf_testkit::{
     BitBuf, BitWrite,
     replication::{array, guid, layout, uint},
@@ -80,6 +80,42 @@ fn binding_input(b: &Binding) -> (Registry, FieldRecord) {
     );
     field.object_net_guid = b.component.then_some(68);
     (registry(snapshot), field)
+}
+
+#[test]
+fn scalar_projection_requires_the_entire_canonical_string() {
+    for (kind, text) in [
+        (Kind::Name, "24"),
+        (Kind::Vector, "(-4,6,8)"),
+        (Kind::Text, r#"{"flags":0,"history":255,"kind":"empty"}"#),
+    ] {
+        let binding = PROPERTIES
+            .iter()
+            .find(|b| b.kind() == Some(kind) && !b.name.ends_with('*'))
+            .unwrap();
+        let (registry, mut field) = binding_input(binding);
+        let (build, scope) = BuildId::ALL
+            .into_iter()
+            .flat_map(|build| Scope::ALL.into_iter().map(move |scope| (build, scope)))
+            .find(|&(build, scope)| binding.coverage.contains(build, scope))
+            .unwrap();
+        let reader = Decoder::from(build);
+        for expected in [text.to_owned(), text[1..].to_owned(), format!("{text}x")] {
+            let valid = expected == text;
+            field.value = FieldValue::Str(expected);
+            let result = reader
+                .scalar(registry.packet_schema(), &field, scope)
+                .unwrap();
+            if valid {
+                assert_eq!(result.unwrap().binding, binding);
+            } else {
+                assert_eq!(
+                    result.unwrap_err(),
+                    vrf_decode::reflection::Error::Projection
+                );
+            }
+        }
+    }
 }
 
 #[test]

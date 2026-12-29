@@ -140,24 +140,29 @@ impl OverlayErrorReport {
 
     fn add(&mut self, group: &str, name: &str, key: Key, n: u64) {
         self.total += n;
-        let previous = self
-            .groups
-            .get_mut(group)
-            .and_then(|g| g.get_mut(name))
-            .and_then(|b| b.get_mut(&key));
-        if let Some(count) = previous {
-            *count += n;
-        } else if self.size == MAX_OVERLAY_ERROR_BUCKETS {
-            self.overflow += n;
-        } else {
-            self.groups
-                .entry(group.into())
-                .or_default()
-                .entry(name.into())
-                .or_default()
-                .insert(key, n);
-            self.size += 1;
+        // Once full, a miss must not create even an empty group or field.
+        if self.size == MAX_OVERLAY_ERROR_BUCKETS {
+            let count = self
+                .groups
+                .get_mut(group)
+                .and_then(|fields| fields.get_mut(name))
+                .and_then(|buckets| buckets.get_mut(&key));
+            *count.unwrap_or(&mut self.overflow) += n;
+            return;
         }
+        // New widths and causes on a known field need no fresh strings.
+        let fields = match self.groups.get_mut(group) {
+            Some(fields) => fields,
+            None => self.groups.entry(group.into()).or_default(),
+        };
+        let buckets = match fields.get_mut(name) {
+            Some(buckets) => buckets,
+            None => fields.entry(name.into()).or_default(),
+        };
+        *buckets.entry(key).or_insert_with(|| {
+            self.size += 1;
+            0
+        }) += n;
     }
 
     fn buckets(&self) -> impl Iterator<Item = (&str, &str, Key, u64)> {
@@ -176,12 +181,10 @@ impl OverlayErrorReport {
         if n == 0 {
             return Vec::new();
         }
-        let mut rows: Vec<_> = self
-            .buckets()
-            .map(|(g, f, (ty, bits, cause), count)| {
-                ((Reverse(count), g, f, format!("{ty:?}"), bits, cause), ty)
-            })
-            .collect();
+        let mut rows = Vec::with_capacity(self.size);
+        rows.extend(self.buckets().map(|(g, f, (ty, bits, cause), count)| {
+            ((Reverse(count), g, f, format!("{ty:?}"), bits, cause), ty)
+        }));
         if n < rows.len() {
             rows.select_nth_unstable_by(n, |x, y| x.0.cmp(&y.0));
             rows.truncate(n);

@@ -168,10 +168,8 @@ impl Decoder {
             _ => Body::Parameters,
         };
         let receiver = &first.group_path;
-        let (name, crc) = schema
-            .field(receiver, first.handle)
-            .ok_or(Error::Declaration)?;
-        let slots = schema.slot_count(receiver).ok_or(Error::Declaration)?;
+        let owner = schema.group(receiver).ok_or(Error::Declaration)?;
+        let field = owner.get_field(first.handle).ok_or(Error::Declaration)?;
         let component = match first.object_net_guid {
             Some(id) if id == 0 || id == first.actor_net_guid => return Err(Error::Declaration),
             Some(_) => true,
@@ -180,9 +178,9 @@ impl Decoder {
         let mut choices = self
             .method_bindings(receiver, first.handle, scope)
             .filter(|m| {
-                m.name == name
-                    && m.compatible_checksum == crc
-                    && m.slots == slots
+                m.name == field.name
+                    && m.compatible_checksum == field.compatible_checksum
+                    && m.slots == owner.len()
                     && m.body == body
                     && first.actor_net_guid != 0
                     && m.component == component

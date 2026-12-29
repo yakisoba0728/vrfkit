@@ -45,6 +45,11 @@ fn property_declaration_projection_and_unknown_checksum_have_distinct_outcomes()
     let mut unknown = valid.clone();
     unknown.compatible_checksum = Some(3);
     assert!(decoder.scalar(schema, &unknown, Main).is_none());
+    // Sharing the filter bits of a measured checksum must not turn an
+    // unknown field into a declaration or scope refusal.
+    let mut collision = valid.clone();
+    collision.compatible_checksum = Some(crc ^ (1 << 31));
+    assert!(decoder.scalar(schema, &collision, Main).is_none());
     let fields = [valid, field, unknown];
     let packet = Packet::new(schema, &fields, &[]);
     assert_eq!(decoder.scalars(packet, Main).count(), 2);
