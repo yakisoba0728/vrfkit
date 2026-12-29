@@ -78,3 +78,5 @@ pub use views::*;
 mod calls;
 pub use calls::*;
 pub mod analytics;
+mod instances;
+pub use instances::*;

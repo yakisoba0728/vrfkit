@@ -13,26 +13,7 @@ use smallvec::SmallVec;
 use vrf_data::reflection::Bindings;
 use vrf_records::{FieldRecord, PacketSchema};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
-#[non_exhaustive]
-#[repr(u8)]
-pub enum Metric {
-    CompletionState = 1,
-    AssistType = 2,
-    RequestState = 3,
-    PurchasableTransactionSource = 4,
-    RewardWord = 5,
-    RewardSource = 6,
-    RewardGrantStrategy = 7,
-    CommActionEnum = 8,
-    AbilityTuningType = 9,
-    GameRuleBoolValue = 10,
-    GameFeatureToggleValue = 11,
-    EquipSource = 12,
-    ConnectionStatus = 13,
-    ReplicatedMovementMode = 14,
-    AuthEquipSpeed = 15,
-}
+pub use vrf_data::reflection::Metric;
 
 type Indices = SmallVec<[u32; 3]>;
 
@@ -68,26 +49,19 @@ fn reward(catalog: Catalog, e: &Edit) -> bool {
     let (Some(source), Some(strategy)) = (e.code_crc(SOURCE), e.code_crc(STRATEGY)) else {
         return false;
     };
-    let mut key = [source.into(), strategy.into(), 0, 0, 0];
-    let mut words = 0;
-    for m in &e.members {
-        let MemberValue::Scalar(Value::Word(bytes)) = m.value else {
-            continue;
+    let mut words = [0; 9];
+    let mut written = e.members.iter().filter_map(|m| match m.value {
+        MemberValue::Scalar(Value::Word(bytes)) => Some(u32::from_le_bytes(bytes)),
+        _ => None,
+    });
+    for slot in &mut words {
+        let Some(n) = written.next() else {
+            return false;
         };
-        words += 1;
-        let n = u32::from_le_bytes(bytes);
-        match m.field.compatible_checksum {
-            2586379184 => key[2] = n,
-            2918708098 => key[3] = n,
-            357274855 => key[4] = n,
-            _ if n != 0 => return false,
-            _ => {}
-        }
+        *slot = n;
     }
-    words == 9
-        && catalog.reward_shape(text, key).is_some()
-        && catalog.label(STRATEGY, key[1]).is_some()
-        && (source == 0 || catalog.label(SOURCE, key[0]).is_some())
+    written.next().is_none()
+        && catalog.reward_supported(text, source.into(), strategy.into(), words)
 }
 
 fn tuning(e: &Edit, code: u32) -> Option<&'static str> {
@@ -105,19 +79,6 @@ fn tuning(e: &Edit, code: u32) -> Option<&'static str> {
     }
 }
 
-fn metric(parent: u32, crc: u32) -> Option<Metric> {
-    Some(match (parent, crc) {
-        (1722537436, 1378464178) => Metric::AssistType,
-        (REWARDS, SOURCE) => Metric::RewardSource,
-        (REWARDS, STRATEGY) => Metric::RewardGrantStrategy,
-        (1374206702, 1038463158) => Metric::AbilityTuningType,
-        (2281685007, 3120757323) => Metric::GameRuleBoolValue,
-        (1274837508, 3457469092) => Metric::GameFeatureToggleValue,
-        (1349268968, 2394924769) => Metric::ConnectionStatus,
-        _ => return None,
-    })
-}
-
 struct Collector {
     catalog: Catalog,
     indices: Indices,
@@ -132,25 +93,18 @@ impl Collector {
             let measured = parent == REWARDS && reward(self.catalog, e);
             for member in &e.members {
                 let crc = member.field.compatible_checksum;
-                let (metric, raw) = match &member.value {
-                    MemberValue::Array(child)
-                        if matches!(
-                            (parent, crc),
-                            (3363157907, 385022507) | (385022507, 1722537436)
-                        ) =>
-                    {
+                if let MemberValue::Array(child) = &member.value {
+                    if Metric::descends(parent, crc) {
                         self.visit(member.field, child);
-                        continue;
                     }
-                    MemberValue::Scalar(Value::Word(v)) if parent == REWARDS => {
-                        (Metric::RewardWord, u32::from_le_bytes(*v))
-                    }
-                    MemberValue::Scalar(Value::Code(code)) => {
-                        let Some(key) = metric(parent, crc) else {
-                            continue;
-                        };
-                        (key, u32::from(*code))
-                    }
+                    continue;
+                }
+                let Some(metric) = Metric::member(parent, crc) else {
+                    continue;
+                };
+                let raw = match member.value {
+                    MemberValue::Scalar(Value::Word(bytes)) => u32::from_le_bytes(bytes),
+                    MemberValue::Scalar(Value::Code(code)) => u32::from(code),
                     _ => continue,
                 };
                 let mut indices = self.indices.clone();
@@ -195,33 +149,24 @@ impl Decoder {
     ) -> Option<Result<Vec<Numeric>>> {
         let crc = row.compatible_checksum?;
         let catalog = self.catalog(scope);
-        let metric = match crc {
-            1086860633 => Metric::CompletionState,
-            2305320373 => Metric::RequestState,
-            2048697847 => Metric::PurchasableTransactionSource,
-            2753932650 => Metric::CommActionEnum,
-            107481604 => Metric::EquipSource,
-            2666583754 => Metric::ReplicatedMovementMode,
-            3151779304 => Metric::AuthEquipSpeed,
-            3363157907 | REWARDS | 1374206702 | 2281685007 | 1274837508 | 1349268968 => {
-                return Some(self.array(schema, row, scope)?.map(|array| {
-                    let mut collector = Collector {
-                        catalog,
-                        indices: Indices::new(),
-                        output: Vec::new(),
-                    };
-                    collector.visit(
-                        Field {
-                            handle: array.binding.field_handle(),
-                            compatible_checksum: crc,
-                        },
-                        &array.delta,
-                    );
-                    collector.output
-                }));
-            }
-            _ => return None,
-        };
+        if Metric::array_root(crc) {
+            return Some(self.array(schema, row, scope)?.map(|array| {
+                let mut collector = Collector {
+                    catalog,
+                    indices: Indices::new(),
+                    output: Vec::new(),
+                };
+                collector.visit(
+                    Field {
+                        handle: array.binding.field_handle(),
+                        compatible_checksum: crc,
+                    },
+                    &array.delta,
+                );
+                collector.output
+            }));
+        }
+        let metric = Metric::direct(crc)?;
         Some(
             self.resolve(Bindings::Analytics, schema, row, scope)?
                 .and_then(|binding| {
@@ -235,12 +180,7 @@ impl Decoder {
                         return Err(Error::Declaration);
                     };
                     let raw = u32::from(v);
-                    let label = match metric {
-                        Metric::PurchasableTransactionSource
-                        | Metric::CommActionEnum
-                        | Metric::EquipSource => catalog.label(crc, raw),
-                        _ => None,
-                    };
+                    let label = catalog.direct_label(crc, raw);
                     Ok(vec![Numeric {
                         metric,
                         compatible_checksum: crc,
