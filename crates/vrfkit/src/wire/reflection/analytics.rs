@@ -15,15 +15,15 @@
 //! [Decoder::controller_status] needs the independent owner-view join
 //! for a single assignment. Status alone cannot establish inactivity.
 //! Equip sources describe an item owner write or the previous item's
-//! relinquish input. Speed labels compare paired, uninterrupted gun
-//! readying intervals in that build. No duration or player intent is inferred.
+//! relinquish input. [Decoder::readying_speed] requires paired, uninterrupted
+//! gun readying intervals. No duration or player intent is inferred.
 //! The reward word labels identify components of a measured reward edit.
 //! A component can be cumulative. It is never a computed balance delta.
 
 mod joints;
 pub use joints::{
-    CompletionCounts, CompletionEvidence, CompletionJoint, ControllerEvidence, RequestCounts,
-    RequestMethod, RequestState, WinnerWrites,
+    CompletionCounts, CompletionEvidence, CompletionJoint, ControllerEvidence, ReadyingEvidence,
+    RequestCounts, RequestMethod, RequestState, WinnerWrites,
 };
 
 use super::{
@@ -344,7 +344,6 @@ impl Decoder {
                         Metric::PurchasableTransactionSource
                             | Metric::CommActionEnum
                             | Metric::EquipSource
-                            | Metric::AuthEquipSpeed
                     ) {
                         sample.label = sample.measured_label(scope);
                     }

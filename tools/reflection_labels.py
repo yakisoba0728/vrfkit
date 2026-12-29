@@ -7,8 +7,8 @@ and request labels require separate end-of-match and invocation evidence.
 Communication labels describe adjacent ping effects in a measured build.
 They carry no information about speech.
 Controller labels require independently joined owner-view evidence.
-Equip sources refer to owner writes and relinquish inputs. Speed labels
-compare paired gun readying intervals without inferring exact durations.
+Equip sources refer to owner writes and relinquish inputs. readying_speed
+requires paired gun readying intervals without inferring exact durations.
 Reward components can be cumulative. They are never computed balance changes.
 No label on a write means unknown. No write means omitted.
 """
@@ -199,8 +199,7 @@ def analytics(row, build, declarations, *, saved):
         return None
     raw = decode(binding.kind, row["raw_bits"], row["bit_count"])
     check_typed_column(row, "value_i64", "numeric_projection", expected=raw)
-    labelled = metric in (Metric.PURCHASABLE_TRANSACTION_SOURCE, Metric.COMM_ACTION_ENUM,
-                          Metric.EQUIP_SOURCE, Metric.AUTH_EQUIP_SPEED)
+    labelled = metric in (Metric.PURCHASABLE_TRANSACTION_SOURCE, Metric.COMM_ACTION_ENUM, Metric.EQUIP_SOURCE)
     label = _label(build, saved, crc, raw) if labelled else None
     return (Numeric(metric, crc, raw, label, (), 0, row["bit_count"], build),)
 
@@ -295,6 +294,61 @@ def controller_status(row, build, declarations, evidence, *, saved):
         return items
     return tuple(item._replace(label=_label(build, saved, item.compatible_checksum, item.raw))
                  if item.indices == (evidence.slot,) else item for item in items)
+
+
+class ReadyingEvidence(NamedTuple):
+    """Independent timing observations for one uninterrupted gun transition.
+
+    Require a unique live open and a unique hand assignment for both item
+    and inventory owner. IdleState must be the next state of the same primary
+    machine after ReadyingState. Use bounds for this component, lifetime and
+    owner only. Missing bounds are zero. Any speed override or always-fast
+    flag in the lifetime disqualifies the comparison.
+    """
+    live_open: dict
+    readying_net_guid: int
+    readying_ms: int
+    hand_ms: int
+    idle_ms: int
+    overridden: bool
+    shortest_one_ms: int
+    longest_two_ms: int
+
+    def __repr__(self):
+        return "ReadyingEvidence(<private join>)"
+
+
+def readying_speed(row, build, declarations, registry, evidence, *, saved):
+    """Compare the original AuthEquipSpeed with paired gun readying times."""
+    if row["compatible_checksum"] != 3151779304:
+        return None
+    e = evidence
+    if (not isinstance(e, ReadyingEvidence) or not isinstance(e.live_open, dict)
+            or type(e.overridden) is not bool
+            or not all(map(is_u32, (e.readying_net_guid, e.readying_ms, e.hand_ms, e.idle_ms,
+                                    e.shortest_one_ms, e.longest_two_ms)))
+            or not all(is_u32(record.get(k)) for record in (row, e.live_open)
+                       for k in ("packet_id", "time_ms", "actor_net_guid", "channel_index"))):
+        raise WireError("readying_evidence")
+    items = analytics(row, build, declarations, saved=saved)
+    opened = e.live_open
+    name = opened.get("class_path")
+    if (items is None or saved or e.overridden or opened.get("event") != "open"
+            or opened["packet_id"] > row["packet_id"] or opened["time_ms"] > row["time_ms"]
+            or opened["channel_index"] != row["channel_index"] or opened["actor_net_guid"] != row["actor_net_guid"]
+            or row["actor_net_guid"] & 1
+            or not isinstance(name, str) or not name.startswith("/Game/Equippables/Guns/") or not name.endswith("_C")
+            or row["object_net_guid"] != e.readying_net_guid or e.readying_net_guid & 1
+            or registry.get(e.readying_net_guid) != ("ReadyingState", row["actor_net_guid"])
+            or not e.readying_ms == row["time_ms"] == e.hand_ms
+            or not e.shortest_one_ms > e.longest_two_ms > 0):
+        return items
+    item, = items
+    duration = e.idle_ms - row["time_ms"]
+    if ((item.raw == 1 and duration >= e.shortest_one_ms)
+            or (item.raw == 2 and 0 < duration <= e.longest_two_ms)):
+        return (item._replace(label=_label(build, saved, item.compatible_checksum, item.raw)),)
+    return items
 
 
 class RequestState(NamedTuple):

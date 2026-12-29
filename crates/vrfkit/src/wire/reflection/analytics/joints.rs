@@ -150,6 +150,86 @@ impl Decoder {
     }
 }
 
+/// Independent observations for one uninterrupted gun transition.
+/// Use the unique live open at the write. Require exactly one inventory
+/// hand assignment for the item and its owner, an entry into ReadyingState,
+/// and IdleState as the next state of the same primary machine. Compute both
+/// duration bounds on that component, actor lifetime and inventory owner.
+/// Discard ambiguous intervals and never pool different owners or streams.
+#[derive(Clone, Copy)]
+pub struct ReadyingEvidence<'a> {
+    pub live_open: &'a crate::ActorRecord,
+    pub readying_net_guid: u32,
+    pub readying_ms: u32,
+    pub hand_ms: u32,
+    pub idle_ms: u32,
+    /// Any nonzero speed override or always-fast flag in this lifetime.
+    pub overridden: bool,
+    /// Minimum completed code-1 duration, zero if absent.
+    pub shortest_one_ms: u32,
+    /// Maximum completed code-2 duration, zero if absent.
+    pub longest_two_ms: u32,
+}
+
+impl ReadyingEvidence<'_> {
+    fn supports(self, schema: PacketSchema<'_>, row: &FieldRecord, code: u32) -> bool {
+        let open = self.live_open;
+        let Some(duration) = self.idle_ms.checked_sub(row.time_ms) else {
+            return false;
+        };
+        !self.overridden
+            && open.event == "open"
+            && open.packet_id <= row.packet_id
+            && open.time_ms <= row.time_ms
+            && open.channel_index == row.channel_index
+            && open.actor_net_guid == row.actor_net_guid
+            && row.actor_net_guid & 1 == 0
+            && open.class_path.as_deref().is_some_and(|class| {
+                class.starts_with("/Game/Equippables/Guns/") && class.ends_with("_C")
+            })
+            && row.object_net_guid == Some(self.readying_net_guid)
+            && self.readying_net_guid & 1 == 0
+            && schema.guid(self.readying_net_guid)
+                == Some(("ReadyingState", Some(row.actor_net_guid)))
+            && self.readying_ms == row.time_ms
+            && self.hand_ms == row.time_ms
+            && self.shortest_one_ms > self.longest_two_ms
+            && self.longest_two_ms > 0
+            && match code {
+                1 => duration >= self.shortest_one_ms,
+                2 => duration > 0 && duration <= self.longest_two_ms,
+                _ => false,
+            }
+    }
+}
+
+impl Decoder {
+    /// Compare an explicit AuthEquipSpeed with its paired readying times.
+    /// A raw code by itself can also come from a non-gun or override path.
+    pub fn readying_speed(
+        self,
+        schema: PacketSchema<'_>,
+        row: &FieldRecord,
+        scope: Scope,
+        evidence: ReadyingEvidence<'_>,
+    ) -> Option<Result<Vec<Numeric>, Error>> {
+        if row.compatible_checksum != Some(3151779304) {
+            return None;
+        }
+        let mut samples = self.analytics(schema, row, scope)?;
+        if scope == Scope::Main {
+            if let Ok(items) = &mut samples {
+                for item in items {
+                    if evidence.supports(schema, row, item.raw) {
+                        item.label = item.measured_label(scope);
+                    }
+                }
+            }
+        }
+        Some(samples)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum RequestMethod {
     Cancel,

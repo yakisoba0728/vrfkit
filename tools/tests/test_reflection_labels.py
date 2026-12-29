@@ -4,15 +4,15 @@ import unittest
 
 import support
 from reflection_labels import (
-    CompletionCounts, CompletionEvidence, ControllerEvidence, Metric, RequestCounts, WinnerWrites,
-    analytics, controller_status,
+    CompletionCounts, CompletionEvidence, ControllerEvidence, Metric, ReadyingEvidence, RequestCounts,
+    WinnerWrites, analytics, controller_status, readying_speed,
 )
 from reflection_arrays import array_bindings
 from reflection_schema import BUILDS, RELEASE_PREFIX, bindings, measured, rows
 from test_reflection_arrays import CURRENT, EARLY, binding, fixture
 from test_reflection_methods import fixture as rpc_fixture, frame, pick, read
 from wire_bits import WireError
-from wire_fixtures import BitWriter, array, packed
+from wire_fixtures import BitWriter, actor_row, array, packed
 
 PLUMMET = RELEASE_PREFIX + "13.05"
 COMPLETION = 1086860633
@@ -157,21 +157,57 @@ class DirectTests(unittest.TestCase):
         for other in (2657460252, 3720275287, 678560378):
             self.assertIsNone(analytics(dict(row, compatible_checksum=other), CURRENT, d, saved=False))
 
-    def test_equip_descriptions_require_main_stream_and_paired_readiness_evidence(self):
+    def test_equip_descriptions_require_main_stream_and_build(self):
         for version, crc, code, label in (
             ("11.06", 107481604, 2, "item_owner_assigned"),
             ("13.01", 107481604, 2, None),
             ("13.11", 107481604, 2, "item_owner_assigned"),
             ("13.06", 107481604, 4, "previous_item_relinquished"),
             ("13.05", 107481604, 4, None),
-            ("13.11", 3151779304, 1, "longer_readying"),
-            ("china-13.11", 3151779304, 2, "shorter_readying"),
+            ("13.11", 3151779304, 1, None),
+            ("china-13.11", 3151779304, 2, None),
             ("13.01", 3151779304, 1, None),
             ("13.10", 3151779304, 2, None),
         ):
             item = direct(crc, code, RELEASE_PREFIX + version)
             self.assertEqual((item.raw, item.label), (code, label))
             self.assertIsNone(direct(crc, code, RELEASE_PREFIX + version, saved=True).label)
+
+    def test_speed_labels_require_a_live_gun_and_disjoint_paired_times(self):
+        spec = next(bindings("analytics", CURRENT, 3151779304, saved=False))
+        row, d = fixture(spec, (b"\1", 3))
+        row.update(time_ms=100, channel_index=3, packet_id=2)
+        registry = {6: ("ReadyingState", 4)}
+        opened = actor_row(4, "/Game/Equippables/Guns/Test.Test_C", 3)
+        slow = ReadyingEvidence(opened, 6, 100, 100, 800, False, 700, 350)
+        fast = slow._replace(idle_ms=450)
+
+        def label(e, code=1, build=CURRENT, saved=False):
+            source = dict(row, raw_bits=bytes([code]))
+            value, = readying_speed(source, build, d, registry, e, saved=saved)
+            self.assertEqual(value.raw, code)
+            return value.label
+
+        self.assertEqual(label(slow), "longer_readying")
+        self.assertEqual(label(fast, 2, RELEASE_PREFIX + "china-13.11"), "shorter_readying")
+        self.assertIsNone(label(slow, 1, RELEASE_PREFIX + "13.01"))
+        self.assertIsNone(label(fast, 2, RELEASE_PREFIX + "13.10"))
+        self.assertIsNone(label(slow, saved=True))
+        for code in (0, 2, 3, 7):
+            self.assertIsNone(label(slow, code))
+        for change in (dict(event="close"), dict(packet_id=3), dict(time_ms=101),
+                       dict(channel_index=8), dict(actor_net_guid=10),
+                       dict(class_path="/Game/Equippables/Melee/Test.Test_C")):
+            self.assertIsNone(label(slow._replace(live_open=dict(opened, **change))))
+        for change in (dict(idle_ms=450), dict(shortest_one_ms=350), dict(longest_two_ms=0),
+                       dict(readying_ms=99), dict(hand_ms=101), dict(idle_ms=99),
+                       dict(readying_net_guid=8), dict(overridden=True)):
+            self.assertIsNone(label(slow._replace(**change)))
+        with self.assertRaisesRegex(WireError, "readying_evidence"):
+            label(slow._replace(readying_net_guid=True))
+        self.assertNotIn(opened["class_path"], repr(slow))
+        registry[6] = ("ReadyingState", 8)
+        self.assertIsNone(label(slow))
 
 
 class MemberTests(unittest.TestCase):

@@ -1,7 +1,7 @@
 use super::*;
 use crate::wire::reflection::analytics::{
     CompletionCounts, CompletionEvidence, CompletionJoint, ControllerEvidence, DIRECT, Metric,
-    Numeric, WinnerWrites,
+    Numeric, ReadyingEvidence, WinnerWrites,
 };
 
 const COMPLETION: u32 = 1086860633;
@@ -287,15 +287,15 @@ fn equip_and_movement_codes_do_not_acquire_labels_from_other_fields() {
 }
 
 #[test]
-fn equip_descriptions_require_the_right_stream_and_paired_readiness_controls() {
+fn equip_descriptions_require_the_right_stream_and_build() {
     for (version, crc, code, label) in [
         ("11.06", 107481604, 2, Some("item_owner_assigned")),
         ("13.01", 107481604, 2, None),
         ("13.11", 107481604, 2, Some("item_owner_assigned")),
         ("13.06", 107481604, 4, Some("previous_item_relinquished")),
         ("13.05", 107481604, 4, None),
-        ("13.11", 3151779304, 1, Some("longer_readying")),
-        ("china-13.11", 3151779304, 2, Some("shorter_readying")),
+        ("13.11", 3151779304, 1, None),
+        ("china-13.11", 3151779304, 2, None),
         ("13.01", 3151779304, 1, None),
         ("13.10", 3151779304, 2, None),
     ] {
@@ -303,6 +303,137 @@ fn equip_descriptions_require_the_right_stream_and_paired_readiness_controls() {
         assert_eq!((item.raw, item.label), (code.into(), label));
         assert_eq!(direct(version, Scope::Checkpoint, crc, code).label, None);
     }
+}
+
+#[test]
+fn speed_labels_require_a_live_gun_and_disjoint_paired_times() {
+    let b = DIRECT.bindings(3151779304).next().unwrap();
+    let (mut cache, mut row) = source(b, &[1], &[]);
+    row.bit_count = 3;
+    row.time_ms = 100;
+    cache
+        .set_net_guid_path(6, "ReadyingState", Some(vrf_schema::NetworkGuid(4)))
+        .unwrap();
+    let open = crate::ActorRecord {
+        event: "open",
+        class_path: Some("/Game/Equippables/Guns/Test.Test_C".into()),
+        channel_index: row.channel_index,
+        packet_id: 1,
+        actor_net_guid: 4,
+        ..Default::default()
+    };
+    let evidence = ReadyingEvidence {
+        live_open: &open,
+        readying_net_guid: 6,
+        hand_ms: 100,
+        readying_ms: 100,
+        idle_ms: 800,
+        overridden: false,
+        shortest_one_ms: 700,
+        longest_two_ms: 350,
+    };
+    let inspect = |version, scope, code, e: ReadyingEvidence<'_>, c: &NetGuidCache| {
+        let mut r = row.clone();
+        r.raw_bits.as_mut().unwrap()[0] = code;
+        let samples = decoder(version)
+            .readying_speed(PacketSchema(c), &r, scope, e)
+            .unwrap()
+            .unwrap();
+        assert_eq!(samples[0].raw, u32::from(code));
+        samples[0].label
+    };
+    let slow = |e| inspect("13.11", Scope::Main, 1, e, &cache);
+    assert_eq!(slow(evidence), Some("longer_readying"));
+    let fast = ReadyingEvidence {
+        idle_ms: 450,
+        ..evidence
+    };
+    assert_eq!(
+        inspect("china-13.11", Scope::Main, 2, fast, &cache),
+        Some("shorter_readying")
+    );
+    assert_eq!(inspect("13.01", Scope::Main, 1, evidence, &cache), None);
+    assert_eq!(inspect("13.10", Scope::Main, 2, fast, &cache), None);
+    assert_eq!(
+        inspect("13.11", Scope::Checkpoint, 1, evidence, &cache),
+        None
+    );
+    for code in [0, 2, 3, 7] {
+        assert_eq!(inspect("13.11", Scope::Main, code, evidence, &cache), None);
+    }
+    for e in [
+        fast,
+        ReadyingEvidence {
+            shortest_one_ms: 350,
+            ..evidence
+        },
+        ReadyingEvidence {
+            longest_two_ms: 0,
+            ..evidence
+        },
+        ReadyingEvidence {
+            readying_ms: 99,
+            ..evidence
+        },
+        ReadyingEvidence {
+            hand_ms: 101,
+            ..evidence
+        },
+        ReadyingEvidence {
+            idle_ms: 99,
+            ..evidence
+        },
+        ReadyingEvidence {
+            readying_net_guid: 8,
+            ..evidence
+        },
+        ReadyingEvidence {
+            overridden: true,
+            ..evidence
+        },
+    ] {
+        assert_eq!(slow(e), None);
+    }
+    for other in [
+        crate::ActorRecord {
+            event: "close",
+            ..open.clone()
+        },
+        crate::ActorRecord {
+            packet_id: 3,
+            ..open.clone()
+        },
+        crate::ActorRecord {
+            channel_index: 8,
+            ..open.clone()
+        },
+        crate::ActorRecord {
+            actor_net_guid: 10,
+            ..open.clone()
+        },
+        crate::ActorRecord {
+            class_path: Some("/Game/Equippables/Melee/Test.Test_C".into()),
+            ..open.clone()
+        },
+    ] {
+        assert_eq!(
+            inspect(
+                "13.11",
+                Scope::Main,
+                1,
+                ReadyingEvidence {
+                    live_open: &other,
+                    ..evidence
+                },
+                &cache
+            ),
+            None
+        );
+    }
+    cache
+        .set_net_guid_path(6, "ReadyingState", Some(vrf_schema::NetworkGuid(8)))
+        .unwrap();
+    assert_eq!(inspect("13.11", Scope::Main, 1, evidence, &cache), None);
 }
 
 type Payload = (Vec<u8>, u32);
