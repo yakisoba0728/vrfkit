@@ -214,6 +214,82 @@ fn end_of_main_can_precede_an_empty_checkpoint_pass() {
 }
 
 #[test]
+fn movement_slices_match_row_writes_across_batches_and_groups() {
+    let root = TestDir::temp();
+    let expected = root.join("direct");
+    let mut direct = MovementWriter::new(File::create_new(&expected).unwrap()).unwrap();
+    let mut tables = MainWriters::create(&root, false).unwrap();
+    let total = DEFAULT_MOVEMENT_ROW_GROUP_SIZE + 123;
+    let mut start = 0;
+    for count in [1, 0, 8190, 2, 23_001, 77].into_iter().cycle() {
+        let end = total.min(start + count);
+        let rows = (start as u32..end as u32).map(movement).collect::<Vec<_>>();
+        direct.push_slice(&rows).unwrap();
+        tables.records(&[], &rows, &[], &[]).unwrap();
+        if end == total {
+            break;
+        }
+        start = end;
+    }
+    let stats = tables.finish(&[]).unwrap().finish(None).unwrap();
+    assert_eq!(stats.movement, direct.finish().unwrap());
+    assert!(fs::read(expected).unwrap() == fs::read(root.join(MovementTable::FILE_NAME)).unwrap());
+}
+
+#[test]
+fn finishing_overlaps_both_encoders_and_preserves_table_error_order() {
+    use std::io::Write;
+    use std::sync::mpsc::{Receiver, Sender, channel};
+    use std::time::Duration;
+
+    enum Sink {
+        Fields(Receiver<()>),
+        Movement(Sender<()>),
+        Other,
+    }
+
+    impl Write for Sink {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            match self {
+                Self::Fields(rx) => {
+                    rx.recv_timeout(Duration::from_secs(5))
+                        .map_err(io::Error::other)?;
+                    Err(io::Error::other("field close failure"))
+                }
+                Self::Movement(tx) => {
+                    tx.send(()).map_err(io::Error::other)?;
+                    Err(io::Error::other("movement close failure"))
+                }
+                Self::Other => Ok(()),
+            }
+        }
+    }
+
+    let (tx, rx) = channel();
+    let (mut tx, mut rx) = (Some(tx), Some(rx));
+    let main = MainWriters::new(
+        |name| {
+            Ok(match name {
+                FieldsTable::FILE_NAME => Sink::Fields(rx.take().unwrap()),
+                MovementTable::FILE_NAME => Sink::Movement(tx.take().unwrap()),
+                _ => Sink::Other,
+            })
+        },
+        false,
+    )
+    .unwrap();
+    let error = main.finish(&[]).err().unwrap().to_string();
+    assert!(
+        error.contains("fields.parquet") && error.contains("field close failure"),
+        "{error}"
+    );
+}
+
+#[test]
 fn borrowed_payload_charges_the_exact_event_budget_and_outlives_the_chunk() {
     use arrow_array::cast::AsArray;
 

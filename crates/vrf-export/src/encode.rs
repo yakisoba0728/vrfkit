@@ -91,12 +91,12 @@ impl<W: Write + Send> Encoder<W> {
         Ok(Self::Local(Box::new(writer)))
     }
 
-    pub(crate) fn threaded(self, name: &'static str) -> Result<Self>
+    pub(crate) fn threaded(self, name: &'static str, capacity: usize) -> Result<Self>
     where
         W: 'static,
     {
         match self {
-            Self::Local(writer) => Worker::start(name, writer).map(Self::Background),
+            Self::Local(writer) => Worker::start(name, writer, capacity).map(Self::Background),
             other => Ok(other),
         }
     }
@@ -109,7 +109,7 @@ impl<W: Write + Send> Encoder<W> {
                 Ok(Some(batch))
             }
             Self::Background(worker) => {
-                worker.send(Command::Write(batch))?;
+                worker.write(batch)?;
                 Ok(worker.returned.try_recv().ok())
             }
         }
@@ -122,12 +122,15 @@ impl<W: Write + Send> Encoder<W> {
         }
     }
 
-    pub(crate) fn finish(self) -> Result<FileStats> {
+    /// Run independent work while a background writer drains and syncs its
+    /// sink. A local writer still completes before the next table starts.
+    pub(crate) fn finish_while<R>(self, next: impl FnOnce() -> R) -> Result<(FileStats, R)> {
         match self {
-            Self::Local(writer) => complete(*writer),
+            Self::Local(writer) => Ok((complete(*writer)?, next())),
             Self::Background(mut worker) => {
                 worker.send(Command::Finish)?;
-                worker.join()
+                let rest = next();
+                Ok((worker.join()?, rest))
             }
         }
     }
@@ -135,13 +138,14 @@ impl<W: Write + Send> Encoder<W> {
 
 enum Command {
     Write(RecordBatch),
+    Oversized(RecordBatch, SyncSender<()>),
     Flush,
     Finish,
 }
 
-// The producer can be idle for a whole pass. Keep ordinary full batches
-// available for reuse without pinning an oversized payload during that time.
-const MAX_RECYCLE_BYTES: usize = 2 << 20;
+// Limit both queued work and the idle spare. An oversized batch blocks
+// the producer until the encoder releases it.
+const MAX_QUEUED_BATCH_BYTES: usize = 2 << 20;
 
 pub(crate) struct Worker {
     input: Option<SyncSender<Command>>,
@@ -153,19 +157,22 @@ impl Worker {
     fn start<W: Write + Send + 'static>(
         name: &str,
         mut writer: Box<ArrowWriter<W>>,
+        capacity: usize,
     ) -> Result<Self> {
-        // One producer batch, one queued batch and one being encoded.
         // A single spare can come back without blocking the encoder.
-        let (tx, rx) = sync_channel(1);
+        let (tx, rx) = sync_channel(capacity);
         let (recycle, returned) = sync_channel(1);
         let handle = Builder::new().name(name.into()).spawn(move || {
             for command in rx {
                 match command {
                     Command::Write(batch) => {
                         writer.write(&batch)?;
-                        if batch.get_array_memory_size() <= MAX_RECYCLE_BYTES {
-                            let _ = recycle.try_send(batch);
-                        }
+                        let _ = recycle.try_send(batch);
+                    }
+                    Command::Oversized(batch, done) => {
+                        writer.write(&batch)?;
+                        drop(batch);
+                        let _ = done.send(());
                     }
                     Command::Flush => writer.flush()?,
                     Command::Finish => return complete(*writer),
@@ -180,6 +187,18 @@ impl Worker {
         })
     }
 
+    fn write(&mut self, batch: RecordBatch) -> Result<()> {
+        if batch.get_array_memory_size() <= MAX_QUEUED_BATCH_BYTES {
+            return self.send(Command::Write(batch));
+        }
+        let (done, ack) = sync_channel(0);
+        self.send(Command::Oversized(batch, done))?;
+        if ack.recv().is_err() {
+            return self.stopped();
+        }
+        Ok(())
+    }
+
     fn send(&mut self, command: Command) -> Result<()> {
         if self
             .input
@@ -188,6 +207,10 @@ impl Worker {
         {
             return Ok(());
         }
+        self.stopped()
+    }
+
+    fn stopped(&mut self) -> Result<()> {
         // The encoder's failure or panic is more informative than a
         // disconnected channel. Joining also releases the file handle.
         self.join()?;
@@ -219,33 +242,67 @@ mod tests {
     use arrow_schema::DataType;
     use parquet::arrow::encode_arrow_schema;
 
+    fn event_batch(payload: Vec<u8>) -> RecordBatch {
+        let record = crate::EventRecord {
+            id: "sample".into(),
+            group: "group".into(),
+            metadata: String::new(),
+            time1: 0,
+            time2: 0,
+            payload_size: payload.len() as i32,
+            raw_payload: payload,
+            word0: None,
+            word1: None,
+            payload_tag: None,
+            payload_name: None,
+            payload_seconds: None,
+        };
+        EventsTable::build_batch(&[record]).unwrap()
+    }
+
     #[test]
     fn the_recycle_slot_does_not_retain_an_oversized_payload() {
-        use crate::EventRecord;
-
-        for size in [32, MAX_RECYCLE_BYTES + 1] {
-            let record = EventRecord {
-                id: "sample".into(),
-                group: "group".into(),
-                metadata: String::new(),
-                time1: 0,
-                time2: 0,
-                payload_size: size as i32,
-                raw_payload: vec![5; size],
-                word0: None,
-                word1: None,
-                payload_tag: None,
-                payload_name: None,
-                payload_seconds: None,
-            };
-            let batch = EventsTable::build_batch(&[record]).unwrap();
+        for size in [32, MAX_QUEUED_BATCH_BYTES + 1] {
+            let batch = event_batch(vec![5; size]);
+            let sample = std::sync::Arc::downgrade(batch.column_by_name("raw_payload").unwrap());
             let writer = parquet_writer::<EventsTable, _>(std::io::sink(), 20, false).unwrap();
-            let mut worker = Worker::start("recycle", Box::new(writer)).unwrap();
-            worker.send(Command::Write(batch)).unwrap();
+            let mut worker = Worker::start("recycle", Box::new(writer), 4).unwrap();
+            worker.write(batch).unwrap();
+            if size > MAX_QUEUED_BATCH_BYTES {
+                assert!(sample.upgrade().is_none());
+            }
             worker.send(Command::Finish).unwrap();
             assert_eq!(worker.join().unwrap().rows, 1);
-            assert_eq!(worker.returned.try_recv().is_ok(), size < MAX_RECYCLE_BYTES);
+            assert_eq!(
+                worker.returned.try_recv().is_ok(),
+                size < MAX_QUEUED_BATCH_BYTES
+            );
         }
+    }
+
+    #[test]
+    fn oversized_batch_reports_the_encoder_failure_before_returning() {
+        struct Reject;
+
+        impl Write for Reject {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("payload rejected"))
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        // A single-row group forces the encoded payload into the failing
+        // sink during write. Use distinct words to exceed its I/O buffer.
+        let words = 0..(MAX_QUEUED_BATCH_BYTES / 4 + 1) as u32;
+        let batch = event_batch(words.flat_map(u32::to_le_bytes).collect());
+        let writer = parquet_writer::<EventsTable, _>(Reject, 1, false).unwrap();
+        let mut worker = Worker::start("reject", Box::new(writer), 4).unwrap();
+        let error = worker.write(batch).unwrap_err();
+        assert!(error.to_string().contains("payload rejected"), "{error}");
+        assert!(worker.handle.is_none());
     }
 
     #[test]

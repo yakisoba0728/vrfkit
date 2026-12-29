@@ -84,10 +84,17 @@ impl<T: Table, W: Write + Send> TableWriter<T, W> {
     where
         W: 'static,
     {
+        Self::with_queue(sink, 1)
+    }
+
+    pub(crate) fn with_queue(sink: W, capacity: usize) -> Result<Self, ExportError>
+    where
+        W: 'static,
+    {
         let mut writer = Self::new(sink)?;
         writer.encoder = writer
             .encoder
-            .threaded(T::FILE_NAME)
+            .threaded(T::FILE_NAME, capacity)
             .map_err(|e| e.at(T::FILE_NAME))?;
         Ok(writer)
     }
@@ -236,11 +243,22 @@ impl<T: Table, W: Write + Send> TableWriter<T, W> {
     }
 
     /// Complete the final batch and close the file, including the sink flush.
-    pub fn finish(mut self) -> Result<FileStats, ExportError> {
+    pub fn finish(self) -> Result<FileStats, ExportError> {
+        self.finish_while(|| Ok(())).map(|(stats, ())| stats)
+    }
+
+    pub(crate) fn finish_while<R>(
+        mut self,
+        next: impl FnOnce() -> Result<R, ExportError>,
+    ) -> Result<(FileStats, R), ExportError> {
         self.ready()?;
         self.submit()?;
         drop(self.columns);
-        self.encoder.finish().map_err(|e| e.at(T::FILE_NAME))
+        let (stats, rest) = self
+            .encoder
+            .finish_while(next)
+            .map_err(|e| e.at(T::FILE_NAME))?;
+        Ok((stats, rest?))
     }
 
     /// Alias for [Self::finish].
@@ -250,6 +268,26 @@ impl<T: Table, W: Write + Send> TableWriter<T, W> {
 
     /// Join any background encoder without publishing a footer.
     pub fn abort(self) {}
+}
+
+const _: () = assert!(MovementTable::MAX_BUFFERED_BYTES == 0);
+
+impl<W: Write + Send> MovementWriter<W> {
+    /// Dense movement has no variable payload. Arrow handles row-group cuts,
+    /// so reserve and copy each column once for every contiguous input span.
+    pub(crate) fn push_moves(&mut self, mut rows: &[MovementRecord]) -> Result<(), ExportError> {
+        self.ready()?;
+        while !rows.is_empty() {
+            let n = rows.len().min(self.batch_limit - self.buffered);
+            self.columns.extend(&rows[..n]);
+            self.buffered += n;
+            if self.buffered == self.batch_limit {
+                self.submit()?;
+            }
+            rows = &rows[n..];
+        }
+        Ok(())
+    }
 }
 
 impl<W: Write + Send> EventWriter<W> {
