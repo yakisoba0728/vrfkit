@@ -293,8 +293,10 @@ impl<'a> BitReader<'a> {
     /// Callers mask off any padding in the last word.
     #[inline]
     fn load_u64(&self, byte: usize) -> u64 {
-        match self.data.get(byte..).and_then(<[u8]>::first_chunk::<8>) {
-            Some(chunk) => u64::from_le_bytes(*chunk),
+        // A fixed range lets the hot path check just its end. The byte
+        // position is within a slice, so adding eight fits in usize.
+        match self.data.get(byte..byte + 8) {
+            Some(chunk) => u64::from_le_bytes(chunk.try_into().expect("eight-byte range")),
             None => load_u64_padded(self.data, byte),
         }
     }
@@ -454,11 +456,11 @@ impl<'a> BitReader<'a> {
         let start = self.position();
         let abs = self.cursor;
         let word = self.load_u64((abs >> 3) as usize) >> (abs & 7);
-        // The first clear continuation bit ends the integer. With all four
-        // set, u32::trailing_zeros returns 32 and we need a fifth byte.
-        let stops = !(word as u32) & 0x0101_0101;
-        let bytes = stops.trailing_zeros() / 8 + 1;
-        let bits = u64::from(bytes) * 8;
+        // A stop at bit 32 keeps the scan nonzero even when all four
+        // groups continue. The fifth byte is checked separately below.
+        let stops = (!word & 0x0101_0101) | (1 << 32);
+        let width = stops.trailing_zeros() + 8;
+        let bits = u64::from(width);
         let remaining = self.bits_remaining();
         if bits > remaining {
             // No bit outside the logical window can end a complete byte.
@@ -474,6 +476,7 @@ impl<'a> BitReader<'a> {
             | ((word >> 2) & (0x7F << 7))
             | ((word >> 3) & (0x7F << 14))
             | ((word >> 4) & (0x7F << 21));
+        let bytes = width / 8;
         if bytes < MAX_INT_PACKED_BYTES {
             return Ok((low & ((1u64 << (7 * bytes)) - 1)) as u32);
         }
@@ -594,11 +597,10 @@ impl<'a> BitReader<'a> {
     #[inline]
     fn try_small_vector(&mut self) -> Option<([i64; 3], bool)> {
         let abs = self.cursor;
-        let (low, rest) = self
-            .data
-            .get((abs >> 3) as usize..)?
-            .split_first_chunk::<8>()?;
-        let high = rest.first_chunk::<2>()?;
+        let byte = (abs >> 3) as usize;
+        let window = self.data.get(byte..byte + 10)?;
+        let low = window.first_chunk::<8>()?;
+        let high = window.last_chunk::<2>()?;
         let offset = (abs & 7) as u32;
         let low = u64::from_le_bytes(*low);
         let header = (low >> offset) as u32;
