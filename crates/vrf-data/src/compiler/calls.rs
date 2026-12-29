@@ -1,13 +1,13 @@
 //! ClassNetCache methods and instance support declarations.
 
 use super::{
-    Row, Tables, emit_rows, index,
+    Row, Strings, Tables, emit_packed, index, intern_slice,
     reflection::{layout, scalar},
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
-fn instance(r: &Row<'_>) -> String {
+fn instance(r: &Row<'_>, strings: &mut Strings) -> String {
     let name = r.required(0);
     let context = r.required(2);
     let source = match r.required(1) {
@@ -19,12 +19,21 @@ fn instance(r: &Row<'_>) -> String {
         "map" => "MapTargeting",
         _ => panic!("{}:{}: invalid instance mode", r.path, r.line),
     };
-    format!("Instance {{name:{name:?},context:{context:?},source:InstanceSource::{source}}}")
+    format!(
+        "PackedInstance {{name:{},context:{},source:InstanceSource::{source}}}",
+        strings.intern(name),
+        strings.intern(context)
+    )
 }
 
 type Parameters<'a> = BTreeMap<(&'a str, u32, u32), u64>;
 
-fn parameters<'a>(t: &Tables<'a>, out: &mut String, inst: bool) -> Parameters<'a> {
+fn parameters<'a>(
+    t: &Tables<'a>,
+    out: &mut String,
+    strings: &mut Strings,
+    inst: bool,
+) -> Parameters<'a> {
     let (stem, ty) = if inst {
         ("instance_parameters", "InstanceParameter")
     } else {
@@ -43,14 +52,15 @@ fn parameters<'a>(t: &Tables<'a>, out: &mut String, inst: bool) -> Parameters<'a
             *entry |= r.mask;
         }
     }
-    emit_rows(out, &name, ty, rows, |r| {
+    emit_packed(out, &name, ty, rows, |r| {
         let (h, n) = r.slot(2, 1);
         let field = r.required(3);
         let crc = r.nonzero(4);
         let kind = r.required(5);
         let common = format!(
-            "group:{:?},slots:{n},handle:{h},name:{field:?},compatible_checksum:{crc},coverage:{}",
-            r.text(0),
+            "group:{},slots:{n},handle:{h},name:{},compatible_checksum:{crc},coverage:{}",
+            strings.intern(r.text(0)),
+            strings.intern(field),
             r.coverage()
         );
         if inst {
@@ -98,7 +108,7 @@ fn parameters<'a>(t: &Tables<'a>, out: &mut String, inst: bool) -> Parameters<'a
     available
 }
 
-fn shape(r: &Row<'_>, params: &Parameters<'_>, function: &str) -> String {
+fn shape(r: &Row<'_>, params: &Parameters<'_>, function: &str, strings: &mut Strings) -> String {
     let i = r.cells.len() - 4;
     let body = match r.text(i + 2) {
         "zero" => "ZeroBits",
@@ -126,12 +136,13 @@ fn shape(r: &Row<'_>, params: &Parameters<'_>, function: &str) -> String {
         bits |= 1 << h;
     }
     format!(
-        "parameters:Some(ParameterGroup {{ path:{path:?},slots:{slots} }}),body:Body::{body},transmitted:{bits}"
+        "parameters:Some(({}, {slots})),body:Body::{body},transmitted:{bits}",
+        strings.intern(path)
     )
 }
 
-fn methods(t: &Tables<'_>, out: &mut String, inst: bool) {
-    let params = parameters(t, out, inst);
+fn methods(t: &Tables<'_>, out: &mut String, strings: &mut Strings, inst: bool) {
+    let params = parameters(t, out, strings, inst);
     let (stem, ty) = if inst {
         ("instance_methods", "InstanceMethod")
     } else {
@@ -139,9 +150,9 @@ fn methods(t: &Tables<'_>, out: &mut String, inst: bool) {
     };
     let rows = &t[stem];
     let name = stem.to_ascii_uppercase();
-    emit_rows(out, &name, ty, rows, |r| {
+    emit_packed(out, &name, ty, rows, |r| {
         let (receiver, handle, slots, label, crc, owner) = if inst {
-            (3, 5, 4, 6, 7, format!("instance:{}", instance(r)))
+            (3, 5, 4, 6, 7, format!("instance:{}", instance(r, strings)))
         } else {
             (1, 2, 4, 0, 3, format!("component:{}", r.component(5)))
         };
@@ -150,9 +161,11 @@ fn methods(t: &Tables<'_>, out: &mut String, inst: bool) {
         let method = r.required(label);
         r.require(path.ends_with("_ClassNetCache"), "invalid method receiver");
         format!(
-            "{owner},receiver:{path:?},handle:{h},slots:{n},name:{method:?},compatible_checksum:{},{},coverage:{}",
+            "{owner},receiver:{},handle:{h},slots:{n},name:{},compatible_checksum:{},{},coverage:{}",
+            strings.intern(path),
+            strings.intern(method),
             r.nonzero(crc),
-            shape(r, &params, method),
+            shape(r, &params, method, strings),
             r.coverage()
         )
     });
@@ -182,14 +195,15 @@ fn methods(t: &Tables<'_>, out: &mut String, inst: bool) {
     }
 }
 
-fn instances(t: &Tables<'_>, out: &mut String) {
+fn instances(t: &Tables<'_>, out: &mut String, strings: &mut Strings) {
     let values = &t["instance_values"];
     let known: BTreeMap<_, _> = values
         .iter()
         .enumerate()
         .map(|(i, r)| (r.nonzero(0), i))
         .collect();
-    emit_rows(out, "INSTANCE_VALUES", "InstanceValue", values, |r| {
+    let mut width_pool = Vec::new();
+    emit_packed(out, "INSTANCE_VALUES", "InstanceValue", values, |r| {
         let field = r.required(1);
         let fp = r.optional(2);
         r.require(
@@ -214,10 +228,19 @@ fn instances(t: &Tables<'_>, out: &mut String) {
             r.require(widths == [r.number(width)], "code width mismatch");
         }
         format!(
-            "compatible_checksum:{},name:{field:?},spelling_crc:{fp:?},layout:{layout},child_checksum:{child:?},child_type:{cpp:?},widths:&{widths:?}",
-            r.num(0)
+            "compatible_checksum:{},name:{},spelling_crc:{fp:?},layout:{layout},child_checksum:{child:?},child_type:{},widths:{}",
+            r.num(0),
+            strings.intern(field),
+            strings.optional(cpp),
+            intern_slice(&mut width_pool, widths)
         )
     });
+    writeln!(
+        out,
+        "static WIDTHS: [u32;{}] = {width_pool:?};",
+        width_pool.len()
+    )
+    .unwrap();
     index(
         out,
         "INSTANCE_VALUES_BY_CRC",
@@ -227,8 +250,9 @@ fn instances(t: &Tables<'_>, out: &mut String) {
     let mut used = BTreeSet::new();
     let mut bindings = Vec::new();
     let mut row_index = 0;
-    emit_rows(out, "INSTANCE_PROPERTIES", "InstanceProperty", props, |r| {
-        let instance = instance(r);
+    let mut fields = Vec::new();
+    emit_packed(out, "INSTANCE_PROPERTIES", "InstanceProperty", props, |r| {
+        let instance = instance(r, strings);
         let support = r.group(3, false);
         let slots = r.nonzero(4);
         let mut handles = Vec::new();
@@ -251,7 +275,9 @@ fn instances(t: &Tables<'_>, out: &mut String) {
         }
         row_index += 1;
         format!(
-            "instance:{instance},support:{support:?},slots:{slots},fields:&{handles:?},coverage:{}",
+            "instance:{instance},support:{},slots:{slots},fields:{},coverage:{}",
+            strings.intern(support),
+            intern_slice(&mut fields, handles),
             r.coverage()
         )
     });
@@ -260,11 +286,26 @@ fn instances(t: &Tables<'_>, out: &mut String) {
         "INSTANCE_PROPERTIES_BY_NAME",
         props.iter().map(|r| r.text(0)),
     );
-    out.push_str("pub static INSTANCE_BINDINGS: &[InstanceBinding] = &[\n");
+    writeln!(
+        out,
+        "static INSTANCE_FIELDS: [(u32,u32);{}] = {fields:?};",
+        fields.len()
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "static INSTANCE_BINDINGS_DATA: [PackedInstanceBinding;{}] = [",
+        bindings.len()
+    )
+    .unwrap();
     for &(row, handle, value) in &bindings {
-        writeln!(out, "InstanceBinding {{ group:&INSTANCE_PROPERTIES[{row}], handle:{handle}, value:&INSTANCE_VALUES[{value}] }},").unwrap();
+        writeln!(
+            out,
+            "PackedInstanceBinding {{ group:{row}, handle:{handle}, value:{value} }},"
+        )
+        .unwrap();
     }
-    out.push_str("];\n");
+    out.push_str("];\npub static INSTANCE_BINDINGS: &[InstanceBinding] = &crate::pool::expanded!(INSTANCE_BINDINGS_DATA);\n");
     index(
         out,
         "INSTANCE_BINDINGS_BY_KEY",
@@ -274,8 +315,8 @@ fn instances(t: &Tables<'_>, out: &mut String) {
     );
 }
 
-pub(super) fn emit(t: &Tables<'_>, out: &mut String) {
-    methods(t, out, false);
-    methods(t, out, true);
-    instances(t, out);
+pub(super) fn emit(t: &Tables<'_>, out: &mut String, strings: &mut Strings) {
+    methods(t, out, strings, false);
+    methods(t, out, strings, true);
+    instances(t, out, strings);
 }

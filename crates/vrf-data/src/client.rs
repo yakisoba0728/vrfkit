@@ -2,7 +2,13 @@
 //! Actor opens, references and measured group sizes each have their own coverage.
 //! Gameplay joins packet rows to these facts using the complete class path.
 
-use crate::{BuildId, BuildMask, Catalog, Scope};
+mod packed;
+
+use crate::{
+    BuildId, BuildMask, Catalog, Scope,
+    pool::{SliceRef, StrRef, cached_slice},
+};
+use packed::*;
 
 pub const CLIENT_BUILD: Option<&str> = None;
 
@@ -153,11 +159,11 @@ pub struct Body {
 
 impl Agent {
     pub const fn codename(self) -> &'static str {
-        BODIES[self as usize].codename
+        BODIES_DATA[self as usize].codename.get()
     }
 
     pub const fn character_class(self) -> &'static str {
-        BODIES[self as usize].path
+        BODIES_DATA[self as usize].path.get()
     }
 
     pub fn from_character_class(path: &str) -> Option<Self> {
@@ -192,7 +198,10 @@ impl Spec {
     }
 
     pub fn measurements(&self) -> &'static [Measurement] {
-        &MEASUREMENTS[usize::from(self.first)..usize::from(self.end)]
+        if self.first == self.end {
+            return &[];
+        }
+        SliceRef(self.first, self.end).get(cached_slice!(MEASUREMENTS_DATA, Measurement))
     }
 
     /// Return a unique value. A repeated supplementary metric has no single value.
@@ -204,32 +213,32 @@ impl Spec {
 }
 
 pub fn specs() -> &'static [Spec] {
-    CLASSES
+    cached_slice!(CLASSES_DATA, Spec)
 }
 
 pub fn tuning() -> &'static [Tuning] {
-    TUNING
+    cached_slice!(TUNING_DATA, Tuning)
 }
 
 pub fn body(path: &str) -> Option<&'static Body> {
-    BODIES
-        .binary_search_by_key(&path, |r| r.path)
+    BODIES_DATA
+        .binary_search_by(|r| r.path.cmp(path))
         .ok()
-        .map(|i| &BODIES[i])
+        .map(|i| &cached_slice!(BODIES_DATA, Body)[i])
 }
 
 pub fn lookup(path: &str) -> Option<&'static Spec> {
-    CLASSES
-        .binary_search_by_key(&path, |r| r.path)
+    CLASSES_DATA
+        .binary_search_by(|r| r.path.cmp(path))
         .ok()
-        .map(|i| &CLASSES[i])
+        .map(|i| &specs()[i])
 }
 
 pub fn lookup_tuning(table: &str, key: &str) -> Option<&'static Tuning> {
-    TUNING
-        .binary_search_by_key(&(table, key), |r| (r.table, r.key))
+    TUNING_DATA
+        .binary_search_by(|r| r.table.cmp(table).then_with(|| r.key.cmp(key)))
         .ok()
-        .map(|i| &TUNING[i])
+        .map(|i| &tuning()[i])
 }
 
 /// Require both role fields and the exact group size in the live schema.

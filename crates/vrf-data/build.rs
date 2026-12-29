@@ -2,8 +2,12 @@
 
 //! Compile the explicit runtime manifest. Test declarations are never inputs.
 
+#[path = "src/checksum.rs"]
+pub mod checksum;
 #[path = "src/compiler/mod.rs"]
 mod compiler;
+#[path = "src/enums/facts.rs"]
+pub mod enum_facts;
 #[path = "src/field.rs"]
 pub mod field;
 #[path = "src/key.rs"]

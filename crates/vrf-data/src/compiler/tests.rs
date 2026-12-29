@@ -16,6 +16,37 @@ fn compiler_is_reproducible_and_only_reads_the_runtime_manifest() {
     }
 }
 
+#[test]
+fn pools_reuse_exact_ranges_and_reject_truncation() {
+    let mut strings = Strings::default();
+    let first = strings.intern(" Character ");
+    assert_ne!(strings.intern("Character"), first);
+    assert_eq!(strings.intern(" Character "), first);
+    assert_eq!(strings.bytes, " Character Character");
+    let limit = 1 << Strings::LENGTH_BITS;
+    strings.intern(&"x".repeat(limit - 1));
+    assert!(catch_unwind(|| Strings::default().intern(&"x".repeat(limit))).is_err());
+    assert!(catch_unwind(|| Strings::default().intern("\u{e9}")).is_err());
+    assert!(
+        catch_unwind(|| {
+            let mut full = Strings {
+                bytes: "x".repeat(1 << (32 - Strings::LENGTH_BITS)),
+                ..Strings::default()
+            };
+            full.intern("y");
+        })
+        .is_err()
+    );
+
+    let mut pool = Vec::new();
+    let list = intern_slice(&mut pool, vec![7, 1, 7]);
+    assert_eq!(intern_slice(&mut pool, vec![7, 1, 7]), list);
+    assert_eq!(intern_slice(&mut pool, vec![1, 7]), "SliceRef(1,3)");
+    assert_eq!(intern_slice(&mut pool, vec![]), "SliceRef(0,0)");
+    assert_eq!(pool, [7, 1, 7]);
+    assert!(catch_unwind(|| intern_slice(&mut vec![0; usize::from(u16::MAX)], vec![1])).is_err());
+}
+
 fn rejected(input: &Input, text: &str) {
     assert!(
         catch_unwind(|| parse(input, text)).is_err(),
@@ -97,11 +128,13 @@ fn masks_counts_and_scalar_types_have_closed_domains() {
 fn client_and_wire_cross_checks_fail_before_emitting_bad_descriptors() {
     let mut data = tables();
     data.get_mut("classes").unwrap()[0].cells[8] = "12@BBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
-    assert!(catch_unwind(|| client::emit(&data)).is_err());
+    assert!(catch_unwind(|| client::emit(&data, &mut Strings::default())).is_err());
     data.get_mut("members").unwrap()[0].cells[0] = "1";
-    assert!(catch_unwind(|| reflection::emit(&data)).is_err());
+    assert!(catch_unwind(|| reflection::emit(&data, &mut Strings::default())).is_err());
     data.get_mut("methods").unwrap()[0].cells[8] = "0,0";
-    assert!(catch_unwind(|| calls::emit(&data, &mut String::new())).is_err());
+    assert!(
+        catch_unwind(|| calls::emit(&data, &mut String::new(), &mut Strings::default())).is_err()
+    );
 }
 
 #[test]
@@ -110,7 +143,10 @@ fn asset_names_and_quantities_must_be_well_formed() {
     let original = data["measurements"][0].cells[3];
     for bad in ["NaN", "inf", "-0", "+2", "01", "1.", ".25", "1e20", "1.0.0"] {
         data.get_mut("measurements").unwrap()[0].cells[3] = bad;
-        assert!(catch_unwind(|| client::emit(&data)).is_err(), "{bad}");
+        assert!(
+            catch_unwind(|| client::emit(&data, &mut Strings::default())).is_err(),
+            "{bad}"
+        );
     }
     data.get_mut("measurements").unwrap()[0].cells[3] = original;
     for bad in [
@@ -121,7 +157,10 @@ fn asset_names_and_quantities_must_be_well_formed() {
         "/Game/../A",
     ] {
         data.get_mut("measurements").unwrap()[0].cells[4] = bad;
-        assert!(catch_unwind(|| client::emit(&data)).is_err(), "{bad}");
+        assert!(
+            catch_unwind(|| client::emit(&data, &mut Strings::default())).is_err(),
+            "{bad}"
+        );
     }
     let row = &mut data.get_mut("arguments").unwrap()[0];
     for bad in [

@@ -1,4 +1,4 @@
-use super::{Row, Tables, emit_rows, index};
+use super::{Row, Strings, Tables, emit_packed, emit_rows, index};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) fn scalar(r: &Row<'_>, kind: &str) -> String {
@@ -57,13 +57,13 @@ fn field<'a>(r: &Row<'a>) -> (&'a str, u32) {
     }
 }
 
-fn bindings(t: &Tables<'_>, out: &mut String) {
+fn bindings(t: &Tables<'_>, out: &mut String, strings: &mut Strings) {
     let spellings: BTreeSet<_> = t["spellings"].iter().map(|r| r.nonzero(0)).collect();
     for stem in ["analytics", "arrays", "properties"] {
         let name = stem.to_ascii_uppercase();
         let rows = &t[stem];
         let mut slots = BTreeMap::new();
-        emit_rows(out, &name, "Binding", rows, |r| {
+        emit_packed(out, &name, "Binding", rows, |r| {
             let crc = r.nonzero(0);
             let label = r.required(1);
             let encoding = r.required(2);
@@ -102,8 +102,9 @@ fn bindings(t: &Tables<'_>, out: &mut String) {
                 );
                 let (h, n) = r.slot(9, 10);
                 format!(
-                    "Some(Argument {{ function_checksum:{},group:{path:?},handle:{h},slots:{n} }})",
-                    r.nonzero(7)
+                    "Some(PackedArgument {{ function_checksum:{},group:{},handle:{h},slots:{n} }})",
+                    r.nonzero(7),
+                    strings.intern(path)
                 )
             } else {
                 r.require(
@@ -126,7 +127,9 @@ fn bindings(t: &Tables<'_>, out: &mut String) {
                 format!("Layout::Scalar({})", scalar(r, encoding))
             };
             format!(
-                "compatible_checksum:{crc}, name:{label:?}, layout:{layout}, receiver:{receiver:?}, component:{component}, handle:{handle}, slots:{count}, argument:{argument}, coverage:{}",
+                "compatible_checksum:{crc}, name:{}, layout:{layout}, receiver:{}, component:{component}, handle:{handle}, slots:{count}, argument:{argument}, coverage:{}",
+                strings.intern(label),
+                strings.intern(receiver),
                 r.coverage()
             )
         });
@@ -148,7 +151,7 @@ fn bindings(t: &Tables<'_>, out: &mut String) {
     }
 }
 
-fn members(t: &Tables<'_>, out: &mut String) {
+fn members(t: &Tables<'_>, out: &mut String, strings: &mut Strings) {
     let rows = &t["members"];
     let roots: BTreeSet<_> = t["arrays"].iter().map(|r| r.num(0)).collect();
     let children: BTreeSet<_> = rows
@@ -156,7 +159,7 @@ fn members(t: &Tables<'_>, out: &mut String) {
         .filter(|r| r.text(6) == "array")
         .map(|r| (r.num(0), r.num(3)))
         .collect();
-    emit_rows(out, "MEMBERS", "Member", rows, |r| {
+    emit_packed(out, "MEMBERS", "Member", rows, |r| {
         let (root, parent, relative, crc) =
             (r.nonzero(0), r.nonzero(1), r.nonzero(2), r.nonzero(3));
         r.require(
@@ -181,8 +184,10 @@ fn members(t: &Tables<'_>, out: &mut String) {
                 "inconsistent enum width",
             );
         }
+        let repeated = strings.optional(repeated);
         format!(
-            "root:{root},parent:{parent},relative_handle:{relative},compatible_checksum:{crc},name:{name:?},spelling_crc:{fp:?},layout:{},repeated_type:{repeated:?},enum_width:{width:?},coverage:{}",
+            "root:{root},parent:{parent},relative_handle:{relative},compatible_checksum:{crc},name:{},spelling_crc:{fp:?},layout:{},repeated_type:{repeated},enum_width:{width:?},coverage:{}",
+            strings.intern(name),
             layout(r, r.text(6)),
             r.coverage()
         )
@@ -216,10 +221,10 @@ fn members(t: &Tables<'_>, out: &mut String) {
     );
 }
 
-fn ground(t: &Tables<'_>, out: &mut String) {
+fn ground(t: &Tables<'_>, out: &mut String, strings: &mut Strings) {
     let mut sizes = BTreeSet::new();
     let mut slots = BTreeMap::new();
-    emit_rows(
+    emit_packed(
         out,
         "GROUND_SOURCES",
         "GroundSource",
@@ -239,7 +244,8 @@ fn ground(t: &Tables<'_>, out: &mut String) {
             *slot |= r.mask;
             sizes.insert(n);
             format!(
-                "receiver:{path:?},handle:{h},slots:{n},coverage:{}",
+                "receiver:{},handle:{h},slots:{n},coverage:{}",
+                strings.intern(path),
                 r.coverage()
             )
         },
@@ -249,7 +255,7 @@ fn ground(t: &Tables<'_>, out: &mut String) {
         "SOURCES_BY_KEY",
         t["ground_sources"].iter().map(|r| (r.text(0), r.num(1))),
     );
-    emit_rows(out, "GROUND", "Ground", &t["ground"], |r| {
+    emit_packed(out, "GROUND", "Ground", &t["ground"], |r| {
         let (h, n) = r.slot(1, 0);
         r.require(sizes.contains(&n), "ground member without source");
         let member = r.required(4);
@@ -277,8 +283,8 @@ fn ground(t: &Tables<'_>, out: &mut String) {
             "invalid fragment member",
         );
         format!(
-            "slots:{n},handle:{h},name:{:?},compatible_checksum:{},kind:GroundKind::{member},coverage:{}",
-            r.required(2),
+            "slots:{n},handle:{h},name:{},compatible_checksum:{},kind:GroundKind::{member},coverage:{}",
+            strings.intern(r.required(2)),
             r.nonzero(3),
             r.coverage()
         )
@@ -294,17 +300,17 @@ fn reward_key(r: &Row<'_>) -> [u32; 5] {
     [1, 2, 3, 4, 5].map(|i| r.num(i))
 }
 
-pub(super) fn emit(t: &Tables<'_>) -> String {
+pub(super) fn emit(t: &Tables<'_>, strings: &mut Strings) -> String {
     let mut out = String::new();
-    bindings(t, &mut out);
-    members(t, &mut out);
-    ground(t, &mut out);
-    emit_rows(&mut out, "LABELS", "Label", &t["labels"], |r| {
+    bindings(t, &mut out, strings);
+    members(t, &mut out, strings);
+    ground(t, &mut out, strings);
+    emit_packed(&mut out, "LABELS", "Label", &t["labels"], |r| {
         format!(
-            "compatible_checksum:{},raw:{},observed_behavior:{:?},coverage:{}",
+            "compatible_checksum:{},raw:{},observed_behavior:{},coverage:{}",
             r.nonzero(0),
             r.num(1),
-            r.required(2),
+            strings.intern(r.required(2)),
             r.coverage()
         )
     });
@@ -313,7 +319,7 @@ pub(super) fn emit(t: &Tables<'_>) -> String {
         "LABELS_BY_KEY",
         t["labels"].iter().map(|r| (r.num(0), r.num(1))),
     );
-    emit_rows(
+    emit_packed(
         &mut out,
         "REWARD_SHAPES",
         "RewardShape",
@@ -325,8 +331,8 @@ pub(super) fn emit(t: &Tables<'_>) -> String {
                 "invalid reward source or strategy",
             );
             format!(
-                "name:{:?},key:{key:?},coverage:{}",
-                r.required(0),
+                "name:{},key:{key:?},coverage:{}",
+                strings.intern(r.required(0)),
                 r.coverage()
             )
         },

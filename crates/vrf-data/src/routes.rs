@@ -4,6 +4,7 @@
 
 mod codes;
 mod facts;
+mod packed;
 mod select;
 use crate::{BuildId, BuildMask, Catalog, DeclarationKey, DeclarationKind, Scope};
 pub use codes::Codes;
@@ -82,7 +83,7 @@ impl Route {
 
     pub fn admission(self, build: BuildId, scope: Scope) -> &'static Admission {
         let offset = build.index() * 2 + usize::from(scope == Scope::Checkpoint);
-        &PROFILES[usize::from(PLANS[self as usize][offset])]
+        packed::admission(self as usize, offset)
     }
 }
 
@@ -92,4 +93,4 @@ impl Catalog {
     }
 }
 
-include!(concat!(env!("OUT_DIR"), "/routes.rs"));
+use packed::COVERAGE;
