@@ -107,6 +107,47 @@ class Privacy(unittest.TestCase):
             for bad in (schema[8:], schema.replace("3", "4"), schema[:-1] + "b", "More" + schema):
                 self.assertEqual(audit.scan_file("src.rs", bad.encode()), [audit.Finding(1, "uuid", 1)])
 
+    def test_ipc_exceptions_require_the_exact_schema_at_its_own_path(self):
+        folder = "crates/vrf-export/src/ipc/"
+        for stem, fragments in (("actors", 2), ("fields", 1), ("checkpoint_actors", 1),
+                                ("checkpoint_fields", 1)):
+            name = folder + stem + ".b64"
+            data = (audit.ROOT / name).read_bytes()
+            with self.subTest(schema=stem):
+                self.assertEqual(audit.scan_file(name, data), [])
+                other = folder + ("fields" if stem == "actors" else "actors") + ".b64"
+                expected = ["binary-dump"] + ["puuid"] * fragments
+                self.assertCountEqual([i.rule for i in audit.scan_file(other, data)], expected)
+                changed = (b"B" if data.startswith(b"A") else b"A") + data[1:]
+                self.assertIn(audit.Finding(1, "binary-dump", 1), audit.scan_file(name, changed))
+                self.assertIn(audit.Finding(1, "binary-dump", 2), audit.scan_file(name, data * 2))
+                self.assertIn(audit.Finding(1, "puuid", 2), audit.scan_file(name, data + b"aB3_" * 19))
+
+    def test_rust_literal_exceptions_bind_source_context_and_occurrence(self):
+        for name, rule, count in (
+            ("crates/vrf-data/tests/contract/catalog.rs", "uuid", 1),
+            ("crates/vrf-data/tests/contract/declarations.rs", "uuid", 1),
+            ("crates/vrf-net/src/transform/tables.rs", "uuid", 48),
+            ("crates/vrfkit/tests/contract/reports.rs", "replay", 3),
+        ):
+            with self.subTest(source=name):
+                data = (audit.ROOT / name).read_bytes()
+                self.assertEqual(audit.scan_file(name, data), [])
+                self.assertEqual([i.rule for i in audit.scan_file("other.rs", data)], [rule] * count)
+                _, offset, value = next(audit._hits(data.decode()))
+                line = data[:offset].count(b"\n") + 1
+                literal = value.encode()
+                replacement = b"f" if literal[:1] != b"f" else b"e"
+                changed = data.replace(literal, replacement + literal[1:], 1)
+                self.assertIn(audit.Finding(1, rule, line), audit.scan_file(name, changed))
+                self.assertEqual(audit.scan_file(name, literal), [audit.Finding(1, rule, 1)])
+                self.assertEqual(audit.scan_file(name, literal + b"\n" + data), [audit.Finding(1, rule, 1)])
+                extra = literal + b"\n/" + b"home/account/work\n" + b"aB3_" * 19
+                last = data.count(b"\n") + 1
+                self.assertEqual(audit.scan_file(name, data + extra), [
+                    audit.Finding(1, rule, last), audit.Finding(1, "private-path", last + 1),
+                    audit.Finding(1, "puuid", last + 2)])
+
     def test_real_index_including_deleted_file_and_non_ascii_column(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

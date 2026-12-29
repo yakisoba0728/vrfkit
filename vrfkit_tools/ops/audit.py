@@ -156,6 +156,45 @@ def _hits(text: str) -> Iterator[tuple[str, int, str]]:
             yield rule, match.start(), value
 
 
+# The four portable Arrow schemas contain no record batches. Pin the entire
+# file, including the final LF, since PUUID-shaped fragments overlap the dump.
+_IPC_SCHEMAS = {
+    "crates/vrf-export/src/ipc/actors.b64":
+        "d1ba5ab9781ea384036e412b183c26d03db53bcfdc1aa3e0837d7e52195a1c9c",
+    "crates/vrf-export/src/ipc/checkpoint_actors.b64":
+        "8b7bd9b116f49cdff11cb35d628a50402966843ccd688443c4e562a5cc27fe08",
+    "crates/vrf-export/src/ipc/checkpoint_fields.b64":
+        "5da04e88eb0fdcae6f89fa9cb9942ae3f60bd8d5c1554edad1c067cef7d5fbc3",
+    "crates/vrf-export/src/ipc/fields.b64":
+        "1a710c8f73856a0368297bf6f94f591d6d4364432928ba5e43a7f32e25a88c1d",
+}
+
+# Pin complete source lines, in order, for two synthetic field names, the
+# 48 u128 rows of the fixed byte permutations and three rejected output names.
+_RUST_LITERALS = {
+    "crates/vrf-data/tests/contract/catalog.rs": (
+        "uuid", '"Effects_16_', "e2364005bb7c97197f75463afcd713ed04d3f4ea778df384f989d94764f34b72"),
+    "crates/vrf-data/tests/contract/declarations.rs": (
+        "uuid", 'let field = "Generated_', "e4a84eb0f6f6606d87d9c69f29e2d52c36855f23c5ca1467b19a875f1d8e2210"),
+    "crates/vrf-net/src/transform/tables.rs": (
+        "uuid", "0x", "68d35f6d27187549ce85f4af90b244ba430e04224b88186a10fff5b86006ee9e"),
+    "crates/vrfkit/tests/contract/reports.rs": (
+        "replay", "for bad in [", "ec5e1ad40bd86a9427e29fae881e80ace42fa4f930037006bfb843a7c279a417"),
+}
+
+
+def _reviewed_lines(name: str, data: bytes, text: str) -> set[tuple[str, int]]:
+    """Bind each exception to its rule and source line, even if a copy occurs earlier."""
+    if name in _IPC_SCHEMAS and hashlib.sha256(data).hexdigest() == _IPC_SCHEMAS[name]:
+        return {("binary-dump", 1), ("puuid", 1)}
+    if name in _RUST_LITERALS:
+        rule, prefix, expected = _RUST_LITERALS[name]
+        rows = {n: line for n, line in enumerate(text.split("\n"), 1) if line.lstrip().startswith(prefix)}
+        if hashlib.sha256("\n".join(rows.values()).encode()).hexdigest() == expected:
+            return {(rule, n) for n in rows}
+    return set()
+
+
 def _reviewed(name: str) -> Counter[tuple[str, str]]:
     # A single reviewed occurrence cannot excuse another occurrence, another
     # file, or a modified value. Keep local policy paths out of this source.
@@ -201,6 +240,7 @@ def scan_file(name: str, data: bytes, *, index: int = 1) -> list[Finding]:
     except UnicodeDecodeError:
         return issues + [Finding(index, "binary")]
     allowed = _reviewed(name)
+    reviewed_lines = _reviewed_lines(name, data, text)
     notice = Path(name).name in {"LICENSE", "NOTICE.md"} or name.startswith("dev/licenses/")
     pos, line = 0, 1
     for rule, offset, value in sorted(_hits(text), key=lambda item: item[1]):
@@ -212,7 +252,8 @@ def scan_file(name: str, data: bytes, *, index: int = 1) -> list[Finding]:
             continue
         line += text.count("\n", pos, offset)
         pos = offset
-        issues.append(Finding(index, rule, line))
+        if (rule, line) not in reviewed_lines:
+            issues.append(Finding(index, rule, line))
     return issues
 
 
