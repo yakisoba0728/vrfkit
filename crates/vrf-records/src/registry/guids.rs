@@ -5,22 +5,88 @@
 
 use super::Registry;
 use crate::policy::{Result, admit};
-use crate::{FxHashSet, NetGuid, NetGuidEntry, NetGuidRecord};
-use std::collections::hash_map::Entry;
+use crate::{FxHashMap, FxHashSet, NetGuid, NetGuidEntry, NetGuidRecord};
 use std::sync::Arc;
 
-pub(super) struct Mapping {
+// Store one row per GUID. Outer zero is the wire representation of no link.
+struct Mapping {
+    id: u32,
     path: Arc<str>,
-    outer: Option<NetGuid>,
+    outer: NetGuid,
 }
 
 impl Mapping {
-    fn entry(&self, net_guid: u32) -> NetGuidEntry<'_> {
+    fn entry(&self) -> NetGuidEntry<'_> {
         NetGuidEntry {
-            net_guid,
+            net_guid: self.id,
             path: &self.path,
-            outer_net_guid: self.outer.map(|guid| guid.0),
+            outer_net_guid: self.outer.is_valid().then_some(self.outer.0),
         }
+    }
+}
+
+/// Keep rows together for iteration and teardown. A 16-bit ID selects a
+/// page and an offset within that page. Only touched pages are allocated.
+/// Larger IDs use a sparse index so the page directory stays bounded.
+#[derive(Default)]
+pub(super) struct Guids {
+    entries: Vec<Mapping>,
+    sparse: FxHashMap<u32, u32>,
+    pages: Vec<Option<Box<[u32; 256]>>>,
+}
+
+impl Guids {
+    pub(super) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub(super) fn reserve(&mut self, extra: usize) {
+        self.entries.reserve_exact(extra);
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.entries.clear();
+        self.sparse.clear();
+        self.pages.clear();
+    }
+
+    #[inline]
+    fn position(&self, id: u32) -> Option<usize> {
+        if let Ok(low) = u16::try_from(id) {
+            let page = self.pages.get((low >> 8) as usize)?.as_ref()?;
+            Some(page[(low & 255) as usize] as usize)
+        } else {
+            Some(*self.sparse.get(&id)? as usize)
+        }
+    }
+
+    #[inline]
+    fn get(&self, id: u32) -> Option<&Mapping> {
+        self.entries.get(self.position(id)?)
+    }
+
+    #[inline]
+    fn get_mut(&mut self, id: u32) -> Option<&mut Mapping> {
+        let pos = self.position(id)?;
+        self.entries.get_mut(pos)
+    }
+
+    // A vacant u32 key implies fewer than 2^32 rows. The unassigned slot
+    // marker is beyond the last row until all possible keys are present.
+    fn push(&mut self, value: Mapping) {
+        let id = value.id;
+        let index = u32::try_from(self.entries.len()).expect("vacant GUID");
+        if let Ok(low) = u16::try_from(id) {
+            let page_index = (low >> 8) as usize;
+            if self.pages.len() <= page_index {
+                self.pages.resize_with(page_index + 1, || None);
+            }
+            let page = self.pages[page_index].get_or_insert_with(|| Box::new([u32::MAX; 256]));
+            page[(low & 255) as usize] = index;
+        } else {
+            self.sparse.insert(id, index);
+        }
+        self.entries.push(value);
     }
 }
 
@@ -43,12 +109,12 @@ impl Registry {
         path: impl AsRef<str> + Into<Arc<str>>,
         outer: Option<NetGuid>,
     ) -> Result<()> {
-        let outer = outer.filter(|g| g.is_valid());
+        let outer = outer.unwrap_or_default();
         let count = self.guids.len();
         let len = path.as_ref().len();
         let limit = self.limits.max_retained_string_bytes;
-        match self.guids.entry(net_guid) {
-            Entry::Vacant(place) => {
+        match self.guids.get_mut(net_guid) {
+            None => {
                 admit(
                     "NetGUID entries",
                     count.checked_add(1),
@@ -56,14 +122,14 @@ impl Registry {
                 )?;
                 self.usage.strings = self.usage.reprice(0, Some(len), limit)?;
                 self.usage.guid_bytes += len;
-                place.insert(Mapping {
+                self.guids.push(Mapping {
+                    id: net_guid,
                     path: path.into(),
                     outer,
                 });
                 self.changes.inserts = self.changes.inserts.wrapping_add(1);
             }
-            Entry::Occupied(mut place) => {
-                let value = place.get_mut();
+            Some(value) => {
                 // Repeated snapshot indices can refer to the very same
                 // long literal. No need to rescan those bytes.
                 let previous = value.path.as_ref();
@@ -85,22 +151,23 @@ impl Registry {
 
     #[must_use]
     pub fn guid_entry(&self, net_guid: u32) -> Option<NetGuidEntry<'_>> {
-        Some(self.guids.get(&net_guid)?.entry(net_guid))
+        Some(self.guids.get(net_guid)?.entry())
     }
 
     #[must_use]
     pub fn get_path_by_guid(&self, net_guid: u32) -> Option<&str> {
-        Some(&self.guids.get(&net_guid)?.path)
+        Some(&self.guids.get(net_guid)?.path)
     }
 
     #[must_use]
     pub fn get_path_arc_by_guid(&self, net_guid: u32) -> Option<Arc<str>> {
-        Some(Arc::clone(&self.guids.get(&net_guid)?.path))
+        Some(Arc::clone(&self.guids.get(net_guid)?.path))
     }
 
     #[must_use]
     pub fn get_outer_guid(&self, net_guid: u32) -> Option<NetGuid> {
-        self.guids.get(&net_guid)?.outer
+        let outer = self.guids.get(net_guid)?.outer;
+        outer.is_valid().then_some(outer)
     }
 
     #[must_use]
@@ -137,9 +204,9 @@ impl Registry {
         })
     }
 
-    /// Iterate borrowed registrations in unspecified map order.
+    /// Iterate borrowed registrations in unspecified order.
     pub fn iter_net_guids(&self) -> impl ExactSizeIterator<Item = NetGuidEntry<'_>> + Clone {
-        self.guids.iter().map(|(&id, entry)| entry.entry(id))
+        self.guids.entries.iter().map(Mapping::entry)
     }
 
     #[must_use]

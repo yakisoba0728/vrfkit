@@ -57,7 +57,7 @@ impl<'a> PacketSchema<'a> {
     /// Only an exact, case-sensitive group path is accepted.
     #[must_use]
     pub fn group(self, path: &str) -> Option<&'a NetFieldExportGroup> {
-        self.0.get_group_by_path(path).filter(|g| g.path == path)
+        self.0.exact_group(path)
     }
 
     /// The declared bound includes unpopulated handles.

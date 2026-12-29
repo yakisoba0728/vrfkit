@@ -4,9 +4,9 @@
 //! or publishing any change to the lookup indexes.
 
 use super::{Indexes, Registry};
-use crate::path::path_charge;
+use crate::path::GroupKeys;
 use crate::policy::{Result, admit};
-use crate::{NetFieldExport, NetFieldExportGroup, SchemaError};
+use crate::{CheckpointReadError, NetFieldExport, NetFieldExportGroup, SchemaError};
 use std::borrow::Cow;
 
 /// Empty fields with a nonzero slot count represent a wire declaration.
@@ -30,6 +30,7 @@ impl Incoming<'_> {
     }
 
     fn into_group(mut self) -> NetFieldExportGroup {
+        self.fields.reserve_exact(self.slots - self.fields.len());
         self.fields.resize_with(self.slots, || None);
         NetFieldExportGroup {
             path: self.path.into_owned(),
@@ -46,6 +47,7 @@ struct Admission {
     retire: bool,
     slots: usize,
     strings: usize,
+    keys: Option<GroupKeys>,
 }
 
 impl Registry {
@@ -80,6 +82,40 @@ impl Registry {
         })
     }
 
+    /// Snapshot declarations may not overwrite an active key, even through
+    /// an asymmetric alias. Observe only after that check and before quotas.
+    pub(crate) fn declare_checkpoint<E>(
+        &mut self,
+        path: Cow<'_, str>,
+        number: u32,
+        slots: u32,
+        observe: impl FnOnce(&str) -> std::result::Result<(), E>,
+    ) -> std::result::Result<usize, CheckpointReadError<E>> {
+        let keys = GroupKeys::new(&path);
+        if self.index.collides(&self.groups, number, &path, keys) {
+            return Err(SchemaError::CheckpointGroupCollision {
+                path: path.into_owned(),
+                path_name_index: number,
+            }
+            .into());
+        }
+        observe(&path).map_err(CheckpointReadError::Sink)?;
+        // Released lookups intentionally miss. Restore and resolve them with
+        // the regular registration rules, including merges and refusals.
+        if self.index.is_empty() && !self.groups.is_empty() {
+            return Ok(self.declare(path, number, slots)?);
+        }
+        let incoming = Incoming {
+            path,
+            number,
+            slots: slots as usize,
+            fields: Vec::new(),
+        };
+        let plan = self.admission(&self.index, &incoming, Some(keys))?;
+        self.install(incoming, plan);
+        Ok(plan.position)
+    }
+
     fn register(&mut self, incoming: Incoming<'_>) -> Result<usize> {
         if let Some(position) = self.index.number(incoming.number) {
             if incoming.redundant(&self.groups[position]) {
@@ -93,11 +129,11 @@ impl Registry {
             let mut index = Indexes::default();
             index.reserve(self.groups.len());
             for (pos, group) in self.groups.iter().enumerate() {
-                index.insert(pos, group);
+                index.insert(pos, group, GroupKeys::new(&group.path));
             }
             index
         });
-        let plan = self.admission(restored.as_ref().unwrap_or(&self.index), &incoming)?;
+        let plan = self.admission(restored.as_ref().unwrap_or(&self.index), &incoming, None)?;
         if let Some(index) = restored {
             self.index = index;
         }
@@ -105,9 +141,20 @@ impl Registry {
         Ok(plan.position)
     }
 
-    fn admission(&self, index: &Indexes, incoming: &Incoming<'_>) -> Result<Admission> {
-        let by_path = index.path(&incoming.path);
-        let by_number = index.number(incoming.number);
+    fn admission(
+        &self,
+        index: &Indexes,
+        incoming: &Incoming<'_>,
+        checked: Option<GroupKeys>,
+    ) -> Result<Admission> {
+        let (by_path, by_number) = if checked.is_some() {
+            (None, None)
+        } else {
+            (
+                index.path(&self.groups, &incoming.path),
+                index.number(incoming.number),
+            )
+        };
         if let (Some(p), Some(n)) = (by_path, by_number) {
             if p != n {
                 return Err(SchemaError::CrossedExportGroupIdentity {
@@ -158,10 +205,14 @@ impl Registry {
         // A later shrink may offset an earlier growth within one merge.
         let mut refund = 0;
         let mut cost = Some(0);
-        if previous.is_none() || retire {
-            cost = path_charge(&incoming.path);
+        let keys = (previous.is_none() || retire)
+            .then(|| checked.unwrap_or_else(|| GroupKeys::new(&incoming.path)));
+        if let Some(keys) = keys {
+            cost = keys.charge(&incoming.path);
             if let Some(group) = previous {
-                refund = path_charge(&group.path).expect("previously admitted spelling");
+                refund = GroupKeys::new(&group.path)
+                    .charge(&group.path)
+                    .expect("previously admitted spelling");
                 if !merge {
                     refund += group
                         .populated_fields()
@@ -187,13 +238,14 @@ impl Registry {
             retire,
             slots,
             strings,
+            keys,
         })
     }
 
     fn install(&mut self, incoming: Incoming<'_>, plan: Admission) {
         let pos = plan.position;
         if plan.retire {
-            self.index.retire(pos, &self.groups[pos]);
+            self.index.retire(pos, &self.groups);
             self.usage.retirements += 1;
         }
         if plan.merge {
@@ -219,8 +271,8 @@ impl Registry {
         } else {
             self.groups.push(incoming.into_group());
         }
-        if plan.retire || !plan.merge {
-            self.index.insert(pos, &self.groups[pos]);
+        if let Some(keys) = plan.keys {
+            self.index.insert(pos, &self.groups[pos], keys);
         }
         self.usage.slots = plan.slots;
         self.usage.strings = plan.strings;
@@ -282,10 +334,10 @@ mod tests {
                 slots: bound,
                 fields: Vec::new(),
             };
-            assert!(registry.admission(&registry.index, &request).is_ok());
+            assert!(registry.admission(&registry.index, &request, None).is_ok());
             request.slots += 1;
             assert_eq!(
-                registry.admission(&registry.index, &request).err(),
+                registry.admission(&registry.index, &request, None).err(),
                 Some(SchemaError::ResourceLimit {
                     resource: "slots in one export group",
                     requested: bound + 1,

@@ -4,7 +4,7 @@
 //! leaf is a terminal result, since a shorter stem could select another type.
 
 use super::Registry;
-use crate::path::with_key;
+use crate::path::{with_bytes, with_key};
 use crate::{CLASS_NET_CACHE_SUFFIX, NetFieldExportGroup, has_path_separator};
 
 impl Registry {
@@ -14,7 +14,15 @@ impl Registry {
         suffixes
             .iter()
             .filter(|tail| tail.len() <= room)
-            .find_map(|tail| with_key([stem, tail, ""], |candidate| self.index.leaf(candidate)))
+            .find_map(|tail| {
+                if tail.is_empty() {
+                    self.index.leaf(&self.groups, stem.as_bytes())
+                } else {
+                    with_bytes([stem, tail], |candidate| {
+                        self.index.leaf(&self.groups, candidate)
+                    })
+                }
+            })
     }
 
     /// Look up a bare leaf, then the component and Blueprint spellings.
@@ -27,7 +35,10 @@ impl Registry {
         {
             return None;
         }
-        let position = self.first_leaf(bare_name, &["", "Component", "_C"])??;
+        let position = self
+            .index
+            .leaf(&self.groups, bare_name.as_bytes())
+            .or_else(|| self.first_leaf(bare_name, &["Component", "_C"]))??;
         self.groups.get(position)
     }
 
@@ -83,17 +94,8 @@ impl Registry {
                     return Some(select(candidate, group));
                 }
             }
-            let mut owners = self.groups.iter().filter(|group| {
-                group
-                    .path
-                    .strip_suffix(function_name)
-                    .is_some_and(|prefix| prefix.ends_with(':'))
-            });
-            let unique = owners.next()?;
-            owners
-                .next()
-                .is_none()
-                .then(|| select(&unique.path, unique))
+            let unique = &self.groups[self.index.inherited(&self.groups, function_name)?];
+            Some(select(&unique.path, unique))
         };
         match group_path.strip_suffix(CLASS_NET_CACHE_SUFFIX) {
             Some(class) => with_key([class, ":", function_name], |key| resolve(Some(key))),

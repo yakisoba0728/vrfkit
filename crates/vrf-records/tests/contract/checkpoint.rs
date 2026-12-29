@@ -237,6 +237,68 @@ fn resolved_indices_count_only_preceding_literals_and_reset_each_read() {
     }
 }
 
+#[test]
+fn indexed_overwrite_keeps_old_and_later_literals_in_wire_order() {
+    let wire = Snapshot {
+        guids: vec![
+            Guid::new(1, 0, "A"),
+            Guid::new(2, 0, "B"),
+            Guid::indexed(1, 2, 1),
+            Guid::indexed(3, 0, 0),
+            Guid::new(4, 0, "C"),
+            Guid::indexed(2, 0, 2),
+            Guid::indexed(5, 0, 1),
+            Guid::indexed(6, 0, 0),
+        ],
+        groups: Vec::new(),
+    }
+    .encode(&[]);
+    let mut registry = Registry::new();
+    let tables = read_checkpoint_tables(&wire, &mut registry).unwrap();
+    assert_eq!((tables.literal_paths, tables.indexed_paths), (3, 5));
+    for (a, b, text) in [(1, 5, "B"), (2, 4, "C"), (3, 6, "A")] {
+        let first = registry.get_path_arc_by_guid(a).unwrap();
+        let second = registry.get_path_arc_by_guid(b).unwrap();
+        assert_eq!(&*first, text);
+        assert!(Arc::ptr_eq(&first, &second));
+    }
+    assert_eq!(registry.get_outer_guid(1), Some(NetGuid(2)));
+    assert_eq!(registry.retained_string_bytes(), 6);
+    assert_eq!(registry.guid_insert_generation(), 6);
+    assert_eq!(registry.guid_mutate_generation(), 2);
+}
+
+#[test]
+fn a_checkpoint_after_lookup_release_restores_and_merges_retained_groups() {
+    let mut registry = Registry::new();
+    declare(&mut registry, 5, "Test.Entry", 3);
+    registry
+        .set_field_on_group(5, crate::field(0, "Prior", 1))
+        .unwrap();
+    registry.release_group_lookup_tables();
+    let data = Snapshot {
+        groups: vec![Group::new(5, "Test.Entry", 2).field(1, "Added", 9)],
+        ..Snapshot::default()
+    }
+    .encode(&[]);
+    let table = read_checkpoint_tables(&data, &mut registry).unwrap();
+    assert_eq!((table.group_count, table.exported_fields), (1, 1));
+    assert_eq!(
+        (registry.group_count(), registry.field_slot_count()),
+        (1, 3)
+    );
+    let packet = registry.packet_schema();
+    assert_eq!(packet.field("Test.Entry", 0), Some(("Prior", 1)));
+    assert_eq!(packet.field("Test.Entry", 1), Some(("Added", 9)));
+    assert!(matches!(
+        read_checkpoint_tables(&data, &mut registry),
+        Err(SchemaError::CheckpointGroupCollision {
+            path_name_index: 5,
+            ..
+        })
+    ));
+}
+
 #[derive(Default)]
 struct Observer {
     seen: Vec<(&'static str, u32)>,

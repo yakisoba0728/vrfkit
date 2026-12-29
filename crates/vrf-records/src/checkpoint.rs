@@ -9,8 +9,8 @@ mod rows;
 pub use rows::{CheckpointDeclaration, read_checkpoint_declarations};
 
 use crate::policy::{Result as SchemaResult, admit};
-use crate::wire::{MAX_FIELDS_PER_GROUP, archive_name, text};
-use crate::{NetFieldExport, NetGuid, Registry, SchemaError, find_replay_path_key};
+use crate::wire::{MAX_FIELDS_PER_GROUP, SHORT_TEXT, archive_name, packed_pair, text};
+use crate::{NetFieldExport, NetGuid, Registry, SchemaError};
 use std::convert::Infallible;
 use std::sync::Arc;
 use vrf_base::{Cursor, Fault, MAX_ARCHIVE_FSTRING_BYTES};
@@ -185,9 +185,10 @@ fn parse<S: CheckpointTableSink + ?Sized>(
             .min(768)
             .min((reader.remaining() / 48) as usize),
     );
+    let mut scratch = [0; SHORT_TEXT];
     let mut exported_fields = 0u32;
     for ordinal in 0..group_count {
-        let fields = group(&mut reader, registry, sink, ordinal)?;
+        let fields = group(&mut reader, registry, sink, ordinal, &mut scratch)?;
         exported_fields =
             exported_fields
                 .checked_add(fields)
@@ -217,6 +218,63 @@ fn parse<S: CheckpointTableSink + ?Sized>(
     })
 }
 
+// While IDs are unique the registry owns every preceding literal. Retain
+// their wire order as integers. Before the first overwrite, pin the paths
+// so a later index still names the original text, even after another edit.
+enum Literals {
+    LegacyDecimal,
+    Registered(Vec<u32>),
+    Pinned(Vec<Arc<str>>),
+}
+
+impl Literals {
+    fn resolve(&self, registry: &Registry, entry: u32, index: u32) -> SchemaResult<Arc<str>> {
+        let position = index as usize;
+        let count = match self {
+            Self::LegacyDecimal => return Ok(index.to_string().into()),
+            Self::Registered(ids) => {
+                if let Some(&id) = ids.get(position) {
+                    return Ok(registry
+                        .get_path_arc_by_guid(id)
+                        .expect("registered literal"));
+                }
+                ids.len()
+            }
+            Self::Pinned(paths) => {
+                if let Some(path) = paths.get(position) {
+                    return Ok(Arc::clone(path));
+                }
+                paths.len()
+            }
+        };
+        Err(SchemaError::CheckpointPathIndexOutOfBounds {
+            entry,
+            index,
+            literals: count as u32,
+        })
+    }
+
+    fn before_write(&mut self, registry: &Registry, id: u32, literal: Option<&Arc<str>>) {
+        if let Self::Registered(ids) = self {
+            if registry.get_path_by_guid(id).is_none() {
+                if literal.is_some() {
+                    ids.push(id);
+                }
+                return;
+            }
+            let paths = ids.iter().map(|&key| {
+                registry
+                    .get_path_arc_by_guid(key)
+                    .expect("registered literal")
+            });
+            *self = Self::Pinned(paths.collect());
+        }
+        if let (Self::Pinned(paths), Some(path)) = (self, literal) {
+            paths.push(Arc::clone(path));
+        }
+    }
+}
+
 fn guid_table<S: CheckpointTableSink + ?Sized>(
     reader: &mut Cursor<'_>,
     registry: &mut Registry,
@@ -228,32 +286,26 @@ fn guid_table<S: CheckpointTableSink + ?Sized>(
     // A GUID entry needs at least five bytes. Never reserve the wire count
     // blindly. Drop the literal table before allocating any field groups.
     let hint = (entries as usize)
-        .min(4096)
+        .min(8192)
         .min((reader.remaining() / 40) as usize);
     registry.reserve_guids(hint);
-    let mut literals: Vec<Arc<str>> = Vec::new();
+    let mut scratch = [0; SHORT_TEXT];
+    let mut literals = match mode {
+        CheckpointPathMode::LegacyDecimal => Literals::LegacyDecimal,
+        CheckpointPathMode::LiteralPathTable => Literals::Registered(Vec::with_capacity(hint)),
+    };
     let mut bytes = 0usize;
     let mut indexed = 0;
     for entry in 0..entries {
-        let id = reader.packed()?;
-        let outer = reader.packed()?;
+        let (id, outer) = packed_pair(reader)?;
         let (path, index): (Arc<str>, _) = match reader.read_u8()? {
-            1 => (text(reader, MAX_ARCHIVE_FSTRING_BYTES)?.into(), None),
+            1 => (
+                text(reader, MAX_ARCHIVE_FSTRING_BYTES, &mut scratch)?.into(),
+                None,
+            ),
             0 => {
                 let index = reader.packed()?;
-                let path = match mode {
-                    CheckpointPathMode::LegacyDecimal => index.to_string().into(),
-                    CheckpointPathMode::LiteralPathTable => {
-                        let literal = literals.get(index as usize).ok_or(
-                            SchemaError::CheckpointPathIndexOutOfBounds {
-                                entry,
-                                index,
-                                literals: literals.len() as u32,
-                            },
-                        )?;
-                        Arc::clone(literal)
-                    }
-                };
+                let path = literals.resolve(registry, entry, index)?;
                 indexed += 1;
                 (path, Some(index))
             }
@@ -278,9 +330,7 @@ fn guid_table<S: CheckpointTableSink + ?Sized>(
             flags,
         )
         .map_err(CheckpointReadError::Sink)?;
-        if literal && mode == CheckpointPathMode::LiteralPathTable {
-            literals.push(Arc::clone(&path));
-        }
+        literals.before_write(registry, id, literal.then_some(&path));
         registry.register_guid(id, path, Some(NetGuid(outer)))?;
     }
     Ok(indexed)
@@ -291,24 +341,14 @@ fn group<S: CheckpointTableSink + ?Sized>(
     registry: &mut Registry,
     sink: &mut S,
     ordinal: u32,
+    scratch: &mut [u8],
 ) -> Result<u32, CheckpointReadError<S::Error>> {
-    let path = text(reader, MAX_ARCHIVE_FSTRING_BYTES)?;
-    let number = reader.packed()?;
-    let slots = count("fields in a group", reader.packed()?, MAX_FIELDS_PER_GROUP)?;
-    // Aliases can be asymmetric. Check all keys before the observer sees
-    // the new declaration, including the keys of a zero-slot group.
-    if registry.get_group_by_index(number).is_some()
-        || find_replay_path_key(&path, |key| registry.group_index_by_path(key)).is_some()
-    {
-        return Err(SchemaError::CheckpointGroupCollision {
-            path: path.into_owned(),
-            path_name_index: number,
-        }
-        .into());
-    }
-    sink.on_export_group(ordinal, number, &path, slots)
-        .map_err(CheckpointReadError::Sink)?;
-    let position = registry.declare(path, number, slots)?;
+    let path = text(reader, MAX_ARCHIVE_FSTRING_BYTES, scratch)?;
+    let (number, slots) = packed_pair(reader)?;
+    let slots = count("fields in a group", slots, MAX_FIELDS_PER_GROUP)?;
+    let position = registry.declare_checkpoint(path, number, slots, |path| {
+        sink.on_export_group(ordinal, number, path, slots)
+    })?;
     let mut populated = 0;
     for slot in 0..slots {
         let exported = reader.read_u8()?;
@@ -325,7 +365,7 @@ fn group<S: CheckpointTableSink + ?Sized>(
             .into());
         }
         let compatible_checksum = reader.read_u32()?;
-        let name = archive_name(reader)?;
+        let name = archive_name(reader, scratch)?;
         let (kind, base, index, number_part) = name.parts();
         sink.on_export_field(
             ordinal,

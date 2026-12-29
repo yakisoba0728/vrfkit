@@ -162,6 +162,56 @@ fn a_late_outer_invalidates_a_cached_miss_and_rewrites_expire_hits() {
 }
 
 #[test]
+fn guid_indexes_handle_gaps_extremes_and_reuse_after_clear() {
+    let ids = [
+        0,
+        1,
+        255,
+        256,
+        511,
+        512,
+        16_384,
+        65_535,
+        65_536,
+        1 << 31,
+        u32::MAX,
+    ];
+    let limits = SchemaLimits::default().with_max_guids(ids.len());
+    let mut registry = Registry::with_limits(limits);
+    for pass in 0..2 {
+        for &id in ids.iter().rev() {
+            assert!(registry.guid_entry(id).is_none());
+            registry
+                .set_net_guid_path(id, format!("Object{pass}-{id}"), Some(NetGuid(u32::MAX)))
+                .unwrap();
+        }
+        let stamp = registry.generation();
+        for id in [2, 257, 1024, 65_537, u32::MAX - 1] {
+            assert!(registry.set_net_guid_path(id, "Extra", None).is_err());
+            assert!(registry.guid_entry(id).is_none());
+        }
+        assert_eq!(registry.generation(), stamp);
+        assert_eq!(registry.iter_net_guids().len(), ids.len());
+        for (row, id) in registry.net_guid_rows().iter().zip(ids) {
+            assert_eq!(row.net_guid, id);
+            assert_eq!(&*row.path, format!("Object{pass}-{id}"));
+            assert_eq!(registry.get_outer_guid(id), Some(NetGuid(u32::MAX)));
+            registry
+                .set_net_guid_path(id, "Updated", Some(NetGuid(0)))
+                .unwrap();
+            assert_eq!(registry.packet_schema().guid(id), Some(("Updated", None)));
+        }
+        assert_eq!(
+            registry.retained_string_bytes(),
+            ids.len() * "Updated".len()
+        );
+        registry.clear();
+        assert_eq!(registry.iter_net_guids().len(), 0);
+        assert_eq!(registry.retained_string_bytes(), 0);
+    }
+}
+
+#[test]
 fn outer_walk_stops_before_cycles_and_at_missing_links() {
     let mut registry = Registry::new();
     for id in 1..=32 {
