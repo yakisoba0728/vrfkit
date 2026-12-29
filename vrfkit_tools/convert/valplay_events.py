@@ -10,7 +10,8 @@ from operator import itemgetter
 
 from ..parquet.bundle_packets import (FIELD_COLUMNS, EventPlan, first_parameters, group_rows, load_fields, packet_order,
                                       packet_windows, write_events)
-from ..parquet.bundle_payloads import COMBAT_REPORT_GROUP, TAG_GROUP, declared_names, property_payload, rpc_events, to_package_path
+from ..parquet.bundle_payloads import (COMBAT_REPORT_GROUP, SHOT, TAG_GROUP, declared_names, property_payload,
+                                       rpc_events, to_package_path)
 from ..parquet.bundle_shots import ShotContext, f32_shortest, load_net_guids
 from ..parquet.events import EVENT_LAYOUTS
 from ..parquet.reader import projected_file, require_projection
@@ -110,23 +111,33 @@ def _properties(plan, fields, groups, labels, tally):
     import numpy as np
 
     first = groups.first_rows()
-    flat = ~groups.any_row(~np.frombuffer(fields.flat_number, bool))
+    start = memoryview(first)
+    one = memoryview(groups.sizes() == 1)
+    flat = memoryview(~groups.any_row(~np.frombuffer(fields.flat_number, bool)))
     quote = lru_cache(maxsize=4096)(ENCODE)
 
     def event(slot):
-        row = first[slot]
-        indices = groups.rows_of(slot)
+        row = start[slot]
         path = fields.group_names[fields.group_id[row]]
-        if flat[slot] and COMBAT_REPORT_GROUP not in path:
-            values = {fields.field_name[i]: fields.typed[i] for i in indices}
-            if len(values) != len(indices):
-                tally.bump("property_key_collisions", len(indices) - len(values))
+        numeric = flat[slot] and COMBAT_REPORT_GROUP not in path
+        if numeric and one[slot]:
+            value = fields.typed[row]
+            finite = type(value) is int or type(value) is float and math.isfinite(value)
+            token = repr(value) if finite else _event_json(value, tally)
+            payload = "{" + quote(fields.field_name[row]) + ":" + token + "}"
         else:
-            values = property_payload(fields, indices, tally, path, labels)
+            indices = groups.rows_of(slot)
+            if numeric:
+                values = {fields.field_name[i]: fields.typed[i] for i in indices}
+                if len(values) != len(indices):
+                    tally.bump("property_key_collisions", len(indices) - len(values))
+            else:
+                values = property_payload(fields, indices, tally, path, labels)
+            payload = _event_json(values, tally)
         actor, obj = fields.actor[row], fields.obj[row]
         return ('{"type":"export_group_received","time_ms":' + str(fields.time_ms[row]) +
                 ',"export_group_path":' + quote(path) + ',"actor_net_guid":' + str(actor) +
-                ',"object_net_guid":' + str(actor if obj < 0 else obj) + ',"payload":' + _event_json(values, tally) + "}")
+                ',"object_net_guid":' + str(actor if obj < 0 else obj) + ',"payload":' + payload + "}")
 
     plan.add_source(event, np.asarray(fields.packet_id)[first], np.asarray(fields.time_ms)[first])
 
@@ -135,21 +146,32 @@ def _functions(plan, fields, groups, ctx, counts, tally):
     import numpy as np
 
     named = groups.any_row(np.frombuffer(fields.named, bool))
-    tally.bump("unnamed_rpc_rows", int(groups.sizes()[~named].sum()))
+    sizes = groups.sizes()
+    tally.bump("unnamed_rpc_rows", int(sizes[~named].sum()))
     tally.bump("unnamed_rpc_invocations", int((~named).sum()))
     ids = np.flatnonzero(named)
     first = groups.first_rows()[ids]
+    start = memoryview(first)
+    one = memoryview(sizes[ids] == 1)
+    quote = lru_cache(maxsize=4096)(ENCODE)
 
     def event(slot):
-        indices = groups.rows_of(ids[slot])
-        shot, name, payload = rpc_events(fields, indices, ctx, tally)
-        if name is None:
-            raise InputError("lost RPC name")
-        row = indices[0]
+        row = start[slot]
+        name = fields.field_name[row]
+        # A single bare function without typed or raw data has no parameters.
+        # Shot invocations always need the effect decoder and its loss counters.
+        if (one[slot] and name and "." not in name and name != SHOT
+                and fields.typed[row] is None and fields.raw_bits[row] is None and not fields.multiple[row]):
+            shot, payload = None, None
+        else:
+            shot, name, payload = rpc_events(fields, groups.rows_of(ids[slot]), ctx, tally)
+            if name is None:
+                raise InputError("lost RPC name")
         obj = fields.obj[row]
-        result = dict(type="rpc_received", time_ms=fields.time_ms[row], function_name=name,
-                      actor_net_guid=fields.actor[row], object_net_guid=None if obj < 0 else obj, payload=payload)
-        rpc = _event_json(result, tally)
+        body = "null" if payload is None else _event_json(payload, tally)
+        rpc = ('{"type":"rpc_received","time_ms":' + str(fields.time_ms[row]) +
+               ',"function_name":' + quote(name) + ',"actor_net_guid":' + str(fields.actor[row]) +
+               ',"object_net_guid":' + ("null" if obj < 0 else str(obj)) + ',"payload":' + body + "}")
         if shot is None:
             return rpc
         counts.shots += 1
