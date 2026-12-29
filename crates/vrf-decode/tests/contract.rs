@@ -3,6 +3,10 @@
 
 #[path = "contract/arrays.rs"]
 mod arrays;
+#[path = "contract/calls.rs"]
+mod calls;
+#[path = "contract/capture.rs"]
+mod capture;
 #[path = "contract/catalog.rs"]
 mod catalog;
 #[path = "contract/combat.rs"]
