@@ -1,0 +1,299 @@
+//! Exercise the same private modules as the cdylib without binding JS on host.
+#![forbid(unsafe_code)]
+
+#[path = "../src/output.rs"]
+mod output;
+#[path = "../src/window.rs"]
+mod window;
+
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use vrf_testkit::{
+    BitBuf, BitWrite, Build, Header, Info, Replay,
+    actor::{Actor, Spawn},
+    frame::Frame,
+    movement::{self, Move, Update},
+    replication::guid,
+};
+use vrfkit::{
+    ReplayEvent, ReplayReader,
+    browser::{MAX_INPUT_BYTES, MAX_WINDOW_BYTES},
+};
+use window::{Failure, Window, convert_bounded_stream};
+
+#[test]
+fn failure_numbers_are_stable() {
+    use Failure::*;
+    let codes = [
+        InputSize,
+        Read,
+        Container,
+        Version,
+        Encrypted,
+        Decode,
+        Roster,
+        Movement,
+        Timing,
+        Budget,
+        OrderLimit,
+        OutputLimit,
+        Privacy,
+        Callback,
+        Serialize,
+    ];
+    assert_eq!(
+        codes.map(|f| f as u32),
+        std::array::from_fn(|i| i as u32 + 1)
+    );
+}
+
+#[test]
+fn no_implicit_size_coercions() {
+    assert_eq!(MAX_INPUT_BYTES, 64 << 20);
+    assert_eq!(MAX_WINDOW_BYTES, 256 << 10);
+    let max = f64::from(MAX_INPUT_BYTES);
+    for size in [f64::NAN, -1., -0., 0.5, 1.1, max + 1., f64::INFINITY] {
+        assert!(matches!(Window::new(size, ()), Err(Failure::InputSize)));
+    }
+    for size in [1., 50331648., max] {
+        Window::new(size, ()).unwrap();
+    }
+}
+
+#[test]
+fn random_access_and_refill_after_partial_failure() {
+    let width = MAX_WINDOW_BYTES as u32;
+    let mut ranges = vec![];
+    let mut reader = Window::new(f64::from(width * 3 + 3), |at: u32, out: &mut [u8]| {
+        ranges.push((at, out.len()));
+        out.fill(23);
+        if at == width {
+            out[0] = 0;
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(reader.read(&mut []).unwrap(), 0);
+    reader.read_exact(&mut [0]).unwrap();
+    reader.seek(SeekFrom::Start(u64::from(width - 1))).unwrap();
+    assert_eq!(reader.read(&mut [0; 2]).unwrap(), 1);
+    for _ in 0..2 {
+        assert!(reader.read(&mut [0]).is_err());
+        assert_eq!(reader.stream_position().unwrap(), u64::from(width));
+    }
+    reader.rewind().unwrap();
+    let mut byte = [0];
+    reader.read_exact(&mut byte).unwrap();
+    assert_eq!(byte, [23]);
+    reader.seek(SeekFrom::End(-3)).unwrap();
+    for bad in [
+        SeekFrom::Current(i64::MIN),
+        SeekFrom::End(1),
+        SeekFrom::Start(u64::MAX),
+    ] {
+        assert!(reader.seek(bad).is_err());
+    }
+    assert_eq!(reader.read(&mut [0; 4]).unwrap(), 3);
+    assert_eq!(reader.read(&mut byte).unwrap(), 0);
+    assert_eq!(
+        ranges,
+        [
+            (0, MAX_WINDOW_BYTES),
+            (width, MAX_WINDOW_BYTES),
+            (width, MAX_WINDOW_BYTES),
+            (0, MAX_WINDOW_BYTES),
+            (width * 3, 3)
+        ]
+    );
+}
+
+#[test]
+fn bounded_count_then_exact_delivery() {
+    use output::{MAX_OUTPUT, count, write};
+    assert_eq!(MAX_OUTPUT, 32 << 20);
+    let block = vec![42; 65536];
+    let fill = |sink: &mut dyn Write| {
+        for _ in 0..512 {
+            sink.write_all(&block)?;
+        }
+        Ok(())
+    };
+    assert_eq!(count(&fill), Ok(MAX_OUTPUT));
+    assert_eq!(
+        count(&|sink| {
+            fill(sink)?;
+            assert!(sink.write_all(&[0]).is_err());
+            assert!(sink.write(&[]).is_err());
+            Ok(())
+        }),
+        Err(Failure::OutputLimit)
+    );
+    let mut used = 0;
+    write(&fill, MAX_OUTPUT, |at, data| {
+        assert_eq!(used, at);
+        used += data.len() as u32;
+    })
+    .unwrap();
+    assert_eq!(used, MAX_OUTPUT);
+    assert_eq!(
+        write(&fill, MAX_OUTPUT + 1, |_, _| panic!()),
+        Err(Failure::OutputLimit)
+    );
+    let json = serde_json::json!({"format":"vrfview","version":1});
+    let encode =
+        |sink: &mut dyn Write| serde_json::to_writer(sink, &json).map_err(io::Error::other);
+    let size = count(&encode).unwrap();
+    let mut bytes = vec![];
+    write(&encode, size, |_, part| bytes.extend_from_slice(part)).unwrap();
+    assert_eq!(bytes, serde_json::to_vec(&json).unwrap());
+    for n in [size - 1, size + 1] {
+        assert_eq!(write(&encode, n, |_, _| {}), Err(Failure::Serialize));
+    }
+    assert_eq!(
+        count(&|_| Err(io::ErrorKind::Other.into())),
+        Err(Failure::Serialize)
+    );
+    assert_eq!(count(&|_| Ok(())), Err(Failure::Serialize));
+}
+
+// Two poses per RPC at the same frame time. The roster arrives after both
+// checkpoints, so a streaming projection cannot resolve the body eagerly.
+fn fixture(stored: bool, updates: usize) -> Vec<u8> {
+    let mut replay = Replay::from_parts(
+        &Info {
+            compressed: stored,
+            friendly_name: "VRFKIT_PRIVATE_CANARY",
+            ..Info::default()
+        },
+        &Header::default(),
+    );
+    let build = Build::V1210;
+    let actor = Actor::new(build, 2, 4);
+    let poses = [1., 2.].map(|x| Move {
+        pitch: 8192,
+        ..Move::new(500, [x, -2., 3.], 16384)
+    });
+    let args = movement::rpc(1, &[(0, Update::new(54, poses))], None);
+    let mut frame = Frame::new(1.25);
+    frame.schema(&movement::schema(7, 3));
+    for fragment in movement::opening(actor, 3, args.clone()).fragments(48) {
+        frame.packet(fragment.packet());
+    }
+    let correction = actor
+        .update(actor.calls(movement::SLOTS, &[(0, args)]))
+        .packet();
+    for _ in 1..updates {
+        frame.packet(correction.clone());
+    }
+    replay.data(1250, 1250, &frame.encode());
+    for index in 0..2 {
+        replay.checkpoint(index, 1250, &[]);
+    }
+    let state = Actor::new(build, 4, 12);
+    let mut subject = BitBuf::new();
+    subject.fstring(&[8, 4, 4, 4, 12].map(|n| "f".repeat(n)).join("-"));
+    let properties = state.properties(&[(23, subject), (198, guid(54))]);
+    let spawn = Spawn {
+        archetype: 5,
+        ..Spawn::default()
+    };
+    let late = Frame::new(1.5)
+        .schema(&movement::player_schema(9, 5))
+        .bunch(state.open(Some(spawn), &properties))
+        .encode();
+    replay.data(1500, 1500, &late);
+    replay.finish()
+}
+
+fn refusal(data: &[u8], progress: impl FnMut(u32, u32, u32) -> Result<(), Failure>) -> Failure {
+    let source = Window::new(data.len() as f64, |at: u32, out: &mut [u8]| {
+        out.copy_from_slice(&data[at as usize..][..out.len()]);
+        Ok(())
+    })
+    .unwrap();
+    convert_bounded_stream(source, progress)
+        .err()
+        .expect("input or callback must be rejected")
+}
+
+#[test]
+fn early_failures_and_cancellation() {
+    let noop = |_, _, _| Ok(());
+    let data = fixture(false, 2);
+    assert_eq!(refusal(&data[..data.len() - 1], noop), Failure::Container);
+    assert_eq!(refusal(&[0], noop), Failure::Container);
+    let mut changed = data.clone();
+    changed[4] ^= 1;
+    assert_eq!(refusal(&changed, noop), Failure::Version);
+    let encrypted = Replay::from_parts(
+        &Info {
+            encrypted: true,
+            ..Info::default()
+        },
+        &Header::default(),
+    );
+    assert_eq!(refusal(&encrypted.finish(), noop), Failure::Encrypted);
+    let mut timing = Replay::default();
+    timing.data(0, 0, &Frame::new(-1.).encode());
+    assert_eq!(refusal(&timing.finish(), noop), Failure::Timing);
+    let mut corrupt = Replay::default();
+    corrupt.data(0, 0, &[0]);
+    assert_eq!(refusal(&corrupt.finish(), noop), Failure::Decode);
+    for stop in 1..=3 {
+        let mut stopped = false;
+        let status = refusal(&data, |phase, _, _| {
+            assert!(!stopped);
+            stopped = phase == stop;
+            if stopped {
+                Err(Failure::Callback)
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(status, Failure::Callback);
+    }
+}
+
+#[test]
+fn emit_browser_fixture() {
+    let directory = std::env::var_os("VRFKIT_SYNTH_DIR").map(std::path::PathBuf::from);
+    for (label, stored, updates) in [
+        ("plain", false, 2),
+        ("stored", true, 2),
+        ("at-limit", false, 4096),
+        ("order-limit", false, 4097),
+    ] {
+        let data = fixture(stored, updates);
+        let summary = ReplayReader::default()
+            .read(&data, &mut |_: ReplayEvent<'_>| Ok::<_, ()>(()))
+            .unwrap();
+        assert_eq!(summary.movement_rows, 2 * updates as u64);
+        assert_eq!(summary.skipped_checkpoint_chunks, 2);
+        if updates <= 4096 {
+            let mut calls = vec![];
+            assert_eq!(
+                refusal(&data, |phase, done, total| {
+                    calls.push((phase, done, total));
+                    if phase == 3 {
+                        Err(Failure::Callback)
+                    } else {
+                        Ok(())
+                    }
+                }),
+                Failure::Callback
+            );
+            assert_eq!(calls.len(), 11);
+            for (phase, steps) in (1..=2).zip(calls.chunks_exact(5)) {
+                let end = data.len() as u32;
+                assert_eq!(steps[0], (phase, 0, end));
+                assert_eq!(steps[4], (phase, end, end));
+                assert!(steps.windows(2).all(|s| s[0].1 < s[1].1));
+            }
+            assert_eq!(calls[10], (3, 0, 0));
+        }
+        if let Some(dir) = &directory {
+            let mut file = std::fs::File::create_new(dir.join(format!("{label}.bin"))).unwrap();
+            file.write_all(&data).unwrap();
+        }
+    }
+}
