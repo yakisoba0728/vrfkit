@@ -21,6 +21,8 @@ mod fields;
 mod grouped;
 #[path = "contract/instances.rs"]
 mod instances;
+#[path = "contract/matrix.rs"]
+mod matrix;
 #[path = "contract/movement.rs"]
 mod movement;
 #[path = "contract/overlay.rs"]
