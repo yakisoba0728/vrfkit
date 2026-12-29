@@ -476,7 +476,7 @@ fn a_relaunch_call_without_a_slot_is_not_a_player_interval() {
     b.output.pickups.sort_by_key(|p| p.first.row());
     b.push(write(47, 20, Member::Restriction, 4));
     b.push(write(56, 30, Member::LastOwner, 4));
-    let h = b.finish(&c, None, None);
+    let mut h = b.finish(&c, None, None);
     assert_eq!(h.receipts.len(), 1);
     let receipt = &h.receipts[0];
     assert_eq!(receipt.route, Route::Reland);
@@ -484,6 +484,112 @@ fn a_relaunch_call_without_a_slot_is_not_a_player_interval() {
     assert_eq!(h.releases[receipt.release].sender.body, 2);
     assert_eq!(h.unconfirmed().count(), 1);
     assert_eq!(h.held_at(14, 4).count(), 0);
+    assert_eq!(h.held_at(14, 5).count(), 0);
+    assert_eq!(h.held_at(14, 6).count(), 1);
+    assert_eq!(h.unconfirmed().next().unwrap().first.row(), 40);
+    assert_eq!(receipt.pickup.first.row(), 60);
+    assert_eq!(h.gun_calls, h.receipts.len() + h.unconfirmed().count());
+    let proof = h.unconfirmed_evidence().next().unwrap();
+    assert_eq!(proof.call.first.row(), 40);
+    assert_eq!(proof.relaunch.unwrap().after, Kind::Flight);
+    assert!(proof.lift_at_close.is_none());
+    let edge = proof.relaunch.unwrap().clone();
+    h.items[0].edges.push(edge);
+    assert!(h.unconfirmed_evidence().next().unwrap().relaunch.is_none());
+    h.items[0].edges.pop();
+    h.items[0]
+        .edges
+        .iter_mut()
+        .for_each(|e| e.failures.push(Issue::ProxyLinks));
+    assert!(h.unconfirmed_evidence().next().unwrap().relaunch.is_none());
+}
+
+#[test]
+fn a_pull_cannot_use_an_inactive_slot_or_a_later_replacement() {
+    for late in [false, true] {
+        let (c, mut b) = transfer(Route::Pull, true);
+        // The correct item was observed on the original slot after it was
+        // replaced. The active slot acquired a different gun at that tick.
+        b.push(write(55, 4, Member::ItemSlot(0), 108));
+        let mut other = write(66, 4, Member::Contents, 32);
+        other.position.source.object_net_guid = Some(108);
+        b.push(other);
+        if late {
+            let mut after = write(77, 4, Member::Contents, 20);
+            after.position.source.object_net_guid = Some(108);
+            b.push(after);
+        }
+        let h = b.finish(&c, None, None);
+        assert_eq!(h.gun_calls, 1);
+        assert_eq!(h.unconfirmed().next().unwrap().first.row(), 60);
+        assert!(h.receipts.is_empty());
+        assert!(h.receipt_for_lift(&h.lifts[0]).is_none());
+        assert_eq!(h.held_at(14, 6).count(), 0);
+        assert!(
+            h.unconfirmed_evidence()
+                .next()
+                .unwrap()
+                .lift_at_close
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn a_lift_call_at_item_close_stays_out_of_custody() {
+    let (mut c, mut b) = transfer(Route::Ground, false);
+    actor(&mut c, 26, capture::PASSIVE, "open", 1);
+    b.push(write(16, 26, Member::Owner, 4));
+    b.push(write(17, 26, Member::Instigator, 4));
+    b.push(write(18, 26, Member::Creator, 4));
+    b.push(write(40, 20, Member::Attachment, 0));
+    b.push(write(42, 26, Member::Pulled, 20));
+    pickup(&mut b, 60, 4);
+    b.push(write(68, 26, Member::Pulled, 0));
+    actor(&mut c, 20, GUN, "close", 6);
+    let mut h = b.finish(&c, None, None);
+    let proof = h.unconfirmed_evidence().next().unwrap();
+    assert_eq!(proof.call.first.row(), 60);
+    assert!(proof.relaunch.is_none());
+    assert_eq!(proof.lift_at_close.unwrap().closed_ms, Some(6));
+    assert!(h.receipts.is_empty());
+    assert!(h.held_at(14, 6).next().is_none());
+    let lift = h.lifts[0];
+    h.lifts.push(lift);
+    assert!(
+        h.unconfirmed_evidence()
+            .next()
+            .unwrap()
+            .lift_at_close
+            .is_none()
+    );
+    h.lifts.pop();
+    h.lifts[0].item.opening += 1;
+    assert!(
+        h.unconfirmed_evidence()
+            .next()
+            .unwrap()
+            .lift_at_close
+            .is_none()
+    );
+    h.lifts[0] = lift;
+    h.lifts[0].closed_ms = Some(7);
+    assert!(
+        h.unconfirmed_evidence()
+            .next()
+            .unwrap()
+            .lift_at_close
+            .is_none()
+    );
+    h.lifts[0] = lift;
+    h.pickups[0].last_row += 1;
+    assert!(
+        h.unconfirmed_evidence()
+            .next()
+            .unwrap()
+            .lift_at_close
+            .is_none()
+    );
 }
 
 #[test]
