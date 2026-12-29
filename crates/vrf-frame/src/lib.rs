@@ -312,6 +312,17 @@ fn read_frame_sections<const DETAIL: bool>(
     first_packet_index: u32,
     on_export: &mut impl FnMut(FrameExport<'_>),
 ) -> Result<FrameSkips, FrameError> {
+    // Empty compact sections are three zero packed counts (field exports,
+    // GUID exports, levels), the ignored external offset, then a zero blob
+    // length. Commit only a complete match so short reads retain their errors.
+    if flags == FLAG_HAS_STREAMING_FIXES {
+        let mut probe = reader.clone();
+        if probe.read_bits(24) == Ok(0) && probe.skip_bits(64).is_ok() && probe.read_u8() == Ok(0) {
+            *reader = probe;
+            meta.streaming_levels.clear();
+            return Ok(FrameSkips::default());
+        }
+    }
     let _ = vrf_schema::read_net_field_exports_with(reader, cache, |command| {
         on_export(FrameExport {
             frame_index: meta.frame_index,
@@ -341,6 +352,26 @@ fn read_frame_sections<const DETAIL: bool>(
 /// A packet's `seenLevelIndex` and bytes.
 type WirePacket<'a> = (Option<u32>, &'a [u8]);
 
+/// A single-byte level index and the following size fit in one load.
+/// Longer indices and truncated headers still use the individual reads.
+#[inline]
+fn packet_header(
+    reader: &mut BitReader<'_>,
+    streaming: bool,
+) -> Result<(Option<u32>, i32), FrameError> {
+    if !streaming {
+        return Ok((None, reader.read_i32()?));
+    }
+    let mut probe = reader.clone();
+    if let Ok(word) = probe.read_bits(40) {
+        if word & 1 == 0 {
+            *reader = probe;
+            return Ok((Some(u32::from(word as u8 >> 1)), (word >> 8) as i32));
+        }
+    }
+    Ok((Some(reader.read_int_packed()?), reader.read_i32()?))
+}
+
 /// One packet-loop entry: its `seenLevelIndex` (with streaming fixes) and its
 /// bytes, a slice of `data`, which `reader` reads; `None` at the zero-size
 /// terminator.
@@ -350,13 +381,7 @@ fn read_packet<'a>(
     data: &'a [u8],
     has_streaming_fixes: bool,
 ) -> Result<Option<WirePacket<'a>>, FrameError> {
-    let seen_level_index = if has_streaming_fixes {
-        Some(reader.read_int_packed()?)
-    } else {
-        None
-    };
-
-    let packet_size = reader.read_i32()?;
+    let (seen_level_index, packet_size) = packet_header(reader, has_streaming_fixes)?;
     if packet_size == 0 {
         return Ok(None);
     }
@@ -948,6 +973,57 @@ mod tests {
             plain_err.unwrap_err().to_string(),
             detailed_err.unwrap_err().to_string()
         );
+    }
+
+    #[test]
+    fn compact_sections_consume_only_the_complete_empty_shape() {
+        let mut bytes = [0; 12];
+        bytes[3..11].fill(0xff); // the offset is opaque
+        for cut in 0..=bytes.len() {
+            let mut reader = BitReader::new(&bytes[..cut]);
+            let mut meta = FrameMeta {
+                streaming_levels: vec!["previous".into()],
+                ..Default::default()
+            };
+            let result = read_frame_sections::<true>(
+                &mut reader,
+                &mut NetGuidCache::new(),
+                FLAG_HAS_STREAMING_FIXES,
+                &mut meta,
+                0,
+                &mut |_| panic!("no exports"),
+            );
+            if cut == bytes.len() {
+                assert_eq!(result.unwrap(), FrameSkips::default());
+                assert!(meta.streaming_levels.is_empty());
+                assert!(reader.at_end());
+            } else {
+                assert!(result.is_err());
+                let consumed = if (3..11).contains(&cut) { 3 } else { cut };
+                assert_eq!(reader.position(), consumed as u64 * 8);
+            }
+        }
+    }
+
+    #[test]
+    fn packet_header_matches_individual_reads_at_every_cut() {
+        for index in [0, 1, 127, 128, u32::MAX] {
+            let mut bytes = Vec::new();
+            add_int_packed(&mut bytes, index);
+            bytes.extend_from_slice(&(-23i32).to_le_bytes());
+            for cut in 0..=bytes.len() {
+                let mut actual = BitReader::new(&bytes[..cut]);
+                let mut reference = actual.clone();
+                let expected = reference
+                    .read_int_packed()
+                    .and_then(|level| reference.read_i32().map(|size| (Some(level), size)));
+                assert_eq!(
+                    packet_header(&mut actual, true).map_err(|e| e.to_string()),
+                    expected.map_err(|e| FrameError::from(e).to_string())
+                );
+                assert_eq!(actual.position(), reference.position());
+            }
+        }
     }
 
     /// Without HasStreamingFixes the wire has no `seenLevelIndex`: absent,
