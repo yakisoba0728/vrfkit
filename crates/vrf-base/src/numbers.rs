@@ -250,3 +250,39 @@ fn two_groups(raw: u32) -> u32 {
     let high = (raw >> 2) & 0x3f80;
     ((raw >> 1) & 0x7f) | (high & (raw & 1).wrapping_neg())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_two_byte_prefixes_ignore_unrelated_lookahead() {
+        for raw in 0..=u16::MAX {
+            let [a, b] = raw.to_le_bytes();
+            let mut expected = u32::from(a / 2);
+            if a & 1 != 0 {
+                expected += 128 * u32::from(b / 2);
+            }
+            assert_eq!(two_groups(u32::from(raw) | 0xffff_0000), expected);
+        }
+    }
+
+    #[test]
+    fn sign_extension_is_independent_in_each_short_vector_lane() {
+        for width in 1..=21 {
+            let half = 1i64 << (width - 1);
+            let limits = [-half, -1, 0, half - 1];
+            for x in limits {
+                for y in limits {
+                    for z in limits {
+                        let expected = [x, y, z];
+                        let word = expected.into_iter().rev().fold(u64::MAX, |word, v| {
+                            (word << width) | (v as u64 & ((1 << width) - 1))
+                        });
+                        assert_eq!(triple(word, width), expected);
+                    }
+                }
+            }
+        }
+    }
+}

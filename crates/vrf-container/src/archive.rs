@@ -239,18 +239,30 @@ fn prepare(out: &mut Vec<u8>, size: usize) -> Result<(), Error> {
     if out.capacity() > MAX_RETAINED {
         *out = Vec::new();
     }
-    out.try_reserve_exact(size).map_err(|_| {
+    reserve_until(out, size)
+}
+
+fn reserve_until(out: &mut Vec<u8>, size: usize) -> Result<(), Error> {
+    out.try_reserve_exact(size - out.len()).map_err(|_| {
         Error::OodleDecompression(format!(
             "cannot reserve {size} bytes for the decompressed chunk"
         ))
     })
 }
 
+/// Preserve bytes staged by the reader. Grow only as far as the checked
+/// writes require until the entire compressed stream has been validated.
 #[cfg(feature = "oodle")]
-pub(crate) fn zeroed_output(out: &mut Vec<u8>, size: usize) -> Result<(), Error> {
-    prepare(out, size)?;
+pub(crate) fn grow_output(out: &mut Vec<u8>, end: usize, limit: usize) -> Result<(), Error> {
+    debug_assert!(out.len() <= end && end <= limit);
+    if out.is_empty() {
+        prepare(out, end)?;
+    } else if end > out.capacity() {
+        let next = out.capacity().saturating_mul(2).clamp(end, limit);
+        reserve_until(out, next)?;
+    }
     // A previous archive must never become history for an overlapping match.
-    out.resize(size, 0);
+    out.resize(end, 0);
     Ok(())
 }
 

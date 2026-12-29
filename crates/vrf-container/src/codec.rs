@@ -7,7 +7,7 @@
 //! Mermaid's stored, equal-length and fill cases follow ValorantReplayParser
 //! PR #28. Other decoder tags keep the vendored format's own quantum rules.
 
-use crate::archive::zeroed_output;
+use crate::archive::grow_output;
 use crate::{ContainerError as Error, ContainerReadError as ReadError};
 use std::borrow::Cow;
 use std::io::{BufReader, Read};
@@ -67,9 +67,7 @@ impl Input<'_> {
                 .left
                 .checked_sub(dst.len())
                 .ok_or_else(|| invalid(SHORT))?;
-            if out.is_empty() {
-                zeroed_output(out, output)?;
-            }
+            grow_output(out, dst.end, output)?;
             source.read_exact(&mut out[dst])?;
             Ok(Action::Staged)
         } else {
@@ -129,9 +127,7 @@ pub(super) fn decode_reader(
 fn execute(stream: &mut Input<'_>, output: usize, out: &mut Vec<u8>) -> Result<usize> {
     debug_assert!(out.is_empty());
     let runs = preflight(stream, output, out)?;
-    if out.is_empty() {
-        zeroed_output(out, output)?;
-    }
+    grow_output(out, output, output)?;
     for Run { write, action } in runs {
         let dst = &mut out[write];
         match action {
@@ -189,7 +185,7 @@ fn preflight(stream: &mut Input<'_>, output: usize, out: &mut Vec<u8>) -> Result
         let stored = flags & 0x40 != 0;
         let reset = flags & 0x80 != 0;
         let decoder = method & 0x7f;
-        let action = if decoder == MERMAID {
+        let (action, coded) = if decoder == MERMAID {
             has_mermaid = true;
             if method != MERMAID {
                 return Err(invalid("checksummed Mermaid block unsupported").into());
@@ -200,25 +196,24 @@ fn preflight(stream: &mut Input<'_>, output: usize, out: &mut Vec<u8>) -> Result
                 large_quantum(stream, write.len())?
             };
             match kind {
-                Quantum::Stored => stream.stored(output, write.clone(), out)?,
-                Quantum::Fill(byte) => Action::Fill(byte),
-                Quantum::Coded => {
-                    if reset_required && !reset {
-                        return Err(
-                            invalid("Oodle block requires unavailable dictionary history").into(),
-                        );
-                    }
-                    Action::Codec(block_start..stream.cursor)
-                }
+                Quantum::Stored => (stream.stored(output, write.clone(), out)?, false),
+                Quantum::Fill(byte) => (Action::Fill(byte), false),
+                Quantum::Coded => (Action::Codec(block_start..stream.cursor), true),
             }
         } else {
             // Validate every intervening extent so a later Mermaid header
             // cannot be hidden behind a different decoder tag.
-            vendor_block(stream, decoder, stored, write.len())?;
-            Action::Codec(block_start..stream.cursor)
+            let coded = vendor_block(stream, method, stored, write.len())?;
+            (Action::Codec(block_start..stream.cursor), coded)
         };
-        reset_required = !matches!(action, Action::Codec(_));
-        if let (Some(last), Action::Codec(next)) = (runs.last_mut(), &action) {
+        // A change of tag cannot restore a dictionary lost to a stored
+        // or fill block. Leave purely vendor-managed streams intact.
+        let separate = has_mermaid && coded && reset_required;
+        if separate && !reset {
+            return Err(invalid("Oodle block requires unavailable dictionary history").into());
+        }
+        reset_required = !coded;
+        if let (false, Some(last), Action::Codec(next)) = (separate, runs.last_mut(), &action) {
             if let Action::Codec(range) = &mut last.action {
                 range.end = next.end;
                 last.write.end = write.end;
@@ -267,16 +262,18 @@ fn large_quantum(stream: &mut Input<'_>, destination: usize) -> Result<Quantum> 
 // The remaining vendor formats may encode more bytes than they produce.
 // LZNA and Bitknit have up to sixteen independently framed 16 KiB quanta
 // per block. Leave model setup and whole-match semantics to the decoder.
-fn vendor_block(stream: &mut Input<'_>, decoder: u8, stored: bool, size: usize) -> Result<()> {
+// Return whether this block contains any coded data.
+fn vendor_block(stream: &mut Input<'_>, method: u8, stored: bool, size: usize) -> Result<bool> {
     if stored {
         stream.take(size, "incomplete stored Oodle block")?;
-        return Ok(());
+        return Ok(false);
     }
-    let quantum = if matches!(decoder, 5 | 11) {
+    let quantum = if matches!(method & 0x7f, 5 | 11) {
         SMALL
     } else {
         BLOCK
     };
+    let mut coded = false;
     for at in (0..size).step_by(quantum) {
         let header = if quantum == SMALL {
             usize::from(u16::from_be_bytes(
@@ -287,6 +284,10 @@ fn vendor_block(stream: &mut Input<'_>, decoder: u8, stored: bool, size: usize) 
         };
         let len = (header & (quantum - 1)) + 1;
         if len < quantum {
+            if method & 0x80 != 0 {
+                return Err(invalid("checksummed quantum unsupported").into());
+            }
+            coded = true;
             stream.take(len, "incomplete compressed Oodle quantum")?;
             continue;
         }
@@ -298,6 +299,7 @@ fn vendor_block(stream: &mut Input<'_>, decoder: u8, stored: bool, size: usize) 
                 stream.take(SMALL.min(size - at), "incomplete stored Oodle quantum")?;
             }
             (SMALL, 0) => {
+                coded = true;
                 let word = u16::from_be_bytes(stream.number("incomplete whole-match distance")?);
                 if word < 0x8000 {
                     // Each continuation represents at least 128 times the
@@ -318,7 +320,7 @@ fn vendor_block(stream: &mut Input<'_>, decoder: u8, stored: bool, size: usize) 
             _ => return Err(invalid(format!("Invalid quantum header {header}")).into()),
         }
     }
-    Ok(())
+    Ok(coded)
 }
 
 fn decode_run(input: &[u8], dst: &mut [u8]) -> Result<(), Error> {
@@ -354,6 +356,35 @@ fn guarded<T>(decode: impl FnOnce() -> Result<T, Error>) -> Result<T, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preflight_plans_disjoint_writes_before_any_codec_call() {
+        // Deliberately undecodable one-byte coded bodies are enough to
+        // inspect the plan without entering the decoder.
+        let bytes = [
+            0x8c, 10, 0, 0, 0, 1, 0x0c, 10, 0, 0, 0, 2, 0x0c, 10, 7, 255, 255, 4, 0x8c, 10, 0, 0,
+            0, 3, 0x4c, 10, 5, 6,
+        ];
+        let mut input = Input {
+            bytes: Cow::Borrowed(&bytes),
+            left: bytes.len(),
+            source: None,
+            cursor: 0,
+        };
+        let mut out = Vec::new();
+        let runs = preflight(&mut input, 4 * BLOCK + 2, &mut out).unwrap();
+        assert_eq!(input.left, 0);
+        assert!(out.is_empty());
+        assert_eq!(runs.len(), 4);
+        assert_eq!(runs[0].write, 0..2 * BLOCK);
+        assert_eq!(runs[1].write, 2 * BLOCK..3 * BLOCK);
+        assert_eq!(runs[2].write, 3 * BLOCK..4 * BLOCK);
+        assert_eq!(runs[3].write, 4 * BLOCK..4 * BLOCK + 2);
+        assert!(matches!(&runs[0].action, Action::Codec(r) if r == &(0..12)));
+        assert!(matches!(runs[1].action, Action::Fill(4)));
+        assert!(matches!(&runs[2].action, Action::Codec(r) if r == &(18..24)));
+        assert!(matches!(&runs[3].action, Action::Copy(r) if r == &(26..28)));
+    }
 
     #[test]
     fn decoded_size_is_exact() {

@@ -175,6 +175,31 @@ fn compression_after_fill_or_stored_needs_a_fresh_dictionary() {
 }
 
 #[test]
+fn a_decoder_change_does_not_restore_discarded_mermaid_history() {
+    let mut expected = vec![42; BLOCK];
+    expected.extend_from_slice(b"hello");
+    for decoder in [6, 12] {
+        let mut coded = quantum(b"\x80\x00\x05hello", false);
+        coded[1] = decoder;
+        let mut prefix = FILL;
+        let mixed = [prefix.as_slice(), &coded].concat();
+        check(&mixed, expected.len(), Err("dictionary"));
+        coded[0] |= 0x80;
+        let reset = [prefix.as_slice(), &coded].concat();
+        check(&reset, expected.len(), Ok(&expected));
+        prefix[1] = decoder;
+        // No Mermaid block in this stream. The vendor owns all history.
+        coded[0] &= 0x7f;
+        let vendor = [prefix.as_slice(), &coded].concat();
+        check(&vendor, expected.len(), Ok(&expected));
+        let resume = [prefix.as_slice(), &compressed(96, 42, false)].concat();
+        check(&resume, BLOCK + 96, Err("dictionary"));
+        let reset = [prefix.as_slice(), &compressed(96, 42, true)].concat();
+        check(&reset, BLOCK + 96, Ok(&vec![42; BLOCK + 96]));
+    }
+}
+
+#[test]
 fn mixed_streams_use_exact_ranges_across_multiple_resets() {
     let mut stream = compressed(BLOCK, 3, true);
     let mut expected = vec![3; BLOCK];
@@ -201,6 +226,8 @@ fn malformed_later_blocks_win_over_an_earlier_codec_failure() {
         (&[0x8c, 10, 0, 0, 4], "compressed"),
         (&[0x8c, 10, 7, 255, 255], "fill"),
         (&[0x8c, 0x8a], "checksum"),
+        (&[0x8c, 0x86, 0, 0, 0, 0], "checksum"),
+        (&[0x8c, 0x8b, 0, 0, 0], "checksum"),
         (&[0x4c, 10, 1, 2, 3], "stored"),
     ] {
         let stream = [bad_codec.as_slice(), later].concat();
@@ -209,6 +236,32 @@ fn malformed_later_blocks_win_over_an_earlier_codec_failure() {
     let mut stream = FILL.to_vec();
     stream.extend(compressed(64, 1, false));
     check(&stream, BLOCK + 64, Err("dictionary"));
+}
+
+#[test]
+fn a_stored_prefix_does_not_commit_the_declared_maximum_on_bad_framing() {
+    let mut input = vec![0xcc, 10];
+    input.resize(BLOCK + 2, 7);
+    // Output is the full allowed extent, but the second header is invalid.
+    input.extend([0, 0]);
+    let size = vrf_container::MAX_CHUNK_SIZE as u32;
+    let archive = archive_bytes(size, &input);
+    let replay = replay_data(archive.len() as u32, size, &archive);
+    for (body, context) in [
+        (archive, InflateContext::checkpoint(true, false)),
+        (replay, InflateContext::replay_data(true, false)),
+    ] {
+        let mut out = Vec::new();
+        let err = inflate(&body, context, &mut out).unwrap_err();
+        assert!(
+            matches!(&err, Error::OodleDecompression(reason) if reason.contains("block header"))
+        );
+        assert_eq!(out.capacity(), 0);
+        let got = inflate_reader(body.as_slice(), body.len(), context, &mut out).unwrap_err();
+        assert_eq!(structure(got), err);
+        assert!(out.is_empty());
+        assert!(out.capacity() <= BLOCK * 2);
+    }
 }
 
 #[test]
@@ -234,5 +287,36 @@ fn other_decoders_keep_their_quantum_rules() {
         check(&data, BLOCK + 1, Ok(&expected));
         data.push(1);
         check(&data, BLOCK + 1, Err("trailing"));
+    }
+}
+
+#[test]
+fn small_vendor_quanta_keep_their_own_stored_and_distance_framing() {
+    for method in [5, 11] {
+        let raw = [0x8c, method, 0xbf, 255, 1, 2, 3, 4];
+        check(&raw, 4, Ok(&[1, 2, 3, 4]));
+        check(&raw[..7], 4, Err("stored"));
+
+        // A 15-bit distance with one extension digit selects byte 16383
+        // of the three preceding 16 KiB fill quanta.
+        let mut stream = vec![0x8c, method];
+        let mut expected = Vec::new();
+        for i in 1..=3 {
+            stream.extend([0x7f, 255, i]);
+            expected.extend(std::iter::repeat_n(i, 1 << 14));
+        }
+        stream.extend([0x3f, 255, 0, 0, 0x80]);
+        expected.extend([1, 2, 2, 2]);
+        check(&stream, expected.len(), Ok(&expected));
+        for missing in 1..=3 {
+            check(
+                &stream[..stream.len() - missing],
+                expected.len(),
+                Err("distance"),
+            );
+        }
+        stream.pop();
+        stream.extend([1; 12]);
+        check(&stream, expected.len(), Err("distance overflow"));
     }
 }
