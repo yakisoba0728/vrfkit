@@ -27,6 +27,8 @@ mod matrix;
 mod movement;
 #[path = "contract/overlay.rs"]
 mod overlay;
+#[path = "contract/owners.rs"]
+mod owners;
 #[path = "contract/reflection.rs"]
 mod reflection;
 #[path = "contract/replicated.rs"]
