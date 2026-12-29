@@ -10,6 +10,7 @@ import argparse
 from bisect import bisect_right
 from collections import Counter, defaultdict
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 import gzip
 import io
@@ -54,6 +55,9 @@ EVENTS = EFFECTS + (
 LAYER_STATES = ("present", "partial", "empty", "unavailable")
 _DIAGNOSTICS = frozenset(f"review_{family}_{suffix}" for family in FAMILIES
                          for suffix in ("Rejected", "Unsupported", "Conflict", "Ambiguous", "NoLink"))
+# JavaScript has one number type. Permit integral numbers only during a
+# viewer import, without walking or copying untrusted families ahead of caps.
+_VIEWER_NUMBERS = ContextVar("review_v1_viewer_numbers", default=False)
 
 
 class Invalid(ValueError):
@@ -70,6 +74,8 @@ def _check(predicate, reason="invalid"):
 
 
 def _integer(n, maximum=MAX_SAFE):
+    if type(n) is float and _VIEWER_NUMBERS.get() and n.is_integer():
+        n = int(n)
     _check(type(n) is int and 0 <= n <= maximum)
     return n
 
@@ -438,6 +444,7 @@ class _Reader:
         if used is not None:
             _check(i not in used)
             used.add(i)
+        row[key] = i
         return target[i]
 
     def rows(self, data, required, optional="", *, local=True):
@@ -450,6 +457,7 @@ class _Reader:
             if "gun" in source:
                 _token(source["gun"], GUNS)
             row = source.copy()
+            row["t"] = _integer(source["t"])
             if "at" in row:
                 row["at"] = self.budget.point(row["at"])
             yield row
@@ -496,14 +504,16 @@ class _Reader:
                     active.append(window)
                 row["active"] = active
             if "baseEvents" in row:
-                indices = self.budget.take(row["baseEvents"])
-                for i in indices:
-                    _check(_integer(i) < len(self.events) and i not in seen)
+                indices = []
+                for ref in self.budget.take(row["baseEvents"]):
+                    i = _integer(ref)
+                    _check(i < len(self.events) and i not in seen)
                     seen.add(i)
                     event = self.events[i]
                     _check(event["kind"] == "wall" and self.segment(event["t"]) == segment)
                     _check("p" not in row or "p" not in event or event["p"] == row["p"])
-                row["baseEvents"] = indices.copy()
+                    indices.append(i)
+                row["baseEvents"] = indices
             output.append(row)
         return output
 
@@ -646,6 +656,7 @@ class _Reader:
         for row in self.rows(data, "t r phase", local=False):
             t, r = row["t"], _integer(row["r"], len(self.rounds))
             _check(r > 0)
+            row["r"] = r
             phase = _token(row["phase"], ("reset", "buy", "live", "post", "switch", "result"))
             segment = self.rounds[r - 1]
             if (r, phase) in seen:
@@ -832,7 +843,8 @@ def _read(bundle, *, strict, require_review=False):
             _check(_integer(counts.get("wallVertices", 0)) == 0, "coverage")
         return Result(None, ())
     source = bundle["review"]
-    if type(source) is not dict or type(source.get("revision")) is not int or source["revision"] != 1:
+    revision = source.get("revision") if type(source) is dict else None
+    if type(revision) not in ((int,) if strict else (int, float)) or revision != 1:
         _check(not strict, "revision")
         return Result(None, ((None, "revision"),))
     if strict:
@@ -883,7 +895,11 @@ def _read(bundle, *, strict, require_review=False):
 
 def read_review(bundle: dict) -> Result:
     """Validate the core, then quarantine bad families. Return only copied review data."""
-    return _read(bundle, strict=False)
+    token = _VIEWER_NUMBERS.set(True)
+    try:
+        return _read(bundle, strict=False)
+    finally:
+        _VIEWER_NUMBERS.reset(token)
 
 
 def validate(bundle: dict, *, require_review=False) -> Result:

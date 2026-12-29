@@ -144,12 +144,33 @@ class ContractTests(unittest.TestCase):
             rv.validate(b)
 
     def test_future_and_non_integer_revisions(self):
-        for revision in (None, "1", 2, True, 1.0):
+        for revision in (None, "1", 2, True, 1.5):
             b = full()
             b["review"]["revision"] = revision
             with self.assertRaises(rv.Invalid):
                 rv.validate(b)
             self.assertEqual(rv.read_review(b), rv.Result(None, ((None, "revision"),)))
+
+    def test_viewer_import_numbers_do_not_relax_producer_or_leak_after_an_error(self):
+        b = full()
+        # The same numeric values can be spelled 1, 1.0 or 1e0 in viewer JSON.
+        imported = json.loads(json.dumps(b), parse_int=float)
+        self.assertEqual(rv.read_review(imported), rv.read_review(b))
+        self.assertEqual(rv.observations(imported), rv.observations(b))
+        self.assertIs(type(rv.read_review(imported).review["transfers"][0]["pickup"]), int)
+        self.assertIs(type(imported["review"]["transfers"][0]["pickup"]), float)
+        with self.assertRaises(rv.Invalid):
+            rv.validate(imported)
+        b["review"]["revision"] = 1.0
+        with self.assertRaisesRegex(rv.Invalid, "revision"):
+            rv.validate(b)
+        imported["version"] = 1.5
+        with self.assertRaisesRegex(rv.Invalid, "core"):
+            rv.read_review(imported)
+        b = full()
+        b["review"]["transfers"][0]["pickup"] = 0.0
+        with self.assertRaisesRegex(rv.Invalid, "transfers"):
+            rv.validate(b)
 
     def test_coverage_distinguishes_omitted_empty_loss_and_partial(self):
         b = enriched(votes=[], timeouts=[], ultSteps=[], activeEffects=[{"t": 5, "event": 0}])

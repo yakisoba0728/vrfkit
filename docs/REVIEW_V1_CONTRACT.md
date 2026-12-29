@@ -74,7 +74,9 @@ teams, routes and phases must match the exact tokens in the checker.
 ### Indexing and time
 
 - Times are absolute replay milliseconds. Indices and times are nonnegative
-  safe integers. Player references are positive IDs in the public roster.
+  safe integers. The producer emits integer tokens. Viewer import also
+  accepts integral JSON numbers such as `1.0`, matching JavaScript.
+  Player references are positive IDs in the public roster.
   Positions are finite `[x,y,z]` vectors. Never expose private object keys,
   raw rows, wire strings or account labels in review records.
 - Sort by time stably before making links. Preserve equal-time input order
