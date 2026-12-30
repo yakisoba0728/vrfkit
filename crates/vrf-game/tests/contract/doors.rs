@@ -1,0 +1,300 @@
+#![forbid(unsafe_code)]
+
+use vrf_game::world::doors::{self, DoorKind::*, Map};
+use vrf_testkit::{
+    Build, Header, Info, Replay,
+    actor::Actor,
+    doors::{Site, timed_fields, window_fields},
+    frame::Frame,
+    schema::{Guid, Snapshot},
+};
+
+#[test]
+fn exact_classes_independent_functions_and_default_bytes() {
+    let baseline = vrf_game::read(&Replay::new(Build::V1311).finish()).unwrap();
+    let expected = baseline
+        .value
+        .to_json(&baseline.summary)
+        .unwrap()
+        .replace("no_content_blocks", "passed");
+    for (site, map) in [
+        (Site::Bind, Map::Bind),
+        (Site::Breeze, Map::Breeze),
+        (Site::Fracture, Map::Fracture),
+        (Site::Ascent, Map::Ascent),
+    ] {
+        let bytes = site.replay();
+        let output = doors::read(&bytes).unwrap();
+        assert_eq!(output.value.map, Some(map));
+        let events = output.value.events;
+        let kinds: Vec<_> = events.iter().map(|e| e.kind).collect();
+        if site == Site::Ascent {
+            assert_eq!(
+                kinds,
+                [
+                    Hidden(false),
+                    Alive(true),
+                    WindowRoundBegin,
+                    OnDie { damage_causer: 54 }
+                ]
+            );
+        } else {
+            assert_eq!(kinds, [DoorState(3), Transition(1), TimedRoundBegin]);
+        }
+        for (i, event) in events.iter().enumerate() {
+            assert_eq!(
+                (
+                    event.field_row_ordinal,
+                    event.actor_net_guid,
+                    event.time_ms,
+                    event.map
+                ),
+                (i as u64, 3, 1000, map)
+            );
+        }
+        let game = vrf_game::read(&bytes).unwrap();
+        assert_eq!(game.value.to_json(&game.summary).unwrap(), expected);
+        assert_eq!(
+            vrf_game::stream(&bytes, &mut |_| Err(())).unwrap().emitted,
+            0
+        );
+    }
+}
+
+fn placed(site: Site, level: &str, build: Build, change: impl FnOnce(&mut Snapshot)) -> Vec<u8> {
+    let mut schema = site.placed_schema(1, 3);
+    change(&mut schema);
+    let actor = Actor::new(build, 2, 9);
+    let fields = if site == Site::Ascent {
+        window_fields(false, false)
+    } else {
+        timed_fields(7, 3)
+    };
+    let body = Frame::new(1.0)
+        .schema(&schema)
+        .bunch(actor.open(None, &actor.properties(&fields)))
+        .encode();
+    let header = Header {
+        levels: vec![(level, 0)],
+        ..Header::for_build(build)
+    };
+    let mut replay = Replay::from_parts(&Info::default(), &header);
+    replay.data(0, 1000, &body);
+    replay.finish()
+}
+
+#[test]
+fn package_and_world_must_both_match() {
+    for (site, level) in [
+        (Site::Bind, "Duality"),
+        (Site::Fracture, "Canyon"),
+        (Site::Breeze, "Foxtrot"),
+        (Site::Ascent, "Ascent"),
+    ] {
+        let history = doors::read(&placed(site, level, Build::V1311, |_| {}))
+            .unwrap()
+            .value;
+        let kinds = history.events.iter().map(|e| e.kind).collect::<Vec<_>>();
+        if site == Site::Ascent {
+            assert_eq!(kinds, [Hidden(false), Alive(false)]);
+        } else {
+            assert_eq!(kinds, [DoorState(7), Transition(3)]);
+        }
+    }
+    for bytes in [
+        placed(Site::Bind, "Duality", Build::V1310, |_| {}),
+        placed(Site::Breeze, "Canyon", Build::V1311, |_| {}),
+        placed(Site::Bind, "Duality", Build::V1311, |s| {
+            s.guids[0] = Guid::new(3, 0, "/Game/Other/Duality_Gameplay")
+        }),
+        placed(Site::Ascent, "Ascent", Build::V1311, |s| {
+            s.guids[3] = Guid::new(9, 7, "RespawningWallPlate_2")
+        }),
+        placed(Site::Ascent, "Ascent", Build::V1311, |s| {
+            s.groups[0].path =
+                "/Game/Interactable/WallPlates/RespawningWallPlate.RespawningWallPlate_C".into()
+        }),
+        placed(Site::Fracture, "Canyon", Build::V1311, |s| s.groups.clear()),
+    ] {
+        assert!(doors::read(&bytes).unwrap().value.events.is_empty());
+    }
+}
+
+use super::support::{field, reference, schema};
+use vrf_data::BuildId;
+use vrf_decode::doors as wire;
+use vrf_records::{FieldRecord, FieldValue};
+
+fn direct(
+    site: Site,
+    map: Map,
+    row: &FieldRecord,
+    edit: impl FnOnce(&mut Snapshot),
+) -> Option<doors::DoorKind> {
+    let mut snapshot = site.schema(1, 3);
+    edit(&mut snapshot);
+    let registry = schema(&snapshot);
+    doors::decode(
+        BuildId::for_version("13.11").unwrap(),
+        map,
+        registry.packet_schema(),
+        row,
+    )
+}
+
+#[test]
+fn exact_handles_bit_windows_and_false_are_preserved() {
+    for (map, site, key, bits) in [
+        (Map::Bind, Site::Bind, wire::DOOR_STATE, 3),
+        (Map::Breeze, Site::Breeze, wire::TRANSITION, 2),
+        (Map::Ascent, Site::Ascent, wire::HIDDEN, 1),
+        (Map::Ascent, Site::Ascent, wire::ALIVE, 1),
+    ] {
+        let mut row = field(3, key.path, key.handle, key.name, key.checksum);
+        row.bit_count = bits;
+        let read = |field: &FieldRecord| direct(site, map, field, |_| {});
+        for n in 0..=1u8 << bits {
+            row.raw_bits = Some(vec![n].into());
+            let result = if n == 1 << bits {
+                None
+            } else {
+                Some(match key {
+                    wire::DOOR_STATE => DoorState(n),
+                    wire::TRANSITION => Transition(n),
+                    wire::ALIVE => Alive(n != 0),
+                    _ => Hidden(n != 0),
+                })
+            };
+            assert_eq!(read(&row), result);
+        }
+        row.raw_bits = Some(vec![0].into());
+        for wrong in [
+            FieldRecord {
+                bit_count: bits + 1,
+                ..row.clone()
+            },
+            FieldRecord {
+                handle: 16,
+                ..row.clone()
+            },
+            FieldRecord {
+                field_name: None,
+                ..row.clone()
+            },
+            FieldRecord {
+                group_path: key.name.into(),
+                ..row.clone()
+            },
+            FieldRecord {
+                compatible_checksum: None,
+                ..row.clone()
+            },
+            FieldRecord {
+                object_net_guid: Some(0),
+                ..row.clone()
+            },
+            FieldRecord {
+                value: FieldValue::I64(1),
+                ..row.clone()
+            },
+        ] {
+            assert_eq!(read(&wrong), None);
+        }
+        assert_eq!(direct(site, map, &row, |s| s.guids.clear()), None);
+        assert_eq!(direct(site, map, &row, |s| s.groups[0].slots += 1), None);
+        assert_eq!(
+            direct(site, map, &row, |s| s.groups[0]
+                .fields
+                .get_mut(&key.handle)
+                .unwrap()
+                .checksum ^= 1),
+            None
+        );
+    }
+}
+
+#[test]
+fn empty_calls_and_inherited_on_die_use_their_own_declarations() {
+    for (map, site, key, kind) in [
+        (
+            Map::Fracture,
+            Site::Fracture,
+            wire::TIMED_BEGIN,
+            TimedRoundBegin,
+        ),
+        (
+            Map::Ascent,
+            Site::Ascent,
+            wire::WINDOW_BEGIN,
+            WindowRoundBegin,
+        ),
+    ] {
+        let mut call = field(3, key.path, key.handle, key.name, key.checksum);
+        call.compatible_checksum = None;
+        assert_eq!(direct(site, map, &call, |_| {}), Some(kind));
+        assert_eq!(direct(site, map, &call, |s| s.groups.truncate(1)), None);
+        assert_eq!(
+            direct(site, map, &call, |s| s.groups[1]
+                .fields
+                .get_mut(&key.handle)
+                .unwrap()
+                .checksum ^= 1),
+            None
+        );
+        let read = |field: &FieldRecord| direct(site, map, field, |_| {});
+        for wrong in [
+            FieldRecord {
+                handle: 1 - key.handle,
+                ..call.clone()
+            },
+            FieldRecord {
+                group_path: site.class().into(),
+                ..call.clone()
+            },
+            FieldRecord {
+                field_name: Some("MulticastWallPlatePhase".into()),
+                ..call.clone()
+            },
+            FieldRecord {
+                bit_count: 1,
+                raw_bits: Some(vec![0].into()),
+                ..call.clone()
+            },
+            FieldRecord {
+                value: FieldValue::Bool(false),
+                ..call.clone()
+            },
+        ] {
+            assert_eq!(read(&wrong), None);
+        }
+    }
+    let mut die = reference(
+        field(
+            3,
+            wire::WINDOW_FUNCTIONS,
+            0,
+            "OnDie.DamageCauser",
+            wire::CAUSER.checksum,
+        ),
+        54,
+    );
+    let read = |field: &FieldRecord| direct(Site::Ascent, Map::Ascent, field, |_| {});
+    assert_eq!(read(&die), Some(OnDie { damage_causer: 54 }));
+    assert_eq!(
+        direct(Site::Ascent, Map::Ascent, &die, |s| s.groups.truncate(2)),
+        None
+    );
+    assert_eq!(
+        direct(Site::Ascent, Map::Ascent, &die, |s| s.groups[2]
+            .fields
+            .get_mut(&0)
+            .unwrap()
+            .checksum ^= 1),
+        None
+    );
+    die.value = FieldValue::I64(99);
+    assert_eq!(read(&die), None);
+    die.value = FieldValue::None;
+    die.bit_count -= 1;
+    assert_eq!(read(&die), None);
+}
