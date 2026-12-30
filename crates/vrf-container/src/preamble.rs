@@ -55,20 +55,32 @@ pub fn preamble(data: &[u8]) -> Result<Preamble, Error> {
 /// Read from the current position without seeking or fetching the first
 /// byte of the next chunk. This also works on one-byte-at-a-time sources.
 pub fn read_preamble(reader: &mut (impl Read + ?Sized)) -> Result<Preamble, ReadError> {
-    read_front(reader, None)
+    read_front(reader, None, usize::MAX)
 }
 
 /// Rewind a stable, seekable replay and check its Header extent against the
 /// reported file length before buffering. The reader ends just past Header.
 pub fn read_preamble_seek<R: Read + Seek + ?Sized>(reader: &mut R) -> Result<Preamble, ReadError> {
+    read_preamble_seek_with_limit(reader, usize::MAX)
+}
+
+/// Like [read_preamble_seek], with an additional caller budget on the Header
+/// payload. After checking its extent and kind, report [io::ErrorKind::OutOfMemory]
+/// if the payload would exceed the budget. Never read a rejected payload.
+/// The format limit [MAX_HEADER_CHUNK_BYTES] still applies.
+pub fn read_preamble_seek_with_limit<R: Read + Seek + ?Sized>(
+    reader: &mut R,
+    max_header_bytes: usize,
+) -> Result<Preamble, ReadError> {
     let size = reader.seek(SeekFrom::End(0))?;
     reader.rewind()?;
-    read_front(reader, Some(size))
+    read_front(reader, Some(size), max_header_bytes)
 }
 
 fn read_front<R: Read + ?Sized>(
     reader: &mut R,
     file_size: Option<u64>,
+    max_header_bytes: usize,
 ) -> Result<Preamble, ReadError> {
     let (info, info_len) = parse_replay_info(&info_prefix(&mut *reader)?)?;
     let (kind, size) = if let Some(total) = file_size {
@@ -78,6 +90,10 @@ fn read_front<R: Read + ?Sized>(
         let h = header(reader)?.ok_or(Error::MissingHeaderChunk)?;
         (h.chunk_type, h.size())
     };
+
+    if kind == ChunkType::Header && size > max_header_bytes {
+        return Err(io::Error::from(io::ErrorKind::OutOfMemory).into());
+    }
 
     // Without a file length, verify invalid/oversized extents by counting
     // bytes only. Never size a buffer from an untrusted, oversized header.
@@ -91,6 +107,11 @@ fn read_front<R: Read + ?Sized>(
             size
         }
     } else {
+        if file_size.is_some() {
+            payload
+                .try_reserve_exact(size)
+                .map_err(|err| io::Error::new(io::ErrorKind::OutOfMemory, err))?;
+        }
         body.read_to_end(&mut payload)?
     };
     if available != size {

@@ -6,7 +6,7 @@ use vrf_base::Fault;
 use vrf_container::{
     ChunkType, ContainerError as Error, ContainerReadError, FILE_MAGIC, MAX_HEADER_CHUNK_BYTES,
     NETWORK_MAGIC, Preamble, parse_replay_header, parse_replay_info, preamble, read_preamble,
-    read_preamble_seek,
+    read_preamble_seek, read_preamble_seek_with_limit,
 };
 
 const LOCAL: [u32; 5] = [0x95a4f03e, 0x7e0b49e4, 0xba43d356, 0x94ff87d9, 7];
@@ -136,6 +136,32 @@ fn every_preamble_prefix_has_the_same_structural_diagnostic() {
             structure(read_preamble_seek(&mut Cursor::new(prefix)).unwrap_err()),
             expected,
             "{end}"
+        );
+    }
+}
+
+#[test]
+fn caller_header_limit_follows_extent_and_kind_and_precedes_payload() {
+    let bytes = front();
+    let start = info().len() + 8;
+    let size = bytes.len() - start;
+    let mut reader = Cursor::new(&bytes);
+    assert_eq!(
+        read_preamble_seek_with_limit(&mut reader, size).unwrap(),
+        preamble(&bytes).unwrap()
+    );
+    assert!(matches!(
+        read_preamble_seek_with_limit(&mut reader, size - 1),
+        Err(ContainerReadError::Io(e)) if e.kind() == io::ErrorKind::OutOfMemory
+    ));
+    assert_eq!(reader.position() as usize, start);
+    for bytes in [
+        bytes[..bytes.len() - 1].to_vec(),
+        [info(), chunk(1, &[0])].concat(),
+    ] {
+        assert_eq!(
+            structure(read_preamble_seek_with_limit(&mut Cursor::new(&bytes), 0).unwrap_err()),
+            preamble(&bytes).unwrap_err()
         );
     }
 }
