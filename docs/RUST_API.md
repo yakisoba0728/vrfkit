@@ -391,7 +391,10 @@ Inspection with redaction disabled can expose private metadata. Gameplay
 omits direct identifiers in either mode. Check `validate(source)["verdict"]`
 and `["exit_code"]` even when no exception was raised. The gameplay
 document instead puts its verdict in `coverage.block_verdict`.
-`abi_info()` reports the binding API, supported builds and capabilities.
+
+`version()` returns the Python distribution version, also available as
+`vrfkit.__version__`. `abi_info()` reports the binding API, supported
+builds and capabilities.
 `supported_routes()` lists known decoder routes. Coverage depends on the
 specific build and stream.
 

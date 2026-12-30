@@ -305,7 +305,7 @@ python3 -B -S -m vrfkit_tools audit shims --check
 | --- | --- |
 | `docs check` | Check the Markdown inventory, internal links and anchors, privacy, code fences and reviewed notices offline. `--integrated` also requires the complete tool routes, adapters, catalog, C header and Python stubs, then [checks examples with native tools](../CONTRIBUTING.md#verification). |
 | `docs build` | Run the same checks, optionally with `--integrated`, and stage a portable Markdown copy in a new `--out DIR`. Default `build/docs`. |
-| `notices check` | Check review pins, lock identities, recorded target graphs and `NOTICE.md`. Add `--trees` for a locked Cargo comparison or `--artifact PATH` for packaged documents. |
+| `notices check` | Check review pins, lock identities, recorded target graphs and `NOTICE.md`. Add `--trees` for a locked Cargo comparison. `--artifact PATH` accepts a directory containing `LICENSE` and `NOTICE.md`, a Windows ZIP, an SDK wheel or a browser tarball. For Linux CLI archives use `release verify`. |
 | `notices generate` | Refresh the recorded target graphs and root notice after review. `--bundle DIR` instead copies the current verified `LICENSE` and `NOTICE.md` into a new directory. See the [review ledger](../dev/licenses/README.md). |
 | `audit ascii` | Check authored Rust source for non-ASCII bytes. |
 | `audit privacy` | Scan indexed paths and content for private data. |
