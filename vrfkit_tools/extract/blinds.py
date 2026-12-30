@@ -11,6 +11,7 @@ from ..parquet.blind_effects import Effects
 from ..parquet.events import event_rows, round_starts
 from ..parquet.inventory_slots import BUILDS
 from ..parquet.movement_evidence import Position
+from ..parquet.parameters import call_streams
 from ..parquet.reader import FieldScan
 from ..parquet.respawns import BodySignals
 from ..parquet.roster import Roster
@@ -91,7 +92,7 @@ def evidence(source, *, roster=None, selected=None) -> Evidence:
     else:
         manager, marks = selected
     population = blind_manager.population(source, roster, rows=manager)
-    effects = Effects(source, roster, population.entries, selected=marks)
+    effects = Effects.read(source, roster, population.entries, selected=marks)
     lookup = {call["first_row_ordinal"]: call for call in effects.calls}
     positions, failures, intervals = {}, [], []
     for row in population.writes:
@@ -200,8 +201,11 @@ def build(source: Export, *, with_checkpoints=False, _sinks=None):
     sources = blind_sources.Sources(references, stream)
     _emit(ledger, "source_references", sources.references)
     _emit(ledger, "tracks", sources.tracks.values())
-    effects = Effects(source, roster, entries, selected=effect_marks)
-    cues = blind_cues.Cues(source, roster, cue_marks)
+    index, effect_plan = blind_effects.prepare(source, roster, entries, effect_marks)
+    cue_plan = blind_cues.prepare(source, roster, cue_marks)
+    plays, flashes = call_streams(source, effect_plan, cue_plan)
+    effects = Effects(roster, index, plays)
+    cues = blind_cues.Cues(roster, flashes)
     _emit(ledger, "effects", effects.calls, "effect_rows")
     _emit(ledger, "cues", cues.calls, "cue_rows")
     _recipients(stream, entries, sources, timeline, effects, signals)

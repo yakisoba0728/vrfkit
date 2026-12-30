@@ -4,6 +4,7 @@ from __future__ import annotations
 import math
 import struct
 from collections.abc import Iterable, Iterator
+from dataclasses import dataclass
 
 from ..wire import (
     FIELD_IDENTITY, ExactBits, WireError, check_typed_column, raw_hex, require_vector_double, same_coordinates,
@@ -181,25 +182,52 @@ def markers(scan, names, checksums):
     return scan.defer(names, mask=lambda b: pc.is_in(b["compatible_checksum"], value_set=codes), columns=_MARKERS)
 
 
-def marked_calls(source, probe, heads, *, reason, selected=None):
-    """Reconstruct contiguous runs without materializing unrelated packets."""
-    import pyarrow as pa
-    import pyarrow.compute as pc
+@dataclass(slots=True)
+class MarkedCalls:
+    hits: dict[int, int]
+    heads: set[str]
+    reason: str
 
+    def select(self, fields):
+        import pyarrow as pa
+        import pyarrow.compute as pc
+
+        packets = pa.array(sorted(set(self.hits.values())), type=pa.uint32())
+        # Materialize the entire packet. Neighbouring parameters can invalidate a hit.
+        return fields(mask=lambda batch: pc.is_in(batch["packet_id"], value_set=packets))
+
+    def runs(self, rows):
+        remaining = set(self.hits)
+        for run in split_calls(rows, self.heads):
+            indices = remaining.intersection(i for i, _ in run)
+            if indices:
+                remaining.difference_update(indices)
+                yield run
+        if remaining:
+            raise WireError(self.reason)
+
+
+def marked_calls(source, probe, heads, *, reason, selected=None):
     candidates = source.fields(columns=_MARKERS, mask=probe) if selected is None else selected.where(probe)
     hits = {i: r["packet_id"] for i, r in candidates}
-    if not hits:
-        return
-    packets = pa.array(sorted(set(hits.values())), type=pa.uint32())
-    rows = source.fields(mask=lambda batch: pc.is_in(batch["packet_id"], value_set=packets))
-    for run in split_calls(rows, heads):
-        indices = hits.keys() & {i for i, _ in run}
-        if indices:
-            for i in indices:
-                del hits[i]
-            yield run
-    if hits:
-        raise WireError(reason)
+    return MarkedCalls(hits, heads, reason) if hits else None
+
+
+def call_streams(source, *plans):
+    """Read independent packet selections in order, deferring only later streams."""
+    from .reader import FieldScan
+
+    scan = FieldScan(source)
+    select = scan.fields
+    streams = []
+    for plan in plans:
+        if plan is None:
+            streams.append(())
+        else:
+            streams.append(plan.runs(plan.select(select)))
+            select = scan.defer
+    return streams
+
 
 def rotation(row):
     """Compressed rotator preserving present-axis ordering and float32 projection."""

@@ -1,14 +1,19 @@
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+import pyarrow.parquet as pq
 
 from tests.support.blinds import array, blind_export, command, sample, sequence, values
-from tests.support.evidence import export, ref
+from tests.support.evidence import BUILD, export, field, ref
 from tests.support.isolated import invoke, read_stream, receipt, typed
 from vrfkit_tools.extract import blinds
 from vrfkit_tools.parquet import Export, blind_geometry
 from vrfkit_tools.parquet.blind_assets import DECOY, GUIDE
-from tests.support.evidence import BUILD
+from vrfkit_tools.parquet.parameters import MarkedCalls, call_streams
+from vrfkit_tools.parquet.reader import FieldScan
+from vrfkit_tools.wire import WireError
 
 
 class BlindTests(unittest.TestCase):
@@ -16,6 +21,27 @@ class BlindTests(unittest.TestCase):
         temporary = TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name).resolve() / "export"
+
+    def test_shared_effect_and_cue_packets_keep_independent_boundaries(self):
+        rows = [field("Cue." + key, packet) for packet, key in (
+            (1, "Head"), (1, "Marker"), (2, "Other"), (3, "Head"), (3, "Marker"), (3, "Tail"))]
+        source = Export.open(export(self.root, fields=rows))
+        first = MarkedCalls({1: 1, 4: 3}, {"Cue.Head"}, "boundary")
+        second = MarkedCalls({2: 2, 3: 3}, {"Cue.Head"}, "boundary")
+        for budget, reads in ((FieldScan.BUFFER_BYTES, 1), (0, 2)):
+            with self.subTest(budget=budget), patch.object(FieldScan, "BUFFER_BYTES", budget), \
+                    patch.object(pq, "ParquetFile", wraps=pq.ParquetFile) as opened:
+                streams = call_streams(source, first, second)
+                result = [[[i for i, _ in run] for run in runs] for runs in streams]
+                self.assertEqual(result, [[[0, 1], [3, 4, 5]], [[2], [3, 4, 5]]])
+                tables = [call.args[0].name for call in opened.call_args_list]
+                self.assertEqual(tables.count("fields.parquet"), reads)
+        empty, cues = call_streams(source, None, second)
+        self.assertEqual(list(empty), [])
+        self.assertEqual([len(run) for run in cues], [1, 3])
+        lost, = call_streams(source, MarkedCalls({4: 2}, {"Cue.Head"}, "boundary"))
+        with self.assertRaisesRegex(WireError, "boundary"):
+            list(lost)
 
     def test_directory_with_checkpoint_and_projection(self):
         output = invoke("blinds", blind_export(self.root), "--with-checkpoints")

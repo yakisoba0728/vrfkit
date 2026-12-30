@@ -107,16 +107,20 @@ def select(scan):
     return markers(scan, HEADS, [fx.ARGS[0][1]])
 
 
+def prepare(source, roster, selected):
+    candidates = {guid for guid, (name, _) in roster.registry.items() if name in BUILDS}
+    if not candidates:
+        return None
+    probe = value_probe(HEADS, fx.ARGS[0][1], candidates, packed_guid)
+    return marked_calls(source, probe, HEADS, reason="blind_effect_boundary", selected=selected)
+
+
 class Cues:
-    def __init__(self, source, roster, selected=None):
+    def __init__(self, roster, runs):
         self.calls = []
         self.by_source = defaultdict(list)
         self.invalid = set()
-        candidates = {guid for guid, (name, _) in roster.registry.items() if name in BUILDS}
-        if not candidates:
-            return
-        probe = value_probe(HEADS, fx.ARGS[0][1], candidates, packed_guid)
-        for run in marked_calls(source, probe, HEADS, reason="blind_effect_boundary", selected=selected):
+        for run in runs:
             row = command(run, lambda group: _decode(roster, group))
             self.calls.append(row)
             if event := row["event"]:
