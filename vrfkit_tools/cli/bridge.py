@@ -11,7 +11,7 @@ import stat
 import sys
 import tempfile
 
-from ..parquet._io import InputError
+from ..parquet._io import InputError, arrow_errors
 from ..extract._views import BRIDGE_VIEWS, DIRECTORIES, OPTIONS
 
 # Strings are signatures in generated source. All adapter options are keyword only.
@@ -213,7 +213,7 @@ def sync_shims(*, write: bool = False, root=None) -> bool:
         if not write:
             return False
         with tempfile.TemporaryDirectory(dir=base, prefix=".shim-") as work:
-            candidate = Path(work) / target.name
+            candidate = Path(work).resolve() / target.name
             candidate.write_bytes(content)
             os.replace(candidate, target)
     return contents == _contents(base / "vrfkit_tools")
@@ -230,7 +230,8 @@ def build_typed(name, root, **options):
     if stem not in _PRODUCERS:
         raise InputError("unknown review producer")
     module = importlib.import_module(f"vrfkit_tools.extract.{name}")
-    return module.build(Path(root), **options)
+    with arrow_errors():
+        return module.build(Path(root), **options)
 
 
 def _run_shims(args) -> int:
@@ -274,7 +275,8 @@ def bridge_main(name: str, *, verify, sources, argv=None) -> int:
         print(f"{cli.prog}: invalid arguments", file=sys.stderr)
         return 2
     try:
-        result = write_view(**args, view=name, _verify=verify, _sources=sources)
+        with arrow_errors():
+            result = write_view(**args, view=name, _verify=verify, _sources=sources)
         verify()
         return 1 if result.problems else 0
     except (OSError, ImportError, LookupError, ValueError, TypeError, ArithmeticError,

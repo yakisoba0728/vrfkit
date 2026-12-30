@@ -30,6 +30,19 @@ Guard = Callable[[], None]
 _CANCEL = ContextVar("vrfkit_cancel", default=None)
 
 
+@contextmanager
+def arrow_errors():
+    """Keep Arrow diagnostics, including filenames and raw values, off the CLI."""
+    from pyarrow import ArrowException
+
+    try:
+        yield
+    except MemoryError:
+        raise
+    except ArrowException:
+        raise InputError("unreadable columnar data") from None
+
+
 def check_cancel() -> None:
     probe = _CANCEL.get()
     if probe is not None and probe():

@@ -1,18 +1,24 @@
 """Reversible JSONL and valplay package commands."""
 import json
+from contextlib import redirect_stderr
+from io import StringIO
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
+
+import pyarrow as pa
 
 from tests.support.commands import dispatch
 from tests.support.valplay import tied
+from vrfkit_tools.cli.bridge import bridge_main
 
 
 class ConversionCommands(unittest.TestCase):
     def setUp(self):
         work = tempfile.TemporaryDirectory()
         self.addCleanup(work.cleanup)
-        self.base = Path(work.name)
+        self.base = Path(work.name).resolve()
         self.root = tied(self.base / "input")
         self.out = self.base / "output"
 
@@ -37,6 +43,24 @@ class ConversionCommands(unittest.TestCase):
         info = json.loads((self.out / "manifest.json").read_bytes())
         self.assertEqual(info["bundle_schema_version"], 2)
         self.assertEqual(dispatch("valplay", "--export-dir", self.root, "--out-dir", self.out), (0, "", ""))
+
+    def test_uncommon_arrow_errors_never_print_private_values(self):
+        for failure in (pa.ArrowNotImplementedError, pa.ArrowCapacityError):
+            with self.subTest(error=failure.__name__), patch(
+                "pyarrow.parquet.ParquetFile", side_effect=failure("sensitive-test-label")
+            ):
+                for command in (("jsonl",), ("valplay",), ("extract", "rounds")):
+                    status, out, err = dispatch(*command, self.root, "--out", self.out)
+                    self.assertEqual((status, out), (1, ""))
+                    self.assertNotIn("sensitive-test-label", err)
+                stderr = StringIO()
+                with redirect_stderr(stderr):
+                    result = bridge_main("rounds", verify=lambda: None, sources={}, argv=[
+                        "--export", str(self.root), "--out", str(self.out)])
+                self.assertEqual(result, 1)
+                self.assertIn("FAILED", stderr.getvalue())
+                self.assertNotIn("sensitive-test-label", stderr.getvalue())
+                self.assertFalse(self.out.exists())
 
     def test_wrong_cli_and_invalid_input_have_separate_codes(self):
         for opts in [(), (self.root, "--batch-size", 0), (self.root, "--export", self.root)]:
