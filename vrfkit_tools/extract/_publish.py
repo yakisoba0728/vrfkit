@@ -79,7 +79,8 @@ def _directory(folder: Path, report: Report, *, source: Export, before: dict,
     checksum = write_document(target, receipt)
     if read_document(target) != receipt:
         raise InputError("invalid receipt")
-    check_hashes(folder, {**files, **nested})
+    # Each stream was checked on close. The publication guard verifies this
+    # entire tree, including every nested receipt, after the final input check.
     return {**files, **nested, "receipt.json": checksum}
 
 

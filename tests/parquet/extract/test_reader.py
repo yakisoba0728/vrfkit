@@ -12,6 +12,7 @@ import pyarrow.parquet as pq
 from tests.support.evidence import export, field, write
 from vrfkit_tools.core.columnar import batch_records
 from vrfkit_tools.parquet import Export, discover_exports, match_labels, read_declarations, rows
+from vrfkit_tools.parquet import _io
 from vrfkit_tools.parquet._io import loads, staging
 from vrfkit_tools.parquet.reader import FieldScan, batch_records as field_records, write_table
 from vrfkit_tools.parquet.registry import scoped_guids
@@ -299,6 +300,21 @@ class ReaderTests(unittest.TestCase):
                     loads("9" * (limit + 1), preserve_negative_zero=preserve)
         self.assertIs(type(loads("-0")), int)
         self.assertIs(type(loads("-0", preserve_negative_zero=True)), float)
+
+    def test_pair_rechecks_manifest_bytes_when_protecting_replay(self):
+        manifest = self.root / "manifest.json"
+        first, second = self.work / "one", self.work / "two"
+        manifest.write_bytes(b'{"source_file":"other"}')
+        with patch.object(_io, "loads", wraps=_io.loads) as read:
+            with self.assertRaisesRegex(InputError, "protected input"):
+                with staging(self.root, first, second) as (a, b):
+                    self.assertEqual(read.call_count, 1)
+                    a.write_bytes(b"a")
+                    b.write_bytes(b"b")
+                    manifest.write_text(json.dumps({"source_file": str(second)}))
+            self.assertEqual(read.call_count, 2)
+        self.assertFalse(first.exists())
+        self.assertFalse(second.exists())
 
     def test_pair_restores_both_on_second_failure(self):
         first, second = self.work / "a", self.work / "b"

@@ -12,7 +12,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 from concurrent.futures import CancelledError
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
-from functools import partial
+from functools import lru_cache, partial
 from pathlib import Path
 from typing import Any
 from unicodedata import normalize
@@ -103,12 +103,16 @@ def encoded(obj: Any, *, pretty: bool = False) -> bytes:
     return (text + "\n").encode()
 
 
-def read_document(path: Path) -> dict:
-    require_file(path)
-    result = loads(path.read_bytes())
+def _document(data: bytes) -> dict:
+    result = loads(data)
     if not isinstance(result, dict):
         raise InputError("expected a JSON object")
     return result
+
+
+def read_document(path: Path) -> dict:
+    require_file(path)
+    return _document(path.read_bytes())
 
 
 def manifest(root: PathArg) -> dict:
@@ -283,11 +287,13 @@ def generation(root: Path, names: Iterable[str]) -> dict:
     return {name: file_stamp(root / name) if exists(root / name) else None for name in names}
 
 
-def _protect_replay(root: Path, destination: Path) -> None:
+def _protect_replay(root: Path, destination: Path, replay_source) -> None:
     if destination.name.lower().endswith((".vrf", ".replay")):
         raise InputError("cannot overwrite a replay")
-    if exists(root / "manifest.json"):
-        source = manifest(root).get("source_file")
+    path = root / "manifest.json"
+    if exists(path):
+        require_file(path)
+        source = replay_source(path.read_bytes())
         if source is not None:
             if not isinstance(source, str) or not source:
                 raise InputError("invalid manifest source_file")
@@ -323,8 +329,8 @@ def _aliases(left: Path, right: Path) -> bool:
     return exists(left) and exists(right) and left.samefile(right)
 
 
-def _validate_outputs(root: Path, paths: tuple[Path, ...], new_dir: bool, allow_hardlink=False,
-                      refresh_derived=False) -> None:
+def _validate_outputs(root: Path, paths: tuple[Path, ...], new_dir: bool, allow_hardlink: bool,
+                      refresh_derived: bool, replay_source) -> None:
     protected = (PACKAGE, PACKAGE.parent / "tools")
     if len(set(paths)) != len(paths) or any(parent in paths for p in paths for parent in p.parents):
         raise InputError("overlapping outputs")
@@ -343,7 +349,7 @@ def _validate_outputs(root: Path, paths: tuple[Path, ...], new_dir: bool, allow_
             raise InputError("expected a regular output file")
         if any(_aliases(path, source) for source in inputs) or any(parent in inputs for parent in path.parents):
             raise InputError("output aliases an export table")
-        _protect_replay(root, path)
+        _protect_replay(root, path, replay_source)
         if info and info.st_nlink != 1 and not allow_hardlink:
             raise InputError("output aliases an existing file")
 
@@ -412,7 +418,14 @@ def staging(root: PathArg, *destinations: PathArg, directory: bool = False,
     targets = tuple(check_path(Path(name)) for name in destinations)
     if len(targets) not in (1, 2) or (directory and len(targets) != 1):
         raise InputError("invalid set of outputs")
-    _validate_outputs(root, targets, directory, allow_hardlink, refresh_derived)
+
+    # Reread the file on every check. Reuse a parsed path only for identical
+    # bytes within this transaction, including when publishing a pair.
+    @lru_cache(maxsize=1)
+    def replay_source(data: bytes):
+        return _document(data).get("source_file")
+
+    _validate_outputs(root, targets, directory, allow_hardlink, refresh_derived, replay_source)
     original = tuple(_stat(path) for path in targets)
     stamps = tuple(file_stamp(path) if info else None for path, info in zip(targets, original, strict=True))
     with ExitStack() as stack:
@@ -420,14 +433,14 @@ def staging(root: PathArg, *destinations: PathArg, directory: bool = False,
         for path in targets:
             path.parent.mkdir(parents=True, exist_ok=True)
             folder = stack.enter_context(tempfile.TemporaryDirectory(dir=path.parent, prefix=".vrfkit-"))
-            stage = Path(folder) / "result"
+            stage = Path(folder).resolve() / "result"
             if directory:
                 stage.mkdir()
             temp.append(stage)
         yield tuple(temp)
         if verify:
             verify()
-        _validate_outputs(root, targets, directory, allow_hardlink, refresh_derived)
+        _validate_outputs(root, targets, directory, allow_hardlink, refresh_derived, replay_source)
         for prior, target in zip(stamps, targets, strict=True):
             if check_path(target) != target or (file_stamp(target) if exists(target) else None) != prior:
                 raise InputError("destination changed during extraction")
