@@ -2,9 +2,6 @@
 //! In-process CPython adapter. Python handles protocol normalization and models.
 
 mod error;
-// Wave 3C hook: remove this path attribute and preview.rs to select game.rs
-// as soon as the shared MatchSummary and EventStream are exported.
-#[path = "preview.rs"]
 mod game;
 mod input;
 mod projection;
@@ -15,7 +12,7 @@ use pyo3::{
     prelude::*,
     types::{PyBytes, PyTuple},
 };
-use vrfkit::{BuildId, Route};
+use vrfkit::{BuildId, Route, vrfview};
 
 #[pyfunction]
 fn supported_routes(py: Python<'_>) -> PyResult<Bound<'_, PyTuple>> {
@@ -54,11 +51,11 @@ fn to_vrfview_bytes<'py>(
     gzip: bool,
 ) -> PyResult<Bound<'py, PyBytes>> {
     let py = source.py();
-    if hz > 1000 {
-        return Err(error::input());
-    }
+    let options = vrfview::Options::default()
+        .with_sample_hz(hz)
+        .map_err(|_| error::input())?;
     let output = input::run(py, source, limit, |data| {
-        data.buffered(|bytes| projection::viewer(bytes, hz, gzip))
+        data.buffered(|bytes| projection::viewer(bytes, options, gzip))
     })?;
     PyBytes::new_with(py, output.len(), |buffer| {
         buffer.copy_from_slice(&output);

@@ -16,8 +16,7 @@ if (isMainThread) {
   await exercise(...workerData)
 }
 
-async function exercise(dir, fixtures = process.env.VRFKIT_SYNTH_DIR, mode) {
-  const boundary = mode === '--boundary'
+async function exercise(dir, fixtures = process.env.VRFKIT_SYNTH_DIR) {
   const asset = name => readFileSync(resolve(dir, name))
   const load = name => Uint8Array.from(readFileSync(resolve(fixtures, name)))
   const policy = JSON.parse(asset('browser-policy.json'))
@@ -123,25 +122,21 @@ async function exercise(dir, fixtures = process.env.VRFKIT_SYNTH_DIR, mode) {
       ranges.push([offset, length])
       return read(offset, length)
     }, (...row) => { steps.push(row) }, redact]
-    if (boundary) {
-      fail(6, ...args)
-    } else {
-      const output = convert(...args)
-      assert(output instanceof Uint8Array && output.buffer instanceof ArrayBuffer)
-      assert(output.buffer !== memory.buffer && !output.buffer.resizable)
-      assert(output.byteOffset === 0 && output.byteLength === output.buffer.byteLength)
-      assert(output.length > 0 && output.length <= 32 * MiB && output.at(-1) !== 10)
-      const bytes = structuredClone(output, { transfer: [output.buffer] })
-      assert.equal(output.byteLength, 0)
-      assert(Buffer.from(bytes).equals(load(label + '.json')))
-      const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes)
-      assert(!text.includes('VRFKIT_PRIVATE_CANARY') && !text.includes('f'.repeat(12)))
-      const doc = JSON.parse(text)
-      validate(doc, policy)
-      assert.equal(doc.provenance.counts.movement, 1)
-      assert.equal(doc.provenance.diagnostics.duplicateTimes, label === 'at-limit' ? 8191 : 3)
-      assert.deepEqual(doc.tracks[0].samples, [1250, 2, -2, 3, 90, 45])
-    }
+    const output = convert(...args)
+    assert(output instanceof Uint8Array && output.buffer instanceof ArrayBuffer)
+    assert(output.buffer !== memory.buffer && !output.buffer.resizable)
+    assert(output.byteOffset === 0 && output.byteLength === output.buffer.byteLength)
+    assert(output.length > 0 && output.length <= 32 * MiB && output.at(-1) !== 10)
+    const bytes = structuredClone(output, { transfer: [output.buffer] })
+    assert.equal(output.byteLength, 0)
+    assert(Buffer.from(bytes).equals(load(label + '.json')))
+    const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes)
+    assert(!text.includes('VRFKIT_PRIVATE_CANARY') && !text.includes('f'.repeat(12)))
+    const doc = JSON.parse(text)
+    validate(doc, policy)
+    assert.equal(doc.provenance.counts.movement, 1)
+    assert.equal(doc.provenance.diagnostics.duplicateTimes, label === 'at-limit' ? 8191 : 3)
+    assert.deepEqual(doc.tracks[0].samples, [1250, 2, -2, 3, 90, 45])
     assert.equal(steps.length, 2 * stepsPerPass + 1)
     assert.deepEqual(steps.pop(), [3, 0, 0])
     for (const phase of [1, 2]) {
@@ -165,7 +160,7 @@ async function exercise(dir, fixtures = process.env.VRFKIT_SYNTH_DIR, mode) {
     verify(bytes.length, (at, len) => bytes.slice(at, at + len), label, label === 'plain' ? undefined : true)
   }
   const tied = load('order-limit.bin')
-  fail(boundary ? 6 : 11, tied.length, (at, len) => tied.slice(at, at + len), noop)
+  fail(11, tied.length, (at, len) => tied.slice(at, at + len), noop)
   for (const size of [48 * MiB - 1, 48 * MiB, 64 * MiB]) {
     verify(size, append(2, size - n - 8), 'plain', true, 6)
   }
@@ -185,6 +180,5 @@ async function exercise(dir, fixtures = process.env.VRFKIT_SYNTH_DIR, mode) {
   assert.throws(() => memory.grow(4097 - pages()), RangeError)
   memory.grow(4096 - pages())
   assert.equal(pages(), 4096)
-  console.log('Worker checks passed (%s), peak %d pages before forced growth',
-    boundary ? 'admission only, projection pending' : 'native parity', peak)
+  console.log('Worker native parity passed, peak %d pages before forced growth', peak)
 }

@@ -16,7 +16,10 @@ use vrf_testkit::{
 };
 use vrfkit::{
     ReplayEvent, ReplayReader,
-    browser::{MAX_INPUT_BYTES, MAX_WINDOW_BYTES},
+    vrfview::{
+        Bundle,
+        browser::{MAX_INPUT_BYTES, MAX_WINDOW_BYTES},
+    },
 };
 use window::{Failure, Window, convert_bounded_stream};
 
@@ -108,8 +111,9 @@ fn random_access_and_refill_after_partial_failure() {
 }
 
 #[test]
-fn bounded_count_then_exact_delivery() {
-    use output::{MAX_OUTPUT, count, write};
+fn exact_delivery_rejects_unexpected_lengths_and_partial_failures() {
+    use output::write;
+    use vrfkit::vrfview::browser::MAX_OUTPUT_BYTES as MAX_OUTPUT;
     assert_eq!(MAX_OUTPUT, 32 << 20);
     let block = vec![42; 65536];
     let fill = |sink: &mut dyn Write| {
@@ -118,42 +122,36 @@ fn bounded_count_then_exact_delivery() {
         }
         Ok(())
     };
-    assert_eq!(count(&fill), Ok(MAX_OUTPUT));
-    assert_eq!(
-        count(&|sink| {
-            fill(sink)?;
-            assert!(sink.write_all(&[0]).is_err());
-            assert!(sink.write(&[]).is_err());
-            Ok(())
-        }),
-        Err(Failure::OutputLimit)
-    );
     let mut used = 0;
-    write(&fill, MAX_OUTPUT, |at, data| {
+    write(fill, MAX_OUTPUT, |at, data| {
         assert_eq!(used, at);
         used += data.len() as u32;
     })
     .unwrap();
     assert_eq!(used, MAX_OUTPUT);
     assert_eq!(
-        write(&fill, MAX_OUTPUT + 1, |_, _| panic!()),
+        write(fill, MAX_OUTPUT + 1, |_, _| panic!()),
         Err(Failure::OutputLimit)
     );
     let json = serde_json::json!({"format":"vrfview","version":1});
     let encode =
         |sink: &mut dyn Write| serde_json::to_writer(sink, &json).map_err(io::Error::other);
-    let size = count(&encode).unwrap();
+    let expected = serde_json::to_vec(&json).unwrap();
+    let size = expected.len() as u32;
     let mut bytes = vec![];
-    write(&encode, size, |_, part| bytes.extend_from_slice(part)).unwrap();
-    assert_eq!(bytes, serde_json::to_vec(&json).unwrap());
+    write(encode, size, |_, part| bytes.extend_from_slice(part)).unwrap();
+    assert_eq!(bytes, expected);
     for n in [size - 1, size + 1] {
-        assert_eq!(write(&encode, n, |_, _| {}), Err(Failure::Serialize));
+        assert_eq!(write(encode, n, |_, _| {}), Err(Failure::Serialize));
     }
     assert_eq!(
-        count(&|_| Err(io::ErrorKind::Other.into())),
+        write(|_| Err(io::ErrorKind::Other.into()), 1, |_, _| panic!()),
         Err(Failure::Serialize)
     );
-    assert_eq!(count(&|_| Ok(())), Err(Failure::Serialize));
+    assert_eq!(
+        write(|_| Ok(()), 0, |_, _| panic!()),
+        Err(Failure::Serialize)
+    );
 }
 
 // Two poses per RPC at the same frame time. The roster arrives after both
@@ -205,15 +203,20 @@ fn fixture(stored: bool, updates: usize) -> Vec<u8> {
     replay.finish()
 }
 
-fn refusal(data: &[u8], progress: impl FnMut(u32, u32, u32) -> Result<(), Failure>) -> Failure {
+fn convert(
+    data: &[u8],
+    progress: impl FnMut(u32, u32, u32) -> Result<(), Failure>,
+) -> Result<(Bundle, u32), Failure> {
     let source = Window::new(data.len() as f64, |at: u32, out: &mut [u8]| {
         out.copy_from_slice(&data[at as usize..][..out.len()]);
         Ok(())
     })
     .unwrap();
     convert_bounded_stream(source, progress)
-        .err()
-        .expect("input or callback must be rejected")
+}
+
+fn refusal(data: &[u8], progress: impl FnMut(u32, u32, u32) -> Result<(), Failure>) -> Failure {
+    convert(data, progress).expect_err("input or callback must be rejected")
 }
 
 #[test]
@@ -222,6 +225,7 @@ fn early_failures_and_cancellation() {
     let data = fixture(false, 2);
     assert_eq!(refusal(&data[..data.len() - 1], noop), Failure::Container);
     assert_eq!(refusal(&[0], noop), Failure::Container);
+    assert_eq!(refusal(&Replay::default().finish(), noop), Failure::Roster);
     let mut changed = data.clone();
     changed[4] ^= 1;
     assert_eq!(refusal(&changed, noop), Failure::Version);
@@ -271,17 +275,22 @@ fn emit_browser_fixture() {
         assert_eq!(summary.skipped_checkpoint_chunks, 2);
         if updates <= 4096 {
             let mut calls = vec![];
-            assert_eq!(
-                refusal(&data, |phase, done, total| {
-                    calls.push((phase, done, total));
-                    if phase == 3 {
-                        Err(Failure::Callback)
-                    } else {
-                        Ok(())
-                    }
-                }),
-                Failure::Callback
-            );
+            let (bundle, size) = convert(&data, |phase, done, total| {
+                calls.push((phase, done, total));
+                Ok(())
+            })
+            .unwrap();
+            let mut actual = Vec::new();
+            output::write(
+                |out| bundle.write_json(out).map_err(io::Error::other),
+                size,
+                |_, slice| actual.extend_from_slice(slice),
+            )
+            .unwrap();
+            let native = vrfkit::vrfview::Options::default().read(&data).unwrap();
+            let mut expected = Vec::new();
+            native.value.write_json(&mut expected).unwrap();
+            assert_eq!(actual, expected);
             assert_eq!(calls.len(), 11);
             for (phase, steps) in (1..=2).zip(calls.chunks_exact(5)) {
                 let end = data.len() as u32;
@@ -290,6 +299,8 @@ fn emit_browser_fixture() {
                 assert!(steps.windows(2).all(|s| s[0].1 < s[1].1));
             }
             assert_eq!(calls[10], (3, 0, 0));
+        } else {
+            assert_eq!(refusal(&data, |_, _, _| Ok(())), Failure::OrderLimit);
         }
         if let Some(dir) = &directory {
             let mut file = std::fs::File::create_new(dir.join(format!("{label}.bin"))).unwrap();

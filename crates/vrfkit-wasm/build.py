@@ -1,4 +1,4 @@
-"""Verify a temporary boundary build or produce a verified private npm archive."""
+"""Verify the complete browser binding, optionally retaining a private npm archive."""
 
 import argparse
 import gzip
@@ -133,26 +133,24 @@ def describe(folder, packages, version, revision):
     ))
 
 
-def verify(folder, boundary):
-    args = ["--boundary"] if boundary else []
-    run("node", HERE / "tests/module.mjs", folder, *args)
+def verify(folder):
+    run("node", HERE / "tests/module.mjs", folder)
     fixtures = folder.parent / "fixtures"
     fixtures.mkdir(mode=0o700)
     run(*CARGO, "test", "--locked", "-p", "vrfkit-wasm", "--test", "contract",
         VRFKIT_SYNTH_DIR=str(fixtures))
-    if not boundary:
-        # Build the native comparison producer separately. Its export features
-        # never enter the wasm32 graph. Only strip the CLI's one final LF.
-        for label in ("plain", "stored", "at-limit"):
-            cli = subprocess.check_output(
-                [*CARGO, "run", "--locked", "-p", "vrfkit", "--bin", "vrfkit", "--",
-                 "vrfview", "--sample-hz", "12", "--", fixtures / (label + ".bin")],
-                cwd=ROOT,
-            )
-            if not cli.endswith(b"\n") or cli[:-1].endswith((b"\n", b"\r")):
-                raise ValueError("Invalid native document terminator")
-            (fixtures / (label + ".json")).write_bytes(cli[:-1])
-    run("node", HERE / "tests/abi.mjs", folder, fixtures, *args)
+    # Build the native comparison producer separately. Its export features
+    # never enter the wasm32 graph. Only strip the CLI's one final LF.
+    for label in ("plain", "stored", "at-limit"):
+        cli = subprocess.check_output(
+            [*CARGO, "run", "--locked", "-p", "vrfkit", "--bin", "vrfkit", "--",
+             "vrfview", "--sample-hz", "12", "--", fixtures / (label + ".bin")],
+            cwd=ROOT,
+        )
+        if not cli.endswith(b"\n") or cli[:-1].endswith((b"\n", b"\r")):
+            raise ValueError("Invalid native document terminator")
+        (fixtures / (label + ".json")).write_bytes(cli[:-1])
+    run("node", HERE / "tests/abi.mjs", folder, fixtures)
 
 
 def archive(folder, dest):
@@ -198,7 +196,7 @@ def build(out):
         folder.mkdir()
         compile_web(folder, target)
         describe(folder, packages, version, revision)
-        verify(folder, boundary)
+        verify(folder)
         archive(folder, stage / tarname)
         if boundary:
             archive(folder, stage / "repeat.tgz")

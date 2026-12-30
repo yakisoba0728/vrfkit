@@ -112,11 +112,19 @@ static void check_reports(void) {
     assert(remove(path) == 0);
 
     create_input(path, sizeof(path), true);
-    VrfkitBuffer full, redacted, report;
+    VrfkitBuffer full, redacted, report, game, empty = dirty;
     assert(vrfkit_inspect_path(path, false, &full) == VRFKIT_STATUS_OK);
     assert(vrfkit_inspect_path(path, true, &redacted) == VRFKIT_STATUS_OK);
     assert(vrfkit_validate_path(path, &report) == VRFKIT_STATUS_OK);
+    assert(vrfkit_gameplay_path(path, &game) == VRFKIT_STATUS_OK);
+    failure(vrfkit_vrfview_path(path, 12, false, &empty), VRFKIT_STATUS_REPLAY, &empty);
     assert(remove(path) == 0);
+    assert(contains(&game, "\"block_verdict\":\"no_content_blocks\""));
+    assert(contains(&game, "\"players\":[]"));
+    assert(contains(&game, "\"rounds\":[]"));
+    assert(contains(&game, "\"deaths\":[]"));
+    assert(!contains(&game, "Synthetic"));
+    vrfkit_buffer_free(game);
     assert(contains(&full, "\"friendly_name\":\"Synthetic\""));
     assert(contains(&full, "\"timestamp_ticks\":42"));
     assert(contains(&full, "\"branch\":\"++Ares-Core+release-12.10\""));
@@ -132,10 +140,36 @@ static void check_reports(void) {
     vrfkit_buffer_free(full);
 }
 
-int main(void) {
+/* Supply a replay with a known roster and motion for the positive viewer path. */
+static void check_projection(const char *path) {
+    VrfkitBuffer game, plain, gzip;
+    assert(vrfkit_gameplay_path(path, &game) == VRFKIT_STATUS_OK);
+    assert(vrfkit_vrfview_path(path, 12, false, &plain) == VRFKIT_STATUS_OK);
+    assert(vrfkit_vrfview_path(path, 12, true, &gzip) == VRFKIT_STATUS_OK);
+    assert(contains(&game, "\"player_state\":"));
+    assert(contains(&game, "\"awarded_rounds\":"));
+    assert(!contains(&game, "\"coverage\":"));
+    assert(contains(&plain, "\"format\":\"vrfview\""));
+    assert(contains(&plain, "\"sampleHz\":12"));
+    assert(contains(&plain, "\"redacted\":true"));
+    assert(gzip.ptr && gzip.len >= 18);
+    assert(gzip.ptr[0] == 0x1f && gzip.ptr[1] == 0x8b && gzip.ptr[2] == 8);
+    /* The gzip member includes a single LF after the compact document. */
+    const uint8_t *size = gzip.ptr + gzip.len - 4;
+    uint32_t uncompressed = (uint32_t)size[0] | (uint32_t)size[1] << 8 |
+                            (uint32_t)size[2] << 16 | (uint32_t)size[3] << 24;
+    assert(uncompressed == (uint32_t)(plain.len + 1));
+    vrfkit_buffer_free(plain);
+    vrfkit_buffer_free(gzip);
+    vrfkit_buffer_free(game);
+}
+
+int main(int argc, char **argv) {
+    assert(argc == 1 || argc == 2);
     check_messages();
     check_ownership();
     check_rates();
     check_reports();
+    if (argc == 2) check_projection(argv[1]);
     return 0;
 }
