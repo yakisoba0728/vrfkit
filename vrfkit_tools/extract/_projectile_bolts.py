@@ -29,14 +29,26 @@ _EFFECTS = {
 
 
 class Cue(NamedTuple):
+    """Controller evidence in the placement report. Bolt effects carry no audio fields."""
     first: Position
     last: Position
     projectile: Lifetime
+    status: str
     role: str
     package: str
+    sound: str | None
+    intensity: float | None
     location: Vector
     rotation: Vector
     start_movement_time: float
+
+    @property
+    def live(self):
+        return self.status == "live"
+
+    @property
+    def bounce(self):
+        return self.role == "ricochet"
 
 
 def read_cue(roster, lives, rows):
@@ -58,9 +70,15 @@ def read_cue(roster, lives, rows):
         raise WireError("cue_context")
     role, classes = _EFFECTS[package]
     life = lives.get(actor)
-    if not life or life.path not in classes or not roster.actors.at(actor, first):
+    if not life or life.path not in classes:
         raise WireError("cue_projectile")
-    return Cue(Position.read(*rows[0]), Position.read(*rows[-1]), life, role, package,
+    if roster.actors.at(actor, first):
+        status = "live"
+    elif life.start_ms == first["time_ms"] and life.packet_id > first["packet_id"]:
+        status = "later"
+    else:
+        raise WireError("cue_lifetime")
+    return Cue(Position.read(*rows[0]), Position.read(*rows[-1]), life, status, role, package, None, None,
                transform(args["248"]), rotation(args["249"]), start)
 
 
@@ -97,7 +115,7 @@ class _Flight:
 
     def _bounces(self, before, recon):
         # Each pre-stop bounce needs its own earlier cue, trail, count and motion.
-        cues = [cue for cue in self.cues if cue.role == "ricochet"]
+        cues = [cue for cue in self.cues if cue.bounce]
         if len(cues) != len(before) or len(self.trails) != len(before) + 1:
             return False
         for indicator, trail in zip(before, self.trails[1:], strict=True):
@@ -117,7 +135,7 @@ class _Flight:
 
     def terminal(self, stop, owner_write, owner):
         hits = [cue for cue in self.cues if cue.role == "hit"]
-        if len(hits) != 1:
+        if len(hits) != 1 or any(not cue.live for cue in self.cues):
             return None
         hit = hits[0]
         life = hit.projectile

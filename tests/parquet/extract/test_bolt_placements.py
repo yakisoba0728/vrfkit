@@ -26,6 +26,9 @@ class BoltPlacementTests(unittest.TestCase):
                     placement, = history.placements
                     hit = placement.reported
                     self.assertEqual((hit.role, hit.first.actor, hit.projectile.actor), ("hit", 2, 200))
+                    self.assertTrue(hit.live)
+                    self.assertFalse(hit.bounce)
+                    self.assertEqual((hit.status, hit.sound, hit.intensity), ("live", None, None))
                     self.assertEqual(hit.location, bolts.POINT)
                     self.assertEqual(placement.spawn, (9., 0., 10.))
                     self.assertEqual(math.copysign(1., placement.spawn[1]), 1.)
