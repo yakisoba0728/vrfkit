@@ -1,23 +1,25 @@
-"""Corroborate complete orb pickups with strictly subsequent, unambiguous counter evidence."""
+"""Corroborate ultimate point changes with native events and replication evidence."""
 from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from dataclasses import dataclass
+from itertools import pairwise
 from operator import attrgetter
 from pathlib import Path
 from typing import NamedTuple
 
-from ..parquet import Export, phase_clocks, ultimate_orbs, ultimate_points
+from ..parquet import Export, phase_clocks, spike_calls, ultimate_orbs, ultimate_points
 from ..parquet.ability_classes import CHARACTER_CLASSES
-from ..parquet.events import event_rows, round_starts
+from ..parquet.events import event_candidate, event_issue, event_rows, round_starts
 from ..parquet.export_scan import RELEASE_PREFIX
 from ..parquet.hold_interactions import SPAWN
 from ..parquet.inventory_slots import BUILDS
+from ..parquet.movement_evidence import Position
 from ..parquet.player_identity import GAME
-from ..parquet.reader import FieldScan
+from ..parquet.reader import FieldScan, group_slots
 from ..parquet.roster import Roster
-from ..wire import WireError
+from ..wire import WireError, field_scope, require_field_keys
 from . import ultimate_balance
 
 COST = {agent: total for total, names in (
@@ -25,6 +27,7 @@ COST = {agent: total for total, names in (
     (8, "AggroBot BountyHunter Breach Clay Deadeye Grenadier Guide Hunter Iris Nox Paprika Sarge Smonk Sprinter "
         "Stealth Terra Wushu"),
     (7, "Cable Gumshoe Mage Phoenix Pine Rift Sequoia Thorne Vampire Wraith")) for agent in names.split()}
+OBJECTIVES = {spike_calls.PLANT: ("spikePlanted", "P"), spike_calls.DONE: ("spikeDefused", "F")}
 
 
 def modeled_cost(build, mode, stem):
@@ -104,6 +107,7 @@ class Action(NamedTuple):
     witness_ms: int
     first_row: int
     last_row: int
+    indirect: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -161,15 +165,30 @@ class Totals(NamedTuple):
         return cls(conditional_zero, n, baselines, rejected, count, gained, removed, mixed, flat)
 
 
-def compare(series, time_ms, amount, cost, *, after=None):
+def compare(series, time_ms, amount, cost, *, after=None, after_packet=None):
     """Only the first eligible gain can corroborate a delivery. Keep competing rises."""
+    # Deltas depend on physical order. Reordering a broken series would change their meaning.
+    if any(a.time_ms >= b.time_ms or a.last_row >= b.first_row or a.packet_id > b.packet_id
+           for a, b in pairwise(series)):
+        return Match(None, cost, (), None, None)
     lo = bisect_left(series, time_ms, key=attrgetter("time_ms"))
     hi = bisect_right(series, time_ms + 500, key=attrgetter("time_ms"))
     previous = series[lo - 1] if lo and series[lo - 1].status == "decoded" else None
-    candidates = tuple(item for item in series[lo:hi] if item.conditional and item.conditional.delta > 0
-                       and item.conditional.removed == 0 and (after is None or after < item.first_row))
+    candidates = tuple(item for item in series[lo:hi] if 0 <= item.time_ms - time_ms <= 500
+                       and (after is None or after < item.first_row)
+                       and (after_packet is None or after_packet <= item.packet_id)
+                       and item.conditional and item.conditional.delta > 0 and item.conditional.removed == 0)
     match = candidates[0] if candidates and candidates[0].conditional.delta == amount else None
     return Match(previous, cost, candidates, match, match.time_ms - time_ms if match else None)
+
+
+def _near_span(span, ms):
+    if span["start_ms"] > ms + span["association_lead_ms"]:
+        return False
+    through = span["association_through_ms"]
+    if span["interrupted"]:
+        return ms <= through
+    return through is None or ms <= through + ultimate_points.WINDOW_MS
 
 
 @dataclass(frozen=True, slots=True)
@@ -229,6 +248,52 @@ def _cost(roster, mode, player, ms, packet, ordinal):
     return modeled_cost(roster.build, mode, next(iter(agents))) if len(agents) == 1 else None
 
 
+def _objective_rows(roster, selected, refused):
+    for i, row in selected:
+        if row["group_path"] == spike_calls.BOT:
+            if row["field_name"] == "Instigator" and roster.observe(i, row)["status"] != "decoded":
+                refused.append(i)
+        else:
+            require_field_keys(i, row)
+            yield i, row
+
+
+def _objectives(roster, selected, events, refused):
+    decoder = spike_calls.Decoder(roster)
+    calls = defaultdict(list)
+    for run in spike_calls.grouped(_objective_rows(roster, selected, refused)):
+        i, first = run[0]
+        try:
+            call = decoder.decode(run)
+            if call.get("function") not in OBJECTIVES or any(not field_scope(r, None) for _, r in run):
+                raise WireError("objective_call")
+        except WireError:
+            refused.append(i)
+            continue
+        indirect = call["character_class"] == spike_calls.BOT
+        calls[call["function"]].append((Position.read(i, first), run[-1][0], call["character_net_guid"], indirect))
+
+    # Resolve identity only after both windows are unique. An unlinked pawn is still a rival.
+    for fn, (group, role) in OBJECTIVES.items():
+        native = sorted((row["time1"], i) for i, row in enumerate(events)
+                        if event_candidate(row, group) and not event_issue(row, group))
+        candidates = sorted(calls[fn], key=lambda x: x[0].time_ms)
+        times = [at.time_ms for at, *_ in candidates]
+        clocks = [ms for ms, _ in native]
+        for ms, event in native:
+            index = bisect_left(times, ms)
+            if bisect_right(times, ms + 50) != index + 1:
+                continue
+            at, last, pawn, indirect = candidates[index]
+            if bisect_right(clocks, at.time_ms) - bisect_left(clocks, at.time_ms - 50) != 1:
+                continue
+            if indirect:
+                pawn, _ = roster.prior(pawn, "Instigator", at.clock(), at.row)
+            body = roster.link(pawn, at.clock(), at.row) if pawn else None
+            if body:
+                yield Action(body.state, role, ms, event, at.time_ms, at.row, last, indirect)
+
+
 def _combat(directory):
     from .combat_evidence import build as read_combat
 
@@ -248,6 +313,9 @@ def build(root: Path, *, with_combat=True) -> History:
     roster = Roster.read(export)
     scan = FieldScan(export)
     selected = ultimate_orbs.candidates(scan.defer)
+    handles = [h for h, (fn, _) in spike_calls.ROUTES.items() if fn in OBJECTIVES]
+    objectives = scan.defer(prefixes=tuple(OBJECTIVES), groups=(spike_calls.BOT,),
+                            mask=group_slots([spike_calls.CACHE], handles))
     phases, writes = ultimate_balance.read_main(export, roster, scan=scan)
     events = event_rows(export)
     starts = round_starts(events)
@@ -267,12 +335,16 @@ def build(root: Path, *, with_combat=True) -> History:
     markers = tuple(ultimate_balance.uses(roster, events, history, timeline))
     ultimate_points.group_payloads(events, markers)
     spans = tuple(history.spans(markers))
-    actions = list(_combat(export.root)) if with_combat else []
+    refused = list(orbs.refused)
+    actions = list(_objectives(roster, objectives, events, refused))
+    if with_combat:
+        actions.extend(_combat(export.root))
     pickups = []
     for receipt in orbs.receipts:
         a, b = receipt.first, receipt.second
         amount = _cost(roster, mode, a.player, a.time_ms, a.packet_id, a.first_row)
-        pickups.append(Pickup(receipt, compare(index[a.player], a.time_ms, 1, amount, after=b.last_row)))
+        comparison = compare(index[a.player], a.time_ms, 1, amount, after=b.last_row, after_packet=b.packet_id)
+        pickups.append(Pickup(receipt, comparison))
         actions.append(Action(a.player, "O", a.time_ms, None, a.time_ms, a.first_row, b.last_row))
     actions.sort(key=attrgetter("time_ms"))
     result = []
@@ -286,8 +358,8 @@ def build(root: Path, *, with_combat=True) -> History:
         recent = tuple(a for a in actions if a.player == state and 0 <= ms - a.time_ms <= 500)
         near = tuple(e["event_row_ordinal"] for e in markers if e.get("payload_index") == 0
                      and e["player_state_net_guid"] == state and 0 <= ms - e["time_ms"] <= 50)
-        active = tuple(s["start_row_ordinal"] for s in spans if s["actor_net_guid"] == state and s["start_ms"] <= ms + 50
-                       and (s["end_ms"] is None or ms <= s["end_ms"] + 50))
+        active = tuple(s["start_row_ordinal"] for s in spans if s["actor_net_guid"] == state and _near_span(s, ms))
         cost = _cost(roster, mode, state, ms, item.packet_id, item.first_row)
         result.append(Step(item, step and step["phase"], number if number >= 0 else None, cost, recent, near, active))
-    return History(orbs, tuple(pickups), tuple(result), markers, spans, tuple(actions), with_combat, orbs.refused)
+    return History(orbs, tuple(pickups), tuple(result), markers, spans, tuple(actions), with_combat,
+                   tuple(sorted(refused)))

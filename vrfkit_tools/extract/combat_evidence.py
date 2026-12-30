@@ -367,8 +367,11 @@ class Claims:
         self.prior = {}
         self.transitions = []
         for call in life:
-            target = call.get("target") or {}
-            self.transitions.append((call["first_row_ordinal"], target.get("player_state_net_guid"), bool(target)))
+            player = (call.get("target") or {}).get("player_state_net_guid")
+            # Every transition limits delayed evidence. Only a verified return clears a prior death.
+            revived = (player is not None and call["status"] == "decoded"
+                       and call["function"] in (life_stream.RESET, life_stream.RAISE))
+            self.transitions.append((call["first_row_ordinal"], player, revived))
         for hit in self.fatal:
             row = combat.by_hit[hit["first_row_ordinal"]]
             number = self.number(hit["time_ms"])

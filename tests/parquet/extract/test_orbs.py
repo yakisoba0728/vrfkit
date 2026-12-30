@@ -6,6 +6,7 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from tests.support.isolated import typed
+from tests.support.match import points
 from tests.support.orbs import orb_export
 from vrfkit_tools.extract.ultimate_evidence import build
 from vrfkit_tools.parquet.ultimate_orbs import collect
@@ -15,7 +16,7 @@ class PickupTests(unittest.TestCase):
     def setUp(self):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.source = Path(tmp.name) / "source"
+        self.source = Path(tmp.name).resolve() / "source"
 
     def report(self, **options):
         return build(orb_export(self.source, **options), with_combat=False)
@@ -54,6 +55,33 @@ class PickupTests(unittest.TestCase):
                     self.assertEqual(len(list(result.orbs.interrupted())), 1)
                 if settings.get("bad_value"):
                     self.assertEqual(len(result.orbs.refused), 1)
+
+    def test_unordered_counter_deltas_keep_physical_order_but_cannot_confirm_pickups(self):
+        for times in ([1001, 1000, 1002], [701, 700, 702]):
+            with self.subTest(times=times):
+                series = [points(h, value, stamp, packet_id=1000 + value)
+                          for value, stamp in enumerate(times, 1) for h in (201, 202)]
+                history = self.report(pickup_ms=500, before=(), after=series)
+                self.assertEqual([s.observation.time_ms for s in history.steps], times)
+                self.assertEqual([s.observation.status for s in history.steps], ["decoded", "counter_order", "decoded"])
+                self.assertEqual(history.steps[0].conditional.delta, 1)
+                self.assertEqual(bool(history.steps[0].actions), times[0] <= 1000)
+                self.assertFalse(list(history.matching_pickups(0)))
+                pickup, = history.pickups
+                self.assertIsNone(pickup.comparison.first)
+                self.assertEqual(pickup.comparison.candidates, ())
+                self.assertIsNone(pickup.comparison.delay_ms)
+
+    def test_gain_window_includes_500_ms_and_starts_after_the_second_delivery(self):
+        for stamp, packet, earlier, delay in ((1000, 1000, False, 500), (1001, 1001, False, None),
+                                              (500, 502, False, 0), (500, 501, False, None),
+                                              (500, 502, True, None), (499, 503, False, None)):
+            with self.subTest(stamp=stamp, packet=packet, earlier=earlier):
+                rows = [points(h, 1, stamp, packet_id=packet) for h in (201, 202)]
+                history = self.report(pickup_ms=500, before=rows if earlier else (), after=() if earlier else rows)
+                pickup, = history.pickups
+                self.assertEqual(pickup.comparison.delay_ms, delay)
+                self.assertEqual(list(history.matching_pickups(0)), [] if delay is None else [pickup])
 
     def test_isolated_typed_receipts(self):
         typed("ultimate_evidence", source=orb_export(self.source), probe="""

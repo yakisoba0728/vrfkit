@@ -14,7 +14,9 @@ from ..wire.decode import FIXED, TYPED_COLUMNS, Bits, decode_exact, fname, movem
 from ._io import check_path, exists, loads, require_file
 from .export_scan import generated_ancestor, skipped_report
 from .parameters import CACHE
-from .reader import match_labels, rows
+from .reader import Export, match_labels, rows
+from .reflection_schema import parameter_group
+from .replication_schema import checkpoint_groups, declaration_index, main_declarations, snapshot_index
 
 LOCATION_SCALES = (100, 1)
 COLUMNS = ("group_path", "field_name", "handle", "compatible_checksum", "bit_count", "raw_bits")
@@ -146,16 +148,16 @@ def _load_with_digest(path):
                 raise InputError("invalid scoped evidence entry")
             if any(not isinstance(entry[k], str) or not entry[k] for k in ("group", "field")):
                 raise InputError("empty or invalid scoped evidence name")
-            path, sep, function = entry["group"].partition(":")
-            if sep and (not path or not function):
+            owner, sep, function = entry["group"].partition(":")
+            if sep and (not owner or not function):
                 raise InputError("invalid scoped RPC name")
-            specs.append(dict(group=path + CACHE if sep else path, type=entry["type"], checksum=entry["checksum"],
-                              field=function + "." + entry["field"] if sep else entry["field"]))
+            specs.append({key: entry[key] for key in ("group", "field", "type", "checksum")})
         doc = specs
     return doc, hashlib.sha256(raw).hexdigest()
 
 
 def load_specifications(path):
+    """Keep Owner:Function parameter scopes distinct from literal receiver rows."""
     return _load_with_digest(path)[0]
 
 
@@ -235,33 +237,100 @@ def _example(value):
     return value
 
 
-def validate(export_root, specifications, export_ids=None, compare_typed=False):
-    """Compare specifications only after a group and field match. Limit diagnostics to 32."""
+def _receiver_map(table, functions, labels):
+    """Join method slots to argument declarations independently in each population."""
+    if not functions:
+        return {}
+    if table.name == "checkpoint_fields.parquet":
+        populations = defaultdict(dict)
+        suffixes = (CACHE, *(":" + name for name in functions))
+        for scope, path, _, fields in checkpoint_groups(Export(table.parent, {}), labels=labels):
+            if path.endswith(suffixes):
+                if path in populations[scope]:
+                    raise InputError("repeated checkpoint declaration")
+                populations[scope][path] = declaration_index(fields)
+    else:
+        info = Export.open(table.parent, optional=True).info
+        if "net_field_export_groups" not in info:
+            return {}
+        populations = {None: main_declarations(info)}
+
+    matches = defaultdict(dict)
+    for scope, members in populations.items():
+        for receiver, methods in members.items():
+            if not receiver.endswith(CACHE):
+                continue
+            for handle, (function, _) in methods.items():
+                if function not in functions:
+                    continue
+                # Resolve against all owners before checking the requested name
+                # or CRC. An override can shadow an otherwise exact match.
+                owner = parameter_group(members, receiver, function)
+                if owner is None:
+                    continue
+                parameters = Counter(members[owner].values())
+                for identity in functions[function]:
+                    path, name, crc = identity
+                    if path == owner and parameters[name, crc] == 1:
+                        matches[receiver, function + "." + name][scope, handle, crc] = identity
+    return matches
+
+
+def _selected(table, columns, expected, literals, functions):
     import pyarrow.compute as pc
 
+    labels = {}
+    receivers = _receiver_map(table, functions, labels)
+    pairs = literals.union(receivers)
+    groups = match_labels("group_path", (group for group, _ in pairs))
+    fields = match_labels("field_name", (name for _, name in pairs))
+    saved = bool(receivers) and table.name == "checkpoint_fields.parquet"
+    projection = (*columns, "checkpoint_index", "checkpoint_id") if saved else columns
+    selected = rows(table, projection, required=columns, text=("group_path", "field_name", "checkpoint_id"),
+                    select=lambda batch: pc.and_kleene(groups(batch), fields(batch)))
+    for _, row in selected:
+        key = row["group_path"], row["field_name"]
+        if key not in pairs:
+            continue
+        crc = row["compatible_checksum"]
+        if crc is not None and not is_u32(crc):
+            raise InputError("invalid compatible_checksum")
+        if key in literals:
+            identity = (*key, crc) if (*key, crc) in expected else (*key, None)
+            if identity in expected:
+                yield identity, row
+        if key in receivers:
+            scope = None
+            if saved:
+                scope = snapshot_index(row, labels) if "checkpoint_id" in row else row.get("checkpoint_index")
+                if not is_u32(scope):
+                    raise InputError("invalid checkpoint_index")
+            if not is_u32(row["handle"]):
+                raise InputError("invalid field layout")
+            identity = receivers[key].get((scope, row["handle"], crc))
+            if identity is not None:
+                yield identity, row
+
+
+def validate(export_root, specifications, export_ids=None, compare_typed=False):
+    """Compare specifications only after a group and field match. Limit diagnostics to 32."""
     expected = check_specifications(specifications)
     skipped, samples = set(), defaultdict(_Field)
     inputs = list(parquet_files(export_root, export_ids, skipped))
     if not inputs:
         raise InputError("no field parquet files")
-    pairs = {key[:2] for key in expected}
-    groups = match_labels("group_path", (name for name, _ in pairs))
-    fields = match_labels("field_name", (name for _, name in pairs))
+    literals, functions = set(), defaultdict(list)
+    for identity in expected:
+        group, name, crc = identity
+        if ":" in group and not group.endswith(CACHE) and crc is not None:
+            functions[group.partition(":")[2]].append(identity)
+        else:
+            literals.add((group, name))
     columns = (*COLUMNS, *VALUE_COLUMNS) if compare_typed else COLUMNS
     failures, failed, mismatches, count = [], Counter(), [], 0
     for table in inputs:
-        selected = rows(table, columns, required=columns, text=("group_path", "field_name"),
-                        select=lambda batch: pc.and_kleene(groups(batch), fields(batch)))
-        for _, row in selected:
-            key = row["group_path"], row["field_name"]
-            if key not in pairs:
-                continue
+        for identity, row in _selected(table, columns, expected, literals, functions):
             crc = row["compatible_checksum"]
-            if crc is not None and not is_u32(crc):
-                raise InputError("invalid compatible_checksum")
-            identity = (*key, crc) if (*key, crc) in expected else (*key, None)
-            if identity not in expected:
-                continue
             label, kind = _label(identity), expected[identity]
             raw, width, slot = row["raw_bits"], row["bit_count"], row["handle"]
             if not is_u32(slot) or not is_u32(width) or raw is not None and not isinstance(raw, bytes):

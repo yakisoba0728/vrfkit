@@ -449,19 +449,41 @@ class ReaderTests(unittest.TestCase):
         export(self.root)
         keys = [dict(checkpoint_index=index, checkpoint_id="same") for index in range(2)]
         write(self.root, "checkpoint_export_groups",
-              [dict(key, ordinal=0, group_path="/G", declared_slots=1) for key in keys])
-        fields = [dict(key, group_ordinal=0, rendered_name="A", compatible_checksum=i, handle=0)
+              [dict(key, ordinal=0, group_path="/G", declared_slots=1, path_name_index=3) for key in keys])
+        fields = [dict(key, group_ordinal=0, path_name_index=3, rendered_name="A", compatible_checksum=i, handle=0, slot=0)
                   for i, key in enumerate(keys)]
         write(self.root, "checkpoint_export_fields", fields)
-        info = Export.open(self.root).info
+        source = Export.open(self.root)
+        info = source.info
         result = read_declarations(self.root, info, ["/G"])
         self.assertEqual([result[i].members["/G"][0] for i in range(2)], [("A", 0), ("A", 1)])
+        self.assertEqual(list(selected_declarations(source, {"/G"})), list(checkpoint_groups(source)))
         write(self.root, "checkpoint_export_fields", fields + fields[:1])
-        self.assertNotIn(0, read_declarations(self.root, info, ["/G"]))
+        self.assertEqual(set(read_declarations(self.root, info, ["/G"])), {None, 1})
+        with self.assertRaises(InputError):
+            list(selected_declarations(source, {"/G"}))
         fields[0]["checkpoint_id"] = "mismatch"
         write(self.root, "checkpoint_export_fields", fields)
         with self.assertRaises(InputError):
             read_declarations(self.root, info, ["/G"])
+
+    def test_checkpoint_slots_are_physical_coordinates_in_both_readers(self):
+        source = Export.open(export(self.root))
+        key = dict(checkpoint_index=0, checkpoint_id="one", path_name_index=3)
+        write(self.root, "checkpoint_export_groups", [dict(key, ordinal=0, group_path="/G", declared_slots=2)])
+        member = dict(key, group_ordinal=0, rendered_name="Field", compatible_checksum=7, handle=1)
+        path = source.table("checkpoint_export_fields")
+        for change in ({}, {"slot": 1}):
+            pq.write_table(pa.Table.from_pylist([member | change]), path)
+            for read in (selected_declarations, checkpoint_groups):
+                with self.subTest(reader=read.__name__, change=change):
+                    self.assertEqual(list(read(source, paths={"/G"})), [(0, "/G", 2, [(1, "Field", 7)])])
+        for change in ({"slot": 0}, {"slot": None}, {"slot": -1}, {"slot": 1 << 32}, {"slot": True},
+                       {"slot": 1.0}, {"slot": 2, "handle": 2}, {"handle": 2}):
+            pq.write_table(pa.Table.from_pylist([member | change]), path)
+            for read in (selected_declarations, checkpoint_groups):
+                with self.subTest(reader=read.__name__, change=change), self.assertRaises(InputError):
+                    list(read(source, paths={"/G"}))
 
     def test_strict_document_and_alias_checks(self):
         for text in ('{"a":1,"a":1}', '{"b":NaN}', '{"c":1e999}', '[]]'):
@@ -480,7 +502,7 @@ class ReaderTests(unittest.TestCase):
         key = dict(checkpoint_index=0, checkpoint_id="copy")
         groups = [dict(key, ordinal=i, path_name_index=i, group_path=name, declared_slots=2)
                   for i, name in enumerate(("/Target", "/Other"))]
-        fields = [dict(key, group_ordinal=i, path_name_index=i, handle=1,
+        fields = [dict(key, group_ordinal=i, path_name_index=i, handle=1, slot=1,
                        rendered_name="Test", compatible_checksum=3) for i in range(2)]
         write(self.root, "checkpoint_export_groups", groups)
         write(self.root, "checkpoint_export_fields", fields)
@@ -488,7 +510,7 @@ class ReaderTests(unittest.TestCase):
         result = read_declarations(self.root, info, ["/Target"])
         self.assertEqual(result[0].members, {"/Target": {1: ("Test", 3)}})
         for edit in (dict(checkpoint_id="other"), dict(group_ordinal=3), dict(path_name_index=0),
-                     dict(compatible_checksum=None), dict(rendered_name=None)):
+                     dict(compatible_checksum=None), dict(rendered_name=None), dict(slot=0), dict(handle=2, slot=2)):
             write(self.root, "checkpoint_export_fields", [fields[0], fields[1] | edit])
             with self.subTest(edit=edit), self.assertRaises(InputError):
                 read_declarations(self.root, info, ["/Target"])

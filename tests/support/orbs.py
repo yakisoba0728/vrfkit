@@ -30,11 +30,14 @@ def interaction(stamp, finish, serial):
         yield field(name, stamp, 200, value, bits=bits, group=USER, handle=slot, checksum=crc, object_net_guid=202)
 
 
-def orb_export(root, *, count=2, finish=1, authority=True, overwrites=False, late=False, bad_value=False):
-    actors = [actor(200, PAWN), actor(300, ORB), actor(300, ORB, 900, event="close", packet_id=910)]
+def orb_export(root, *, count=2, finish=1, authority=True, overwrites=False, late=False, bad_value=False,
+               pickup_ms=900, before=None, after=None):
+    actors = [actor(200, PAWN), actor(300, ORB), actor(300, ORB, pickup_ms, event="close", packet_id=pickup_ms + 10)]
     registry = [dict(net_guid=202, path="InteractableUser", outer_net_guid=200),
                 dict(net_guid=302, path="Usable", outer_net_guid=300)]
-    connection = [*pair(6, 200, 240), points(201, 2, 300), points(202, 2, 300), *interaction(400, 0, 1)]
+    if before is None:
+        before = (points(201, 2, 300), points(202, 2, 300))
+    connection = [*pair(6, 200, 240), *before, *interaction(400, 0, 1)]
     auth_time = 408 if late else 400
 
     def sample(t, value):
@@ -52,11 +55,13 @@ def orb_export(root, *, count=2, finish=1, authority=True, overwrites=False, lat
     if overwrites:
         connection.append(field("AuthUsingCharacters", 460, 300, bits=delta(), group=TARGET,
                                 handle=5, checksum=2354322982, object_net_guid=302))
-    connection.extend([sample(520, 0.12), *interaction(900, finish, 2)])
+    connection.extend([sample(min(520, pickup_ms - 1), 0.12), *interaction(pickup_ms, finish, 2)])
     for delivery in range(count):
         for slot, value in enumerate((200, 300)):
             name, crc = DECL[PARAMS][slot]
-            connection.append(field("OrbPickedUpRPC." + name, 900, 2, value, bits=ref(value), handle=9, checksum=crc,
-                                    group=GAME + CACHE, packet_id=901 + delivery))
-    connection.extend((points(201, 3, 920), points(202, 3, 920)))
+            connection.append(field("OrbPickedUpRPC." + name, pickup_ms, 2, value, bits=ref(value), handle=9,
+                                    checksum=crc, group=GAME + CACHE, packet_id=pickup_ms + 1 + delivery))
+    if after is None:
+        after = (points(201, 3, pickup_ms + 20), points(202, 3, pickup_ms + 20))
+    connection.extend(after)
     return basic_export(root, actors=actors, fields=connection, registry=registry, groups=DECL)
