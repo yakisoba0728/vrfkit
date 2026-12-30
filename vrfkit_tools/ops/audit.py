@@ -205,6 +205,15 @@ def _reviewed(name: str) -> Counter[tuple[str, str]]:
     if name == "crates/vrf-container/src/error.rs":
         # Static Unreal LocalFileReplay format identifier in the version diagnostic.
         return Counter({("uuid", "8e77e8e6e614c220ed3c9846b97cdbf6975454ccb525c6fca02aa5067fc5905b"): 1})
+    if name in (
+        "crates/vrf-game/src/abilities/window/declaration.rs",
+        "crates/vrf-game/tests/contract/abilities.rs",
+    ):
+        # Two static UE4 Blueprint reflection property suffixes (Effects_16_* and AffectedTargetsArray_29_*).
+        return Counter({
+            ("uuid", "449d4d06ac28c260c0c4159884a31d4472a2ed019fd97a78415a13ddf5352490"): 1,
+            ("uuid", "a1c116637b061047e0c40b38312fe8665089578912e59c925d575e7f8fb3f91c"): 1,
+        })
     if name == "tests/stdlib/test_core.py":
         return Counter(("replay", hashlib.sha256(value.encode()).hexdigest())
                        for value in ("out." + "VRF", "out." + "Replay"))
