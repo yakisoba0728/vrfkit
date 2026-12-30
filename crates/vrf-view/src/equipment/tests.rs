@@ -32,7 +32,7 @@ fn live_snapshot_requires_distinct_slots_known_contents_and_exact_classes() {
     ]);
     let mut pack = Pack::default();
     for (slot, id) in [(0, 10), (1, 12), (SHIELD, 14)] {
-        pack.slots[slot] = Some(id);
+        pack.slots[slot] = NonZeroU32::new(id);
         pack.items.insert(id, Some(id + 10));
     }
     let snapshot = pack.snapshot(1, 100, &classes).unwrap();
@@ -45,9 +45,9 @@ fn live_snapshot_requires_distinct_slots_known_contents_and_exact_classes() {
     assert!(pack.snapshot(1, 100, &classes).is_none());
     pack.items.insert(14, Some(0));
     assert_eq!(pack.snapshot(1, 100, &classes).unwrap().armor_type, None);
-    pack.slots[1] = Some(14);
+    pack.slots[1] = NonZeroU32::new(14);
     assert!(pack.snapshot(1, 100, &classes).is_none());
-    pack.slots[1] = Some(12);
+    pack.slots[1] = NonZeroU32::new(12);
     pack.items.insert(12, Some(20));
     assert!(pack.snapshot(1, 100, &classes).is_none());
 }

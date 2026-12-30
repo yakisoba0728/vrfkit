@@ -9,10 +9,9 @@ use crate::{
     model::{Change, Timeline},
     objective::nonnegative,
 };
-use std::collections::BTreeMap;
 use vrf_decode::wire::{ArmorUpdate, Route, Value};
 use vrf_engine::ReplayRecords;
-use vrf_records::{FieldRecord, PacketSchema};
+use vrf_records::{FieldRecord, FxHashMap, PacketSchema};
 
 const PLASMA: &str = "/Game/Gear/PlasmaArmor/PlasmaArmorItem.PlasmaArmorItem_C";
 
@@ -53,7 +52,7 @@ impl At {
 #[derive(Default)]
 pub(crate) struct Vitals {
     log: Vec<(At, Reading)>,
-    sections: BTreeMap<u32, Option<u32>>,
+    sections: FxHashMap<u32, Option<u32>>,
 }
 
 impl Vitals {
@@ -250,12 +249,12 @@ impl Vitals {
 #[derive(Default)]
 struct Armor {
     // Keep slot evidence after an owner clear, but invalidate it on a body switch.
-    slots: BTreeMap<u32, (u32, u32)>,
-    attached: BTreeMap<u32, (u32, u32)>,
-    owners: BTreeMap<u32, u32>,
-    early: BTreeMap<u32, (u32, f64)>,
-    pools: BTreeMap<u32, f64>,
-    depleted: BTreeMap<u32, u32>,
+    slots: FxHashMap<u32, (u32, u32)>,
+    attached: FxHashMap<u32, (u32, u32)>,
+    owners: FxHashMap<u32, u32>,
+    early: FxHashMap<u32, (u32, f64)>,
+    pools: FxHashMap<u32, f64>,
+    depleted: FxHashMap<u32, u32>,
 }
 
 impl Armor {

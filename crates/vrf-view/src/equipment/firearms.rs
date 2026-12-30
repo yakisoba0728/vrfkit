@@ -8,6 +8,7 @@ use super::{
     reference,
 };
 use vrf_decode::wire::health::field_int;
+use vrf_records::FxHashMap;
 
 const AMMO: &str = "/Script/ShooterGame.AmmoComponent";
 const MACHINE: &str = "/Script/ShooterGame.EquippableStateMachineComponent";
@@ -108,8 +109,9 @@ struct Gun {
 
 #[derive(Default)]
 pub(super) struct Firearms {
+    // A close can clear several hands on the same source row in body order.
     hands: BTreeMap<u32, u32>,
-    items: BTreeMap<u32, Gun>,
+    items: FxHashMap<u32, Gun>,
 }
 
 impl Firearms {

@@ -9,10 +9,11 @@ use crate::{
     model::{Activity, Impact, Timeline},
     motion::point,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use smallvec::SmallVec;
 use vrf_game::{Death, DeathIdentity, DeathLedger, DeathRound, IdentityStatus, scores};
+use vrf_records::{FxHashMap, FxHashSet};
 
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
+#[derive(PartialEq, Eq, Hash)]
 struct Duel {
     start: u32,
     attacker: (u32, u32),
@@ -23,8 +24,8 @@ type At = (u32, usize);
 
 #[derive(Default)]
 struct Window {
-    hits: Vec<At>,
-    kills: Vec<At>,
+    hits: SmallVec<[At; 1]>,
+    kills: SmallVec<[At; 1]>,
 }
 
 fn neighbors(rows: &[At], ms: u32) -> &[At] {
@@ -58,8 +59,8 @@ impl Window {
     }
 }
 
-fn confirmed_kills(score: &scores::History) -> BTreeSet<usize> {
-    let mut confirmed = BTreeSet::new();
+fn confirmed_kills(score: &scores::History) -> FxHashSet<usize> {
+    let mut confirmed = FxHashSet::default();
     for balance in &score.intervals {
         if balance.counter != scores::Counter::Kills
             || balance.observed_delta.is_none_or(|d| d <= 0)
@@ -113,7 +114,7 @@ impl Timeline {
         hit: &scores::Hit,
         players: &Players,
         classes: &Classes,
-        duels: &mut BTreeMap<Duel, Window>,
+        duels: &mut FxHashMap<Duel, Window>,
     ) {
         let data = &hit.damage;
         let Some(target) = players.pair(hit.victim_player_state, data.character) else {
@@ -181,7 +182,7 @@ impl Timeline {
         players: &Players,
         ledger: &DeathLedger,
         score: &scores::History,
-        confirmed: &BTreeSet<usize>,
+        confirmed: &FxHashSet<usize>,
     ) -> Option<u32> {
         let DeathRound::Resolved(round) = death.round else {
             return None;
@@ -226,7 +227,9 @@ impl Timeline {
         score: &scores::History,
         ledger: &DeathLedger,
     ) {
-        let mut duels = BTreeMap::<Duel, Window>::new();
+        // Each kill belongs to just one duel. Attaching hits changes only
+        // that duel's existing events and adds to the diagnostic totals.
+        let mut duels = FxHashMap::<Duel, Window>::default();
         if score.coverage.without_player != 0 {
             add(
                 &mut self.diagnostics,
@@ -237,7 +240,7 @@ impl Timeline {
         for hit in &score.hits {
             self.damage(hit, players, classes, &mut duels);
         }
-        let confirmed = confirmed_kills(score);
+        let mut confirmed = None;
         for death in &ledger.deaths {
             let mut killer = self.participant(players, &death.killer);
             let target = self.participant(players, &death.victim);
@@ -266,8 +269,9 @@ impl Timeline {
                 }
             }
             if target.is_some() && (killer.is_none() || killer == target) {
+                let confirmed = confirmed.get_or_insert_with(|| confirmed_kills(score));
                 if let Some(id) = self
-                    .corrected_killer(death, players, ledger, score, &confirmed)
+                    .corrected_killer(death, players, ledger, score, confirmed)
                     .filter(|&id| Some(id) != target)
                 {
                     killer = Some(id);

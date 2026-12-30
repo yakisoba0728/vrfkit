@@ -5,6 +5,7 @@
 //! decision. An excluded pose can still consume the first observation of a life.
 
 mod native;
+mod packed;
 #[cfg(test)]
 pub(crate) mod tests;
 mod track;
@@ -18,7 +19,7 @@ pub(crate) use native::Motion;
 use track::Samples;
 pub(crate) use track::Track;
 use vrf_game::lives;
-use vrf_records::{FxHashMap, MovementRecord};
+use vrf_records::MovementRecord;
 
 pub(crate) fn point(xyz: [f64; 3]) -> Option<[f64; 3]> {
     xyz.iter().copied().all(spatial).then_some(xyz)
@@ -72,17 +73,29 @@ struct Reset {
     transform: Option<[f64; 5]>,
 }
 
+impl Reset {
+    fn confirmed(&self) -> [f64; 5] {
+        self.transform
+            .expect("only a verified reset can supply a pose")
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Values {
     Move([f32; 5]),
-    Reset([f64; 5]),
+    // Resets are immutable during sampling. Refer to the precise transform
+    // by its position so moving a normal pose never copies a binary64 array.
+    Reset(usize),
 }
 
 impl Values {
-    fn xyz(self) -> [f64; 3] {
+    fn xyz(self, resets: &[Reset]) -> [f64; 3] {
         match self {
             Self::Move([x, y, z, ..]) => [x, y, z].map(f64::from),
-            Self::Reset([x, y, z, ..]) => [x, y, z],
+            Self::Reset(i) => {
+                let [x, y, z, ..] = resets[i].confirmed();
+                [x, y, z]
+            }
         }
     }
 }
@@ -95,9 +108,9 @@ struct Pose {
 }
 
 impl Pose {
-    fn jumps_to(self, other: Self) -> bool {
-        let [a, b, c] = self.values.xyz();
-        let [x, y, z] = other.values.xyz();
+    fn jumps_to(self, other: Self, resets: &[Reset]) -> bool {
+        let [a, b, c] = self.values.xyz(resets);
+        let [x, y, z] = other.values.xyz(resets);
         (a - x).powi(2) + (b - y).powi(2) + (c - z).powi(2) >= 250_000.0
     }
 }
@@ -128,7 +141,7 @@ struct Lane {
 }
 
 pub(crate) struct Sampling<'a> {
-    bodies: FxHashMap<u32, u32>,
+    players: &'a Players,
     // Local ids are dense and start at one. Only allocate histories for
     // players with moves or resets, and never index with a wire GUID.
     lanes: Vec<Option<Box<Lane>>>,
@@ -137,7 +150,7 @@ pub(crate) struct Sampling<'a> {
 
 impl<'a> Sampling<'a> {
     pub fn new(
-        players: &Players,
+        players: &'a Players,
         classes: &'a Classes,
         mut boundaries: Vec<u32>,
         calls: &[lives::Call],
@@ -191,17 +204,13 @@ impl<'a> Sampling<'a> {
             lane.times.dedup();
         }
         Ok(Self {
-            bodies: players
-                .bodies
-                .iter()
-                .map(|(&body, &id)| (body, id))
-                .collect(),
+            players,
             lanes,
             rules: Rules {
                 classes,
                 boundaries,
                 diag,
-                hz,
+                hz: if hz == 1000 { 0 } else { hz },
                 remaining,
             },
         })
@@ -222,7 +231,7 @@ impl<'a> Sampling<'a> {
         } else {
             Some(row.values)
         };
-        let Some(&p) = self.bodies.get(&row.body) else {
+        let Some(p) = self.players.body(row.body) else {
             if values.is_some() {
                 add(self.rules.diag, "unknownPawn", 1);
             }
@@ -259,6 +268,28 @@ impl<'a> Sampling<'a> {
 
 impl Lane {
     fn observe(&mut self, row: Observation, rules: &mut Rules<'_>) -> Result<(), ViewError> {
+        // Only the first observation of a new life needs to resolve a
+        // reset. Even an invalid observation consumes its opportunity.
+        if self.resets.get(self.next).is_some_and(|r| r.ms <= row.ms)
+            && !self.begin_life(&row, rules)?
+        {
+            return Ok(());
+        }
+        let Some(values) = row.values else {
+            return Ok(());
+        };
+        self.correct(
+            Pose {
+                ms: row.ms,
+                body: row.body,
+                values: Values::Move(values),
+            },
+            rules,
+        )
+    }
+
+    #[cold]
+    fn begin_life(&mut self, row: &Observation, rules: &mut Rules<'_>) -> Result<bool, ViewError> {
         let start = self.next;
         while self
             .resets
@@ -269,45 +300,38 @@ impl Lane {
         }
         if self.resets.get(self.next).is_some_and(|r| r.ms == row.ms) {
             add(rules.diag, "previousLifeSamples", 1);
-            return Ok(());
+            return Ok(false);
         }
-        let Some(values) = row.values else {
-            return Ok(());
-        };
+        if row.values.is_none() {
+            return Ok(false);
+        }
         if start < self.next {
             let reset = &self.resets[self.next - 1];
             if reset.ms == row.ms {
                 add(rules.diag, "resetCorrections", 1);
-            } else if let Some(transform) = reset.transform.filter(|_| {
-                row.body == reset.body
-                    && row.ms - reset.ms <= 480
-                    && rules
-                        .classes
-                        .path(reset.body, reset.ms, Some(reset.packet))
-                        .is_some()
-                    && rules
-                        .classes
-                        .path(row.body, row.ms, Some(row.packet))
-                        .is_some()
-            }) {
+            } else if reset.transform.is_some()
+                && row.body == reset.body
+                && row.ms - reset.ms <= 480
+                && rules
+                    .classes
+                    .path(reset.body, reset.ms, Some(reset.packet))
+                    .is_some()
+                && rules
+                    .classes
+                    .path(row.body, row.ms, Some(row.packet))
+                    .is_some()
+            {
                 self.correct(
                     Pose {
                         ms: reset.ms,
                         body: reset.body,
-                        values: Values::Reset(transform),
+                        values: Values::Reset(self.next - 1),
                     },
                     rules,
                 )?;
             }
         }
-        self.correct(
-            Pose {
-                ms: row.ms,
-                body: row.body,
-                values: Values::Move(values),
-            },
-            rules,
-        )
+        Ok(true)
     }
 
     fn correct(&mut self, next: Pose, rules: &mut Rules<'_>) -> Result<(), ViewError> {
@@ -337,9 +361,10 @@ impl Lane {
             || b - a > 1000
             || reset.is_some()
             || advance(&rules.boundaries, &mut self.boundary, a, b).is_some()
-            || prior.jumps_to(latest);
+            || prior.jumps_to(latest, &self.resets);
         if forced || self.keep_previous {
-            self.samples.keep(prior, &mut rules.remaining)?;
+            self.samples
+                .keep(prior, &self.resets, &mut rules.remaining)?;
         }
         let bin = |ms| u64::from(ms) * u64::from(rules.hz) / 1000;
         self.keep_previous = forced || bin(a) != bin(b);
@@ -352,7 +377,8 @@ impl Lane {
             return Ok(None);
         };
         self.sample(last, rules)?;
-        self.samples.keep(last, &mut rules.remaining)?;
+        self.samples
+            .keep(last, &self.resets, &mut rules.remaining)?;
         add(rules.diag, "duplicateTimes", self.duplicates);
         let first = self.samples.first().unwrap();
         self.times

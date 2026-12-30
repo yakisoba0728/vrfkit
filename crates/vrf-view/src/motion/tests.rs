@@ -195,6 +195,12 @@ fn reset_retains_the_exact_transform_at_480_ms_and_requires_an_open_body() {
     assert_eq!(tracks[0].cuts, [200, 1530]);
     assert_eq!(tracks[0].gaps, [800, 1500]);
     assert_eq!(counts["resetGaps"], 2);
+    let (every_ms, other) = project(&rows, 1000, &[203, 5, 1200], &calls);
+    assert_eq!(
+        serde_json::to_vec(&tracks).unwrap(),
+        serde_json::to_vec(&every_ms).unwrap()
+    );
+    assert_eq!(counts, other);
 
     let players = Players::fixture();
     let classes = Classes::default();
@@ -313,4 +319,78 @@ fn budgets_include_final_samples_and_only_mapped_resets() {
             assert!(matches!(result, Err(ViewError::Capacity)));
         }
     }
+}
+
+#[test]
+fn track_chunks_keep_all_timestamp_bits_and_restart_at_their_own_pose() {
+    const COUNT: usize = 16_384;
+    let mut samples = Samples::default();
+    let mut remaining = COUNT;
+    let reset_values = [1.000_000_000_000_000_2, -0.0, 0.0, -179.9, 0.0];
+    let reset = [Reset {
+        ms: 0,
+        packet: 0,
+        body: 2,
+        transform: Some(reset_values),
+    }];
+    let mut expected = Vec::new();
+    for i in 0..COUNT {
+        let ms = if i == COUNT - 1 {
+            u32::MAX
+        } else {
+            packed::KEY - 8192 + i as u32
+        };
+        let values = if i % 257 == 0 {
+            expected.push((ms, reset_values.map(f64::to_bits)));
+            Values::Reset(0)
+        } else {
+            let pose = [
+                (i / 9) as f32,
+                if i % 5 == 0 { -0.0 } else { 0.0 },
+                (i / 71) as f32,
+                -1.75,
+                (i / 29) as f32,
+            ];
+            expected.push((ms, pose.map(|v| f64::from(v).to_bits())));
+            Values::Move(pose)
+        };
+        samples
+            .keep(
+                Pose {
+                    ms,
+                    body: 2,
+                    values,
+                },
+                &reset,
+                &mut remaining,
+            )
+            .unwrap();
+    }
+    assert_eq!(remaining, 0);
+    assert_eq!(samples.first(), Some(expected[0].0));
+    let mut offset = 0;
+    for chunk in samples.chunks() {
+        let rows: Vec<_> = chunk
+            .map(|(ms, values)| (ms, values.map(f64::to_bits)))
+            .collect();
+        assert!((1..=1024).contains(&rows.len()));
+        assert_eq!(rows, &expected[offset..offset + rows.len()]);
+        offset += rows.len();
+    }
+    assert_eq!(offset, COUNT);
+
+    let mut tail = Samples::default();
+    let mut remaining = 1;
+    let last = Pose {
+        ms: u32::MAX,
+        body: 2,
+        values: Values::Move([1.0; 5]),
+    };
+    tail.keep(last, &[], &mut remaining).unwrap();
+    assert_eq!(tail.first(), Some(u32::MAX));
+    assert_eq!(tail.chunks().flatten().next(), Some((u32::MAX, [1.0; 5])));
+    assert!(matches!(
+        tail.keep(last, &[], &mut remaining),
+        Err(ViewError::Capacity)
+    ));
 }

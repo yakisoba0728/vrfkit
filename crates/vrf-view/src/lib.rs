@@ -164,6 +164,16 @@ pub fn read_path(
     path: impl AsRef<std::path::Path>,
     options: Options,
 ) -> Result<Decoded<Bundle>, ReadError<ViewError>> {
+    read_file(path.as_ref(), options)
+}
+
+// Share one native reader across Path, PathBuf and string entry points.
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(never)]
+fn read_file(
+    path: &std::path::Path,
+    options: Options,
+) -> Result<Decoded<Bundle>, ReadError<ViewError>> {
     // The inherent method takes precedence when vrf-engine/native is active.
     #[allow(dead_code, reason = "standalone vrf-view without the native engine")]
     trait FileProjection {
