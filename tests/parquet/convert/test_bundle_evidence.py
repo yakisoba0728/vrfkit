@@ -47,6 +47,21 @@ class GroupEvidence(unittest.TestCase):
             self.assertEqual(observed["empty_rpc_parameters"], 1)
             self.assertEqual(observed["rpc_param_collisions"], 1)
 
+    def test_sliced_dictionary_strings_and_nullable_bit_counts_agree_with_plain_rows(self):
+        for nullable in (False, True):
+            rows = [dict(rpc("Text", value), bit_count=None if nullable and i % 4 == 0 else i + 1)
+                    for i, value in enumerate(("a", "", None, "b", "a") * 25)]
+            batch = pa.RecordBatch.from_pylist(rows, schema=schema("fields"))
+            index = batch.schema.get_field_index("value_str")
+            parts = []
+            for begin, length in ((1, 92), (93, 32)):
+                piece = batch.slice(begin, length)
+                columns = list(piece.columns)
+                columns[index] = columns[index].dictionary_encode()
+                parts.append(pa.RecordBatch.from_arrays(columns, names=batch.schema.names))
+            with self.subTest(nullable=nullable):
+                self.assertEqual(packets.load_fields(parts, {}), fields(rows[1:]))
+
     def test_null_dictionary_word_still_uses_the_raw_blob(self):
         batch = pa.RecordBatch.from_pylist([rpc("Raw", bits=(b"\x01", 1))], schema=schema("fields"))
         text = pa.DictionaryArray.from_arrays(pa.array([0]), pa.array([None], pa.string()))

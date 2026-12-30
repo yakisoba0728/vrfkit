@@ -5,6 +5,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
+from ..core.columnar import column_values
 from ..wire import InputError, is_u32
 from ._io import check_cancel
 from .reader import plain, u32_column
@@ -144,12 +145,16 @@ def _dictionary(data):
 
 def _typed(batch):
     import numpy as np
+    import pyarrow as pa
 
     records = np.full(len(batch), None, dtype=object)
     counts = np.zeros(len(batch), dtype=np.uint8)
     for key in ("value_str", "value_bool", "value_f64", "value_i64"):
         data = batch[key]
-        flat = plain(data)
+        # Keep dictionary strings compressed until after the null selection.
+        # A null word reached through a valid index must still count as absent.
+        words = key == "value_str" and isinstance(data, pa.DictionaryArray) and not data.dictionary.null_count
+        flat = data if words else plain(data)
         valid = flat.is_valid().to_numpy(zero_copy_only=False)
         if key == "value_bool":
             boolean = valid
@@ -159,7 +164,8 @@ def _typed(batch):
             numeric = numeric | valid
         if valid.any():
             dense = flat.drop_null()
-            records[valid] = dense.to_pylist() if key == "value_str" else dense.to_numpy(zero_copy_only=False).tolist()
+            records[valid] = (column_values(dense) if key == "value_str"
+                              else dense.to_numpy(zero_copy_only=False).tolist())
             counts += valid
     return records.tolist(), counts > 1, boolean, numeric & (counts == 1), counts == 0
 
@@ -195,7 +201,7 @@ def load_fields(batches, group_index):
             if name in batch.schema.names:
                 column = u32_column(batch, name, source="fields", nullable=True).cast(pa.int64()).fill_null(-1)
                 dest.frombytes(memoryview(column.to_numpy()).cast("B"))
-        sizes.extend(u32_column(batch, "bit_count", source="fields", nullable=True).to_pylist())
+        sizes.extend(column_values(u32_column(batch, "bit_count", source="fields", nullable=True)))
 
         table = _dictionary(batch["group_path"])
         if table.null_count:
