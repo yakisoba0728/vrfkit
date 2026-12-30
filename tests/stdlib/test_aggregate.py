@@ -15,7 +15,7 @@ from unittest.mock import patch
 
 from vrfkit_tools import cli
 from vrfkit_tools.analytics import aggregate, aggregate_matches, load_match, schema
-from vrfkit_tools.core.errors import ConflictError, InputOutputError, UsageError
+from vrfkit_tools.core.errors import ConflictError, InputOutputError, LimitError, UsageError
 
 BUILD = "++Ares-Core+release-13.11"
 
@@ -67,7 +67,7 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def report(root):
+def report(root, evidence=b"evidence"):
     # A confirmed round without a plant, witnessed by a buy phase and participant update.
     counts = dict.fromkeys(schema.REPORT_COUNTS, 0)
     counts.update(rounds=1, signals=1)
@@ -157,7 +157,7 @@ def report(root):
     source.update(played_rounds=1, started_rounds=1, participant_updates=1, phases=1)
     participants = dict.fromkeys(schema.PARTICIPANTS, 0)
     participants.update(updates=1, round_events=1, round_numbers=1)
-    inputs = dict.fromkeys(schema.INPUTS, digest(b"evidence"))
+    inputs = dict.fromkeys(schema.INPUTS, digest(evidence))
     manifest = dict(
         header,
         trade_window_ms=5000,
@@ -176,7 +176,7 @@ def report(root):
 
 class AggregateTests(unittest.TestCase):
     def setUp(self):
-        self.root = Path(self.enterContext(TemporaryDirectory()))
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
         self.source = self.root / "canary-input"
         self.output = self.root / "result"
         self.doc = gameplay(
@@ -288,6 +288,20 @@ class AggregateTests(unittest.TestCase):
             aggregate_matches(self.source, output=self.output)
         self.assertEqual(self.output.read_bytes(), b"preserve")
         self.assertEqual(set(self.root.iterdir()), {self.source, self.output})
+
+    def test_byte_budget_covers_all_members_of_each_report_separately(self):
+        sources = [self.root / name for name in ("first", "second")]
+        sizes = []
+        for directory in sources:
+            directory.mkdir()
+            approved = report(directory, directory.name.encode())
+            sizes.append(sum(path.stat().st_size for path in directory.iterdir()))
+        with patch.object(aggregate, "_source_digests", return_value={approved}):
+            with patch.object(aggregate, "MAX_INPUT", max(sizes) + 1):
+                totals = aggregate_matches(sources)["totals"]
+                self.assertEqual((totals["confirmed"], totals["duplicates"]), (2, 0))
+            with patch.object(aggregate, "MAX_INPUT", max(sizes) - 1), self.assertRaises(LimitError):
+                aggregate_matches(sources)
 
     def test_receipt_binds_signal_table_and_producer(self):
         approved = report(self.root)

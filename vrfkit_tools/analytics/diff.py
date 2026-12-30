@@ -353,6 +353,11 @@ def _viewer(diff, left, right):
                 (
                     "kind",
                     "projectileCount",
+                    "ammo",
+                    "burst",
+                    "seconds",
+                    "section",
+                    "slot",
                     "amount",
                     "taken",
                     "lethal",
