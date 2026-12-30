@@ -6,7 +6,7 @@ use serde_json::Value;
 use std::{fs, io::Cursor, path::Path, process::ExitCode};
 use vrf_testkit::{Header, Info, Replay, chunk};
 use vrfkit::{
-    CommandError, gameplay,
+    CommandError, ReadError, gameplay,
     vrfview::{self, Options, browser},
 };
 
@@ -127,7 +127,14 @@ fn check_match(path: &Path, input: &[u8]) -> bool {
         Ok::<_, ()>(())
     });
     assert_eq!(memory, file);
-    assert_eq!(counts.ok(), other.ok());
+    match (counts, other) {
+        (Ok(a), Ok(b)) => assert_eq!(a, b),
+        (Err(ReadError::Replay(a)), Err(ReadError::Replay(b))) => {
+            assert_eq!(std::mem::discriminant(&a), std::mem::discriminant(&b));
+            assert_eq!(a.to_string(), b.to_string());
+        }
+        _ => panic!("gameplay stream results differ across sources"),
+    }
 
     let json = gameplay::read(input)
         .ok()

@@ -54,6 +54,13 @@ The tests check those callbacks, consumer cancellation, truncated event
 payloads and non-finite clocks. They also check malformed field widths on
 all four opt-in 13.11 door and window fixtures.
 
+`projections::gameplay_parity` compares callback ordinals, clocks and payloads
+with batch round and death histories, including repeated and unknown phases.
+`projections::viewer_parity` checks every retained sample and compares compact
+JSON from native serial, native read-ahead and two-pass browser projections.
+It includes late corrections, page boundaries, signed zeros and a non-finite
+move following a valid prefix.
+
 Another 128 edits exercise `gameplay --json` and `vrfview` with late player
 identity. Successful commands must agree with the in-memory readers. The
 browser adapter must report the exact compact JSON size and bytes, and a
@@ -74,6 +81,15 @@ stream private. The tests allow only that initial path echo and check that
 parse errors contain no path markers in `Display`, `Debug` or
 `terminal_message()`. Separate cases exercise failed publication, checkpoint
 tables, short writes, flush failures and the Arrow string offset limit.
+The successful export comparison populates all 13 tables and checks exact
+file bytes, one Arrow schema key per footer, and manifest equality after
+removing only the measured elapsed time.
+
+`engine::movement` sends every bit prefix of a two-array RPC through the
+reader in Counts, Rows and RowsWithWire modes. It compares the published
+movement counters with per-call decode reports. Separate tests stop at
+checkpoint completions, reject encrypted bodies, and check fragment charges
+through channel dormancy, destruction and reuse.
 
 The Mermaid tests cover all two-byte headers with missing bodies, all
 18-bit quantum length codes and all 64 fill selectors. Targeted cases compare

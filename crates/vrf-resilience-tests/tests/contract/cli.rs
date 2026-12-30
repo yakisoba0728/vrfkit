@@ -1,12 +1,14 @@
 #![forbid(unsafe_code)]
 
+#[path = "cli/export.rs"]
+mod export;
 #[path = "cli/projections.rs"]
 mod projections;
 
 use super::fixtures::{EVENT, NAME, populated, read, replay};
 use serde_json::Value;
 use std::{fs, path::Path, process::ExitCode};
-use vrf_container::{ChunkIter, preamble};
+use vrf_container::{ChunkIter, ChunkType, parse_event_chunk, preamble};
 use vrf_engine::{ReadOptions, ReplayEvent, ReplayReader};
 use vrf_testkit::{Header, Info, Replay, TestDir, chunk, frame::Frame, replay_info};
 use vrfkit::{CommandError, cli};
@@ -246,13 +248,16 @@ fn sweep(base_mask: u8) {
                     command.check_redaction();
                 }
                 assert_eq!(
-                    inspect.status.is_ok(),
-                    inspected,
+                    inspect.status.as_ref().ok().copied(),
+                    inspected.then_some(ExitCode::SUCCESS),
                     "inspect fixture={fixture} offset={offset} mask={mask:#x}"
                 );
                 assert_eq!(
-                    diag.status.is_ok(),
-                    reader.diagnose(&data, false).is_ok(),
+                    diag.status.as_ref().ok().copied(),
+                    reader
+                        .diagnose(&data, false)
+                        .ok()
+                        .map(|_| ExitCode::SUCCESS),
                     "diag fixture={fixture} offset={offset} mask={mask:#x}"
                 );
                 let verdict = result
@@ -264,10 +269,22 @@ fn sweep(base_mask: u8) {
                     validate.status.ok(),
                     "fixture={fixture} offset={offset} mask={mask:#x}"
                 );
-                if let (Ok(full), Some(code)) = (&summary, verdict) {
+                if let Ok(full) = &summary {
                     assert_eq!(
-                        ExitCode::from(full.block_verdict().exit_code()),
-                        code,
+                        Some(ExitCode::from(full.block_verdict().exit_code())),
+                        verdict,
+                        "fixture={fixture} offset={offset} mask={mask:#x}"
+                    );
+                } else if verdict.is_some() {
+                    // Validation deliberately skips event bodies. Require
+                    // positive evidence for this difference in acceptance.
+                    let start = preamble(&data).unwrap().remaining_offset;
+                    assert!(
+                        ChunkIter::new(&data, start).any(|chunk| {
+                            let chunk = chunk.unwrap();
+                            chunk.chunk_type == ChunkType::Event
+                                && parse_event_chunk(chunk.payload(&data).unwrap()).is_err()
+                        }),
                         "fixture={fixture} offset={offset} mask={mask:#x}"
                     );
                 }
