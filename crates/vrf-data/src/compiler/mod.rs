@@ -320,7 +320,7 @@ fn signatures(strings: &mut Strings) -> String {
     out
 }
 
-pub fn compile() -> [(&'static str, String); 7] {
+pub fn compile() -> [(&'static str, String); 8] {
     let mut metadata = String::from("pub static TABLES: &[Table] = &[\n");
     let mut tables = Tables::new();
     for input in INPUTS {
@@ -348,14 +348,10 @@ pub fn compile() -> [(&'static str, String); 7] {
         ("overlay.rs", overlay::emit(&mut strings)),
         ("routes.rs", routes::emit(&mut strings)),
         ("signatures.rs", signatures(&mut strings)),
+        ("strings.txt", strings.bytes),
         (
             "strings.rs",
-            format!(
-                "const LENGTH_BITS: u32 = {};\nstatic BYTES: [u8; {}] = *b{:?};\n",
-                Strings::LENGTH_BITS,
-                strings.bytes.len(),
-                strings.bytes
-            ),
+            format!("const LENGTH_BITS: u32 = {};\n", Strings::LENGTH_BITS),
         ),
     ]
 }

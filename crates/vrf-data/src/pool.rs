@@ -3,12 +3,10 @@
 
 include!(concat!(env!("OUT_DIR"), "/strings.rs"));
 
-// A named allocation also lets rustc refer to the backing data by symbol
-// instead of hashing the whole string literal for each exported subslice.
-const POOL: &str = match std::str::from_utf8(&BYTES) {
-    Ok(text) => text,
-    Err(_) => panic!("invalid catalog text"),
-};
+// A single included string literal avoids CTFE UTF-8 validation and keeps
+// rustc memory bounded even under full debuginfo + optimization.
+const POOL: &str = include_str!(concat!(env!("OUT_DIR"), "/strings.txt"));
+static BYTES: &[u8] = POOL.as_bytes();
 
 #[derive(Clone, Copy)]
 pub(crate) struct StrRef(pub(crate) u32);
