@@ -13,6 +13,8 @@ Row = Mapping[str, Any]
 Vector = tuple[float, float, float]
 VALUE_TYPES = {"value_i64": int, "value_f64": float, "value_bool": bool, "value_str": str}
 VALUE_COLUMNS = tuple(VALUE_TYPES)
+_SCALAR_COLUMNS = {"bool": "value_bool", "float": "value_f64"}
+_PROJECTION_ERROR = {name: f"invalid projection for {name}" for name in VALUE_COLUMNS}
 ACTOR_COORDINATES = ("time_ms", "packet_id", "channel_index", "actor_net_guid")
 OBJECT_COORDINATES = (*ACTOR_COORDINATES, "object_net_guid")
 GROUP_COORDINATES = (*OBJECT_COORDINATES, "group_path")
@@ -42,7 +44,7 @@ def require_field_keys(ordinal: int, row: Row, *, optional_clocks: bool = False)
         if value is None and (key == "object_net_guid" or
                               (optional_clocks and key in ("time_ms", "packet_id"))):
             continue
-        if not is_u32(value):
+        if type(value) is not int or not 0 <= value < 2**32:
             raise InputError(f"fields row {ordinal} has invalid {key}")
     if row.get("object_net_guid") and row["object_net_guid"] == row["actor_net_guid"]:
         raise InputError(f"fields row {ordinal} has invalid object_net_guid")
@@ -150,8 +152,8 @@ def _read_value(kind: str, raw: bytes, width: int, double: bool) -> float | int 
 
 def optional_scalar(row: Row, kind: str, *, allow_double: bool = False) -> tuple[Any, bool]:
     """Return the value and whether the only witness was the raw window."""
-    column = {"bool": "value_bool", "float": "value_f64"}.get(kind, "value_i64")
-    check_typed_column(row, column, f"invalid projection for {column}")
+    column = _SCALAR_COLUMNS.get(kind, "value_i64")
+    check_typed_column(row, column, _PROJECTION_ERROR[column])
     value = row.get(column)
     if value is not None and kind in _BOUNDS:
         low, high = _BOUNDS[kind]

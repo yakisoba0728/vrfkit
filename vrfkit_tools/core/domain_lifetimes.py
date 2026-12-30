@@ -12,6 +12,7 @@ from .errors import require
 from .json_io import PathArg
 from .privacy import unsigned
 
+_POSITION = itemgetter(0)
 END_OF_PACKET = float("inf")
 ACTOR_COLUMNS = ("time_ms", "actor_net_guid", "event", "class_path")
 CHANNEL_COLUMNS = ["actor_net_guid", "time_ms", "packet_id", "channel_index", "event"]
@@ -202,15 +203,15 @@ def actor_boundaries(path: PathArg, *, channels: dict | None = None) -> dict:
             events[guid].append((_position(time, packet, event), event, name))
     for histories in (events, channels or {}):
         for history in histories.values():
-            history.sort(key=itemgetter(0))
+            history.sort(key=_POSITION)
     return events
 
 
 def lifetime_index(history: Sequence[tuple], position: tuple) -> int:
-    return bisect_right(history, position, key=itemgetter(0))
+    return bisect_right(history, position, key=_POSITION)
 
 
-def channel_matches(history: Sequence[tuple], position: tuple, channel: int) -> bool | None:
+def channel_matches(history: Sequence[tuple], position: tuple, channel: int | None) -> bool | None:
     stop = lifetime_index(history, position)
     if stop == 0:
         return False

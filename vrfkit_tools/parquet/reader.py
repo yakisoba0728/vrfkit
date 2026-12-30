@@ -77,8 +77,13 @@ def match_labels(column: str, names: Iterable[str] = (), prefixes: Iterable[str]
     import pyarrow as pa
     import pyarrow.compute as pc
 
-    keys = pa.array(sorted(set(names)), type=pa.string())
+    names = set(names)
     start, end = tuple(prefixes), tuple(suffixes)
+    if not names and len(start) + len(end) == 1:
+        # A single prefix or suffix needs no empty lookup or union mask.
+        predicate, label = (pc.starts_with, start[0]) if start else (pc.ends_with, end[0])
+        return lambda batch: text_mask(batch, column, predicate, label)
+    keys = pa.array(sorted(names), type=pa.string())
 
     def choose(values):
         mask = pc.is_in(values, value_set=keys.cast(values.type))

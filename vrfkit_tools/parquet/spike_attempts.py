@@ -28,6 +28,7 @@ MEMBERS = {fn: {name: {"PlantSite": "enum", "PlantLocation": "vector", "Progress
            for fn, args in rpc.ARGS.items() if fn.startswith(("BombPlant", "BombDefuse")) or fn == rpc.EXPLODE}
 MEMBERS[rpc.STOP] = {}
 RESET = {TIMER, rpc.STATE, rpc.DEFUSER, rpc.PROGRESS}
+_PLANT_SITES = frozenset((rpc.SITE, rpc.PLANT + ".PlantSite"))
 
 
 def _probe(beeps):
@@ -70,7 +71,7 @@ def scalar(row, kind, counts, source):
         return None
     elif kind == "ref" and raw:
         counts[source + " object references read from raw bits"] += 1
-    elif row["field_name"] in {rpc.SITE, rpc.PLANT + ".PlantSite"} and value not in rpc.SITE_LETTERS:
+    elif row["field_name"] in _PLANT_SITES and value not in rpc.SITE_LETTERS:
         raise InputError("unknown replicated plant site")
     return value
 

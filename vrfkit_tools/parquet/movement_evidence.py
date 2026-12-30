@@ -7,6 +7,7 @@ from collections import defaultdict
 from typing import NamedTuple
 from pathlib import Path
 
+from ..core.domain_lifetimes import channel_matches as matches_channel, lifetime_index
 from ..wire import ACTOR_COORDINATES, InputError, is_u32, require_u32_keys
 from .reader import Export, match_labels, projected_file, u32_column
 from .registry import scoped_guids
@@ -378,12 +379,6 @@ class Movement:
                     upward_transition=abs(a["vel_z"]) < 10 and b["vel_z"] > 250,
                     landing_transition=a["vel_z"] < -100 and abs(b["vel_z"]) < 10)
 
-def lifetime_index(history, position):
-    from bisect import bisect_right
-    from operator import itemgetter
-
-    return bisect_right(history, position, key=itemgetter(0))
-
 
 class Boundaries:
     """Allow multiple lifetimes per actor, with separate channel windows for wakes."""
@@ -398,18 +393,4 @@ class Boundaries:
                 seq.sort(key=lambda point: point[0])
 
     def channel_matches(self, actor, position, channel):
-        history = self.channels.get(actor, ())
-        k = lifetime_index(history, position)
-        if not k:
-            return False
-        (start, first, _), action, expected = history[k - 1]
-        ms, packet, _ = position
-        if action != "open" or first > packet or first == packet and start != ms:
-            return False
-        if k < len(history):
-            (end, last, _), closing, _ = history[k]
-            if last != -1 and (last < packet or last == packet and (end != ms or closing == "open")):
-                return False
-        if expected == -1:
-            return None
-        return is_u32(channel) and expected == channel
+        return matches_channel(self.channels.get(actor, ()), position, channel)

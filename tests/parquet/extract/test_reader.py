@@ -42,6 +42,20 @@ class ReaderTests(unittest.TestCase):
         with self.assertRaises(InputError):
             list(rows(path, ["time_ms", "time_ms"]))
 
+    def test_single_affix_masks_preserve_dictionary_nulls_and_empty_labels(self):
+        for kind in (pa.string(), pa.large_string()):
+            values = pa.array(["a", "abc", "bc", None, ""], type=kind)
+            for column in (values, values.dictionary_encode()):
+                batch = pa.record_batch([column], names=["field_name"])
+                for mode, label, expected in (
+                    ("prefixes", "a", [True, True, False, None, False]),
+                    ("suffixes", "bc", [False, True, True, None, False]),
+                    ("prefixes", "", [True, True, True, None, True]),
+                ):
+                    with self.subTest(kind=column.type, mode=mode, label=label):
+                        mask = match_labels("field_name", **{mode: (label,)})
+                        self.assertEqual(mask(batch).to_pylist(), expected)
+
     def test_full_and_reordered_fields_keep_types_offsets_and_order(self):
         values = [field(label, i, value=v) for i, (label, v) in enumerate(
             (("skip", 0), ("A", 2**63 - 1), ("B", None), ("C", -0.0), ("D", False)))]
