@@ -25,6 +25,36 @@ fn extension_bit_is_distinct_from_both_partial_boundary_bits() {
 }
 
 #[test]
+fn following_bytes_never_complete_a_truncated_bunch_header() {
+    for channel in [127, 128, 16383] {
+        for reliable in [false, true] {
+            let mut bunch = Bunch::new(channel, vec![true; 72]);
+            bunch.reliable = reliable;
+            for offset in 0..8 {
+                let mut bits = vec![false; offset];
+                bunch.write_to(&mut bits);
+                let data = pack(&bits);
+                for end in 0..=bits.len() - offset - 72 {
+                    let span = BitSpan::new(&data, offset as u64, end as u64).unwrap();
+                    let mut fast = span.cursor();
+                    let mut slow = fast.clone();
+                    let mut a = BunchHeader::default();
+                    let mut b = a;
+                    let seen = a.read(&mut fast);
+                    let expected = b.general(&mut slow);
+                    if expected.is_ok() {
+                        b.payload_bit_offset = slow.bit_pos() as i64;
+                    }
+                    assert_eq!(seen, expected);
+                    assert_eq!(fast.bit_pos(), slow.bit_pos());
+                    assert_eq!(a, b);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn fast_and_general_headers_match_at_each_alignment() {
     for channel in [0, 1, 127, 128, 4321, 16383, 16384, u32::MAX] {
         for flags in 0..32 {
