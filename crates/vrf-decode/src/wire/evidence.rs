@@ -168,15 +168,15 @@ impl Value {
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
-    #[error("route outside its measured branch or stream")]
+    #[error("route not measured on this branch")]
     Unmeasured,
-    #[error("live declaration, reference or owner mismatch")]
+    #[error("group, handle, checksum or live member declaration mismatch")]
     Declaration,
-    #[error("incomplete or malformed asset identifier")]
+    #[error("missing, split or malformed asset words")]
     Asset,
-    #[error("invalid code, bit width or typed projection")]
+    #[error("unmeasured numeric code, width or raw field")]
     Code,
-    #[error("invalid health call framing")]
+    #[error("invalid damage or health RPC framing")]
     Health,
     #[error(transparent)]
     Array(#[from] ArrayError),

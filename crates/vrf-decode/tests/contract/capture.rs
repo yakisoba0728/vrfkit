@@ -15,6 +15,41 @@ use vrf_testkit::{
 };
 
 #[test]
+fn public_refusal_messages_distinguish_wire_and_component_evidence() {
+    use vrf_decode::aliases::Error as Alias;
+    for (error, message) in [
+        (Error::Unmeasured, "route not measured on this branch"),
+        (
+            Error::Declaration,
+            "group, handle, checksum or live member declaration mismatch",
+        ),
+        (Error::Asset, "missing, split or malformed asset words"),
+        (Error::Code, "unmeasured numeric code, width or raw field"),
+        (Error::Health, "invalid damage or health RPC framing"),
+    ] {
+        assert_eq!(error.to_string(), message);
+    }
+    for (error, message) in [
+        (Alias::Scope, "unmeasured component version or stream"),
+        (
+            Alias::Component,
+            "wrong registered component, outer or reference",
+        ),
+        (
+            Alias::Declaration,
+            "missing or conflicting local declaration",
+        ),
+        (Alias::Value, "invalid component value window"),
+        (
+            Alias::Unobserved,
+            "component value outside the measured set",
+        ),
+    ] {
+        assert_eq!(error.to_string(), message);
+    }
+}
+
+#[test]
 fn disabled_empty_and_unknown_branch_capture() {
     let unknown = PacketSchema::empty();
     let mut capture = Capture::new(None, Scope::Main, Routes::NONE);
