@@ -155,6 +155,21 @@ fn limits_larger_than_the_bunch_do_not_wrap_or_create_a_partial() {
 }
 
 #[test]
+fn unsplit_transport_keeps_the_exact_variable_length_header() {
+    for reliable in [false, true] {
+        for offset in 0..8 {
+            let mut bunch = Bunch::new(16_384, vec![true; offset]).requiring(&[128]);
+            bunch.reliable = reliable;
+            bunch.open = true;
+            bunch.close = Some(7);
+            bunch.name = Name::text("Dynamic");
+            let direct = bunch.packet();
+            assert_eq!(bunch.packets(), [direct]);
+        }
+    }
+}
+
+#[test]
 fn partial_fragment_boundaries_preserve_open_and_final_close() {
     let mut bunch = Bunch::new(130, (0..43).map(|i| i % 3 == 0).collect::<Vec<_>>());
     bunch.open = true;
