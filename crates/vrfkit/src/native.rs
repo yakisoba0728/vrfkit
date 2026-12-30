@@ -137,6 +137,7 @@ pub fn publish(request: ExportRequest<'_>) -> Result<ExportReceipt, CommandError
     }
 }
 
+#[inline(never)]
 pub(crate) fn publish_to(
     request: ExportRequest<'_>,
     err: &mut dyn Write,

@@ -44,6 +44,8 @@ pub fn run_cli(args: &[String]) -> Result<u8, CommandError> {
     )
 }
 
+// Keep the large validation, projection and export stack frames in their
+// command handlers. Release LTO otherwise probes them even for inspect.
 fn dispatch(
     args: &[String],
     out: &mut dyn Write,

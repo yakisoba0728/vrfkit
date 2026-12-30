@@ -29,7 +29,9 @@ impl Document {
             self.text.push(',');
         }
         self.line();
-        write!(self.text, "\"{name}\": ").unwrap();
+        self.text.push('"');
+        self.text.push_str(name);
+        self.text.push_str("\": ");
         &mut self.text
     }
 
