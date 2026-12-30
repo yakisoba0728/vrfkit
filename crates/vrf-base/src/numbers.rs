@@ -92,7 +92,13 @@ impl Cursor<'_> {
     /// A zero terminator has no length. The payload remains unread.
     #[inline(always)]
     pub fn read_packed_field_header(&mut self) -> Result<Option<(u32, u32)>, Fault> {
-        let raw = self.lookahead() as u32;
+        // Even at bit offset seven a four-byte load covers three groups.
+        // At the physical tail use the same padded load as packed().
+        let byte = (self.at >> 3) as usize;
+        let raw = match self.span.data.get(byte..byte + 4) {
+            Some(src) => u32::from_le_bytes(src.try_into().unwrap()) >> (self.at & 7),
+            None => self.lookahead() as u32,
+        };
         if raw as u8 == 0 && self.remaining() >= 8 {
             self.at += 8;
             return Ok(None);
@@ -101,21 +107,19 @@ impl Cursor<'_> {
             self.at += 16;
             return Ok(Some((((raw >> 1) & 127) - 1, (raw >> 9) & 127)));
         }
-        let handle_bits = 8 + (raw & 1) * 8;
-        let second = raw >> handle_bits;
-        let total = u64::from(handle_bits + 8 + (second & 1) * 8);
-        // Two groups each cover most handles and widths. Fall back for
-        // longer groups, a terminator or a partial header.
-        if raw & 0x101 == 0x101 || second & 0x101 == 0x101 || self.remaining() < total {
-            return self.long_header();
+        // Exactly one continuation, in the first or the second group.
+        // A redundant two-group zero still terminates before the width.
+        if matches!(raw & 0x1_0101, 1 | 0x100) && self.remaining() >= 24 {
+            let handle = two_groups(raw);
+            if handle == 0 {
+                self.at += 16;
+                return Ok(None);
+            }
+            let width = two_groups(raw >> (8 + (raw & 1) * 8));
+            self.at += 24;
+            return Ok(Some((handle - 1, width)));
         }
-        let handle = two_groups(raw);
-        if handle == 0 {
-            self.at += u64::from(handle_bits);
-            return Ok(None);
-        }
-        self.at += total;
-        Ok(Some((handle - 1, two_groups(second))))
+        self.long_header()
     }
 
     #[inline(never)]
