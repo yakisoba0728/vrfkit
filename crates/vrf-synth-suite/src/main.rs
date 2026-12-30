@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 mod consumer;
-use consumer::{Bench, Extensions, Result, ensure};
+use consumer::{Bench, Result, ensure};
 use serde_json::json;
 use std::{
     env,
@@ -14,9 +14,10 @@ use vrf_synth_suite::{generate, inventory, scale};
 const HELP: &str = "vrf-synth identity
 vrf-synth generate CASE|all NEW_DIR
 vrf-synth scale BLOCKS NEW_DIR
-vrf-synth check --cli PATH [--python PATH] [--gameplay] [--vrfview]
+vrf-synth [check] --cli PATH [--python PATH]
 vrf-synth benchmark --cli PATH [--blocks N] [--repeats N] [--warmups N]
-    [--candidate PATH] [--candidate-first] [--out NEW_FILE] [--gameplay] [--vrfview]";
+    [--candidate PATH] [--candidate-first] [--out NEW_FILE]
+Gameplay and vrfview always run. The old --gameplay and --vrfview flags are accepted.";
 
 fn publish(dir: &Path, id: &str, bytes: &[u8]) -> Result<()> {
     File::create_new(dir.join(format!("{id}.vrf")))?.write_all(bytes)?;
@@ -28,7 +29,11 @@ fn run() -> Result<()> {
         .map(|v| v.into_string().map_err(|_| "expected UTF-8 arguments"))
         .collect::<std::result::Result<_, _>>()?;
     let mut args = args.iter().map(String::as_str);
-    let command = args.next().ok_or(HELP)?;
+    let command = if args.clone().next() == Some("--cli") {
+        "check"
+    } else {
+        args.next().ok_or(HELP)?
+    };
     match command {
         "--help" | "-h" if args.len() == 0 => println!("{HELP}"),
         "identity" if args.len() == 0 => println!(
@@ -65,7 +70,6 @@ fn run() -> Result<()> {
         "check" | "conformance" | "benchmark" => {
             let bench = command == "benchmark";
             let mut opts = Bench::default();
-            let mut extensions = Extensions::default();
             let (mut cli, mut python, mut out) = (None, None, None);
             let mut seen = std::collections::HashSet::new();
             while let Some(flag) = args.next() {
@@ -78,8 +82,7 @@ fn run() -> Result<()> {
                 match flag {
                     "--cli" => cli = Some(Path::new(value()?)),
                     "--python" if !bench => python = Some(PathBuf::from(value()?)),
-                    "--gameplay" => extensions.gameplay = true,
-                    "--vrfview" => extensions.vrfview = true,
+                    "--gameplay" | "--vrfview" => (),
                     "--blocks" if bench => opts.blocks = value()?.parse()?,
                     "--warmups" if bench => opts.warmups = value()?.parse()?,
                     "--repeats" if bench => opts.repeats = value()?.parse()?,
@@ -94,9 +97,9 @@ fn run() -> Result<()> {
                 ensure(!path.try_exists()?, "report must be new")?;
             }
             let report = if bench {
-                consumer::benchmark(exe, extensions, opts)?
+                consumer::benchmark(exe, opts)?
             } else {
-                consumer::check(exe, extensions, python)?
+                consumer::check(exe, python)?
             };
             if let Some(path) = out {
                 writeln!(File::create_new(path)?, "{report}")?;

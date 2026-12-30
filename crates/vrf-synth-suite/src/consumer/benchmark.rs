@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-use super::{Extensions, Result, Route, Run, ensure, tables};
+use super::{Result, Route, Run, ensure, tables};
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -65,7 +65,7 @@ fn measure(cli: &Path, run: &Run<'_>, route: Route) -> Result<Value> {
     )
 }
 
-pub fn benchmark(cli: &Path, extensions: Extensions, opts: Bench) -> Result<Value> {
+pub fn benchmark(cli: &Path, opts: Bench) -> Result<Value> {
     ensure(
         (1..=scale::MAX_BLOCKS).contains(&opts.blocks),
         "expected 1 to 20 blocks",
@@ -99,7 +99,7 @@ pub fn benchmark(cli: &Path, extensions: Extensions, opts: Bench) -> Result<Valu
         }
         // Restart alternation at the first measured pair, regardless of warmups.
         let reverse = (trial.abs_diff(opts.warmups) % 2 == 1) ^ opts.candidate_first;
-        for mode in Route::modes(extensions) {
+        for mode in Route::MODES {
             for index in 0..runs.len() {
                 let i = if reverse {
                     runs.len() - 1 - index

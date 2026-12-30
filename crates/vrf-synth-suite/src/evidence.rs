@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 //! A small independent inventory plus the exact rows expected at the CLI
-//! boundary. Keep only the dense movement projection and counts of other rows.
+//! boundary. Keep the dense movement projection, public event clocks and row counts.
 use vrf_container::{EventValidation, validate_known_event};
 use vrf_engine::{
     CheckpointEvent, CheckpointMode, MovementMode, ReadOptions, RecordOrder, ReplayEvent,
@@ -78,6 +78,8 @@ impl Facts {
 pub struct Evidence {
     pub summary: ReplaySummary,
     pub poses: Vec<MovementRecord>,
+    pub starts: Vec<(u32, u32)>,
+    pub deaths: Vec<u32>,
     pub saved_guids: u64,
     pub declarations: [u64; 3],
 }
@@ -97,6 +99,8 @@ pub fn reader() -> ReplayReader {
 impl Evidence {
     pub fn collect(bytes: &[u8]) -> Result<Self, &'static str> {
         let mut poses = Vec::new();
+        let mut starts = Vec::new();
+        let mut deaths = Vec::new();
         let mut saved_guids = 0;
         let mut declarations = [0; 3];
         let mut order = RecordOrder::default();
@@ -122,8 +126,13 @@ impl Evidence {
                         poses.extend_from_slice(rows.movement);
                     }
                     ReplayEvent::ContainerEvent(event) => {
-                        validate_known_event(&event, EventValidation::Strict)
+                        let payload = validate_known_event(&event, EventValidation::Strict)
                             .map_err(|_| "native event mismatch")?;
+                        match event.group.as_str() {
+                            "roundStarted" => starts.push((payload.words[0], event.time1)),
+                            "characterDeath" => deaths.push(event.time1),
+                            _ => (),
+                        }
                     }
                     ReplayEvent::Checkpoint(event) => match event {
                         CheckpointEvent::GuidEntry(_) => declarations[0] += 1,
@@ -150,6 +159,8 @@ impl Evidence {
         Ok(Self {
             summary,
             poses,
+            starts,
+            deaths,
             saved_guids,
             declarations,
         })

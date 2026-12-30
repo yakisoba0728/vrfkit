@@ -18,5 +18,7 @@ mod export;
 mod fixtures;
 #[path = "contract/net.rs"]
 mod net;
+#[path = "contract/projections.rs"]
+mod projections;
 #[path = "contract/schema.rs"]
 mod schema;

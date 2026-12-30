@@ -20,12 +20,6 @@ pub fn ensure(ok: bool, reason: &'static str) -> Result<()> {
     if ok { Ok(()) } else { Err(reason.into()) }
 }
 
-#[derive(Clone, Copy, Default)]
-pub struct Extensions {
-    pub gameplay: bool,
-    pub vrfview: bool,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Route {
     Inspect,
@@ -40,23 +34,19 @@ enum Route {
     Gzip,
 }
 impl Route {
-    fn modes(extra: Extensions) -> Vec<Self> {
-        let mut modes = vec![
-            Self::Inspect,
-            Self::Validate,
-            Self::Diag,
-            Self::Main,
-            Self::Saved,
-            Self::Serial,
-        ];
-        if extra.gameplay {
-            modes.push(Self::Gameplay);
-        }
-        if extra.vrfview {
-            modes.extend([Self::Raw, Self::Sampled, Self::Gzip]);
-        }
-        modes
-    }
+    // The checkpoint and gzip comparisons consume outputs from earlier modes.
+    const MODES: [Self; 10] = [
+        Self::Inspect,
+        Self::Validate,
+        Self::Diag,
+        Self::Main,
+        Self::Saved,
+        Self::Serial,
+        Self::Gameplay,
+        Self::Raw,
+        Self::Sampled,
+        Self::Gzip,
+    ];
     fn dir(self) -> Option<&'static str> {
         match self {
             Self::Main => Some("main"),
@@ -162,11 +152,12 @@ impl Run<'_> {
                     output.stdout.is_empty() && !output.stderr.is_empty(),
                     "refusal must have only an error",
                 )?;
-                if matches!(route, Route::Inspect | Route::Validate | Route::Diag) {
-                    let reason = if self.id == "future" {
-                        "unsupported replay build"
-                    } else {
-                        "invalid replay container"
+                if route.dir().is_none() {
+                    let reason = match self.id {
+                        "future" => "unsupported replay build",
+                        "bad-gzip" | "truncated" => "invalid replay container",
+                        _ if route == Route::Gameplay => "gameplay evidence error",
+                        _ => "viewer evidence error",
                     };
                     ensure(
                         std::str::from_utf8(&output.stderr)?.contains(reason),
@@ -175,6 +166,12 @@ impl Run<'_> {
                 }
                 return Ok(());
             }
+        }
+        if matches!(
+            route,
+            Route::Gameplay | Route::Raw | Route::Sampled | Route::Gzip
+        ) {
+            ensure(output.stderr.is_empty(), "unexpected projection diagnostic")?;
         }
         let bytes = &output.stdout;
         if route == Route::Inspect {
@@ -293,17 +290,16 @@ impl Run<'_> {
     }
 }
 
-pub fn check(cli: &Path, extensions: Extensions, python: Option<PathBuf>) -> Result<Value> {
+pub fn check(cli: &Path, python: Option<PathBuf>) -> Result<Value> {
     let cli = cli.canonicalize()?;
     let root = TestDir::temp();
-    let modes = Route::modes(extensions);
     let mut count = 0;
     for id in inventory() {
         let dir = root.join(id);
         fs::create_dir(&dir)?;
         let bytes = generate(id);
         let run = Run::stage(id, &dir, &bytes).map_err(|e| format!("{id}: {e}"))?;
-        for &route in &modes {
+        for route in Route::MODES {
             let output = Command::new(&cli)
                 .current_dir(&dir)
                 .args(route.args())
@@ -324,6 +320,6 @@ pub fn check(cli: &Path, extensions: Extensions, python: Option<PathBuf>) -> Res
         ensure(status.success(), "Python interoperability failed")?;
     }
     Ok(
-        json!({"cases":inventory().count(),"invocations":count,"gameplay":extensions.gameplay,"vrfview":extensions.vrfview,"verdict":"passed"}),
+        json!({"cases":inventory().count(),"invocations":count,"gameplay":true,"vrfview":true,"verdict":"passed"}),
     )
 }

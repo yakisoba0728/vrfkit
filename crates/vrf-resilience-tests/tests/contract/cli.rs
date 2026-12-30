@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+#[path = "cli/projections.rs"]
+mod projections;
+
 use super::fixtures::{EVENT, NAME, populated, read, replay};
 use serde_json::Value;
 use std::{fs, path::Path, process::ExitCode};
@@ -104,6 +107,7 @@ fn report_commands_hide_paths_on_open_parse_and_late_failures() {
         ("inspect", &[REDACT, "--json"]),
         ("validate", &[REDACT]),
         ("diag", &[REDACT]),
+        ("gameplay", &["--json"]),
     ] {
         for input in [
             None,
@@ -123,7 +127,7 @@ fn report_commands_hide_paths_on_open_parse_and_late_failures() {
         let success = run(command, &path, flags);
         success.check_redaction();
         assert_eq!(success.status.unwrap(), ExitCode::SUCCESS);
-        if flags.contains(&"--json") {
+        if command == "inspect" && flags.contains(&"--json") {
             let info: Value = serde_json::from_str(&success.stdout).unwrap();
             assert_eq!(info["replay_info"].get("friendly_name"), Some(&Value::Null));
             assert_eq!(

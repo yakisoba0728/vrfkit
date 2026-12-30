@@ -739,6 +739,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "vrf-game"
+version = "0.9.0"
+dependencies = [
+ "smallvec",
+ "thiserror",
+ "vrf-base",
+ "vrf-data",
+ "vrf-decode",
+ "vrf-engine",
+ "vrf-records",
+]
+
+[[package]]
 name = "vrf-net"
 version = "0.9.0"
 dependencies = [
@@ -775,11 +788,46 @@ dependencies = [
  "vrf-net",
  "vrf-records",
  "vrf-testkit",
+ "vrfkit",
 ]
 
 [[package]]
 name = "vrf-testkit"
 version = "0.9.0"
+
+[[package]]
+name = "vrf-view"
+version = "0.9.0"
+dependencies = [
+ "flate2",
+ "serde",
+ "serde_json",
+ "smallvec",
+ "thiserror",
+ "vrf-base",
+ "vrf-data",
+ "vrf-decode",
+ "vrf-engine",
+ "vrf-game",
+ "vrf-records",
+]
+
+[[package]]
+name = "vrfkit"
+version = "0.9.0"
+dependencies = [
+ "smallvec",
+ "thiserror",
+ "vrf-base",
+ "vrf-container",
+ "vrf-data",
+ "vrf-decode",
+ "vrf-engine",
+ "vrf-game",
+ "vrf-net",
+ "vrf-records",
+ "vrf-view",
+]
 
 [[package]]
 name = "wasm-bindgen"

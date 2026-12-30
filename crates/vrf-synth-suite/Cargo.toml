@@ -30,6 +30,9 @@ flate2 = { version = "=1.2.0", default-features = false, features = ["rust_backe
 arrow-array = "=59.1.0"
 parquet = { version = "=59.1.0", default-features = false, features = ["arrow", "zstd"] }
 
+[dev-dependencies]
+vrfkit = { path = "../vrfkit", default-features = false, features = ["vrfview-gzip", "vrfview-browser"] }
+
 [profile.release]
 opt-level = 3
 lto = "fat"

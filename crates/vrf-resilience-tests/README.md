@@ -8,7 +8,9 @@ under Cargo's test scratch directory. No replay archive or CLI binary is needed.
 ## Run from the repository root
 
 ```sh
-export CARGO_TARGET_DIR="$PWD/target/rw-q-resilience"
+export CARGO_TARGET_DIR="$PWD/target/rw-wire-suites" CARGO_BUILD_JOBS=4
+mkdir -p "$CARGO_TARGET_DIR/tmp"
+export TMPDIR="$CARGO_TARGET_DIR/tmp"
 export RUST_TEST_THREADS=2
 manifest=crates/vrf-resilience-tests/Cargo.toml
 cargo +1.86.0 fmt --manifest-path "$manifest" --check
@@ -44,6 +46,28 @@ The sweeps compare serial in-memory results with file-based `inspect`,
 `validate` and `diag` using `--redact-identifiers`. Synthetic markers check
 stdout, stderr and returned errors without printing file contents.
 
+## Gameplay and viewer checks
+
+The projection tests cut a playable replay at every byte. A complete prefix
+can deliver provisional gameplay events even when a later chunk fails.
+The tests check those callbacks, consumer cancellation, truncated event
+payloads and non-finite clocks. They also check malformed field widths on
+all four opt-in 13.11 door and window fixtures.
+
+Another 128 edits exercise `gameplay --json` and `vrfview` with late player
+identity. Successful commands must agree with the in-memory readers. The
+browser adapter must report the exact compact JSON size and bytes, and a
+single gzip member must reproduce the redacted CLI JSON including LF.
+Other tests cover failed reads on the second browser pass, oversized inputs,
+schema budgets, short writes, gzip trailers, flush errors and retries.
+
+Missing files, malformed data and bad options must keep private markers
+out of both output streams and the displayed, debug and terminal errors.
+Failed 0 Hz and 12 Hz reads must leave no partial JSON. A failed gzip
+replacement must preserve the prior file and leave no staging files.
+
+## Other coverage
+
 Export writes an unredacted local status line containing the input path to
 stderr before parsing, even without `--progress`, as in `ab13d81f`. Keep that
 stream private. The tests allow only that initial path echo and check that
@@ -61,5 +85,3 @@ a reset. `CheckedHistory` can reuse validated history in the same archive.
 Other cases check bit-window boundaries, invalid string lengths and surrogate
 pairs, cyclic GUID links, schema budgets, partial reassembly, non-finite poses
 and clocks, nested arrays and text, callback order and checkpoint retries.
-Add future gameplay and viewer cases as sibling modules in `tests/contract.rs`
-to keep the same process limits.

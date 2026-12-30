@@ -13,7 +13,9 @@ activated. The pinned Python dependencies include PyArrow and NumPy.
 
 ```bash
 set -eu
-export CARGO_TARGET_DIR="$PWD/target/rw-q-synth-suite" CARGO_BUILD_JOBS=6
+export CARGO_TARGET_DIR="$PWD/target/rw-wire-suites" CARGO_BUILD_JOBS=4
+mkdir -p "$CARGO_TARGET_DIR/tmp"
+export TMPDIR="$CARGO_TARGET_DIR/tmp"
 export PYTHON="$(command -v python)" OPENBLAS_NUM_THREADS=1
 export VRFKIT_EXE="$CARGO_TARGET_DIR/debug/vrfkit"
 manifest=crates/vrf-synth-suite/Cargo.toml
@@ -27,9 +29,10 @@ cargo +1.86.0 test --manifest-path "$manifest" --locked
 
 The `synth-suite` job in `.github/workflows/ci.yml` supplies `VRFKIT_EXE` and
 `PYTHON`. The integration test forwards these as `--cli PATH` and `--python PATH`.
-GitHub Actions requires both. Locally, omitting `VRFKIT_EXE` runs the library
-and generator tests alone. Supplying only `VRFKIT_EXE` adds the CLI checks and a
-one-block benchmark. The repository helper `dev/ci/suite.py` checks unittest
+GitHub Actions requires both. Locally, omitting `VRFKIT_EXE` still runs the
+generator, gameplay stream, opt-in doors, browser and native writer tests.
+Supplying only `VRFKIT_EXE` adds the CLI checks and a one-block benchmark.
+The repository helper `dev/ci/suite.py` checks unittest
 discovery in other jobs. Cargo runs this crate's integration test directly.
 
 ## Run individual commands
@@ -49,11 +52,13 @@ driver="$CARGO_TARGET_DIR/debug/vrf-synth"
 "$driver" benchmark --cli "$VRFKIT_EXE" --blocks 1 --out "$scratch/smoke.json"
 ```
 
-`identity` lists the case names in generation order. `check` (also spelled
-`conformance`) runs 31 cases through six subprocesses each. These cover redacted
-JSON inspection, redacted validation and diagnostics, main export, checkpoint
-export and serial checkpoint export. Exit status, stdout and stderr are checked
-separately. Reports must omit the synthetic input marker and account strings.
+`identity` lists the case names in generation order. `check`, `conformance`
+and the shorthand `vrf-synth --cli PATH` exercise all seven workloads. Each
+of 31 cases runs ten commands, for 310 invocations. These cover redacted
+inspection, validation and diagnostics, gameplay JSON, viewer JSON at 0 and
+12 Hz, viewer gzip at 12 Hz, main export and both parallel and serial checkpoint
+export. Exit status, stdout and stderr are checked separately. Reports must
+omit the synthetic input marker and account strings.
 Exports retain synthetic identifiers for joins. Keep all replay and export data
 in temporary storage.
 
@@ -93,28 +98,36 @@ in temporary storage.
   trailing members. An altered coordinate in an otherwise valid scale replay
   must fail the independent motion calculation.
 
-## Enable gameplay and viewer routes
+## Gameplay and viewer coverage
 
-At the base revision these routes are pending. Enable each independently after
-building a CLI with the corresponding command. The flags apply to both `check`
-and `benchmark`. A requested route must run successfully on every positive case.
+The checker and benchmark always run gameplay and viewer routes. The old
+`--gameplay` and `--vrfview` flags and the integration test settings
+`VRF_SYNTH_GAMEPLAY=1` and `VRF_SYNTH_VRFVIEW=1` still work.
 
-```bash
-cargo +1.86.0 build --locked -p vrfkit --bin vrfkit
-VRF_SYNTH_GAMEPLAY=1 VRF_SYNTH_VRFVIEW=1 \
-  cargo +1.86.0 test --manifest-path "$manifest" --locked
-"$driver" check --cli "$VRFKIT_EXE" --python "$PYTHON" --gameplay --vrfview
-```
-
-`VRF_SYNTH_GAMEPLAY=1` adds gameplay JSON. `VRF_SYNTH_VRFVIEW=1` adds viewer
-JSON at 0 Hz and 12 Hz and gzip at 12 Hz. Both switches yield 310 invocations.
-`src/consumer/mod.rs` selects the commands and expected refusals.
-`src/consumer/projections.rs` checks roster, attribution, verdict, redaction,
-sampling and track coverage. The gzip member must reproduce the plain JSON.
+- Gameplay JSON must match the main roster, body attribution, round indices,
+  native round and death clocks, validation verdict and skipped checkpoints.
+  The event sink compares memory and file delivery in source order. The
+  four 13.11 door fixtures verify that the opt-in history stays separate
+  from the public event stream and gameplay report.
+- Viewer checks cover redaction, row counts, player and track membership,
+  increasing timestamps and six values per sample. The CLI probes exercise
+  0, 1, 12 and 1000 Hz, corrections, discontinuities and invalid rates.
+  The browser adapter must reproduce native 12 Hz JSON and its exact byte
+  count. The gzip member must reproduce the plain CLI document including LF.
 
 ## Benchmark interpretation
 
+To check the largest workload against the shipping CLI, use the same
+environment and scratch directory as above and build both executables
+in release mode.
+
 ```bash
+cargo +1.86.0 build --locked --release -p vrfkit --bin vrfkit
+cargo +1.86.0 build --manifest-path "$manifest" --locked --release --bin vrf-synth
+export VRFKIT_EXE="$CARGO_TARGET_DIR/release/vrfkit"
+driver="$CARGO_TARGET_DIR/release/vrf-synth"
+"$driver" --cli "$VRFKIT_EXE" --python "$PYTHON"
+"$driver" benchmark --cli "$VRFKIT_EXE" --blocks 20 --out "$scratch/full.json"
 "$driver" benchmark --cli "$VRFKIT_EXE" --candidate "$VRFKIT_EXE" \
   --blocks 1 --warmups 1 --repeats 2 --candidate-first --out "$scratch/aa.json"
 ```

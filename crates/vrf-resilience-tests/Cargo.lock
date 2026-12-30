@@ -775,6 +775,7 @@ dependencies = [
 name = "vrf-resilience-tests"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "serde_json",
  "vrf-base",
  "vrf-container",

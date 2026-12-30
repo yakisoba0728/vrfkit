@@ -137,6 +137,55 @@ fn probe_refusals_and_redaction(cli: &Path) {
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
 }
 
+fn probe_viewer_rates(cli: &Path) {
+    let dir = TestDir::temp();
+    let path = dir.join(MARKER);
+    fs::write(&path, generate("s1")).unwrap();
+    let run = |args: &[&str]| {
+        Command::new(cli)
+            .arg("vrfview")
+            .args(args)
+            .arg("--")
+            .arg(&path)
+            .output()
+            .unwrap()
+    };
+    let default = run(&[]);
+    assert!(default.status.success() && default.stderr.is_empty());
+    let mut raw = None;
+    for hz in [0, 1, 12, 1000] {
+        let output = run(&[&format!("--sample-hz={hz}")]);
+        assert!(output.status.success() && output.stderr.is_empty());
+        assert_eq!(output.stdout == default.stdout, hz == 12);
+        let doc: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(doc["provenance"]["sampleHz"], hz);
+        let samples = doc["tracks"][0]["samples"].as_array().unwrap();
+        let x = |time: u32| {
+            samples
+                .chunks_exact(6)
+                .find(|row| row[0] == time)
+                .map(|row| row[1].as_f64().unwrap())
+        };
+        // The last 6500 ms correction wins. Keep both sides of the jump,
+        // but only unsampled or millisecond bins keep the interior pose.
+        assert_eq!(x(6500), Some(60.));
+        assert_eq!(x(6510), matches!(hz, 0 | 1000).then_some(61.));
+        assert_eq!((x(6520), x(6530)), (Some(62.), Some(62.)));
+        if hz == 0 {
+            raw = Some(doc["tracks"].clone());
+        } else if hz == 1000 {
+            assert_eq!(raw.as_ref(), Some(&doc["tracks"]));
+        }
+    }
+    for bad in ["-1", "1001", "65536", "1.2", "NaN"] {
+        let output = run(&["--sample-hz", bad]);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        let message = String::from_utf8(output.stderr).unwrap();
+        assert!(message.contains("0..=1000") && !message.contains(MARKER));
+    }
+}
+
 #[test]
 fn caller_supplied_cli_conformance_and_benchmark() {
     let Some(cli) = env::var_os("VRFKIT_EXE") else {
@@ -150,20 +199,19 @@ fn caller_supplied_cli_conformance_and_benchmark() {
         return;
     };
     probe_refusals_and_redaction(Path::new(&cli));
+    probe_viewer_rates(Path::new(&cli));
     let mut flags = vec![];
-    let mut modes = 6;
-    for (key, flag, extra) in [
-        ("VRF_SYNTH_GAMEPLAY", "--gameplay", 1),
-        ("VRF_SYNTH_VRFVIEW", "--vrfview", 3),
+    for (key, flag) in [
+        ("VRF_SYNTH_GAMEPLAY", "--gameplay"),
+        ("VRF_SYNTH_VRFVIEW", "--vrfview"),
     ] {
         if let Some(value) = env::var_os(key) {
             assert_eq!(value, "1", "{key} should be unset or 1");
             flags.push(flag);
-            modes += extra;
         }
     }
     let mut check = driver();
-    check.args(["check", "--cli"]).arg(&cli).args(&flags);
+    check.arg("--cli").arg(&cli).args(&flags);
     if let Some(python) = env::var_os("PYTHON") {
         check.arg("--python").arg(python);
     } else {
@@ -180,7 +228,9 @@ fn caller_supplied_cli_conformance_and_benchmark() {
     );
     let doc: Value = serde_json::from_slice(&checked.stdout).unwrap();
     assert_eq!(doc["cases"], 31);
-    assert_eq!(doc["invocations"], 31 * modes);
+    assert_eq!(doc["invocations"], 310);
+    assert_eq!(doc["gameplay"], true);
+    assert_eq!(doc["vrfview"], true);
     assert_eq!(doc["verdict"], "passed");
 
     let dir = TestDir::temp();
@@ -201,7 +251,16 @@ fn caller_supplied_cli_conformance_and_benchmark() {
     let result: Value = serde_json::from_slice(&fs::read(report).unwrap()).unwrap();
     assert_eq!(result["work"]["motion"], 10000);
     let samples = result["samples"].as_array().unwrap();
-    assert_eq!(samples.len(), modes);
+    let modes = [
+        "Inspect", "Validate", "Diag", "Main", "Saved", "Serial", "Gameplay", "Raw", "Sampled",
+        "Gzip",
+    ];
+    assert!(
+        samples
+            .iter()
+            .map(|s| s["mode"].as_str().unwrap())
+            .eq(modes)
+    );
     for sample in samples {
         let seconds = sample["wall_seconds"].as_f64().unwrap();
         assert!(seconds > 0.);

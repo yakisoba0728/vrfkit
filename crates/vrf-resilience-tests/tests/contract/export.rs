@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use std::io::{self, Write};
+use super::fixtures::ShortWriter;
 use vrf_export::{
     ActorRecord, ActorWriter, CheckpointActorRecord, CheckpointActorWriter, CheckpointActorsTable,
     CheckpointIdentity, ExportError, Table,
@@ -39,25 +39,6 @@ fn repeated_checkpoint_identifiers_are_charged_before_arrow_expansion() {
     assert_eq!(stats.rows, per_group as u64 + 1);
     assert_eq!(stats.bytes, output.len() as u64);
     assert!(output.starts_with(b"PAR1") && output.ends_with(b"PAR1"));
-}
-
-struct ShortWriter {
-    remaining: usize,
-}
-
-impl Write for ShortWriter {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if self.remaining == 0 {
-            return Err(io::Error::other("synthetic write limit"));
-        }
-        let accepted = bytes.len().min(self.remaining);
-        self.remaining -= accepted;
-        Ok(accepted)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Err(io::Error::other("synthetic flush failure"))
-    }
 }
 
 #[test]
