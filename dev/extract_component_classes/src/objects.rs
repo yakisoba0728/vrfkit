@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Script objects use global indices with a 62-bit path hash. Package imports
 //! instead carry a pair of indices and retain all 64 bits of the package hash.
 

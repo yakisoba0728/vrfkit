@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Read the compact cooked header. Bundle payloads are deliberately left on disk.
 
 use crate::Result;

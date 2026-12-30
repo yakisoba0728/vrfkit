@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Bounded views of file and chunk regions. A failed read never advances.
 
 use crate::Result;

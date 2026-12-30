@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Stable output order is independent of scan order and command-line filters.
 
 use crate::{cli::Options, scan::KINDS, storage::Container};

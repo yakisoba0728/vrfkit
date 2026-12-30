@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Preserve OS paths while requiring Unicode for textual option values.
 
 use crate::Result;

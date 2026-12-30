@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! No game files are required. Derive valid and invalid cases from small
 //! encoders independent of the parser.
 

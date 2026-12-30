@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Tiny independent encoders for the records exercised by the tests.
 
 pub const NULL: u64 = u64::MAX;

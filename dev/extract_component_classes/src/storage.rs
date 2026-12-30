@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Translate virtual chunk offsets into bounded, independent UCAS block reads.
 
 use crate::{Result, package, toc::Toc};

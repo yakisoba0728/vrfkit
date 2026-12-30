@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Two passes. First collect templates and public class definitions. Resolve
 //! imports only after conflicting definitions have been removed globally.
 

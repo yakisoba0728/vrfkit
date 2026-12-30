@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! IoStore v5 directory index. Paths are labels only. They never select a
 //! filesystem destination. Traverse each reachable link at most once.
 

@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Output stays outside the input tree. Replacing a directory entry must not
 //! truncate another link to an installed game file.
 
