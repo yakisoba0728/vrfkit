@@ -8,7 +8,7 @@ from typing import Any
 
 from . import mode_fields as fields
 from .builds import CNC, GAME_STATES, INVENTORY, SCORE, TEAM_STATE
-from .columnar import records, selected_rows, table
+from .columnar import records, selected_rows, table, text_predicate
 from .declarations import (
     Group,
     check_scope,
@@ -36,13 +36,17 @@ _EARLY_END = RELEASE_PREFIX + "13.02"
 
 
 def _select(batch: Any, pa: Any, pc: Any) -> Any:
-    name = batch["field_name"].cast(pa.string())
-    group = batch["group_path"].cast(pa.string())
-    matches = pc.is_in(name, value_set=pa.array(sorted(fields.SELECT)))
-    reset = pc.starts_with(name, fields.RESET)
+    def selected(names):
+        matches = pc.is_in(names, value_set=pa.array(sorted(fields.SELECT), type=names.type))
+        return pc.or_kleene(matches, pc.starts_with(names, fields.RESET))
+
+    def game_state(groups):
+        return pc.is_in(groups, value_set=pa.array(GAME_STATES, type=groups.type))
+
+    matches = text_predicate(batch["field_name"], selected)
     checksum = pc.equal(batch["compatible_checksum"], MODE[1])
-    slot = pc.and_kleene(pc.equal(batch["handle"], 14), pc.is_in(group, value_set=pa.array(GAME_STATES)))
-    return pc.or_kleene(pc.or_kleene(matches, reset), pc.or_kleene(checksum, slot))
+    slot = pc.and_kleene(pc.equal(batch["handle"], 14), text_predicate(batch["group_path"], game_state))
+    return pc.or_kleene(matches, pc.or_kleene(checksum, slot))
 
 
 def _declare(root: Path, meta: dict, labels: dict, *, enabled: bool, count: int) -> dict:

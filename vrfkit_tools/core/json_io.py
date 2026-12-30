@@ -19,9 +19,28 @@ from .errors import InvalidInput, check_limit, require
 PathArg = str | os.PathLike[str]
 BUNDLE_BYTES = 256 << 20
 RECEIPT_BYTES = 128 << 20
-# Possessive repetitions avoid a backtracking frame per character of a
-# large string. Let the JSON decoder reject missing quotes and bad escapes.
-_TOKENS = re.compile(r'"[^"\\]*+(?:\\.[^"\\]*+)*+"?|[\[\]{}]')
+# Consume strings and scalar tokens in the regex engine. Only delimiters
+# reach Python. Possessive repeats keep a long quoted value linear, and
+# the end-of-input alternative consumes the final run of scalar tokens.
+_DELIMITERS = re.compile(r'(?:"[^"\\]*+(?:\\.[^"\\]*+)*+"?|[^"\[\]{}]++)*+([\[\]{}]|\Z)')
+
+
+def exceeds_json_depth(text: str, limit: int) -> bool:
+    """Bound nesting before decoding. The decoder still checks strings and syntax."""
+    if text.count("[") + text.count("{") <= limit:
+        return False
+    depth = 0
+    for match in _DELIMITERS.finditer(text):
+        symbol = match[1]
+        if not symbol:
+            break
+        if symbol in "[{":
+            depth += 1
+            if depth > limit:
+                return True
+        else:
+            depth -= 1
+    return False
 
 
 def strict_json_loads(
@@ -58,14 +77,8 @@ def strict_json_loads(
 
     try:
         text = data if isinstance(data, str) else data.decode("utf-8")
-        if text.count("[") + text.count("{") > max_depth:
-            depth = 0
-            for match in _TOKENS.finditer(text):
-                if match[0][0] == '"':
-                    continue
-                depth += 1 if match[0] in "[{" else -1
-                if depth > max_depth:
-                    raise error("JSON nesting is too deep")
+        if exceeds_json_depth(text, max_depth):
+            raise error("JSON nesting is too deep")
         return json.loads(
             text,
             object_pairs_hook=unique,

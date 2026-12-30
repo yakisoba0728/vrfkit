@@ -4,31 +4,40 @@ from __future__ import annotations
 import struct
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
+from operator import attrgetter
+from typing import NamedTuple
 
 from ..wire import WireError, same_coordinates
 from .inventory_slots import BUILDS
 from .parameters import scalar, witness
-from .phase_clocks import TIME
 from .player_identity import GAME
 from .respawns import typed
 
 ELAPSED = "GamePhaseElapsedTime"
 WORLD = "ReplicatedWorldTimeSecondsDouble"
 CLOCKS = {ELAPSED: (2292253072, "f"), WORLD: (3201434597, "d")}
+_TIME = attrgetter("time_ms")
+
+
+class _Sample(NamedTuple):
+    """The clock join needs only an ordinal and the observed time and value."""
+    ordinal: int
+    time_ms: int
+    value: float | None
 
 
 def _sample(series, ms, expected):
-    left, right = bisect_left(series, ms, key=TIME), bisect_right(series, ms, key=TIME)
+    left, right = bisect_left(series, ms, key=_TIME), bisect_right(series, ms, key=_TIME)
     match = series[left] if right - left == 1 else None
-    actual = match and match["value"]
+    actual = match and match.value
 
     def equal(index):
-        if expected is not None and 0 <= index < len(series) and series[index]["value"] is not None:
-            return series[index]["value"] == expected
+        if expected is not None and 0 <= index < len(series) and series[index].value is not None:
+            return series[index].value == expected
         return None
 
     different = actual is not None and expected is not None
-    return dict(samples=right - left, seconds=actual, row_ordinal=match and match["physical_row_ordinal"],
+    return dict(samples=right - left, seconds=actual, row_ordinal=match and match.ordinal,
                 equal=actual == expected if different else None, difference=actual - expected if different else None,
                 previous_equal=equal(left - 1), next_equal=equal(right))
 
@@ -61,9 +70,9 @@ class Samples:
             value, status = None, str(exc)
         entry = dict(witness(i, row, value), status=status)
         history = self.by_field[row["actor_net_guid"], name or row["field_name"]]
-        if history and TIME(history[-1]) > TIME(entry):
+        if history and history[-1].time_ms > entry["time_ms"]:
             raise WireError("game_clock_order")
-        history.append(entry)
+        history.append(_Sample(i, entry["time_ms"], entry["value"]))
         return entry
 
     def compare(self, game, ms, elapsed, transform):

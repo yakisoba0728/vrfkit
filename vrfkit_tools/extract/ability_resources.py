@@ -78,13 +78,13 @@ def _compare(ledger, context, history, game):
             counts[prefix + "cooldown_gains"] += bool(entries and len(entries) == 1 and entries[0]["difference"] == 1)
 
 
-def build(source: Export, *, with_checkpoints=False):
+def build(source: Export, *, with_checkpoints=False, _sinks=None):
     roster = Roster.read(source)
     if roster.build not in BUILDS:
         raise InputError("unvalidated build")
     events = event_rows(source)
     starts = round_starts(events)
-    ledger = Ledger(STREAMS, METRICS)
+    ledger = Ledger(STREAMS, METRICS, sinks=_sinks)
     stream = Stream(roster)
     context = Context(stream, starts)
     for start in starts:

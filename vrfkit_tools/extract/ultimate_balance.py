@@ -228,4 +228,4 @@ def build(source: Export, *, with_checkpoints=False) -> Report:
     _markers(ledger, history, markers)
     if with_checkpoints:
         _snapshots(ledger, history, list(_saved(source)), saved)
-    return ledger.report(main_fields=main, saved_fields=saved)
+    return ledger.report(main_fields=main, saved_fields=saved, with_checkpoints=with_checkpoints)

@@ -10,6 +10,7 @@ from ..core.privacy import unsigned
 from .models import MapReport
 
 PALETTE = ("#482878", "#3e4989", "#31688e", "#26828e", "#1f9e89", "#35b779", "#90d743", "#fde725")
+_CENTROID = {"stroke": "#ffac96", "stroke-width": "2"}
 
 
 def _text(parent, x, y, message, **options):
@@ -65,13 +66,13 @@ def draw(report: MapReport, labels: dict, phases: tuple) -> str:
     )
     _text(svg, 649, 38, "Low")
     _text(svg, 970, 38, "Panel peak")
-    for index, color in enumerate(PALETTE):
-        _box(svg, 691 + index * 33, 25, 33, 14, color)
     SubElement(svg, "circle", cx="687", cy="60", r="6", stroke="#fff", fill="none")
     _text(svg, 702, 65, "Top cells")
     _text(svg, 970, 65, "+X right / +Y up")
-    SubElement(svg, "path", d="M795 60h12 M801 54v12", stroke="#ffac96")
+    SubElement(svg, "path", _CENTROID, d="M795 60h12 M801 54v12")
     _text(svg, 815, 65, "Opening centroid")
+    for index, color in enumerate(PALETTE):
+        _box(svg, 691 + index * 33, 25, 33, 14, color)
     for index, (name, title) in enumerate(labels.items()):
         layer = layers[name]
         require(all(unsigned(layer[k]) for k in ("located", "unlocated", "excluded")))
@@ -111,8 +112,7 @@ def draw(report: MapReport, labels: dict, phases: tuple) -> str:
                 {
                     "transform": f"translate({x:.4f} {y:.4f})",
                     "d": "M-7 0h14 M0 -7v14",
-                    "stroke": "#ffac96",
-                    "stroke-width": "2",
+                    **_CENTROID,
                 },
             )
     return tostring(svg, encoding="unicode") + "\n"

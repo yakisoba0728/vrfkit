@@ -346,10 +346,37 @@ class AggregateTests(unittest.TestCase):
         manifest["source_sha256"] = package_hashes(package)
         receipt.write_text(json.dumps(manifest), encoding="utf-8")
         with patch.object(aggregate.io, "PACKAGE", package):
-            self.assertEqual(aggregate_matches(reports)["totals"]["confirmed"], 1)
+            with patch.object(aggregate, "source_files", side_effect=AssertionError("unexpected import scan")):
+                self.assertEqual(aggregate_matches(reports)["totals"]["confirmed"], 1)
             contract.write_bytes(b'{"schema_version":1}')
             with self.assertRaises(ConflictError):
                 aggregate_matches(reports)
+
+    def test_scoped_producer_is_checked_once_per_pool_and_rechecked_on_next_read(self):
+        package = self.root / "package"
+        (package / "extract").mkdir(parents=True)
+        (package / "extract" / "_match_report.py").write_bytes(b"from .. import helpers\n")
+        helper = package / "helpers.py"
+        helper.write_bytes(b"VALUE = 1\n")
+        (package / "other.py").write_bytes(b"")
+        directory = self.root / "reports"
+        directory.mkdir()
+        report(directory)
+        receipt = directory / "receipt.json"
+        manifest = json.loads(receipt.read_bytes())
+        manifest["source_sha256"] = {
+            name: hashlib.sha256((package / name).read_bytes()).hexdigest()
+            for name in ("extract/_match_report.py", "helpers.py")
+        }
+        receipt.write_text(json.dumps(manifest), encoding="utf-8")
+        with patch.object(aggregate.io, "PACKAGE", package):
+            with patch.object(aggregate, "source_files", wraps=aggregate.source_files) as discover:
+                result = aggregate_matches([directory, directory])
+                self.assertEqual(result["totals"]["duplicates"], 1)
+                self.assertEqual(discover.call_count, 1)
+            helper.write_bytes(b"VALUE = 2\n")
+            with self.assertRaises(ConflictError):
+                aggregate_matches(directory)
 
     def test_failed_link_preserves_substituted_staging_file(self):
         temporary = []

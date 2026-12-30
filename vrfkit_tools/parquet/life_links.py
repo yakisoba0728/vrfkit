@@ -4,7 +4,7 @@ from __future__ import annotations
 import re
 from collections import defaultdict
 
-from ..wire import GROUP_COORDINATES, InputError, WireError, parse_array, require_u32_keys
+from ..wire import GROUP_COORDINATES, InputError, WireError, is_u32, parse_array, require_u32_keys
 from . import combat_reports as reports, combat_stream as combat, damage_calls as damage, temporary_deaths as temp
 from .inventory_slots import INVENTORY, LEGACY, SHIFTED
 from .life_history import FIRST, LAST, PACKET, ROW, TIME, actor, earlier
@@ -22,6 +22,9 @@ INITIAL = re.compile(r"Rounds\[[0-9]+\]\.Reports\[0\]\.ResurrectorPlayerState")
 
 
 def resurrections(source, roster, calls):
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
     stamps = {TIME(call) for call in calls if call["function"] == RAISE}
     probe = union(group_slots([reports.GROUP], [100 if roster.build in reports.LATE else 98]),
                   match_labels("field_name", suffixes=[".ResurrectorPlayerState"]))
@@ -32,9 +35,17 @@ def resurrections(source, roster, calls):
         return
     if None in stamps:
         raise InputError("missing report time_ms")
+    if not all(map(is_u32, stamps)):
+        raise InputError("invalid report time_ms")
+    times = pa.array(sorted(stamps), type=pa.uint32())
+    report = union(match_labels("field_name", prefixes=["Rounds"]), match_labels("group_path", [reports.GROUP]))
+
+    def at_report_time(batch):
+        # Keep the complete candidate blocks, including conflicting labels, at each observed time.
+        return pc.and_kleene(pc.is_in(batch["time_ms"], value_set=times), report(batch))
+
     decoder = reports.Decoder(roster.build, roster.declared, roster.actors, lambda *args: None)
-    selected = source.fields(prefixes=["Rounds"], groups=[reports.GROUP])
-    for rows in reports.grouped((i, r) for i, r in selected if TIME(r) in stamps):
+    for rows in reports.grouped(source.fields(mask=at_report_time)):
         for j, r in rows:
             require_u32_keys(j, r, "fields", "time_ms", "packet_id")
         i, parent = rows[-1]

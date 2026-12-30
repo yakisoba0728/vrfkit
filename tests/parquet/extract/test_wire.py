@@ -50,6 +50,47 @@ class WireTests(unittest.TestCase):
             with self.assertRaises(wire.InputError):
                 wire.parse_array(*invalid, canonical=True)
 
+    def test_packed_subfields_at_every_offset_keep_bounds_and_error_priority(self):
+        for shift in range(8):
+            raw, size = ref(2**32 - 1)
+            full = Window().put(0, shift).raw(raw).put(255, 8).done()
+            for width in range(size + 1):
+                cursor = wire.ExactBits(*full)
+                cursor.take(shift)
+                part = cursor.take(width)
+                if width == size:
+                    self.assertEqual(part.packed(), 2**32 - 1)
+                    self.assertEqual(cursor.read(8), 255)
+                else:
+                    with self.assertRaisesRegex(wire.WireError, "^truncated$"):
+                        part.packed()
+                self.assertEqual(part.remaining(), width % 8)
+            malformed = Window().put(0, shift).raw(b"\x01" * 4 + b"\xff").done()
+            for first, reason in ((True, "packed_unterminated"), (False, "packed_overflow")):
+                cursor = wire.Bits(*malformed)
+                cursor.take(shift)
+                with self.assertRaisesRegex(wire.WireError, reason):
+                    cursor.packed(runaway_first=first)
+                self.assertEqual(cursor.remaining(), 0)
+
+    def test_coordinate_checks_also_apply_to_the_anchor_and_ignored_handle(self):
+        row = dict(time_ms=1, packet_id=2, actor_net_guid=4, object_net_guid=6,
+                   channel_index=7, handle=8, group_path="Test", compatible_checksum=9)
+        self.assertTrue(wire.same_coordinates(row, row))
+        for key in row:
+            invalid = dict(row, **{key: True})
+            self.assertFalse(wire.same_coordinates(invalid, invalid, same_handle=False), key)
+        for key in ("time_ms", "packet_id", "object_net_guid"):
+            partial = dict(row, **{key: None})
+            wire.require_field_keys(1, partial, optional_clocks=True)
+            if key != "object_net_guid":
+                with self.assertRaisesRegex(wire.InputError, f"fields row 1 has invalid {key}"):
+                    wire.require_field_keys(1, partial)
+        self.assertFalse(wire.same_coordinates(dict(row, handle=10), row))
+        self.assertTrue(wire.same_coordinates(dict(row, handle=10), row, same_handle=False))
+        with self.assertRaises(wire.InputError):
+            wire.require_field_keys(1, dict(row, object_net_guid=4))
+
     def test_fastarray_and_strings(self):
         data = Window().put(1, 1).raw(packed("5i", 9, -1, 1, 0, 42)[0])
         self.assertEqual(wire.fastarray_header(wire.Bits(*data.done())), (9, -1, [42], 0))

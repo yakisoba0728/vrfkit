@@ -8,7 +8,8 @@ from pathlib import Path
 
 from ..parquet import Export
 from ..parquet._io import (CHECKPOINTS, MAIN, Guard, PathArg, check_hashes, check_path, check_tree, digest, exists,
-                           hashes, read_document, source_hashes, staging, write_document, write_streams)
+                           hashes, read_document, source_hashes, staging, stream_writers, write_document,
+                           write_streams)
 from ..parquet.reader import write_table
 from ..wire import InputError
 from ._model import Report, Table
@@ -41,9 +42,12 @@ def _inputs(name: str, checkpoints: bool) -> tuple[str, ...]:
     return inputs
 
 
-def _directory(folder: Path, report: Report, *, source: Export, saved: bool, before: dict,
-               sources: dict, extra_files=None) -> dict[str, str]:
+def _directory(folder: Path, report: Report, *, source: Export, before: dict,
+               sources: dict, extra_files=None, written=None) -> dict[str, str]:
     sizes, files = write_streams(folder, report.streams)
+    if written is not None:
+        sizes.update(written[0])
+        files.update(written[1])
     if extra_files:
         files.update(extra_files)
     counts = dict(report.counts)
@@ -60,11 +64,11 @@ def _directory(folder: Path, report: Report, *, source: Export, saved: bool, bef
         inputs = before
         if name == "effects":
             inputs = {k: v for k, v in before.items() if k != "movement.parquet"}
-        child = _directory(path, inner, source=source, saved=saved, before=inputs, sources=sources)
+        child = _directory(path, inner, source=source, before=inputs, sources=sources)
         nested.update({f"{name}/{key}": value for key, value in child.items()})
         seals[name.removesuffix("s") + "_receipt_sha256"] = child["receipt.json"]
-    receipt = dict(schema_version=1, replay_build=source.build, with_checkpoints=saved,
-                   rejection_reasons={})
+    # Only producers with an optional checkpoint stream declare with_checkpoints.
+    receipt = dict(schema_version=1, replay_build=source.build, rejection_reasons={})
     receipt.update(report.metadata)
     receipt.update(seals)
     receipt.update(counts=counts, input_sha256_before=before, input_sha256_after=hashes(source.root, before),
@@ -129,7 +133,17 @@ def write_view(root: PathArg, *, view: str, out: PathArg, tracks: PathArg | None
     refresh = view in {"active_effects", "spike_carrier"}
     with staging(base, *destinations, directory=directory, verify=guard,
                  refresh_derived=refresh, allow_hardlink=refresh) as stage:
-        data = module.build(source, **options)
+        written = None
+        if view in {"firing", "blinds", "ability_resources"}:
+            # Only finalized witnesses may leave memory before the joins finish.
+            names = module.STREAMS if view == "firing" else ("clocks",)
+            with stream_writers(stage[0], names) as (sinks, sizes, outputs):
+                data = module.build(source, _sinks=sinks, **options)
+            if data.streams.keys() != set(module.STREAMS) - sizes.keys():
+                raise InputError("inconsistent streamed report")
+            written = sizes, outputs
+        else:
+            data = module.build(source, **options)
         if isinstance(data, Table):
             if data.problems and view != "spike_carrier":
                 raise InputError("unresolved table evidence")
@@ -143,7 +157,7 @@ def write_view(root: PathArg, *, view: str, out: PathArg, tracks: PathArg | None
             if not directory:
                 raise InputError("unexpected directory report")
             counts, problems = data.counts, data.problems
-            files = _directory(stage[0], data, source=source, saved=with_checkpoints, before=before, sources=sources)
+            files = _directory(stage[0], data, source=source, before=before, sources=sources, written=written)
         elif isinstance(data, dict) and not directory:
             if view == "match_observations":
                 data["provenance"] = dict(input_sha256=before, source_sha256=sources)

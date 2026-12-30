@@ -98,7 +98,8 @@ def build(source: Export) -> Report:
             _tally(kind, item, counts, states, errors)
     counts.update(causers=len(causes), effect_rejections=sum(effect_errors.values()))
     metadata = dict(node_states=states, rejection_reasons=errors, effect_rejection_reasons=effect_errors,
-                    effect_receipt_sha256=None, scope="Explicit main-stream patch references. Prior debuffs and grid "
-                                                     "proximity do not establish active slowing or player credit.")
+                    effect_receipt_sha256=None,
+                    scope="Explicit main-stream patch references. A pulse may correspond to multiple footsteps. "
+                          "A prior effect write and nearby grid nodes alone do not establish active slow or player credit.")
     return Report(dict(reports, causers=causes), counts, metadata, nested,
                   problems=tuple(sorted(set(errors).union(effect_errors))))

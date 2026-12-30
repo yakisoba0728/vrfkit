@@ -119,9 +119,19 @@ class Bits:
         return buf[:-unit].decode(encoding)
 
     def packed(self, *, runaway_first: bool = False) -> int:
+        # Each continuation uses the same bit offset. Check the subfield bound
+        # before reading a byte, even when the parent has more bytes available.
+        index, skip = divmod(self.pos, 8)
+        raw = self.raw
         result = 0
         for shift in range(0, 32, 7):
-            byte = self.read(8)
+            if self.pos + 8 > self.end:
+                raise WireError(self.TRUNCATED)
+            byte = raw[index]
+            index += 1
+            if skip:
+                byte = (byte >> skip) | ((raw[index] << (8 - skip)) & 0xff)
+            self.pos += 8
             if shift == 28:
                 if runaway_first and byte & 1:
                     raise WireError(self.PACKED_UNTERMINATED)

@@ -343,6 +343,16 @@ class TacticalTests(unittest.TestCase):
 
 
 class SpatialTests(unittest.TestCase):
+    def test_centroid_legend_matches_both_opening_markers(self):
+        report = api.map_analytics(viewer())
+        root = ET.fromstring(api.render_svg(report))
+        paths = root.findall(".//{http://www.w3.org/2000/svg}path")
+        self.assertEqual(len(paths), 3)
+        self.assertEqual({(p.get("stroke"), p.get("stroke-width")) for p in paths}, {("#ffac96", "2")})
+        swatches = [r for r in root.findall("{http://www.w3.org/2000/svg}rect") if r.get("y") == "25"]
+        self.assertEqual(len(swatches), 8)
+        self.assertLess(list(root).index(paths[0]), list(root).index(swatches[0]))
+
     def test_bin_edges_pose_age_phase_and_round_presence(self):
         result = api.map_analytics(viewer(), round_phase="post-plant")
         self.assertEqual(result["layers"]["kills"]["cells"][0]["x"], -1)

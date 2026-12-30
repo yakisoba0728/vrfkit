@@ -158,6 +158,22 @@ class CatalogTests(unittest.TestCase):
             with self.subTest(missing), self.assertRaises(InvalidInput):
                 load_catalog(doc)
 
+    def test_frozen_snapshot_preserves_scalar_types_and_checks_nested_values(self):
+        doc = snapshot()
+        doc["extra"] = [{"numbers": [None, False, 0, 1.5, "abc"]}]
+        catalog = load_catalog(doc)
+        doc["extra"][0]["numbers"].clear()
+        stored = catalog.snapshot["extra"][0]
+        self.assertEqual(stored["numbers"], (None, False, 0, 1.5, "abc"))
+        self.assertIs(stored["numbers"][1], False)
+        self.assertIs(type(stored["numbers"][2]), int)
+        with self.assertRaises(TypeError):
+            stored["numbers"] = ()
+        for invalid in (float("nan"), float("inf"), object(), {1: True}):
+            doc["extra"] = [invalid]
+            with self.assertRaises(InvalidInput):
+                load_catalog(doc)
+
 
 class TemporaryTest(unittest.TestCase):
     def setUp(self):
@@ -244,6 +260,16 @@ class AtomicTests(TemporaryTest):
             strict_json_loads(json.dumps([text, []]), max_depth=1)
         with self.assertRaises(InvalidInput):
             strict_json_loads(json.dumps([text])[:-2], max_depth=1)
+
+    def test_depth_scan_counts_siblings_and_escaped_keys_independently(self):
+        key = '"]}' + chr(92) + "[{"
+        items = [{key: [None, 42, False, key]} for _ in range(1000)]
+        text = json.dumps(items)
+        self.assertEqual(strict_json_loads(text, max_depth=3), items)
+        items[-1][key].append({})
+        with self.assertRaisesRegex(InvalidInput, "nesting"):
+            strict_json_loads(json.dumps(items), max_depth=3)
+        self.assertEqual(strict_json_loads(json.dumps(key), max_depth=0), key)
 
     def test_failed_pair_restores_first_and_removes_stages(self):
         a, b = self.root / "a", self.root / "b"

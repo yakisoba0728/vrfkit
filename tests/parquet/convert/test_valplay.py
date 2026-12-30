@@ -168,6 +168,33 @@ class Bundle(unittest.TestCase):
         self.assertEqual(report["tally"]["non_finite_event_values"], 1)
         self.assertEqual(report["tally"]["non_finite_movement_rows"], 1)
 
+    def test_single_numeric_fields_and_bare_calls_preserve_exact_json_and_losses(self):
+        key = 'Quoted"\\\n\u2603'
+        numbers = (2**63 - 1, -0.0, 1.25e-18, math.inf)
+        rows = [field(key, 120 + i, 4, value) for i, value in enumerate(numbers)]
+        rows.extend([
+            field(key, 130, 4, group=CACHE),
+            field(key, 131, 4, group=CACHE, object_net_guid=8),
+            field(key, 132, 4, 0, group=CACHE),
+            field(key, 133, 4, group=CACHE, bits=(b"\x01", 1)),
+            rpc("Missing", time=134),
+        ])
+        result = self.read(props=rows, events=[])
+        lines = (self.out / "events.ndjson").read_bytes().splitlines()
+        records = [json.loads(line) for line in lines]
+        for line, record in zip(lines, records, strict=True):
+            self.assertEqual(line, json.dumps(record, separators=(",", ":")).encode())
+        values = [r["payload"][key] for r in records if r["type"] == "export_group_received"]
+        self.assertEqual(tuple(values), numbers)
+        self.assertEqual(math.copysign(1, values[1]), -1)
+        calls = [r for r in records if r["type"] == "rpc_received"]
+        self.assertEqual([r["function_name"] for r in calls], [key] * 4 + ["Notify"])
+        self.assertEqual([r["object_net_guid"] for r in calls[:2]], [None, 8])
+        self.assertEqual([r["payload"] for r in calls],
+                         [None, None, {key: 0}, {key: {"BitCount": 1, "Data": "AQ=="}}, None])
+        self.assertEqual(result["tally"]["non_finite_event_values"], 1)
+        self.assertEqual(result["tally"]["empty_rpc_parameters"], 1)
+
     def test_strict_replicated_json(self):
         for value in ('{"n":1,"n":2}', '{"n":NaN}', "[0]"):
             with self.assertRaises(InputError):

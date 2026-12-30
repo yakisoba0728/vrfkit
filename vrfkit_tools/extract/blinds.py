@@ -170,11 +170,11 @@ def _summary(ledger, entry):
     ledger.emit("entries", entry)
 
 
-def build(source: Export, *, with_checkpoints=False):
+def build(source: Export, *, with_checkpoints=False, _sinks=None):
     roster = Roster.read(source)
     if roster.build not in BUILDS:
         raise InputError("unvalidated build")
-    ledger, stream = Ledger(STREAMS, METRICS), Stream(roster, teams=True)
+    ledger, stream = Ledger(STREAMS, METRICS, sinks=_sinks), Stream(roster, teams=True)
     timeline, signals, stats = _context(source, stream, ledger)
     population = blind_manager.population(source, roster)
     entries = population.entries

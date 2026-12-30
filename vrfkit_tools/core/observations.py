@@ -11,7 +11,7 @@ from pathlib import Path
 from . import atomic_io as io
 from .builds import CNC, GAME_STATES, SHOOTER
 from .catalog import Catalog, Declaration, Route
-from .columnar import records, table
+from .columnar import batch_records, records, table, text_predicate
 from .declarations import (
     STREAMS,
     Group,
@@ -200,6 +200,21 @@ def _enum_code(row: dict, catalog: Catalog) -> tuple[int, int] | None:
     if value is None and row["bit_count"] == spec.width and isinstance(raw, bytes) and len(raw) == 1:
         value = raw[0]
     return (crc, value) if unsigned(value, 255) else None
+
+
+def _distinct(batch) -> Iterator[dict]:
+    """Reduce repeated signatures within one batch before crossing into Python."""
+    import pyarrow as pa
+
+    if len(batch) < 64:
+        yield from batch_records(batch)
+        return
+    # The complete projected tuple is the key. In particular, two observations
+    # of one enum with different widths or payloads must remain distinct.
+    table = pa.Table.from_batches([batch])
+    unique = table.group_by(batch.schema.names, use_threads=False).aggregate([])
+    for part in unique.to_batches():
+        yield from batch_records(part)
 
 
 _Domains = dict[tuple[str, str, int, int], list[tuple[str, CodeDomain]]]
@@ -458,11 +473,11 @@ class Evidence:
             for batch in source.iter_batches(
                 columns=list(_FIELD_COLUMNS), batch_size=16384, use_threads=False
             ):
-                labels = batch["field_name"].cast(pa.string())
+                labels = batch["field_name"]
                 if len(known):
                     mask = pc.is_in(batch["compatible_checksum"].cast(pa.int64()), value_set=known)
                     candidates = batch.select(list(_FIELD_COLUMNS[:7])).filter(mask)
-                    for row in candidates.to_pylist():
+                    for row in _distinct(candidates):
                         crc = row["compatible_checksum"]
                         if crc in restricted and row["field_name"]:
                             identity = (
@@ -479,7 +494,7 @@ class Evidence:
                         if code is not None:
                             self.codes.add(code)
                 blinds = batch.select(["group_path", "raw_bits", "bit_count"]).filter(
-                    pc.equal(labels, "ActiveBlinds")
+                    text_predicate(labels, pc.equal, "ActiveBlinds")
                 )
                 for row in blinds.to_pylist():
                     if row["group_path"] == BLIND:
@@ -488,9 +503,9 @@ class Evidence:
                 untyped = pc.greater(batch["bit_count"].cast(pa.int64()), 0)
                 for key in _FIELD_COLUMNS[6:]:
                     untyped = pc.and_kleene(untyped, pc.is_null(batch[key]))
-                preserved = pc.starts_with(labels, "__vrfkit_")
+                preserved = text_predicate(labels, pc.starts_with, "__vrfkit_")
                 raw = batch.select(list(_FIELD_COLUMNS[:4])).filter(pc.or_kleene(untyped, preserved))
-                for row in raw.to_pylist():
+                for row in _distinct(raw):
                     crc = row["compatible_checksum"]
                     group = word(row["group_path"])
                     label = row["field_name"] or ""

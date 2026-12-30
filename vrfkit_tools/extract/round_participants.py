@@ -27,5 +27,5 @@ def build(source: Export, *, with_checkpoints=False) -> Report:
             if saved:
                 snapshot_index(row, labels)
             updates.append(history.observe(i, row, snapshot=bool(saved)))
-    return Report(dict(updates=updates), history.finish(), dict(rejection_reasons=history.reasons),
-                  problems=tuple(sorted(history.reasons)))
+    metadata = dict(rejection_reasons=history.reasons, with_checkpoints=with_checkpoints)
+    return Report(dict(updates=updates), history.finish(), metadata, problems=tuple(sorted(history.reasons)))

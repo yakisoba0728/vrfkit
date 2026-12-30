@@ -143,6 +143,27 @@ class Checkpoints(unittest.TestCase):
         pq.write_table(pa.Table.from_pylist([dict(row, time1=4500, time2=4500)]), file)
         self.assertIn("bookmark_layout", self.report()["target"]["issues"])
 
+    def test_repeated_raw_signatures_keep_every_distinct_code_and_nullable_identity(self):
+        row = dict(group_path="Arguments", field_name="flag", handle=2, compatible_checksum=5,
+                   bit_count=2, raw_bits=b"\x01", value_bool=None, value_i64=None,
+                   value_str=None, value_f64=None)
+        rows = [row] * 150 + [
+            dict(row, raw_bits=b"\x02"),
+            dict(row, handle=3),
+            dict(row, field_name=None, compatible_checksum=None),
+            dict(row, field_name="__vrfkit_unknown", value_i64=1),
+        ]
+        table = pa.Table.from_pylist(rows)
+        for name in ("group_path", "field_name"):
+            table = table.set_column(table.schema.get_field_index(name), name, table[name].dictionary_encode())
+        pq.write_table(table, self.after / "fields.parquet", row_group_size=80)
+        result = self.report()
+        self.assertEqual([item["code"] for item in result["enum_codes"]], [1, 2])
+        self.assertCountEqual(
+            [(item["kind"], item["handle"]) for item in result["new_unparsed"]],
+            [("raw_candidate", 2), ("raw_candidate", 3), ("unnamed", 2), ("preserved", 2)],
+        )
+
     def test_physical_scope_rejects_unmeasured_codes_even_when_globally_known(self):
         from tests.stdlib.patch_fixture import group
         from tests.stdlib.test_requirements import CompanionContractTests
@@ -172,7 +193,8 @@ class Checkpoints(unittest.TestCase):
         }
         for update, saved in (({}, "READY"), ({"bit_count": 3}, "HOLD"), ({"value_i64": 0}, "HOLD")):
             pq.write_table(pa.Table.from_pylist([row]), self.after / "fields.parquet")
-            pq.write_table(pa.Table.from_pylist([row | update]), self.after / "checkpoint_fields.parquet")
+            # One contradictory observation must survive reduction of a repeated signature.
+            pq.write_table(pa.Table.from_pylist([row] * 80 + [row | update]), self.after / "checkpoint_fields.parquet")
             data = self.report()
             self.assertEqual(data["routes"]["probe_checkpoint"]["verdict"], saved)
             self.assertEqual(data["routes"]["probe_main"]["reasons"], ["route_code_outside_domain"])

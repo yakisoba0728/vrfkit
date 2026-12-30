@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from ..core.columnar import batch_records, text_predicate
 from ..wire import CP_FIELDS, FIELDS, InputError, is_u32, require_u32_keys
 from ._io import PathArg, check_cancel, check_path, exists, manifest, require_file
 
@@ -65,18 +66,8 @@ def plain(column):
 
 
 def text_mask(batch, name: str, predicate: Callable, *args):
-    """Evaluate a predicate once per local dictionary word, preserving null indices."""
-    import pyarrow as pa
-    import pyarrow.compute as pc
-
     require_text_columns(batch.schema, name)
-    column = batch[name]
-    if pa.types.is_dictionary(column.type) and isinstance(column, pa.DictionaryArray):
-        found = predicate(column.dictionary, *args)
-        return pc.take(found, column.indices)
-    if pa.types.is_null(column.type):
-        column = column.cast(pa.string())
-    return predicate(plain(column), *args)
+    return text_predicate(batch[name], predicate, *args)
 
 
 def match_labels(column: str, names: Iterable[str] = (), prefixes: Iterable[str] = (),
@@ -128,17 +119,6 @@ def _indices(batch, mask: Selector):
     return pc.indices_nonzero(result)
 
 
-def _records(batch) -> Iterator[dict]:
-    names = batch.schema.names
-    if not names:
-        for _ in range(len(batch)):
-            yield {}
-        return
-    columns = (plain(col).to_pylist() for col in batch.columns)
-    for values in zip(*columns, strict=True):
-        yield dict(zip(names, values, strict=True))
-
-
 def rows(path: PathArg, columns: Sequence[str] | None = None, *, required: Sequence[str] | None = None,
          select: Selector | None = None, text: Sequence[str] = (), batch_size: int = 16384,
          window: tuple[str, int | None, int | None] | None = None) -> Iterator[Numbered]:
@@ -185,10 +165,10 @@ def rows(path: PathArg, columns: Sequence[str] | None = None, *, required: Seque
             elif select is not None:
                 indices = _indices(batch, select)
             if indices is None:
-                yield from enumerate(_records(batch), start=base)
+                yield from enumerate(batch_records(batch), start=base)
             elif len(indices):
                 chosen = batch.take(indices)
-                for offset, row in zip(indices.to_pylist(), _records(chosen), strict=True):
+                for offset, row in zip(indices.to_pylist(), batch_records(chosen), strict=True):
                     yield base + offset, row
             base += len(batch)
 

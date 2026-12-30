@@ -3,10 +3,11 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from tests.support.abilities import (ABILITY, CHARGE, COOL, REGISTRY, ability_export, cast, item, observations,
-                                     setup_fields, synthetic_token)
+from tests.support.abilities import (ABILITY, CHARGE, COOL, ELAPSED, GAME, REGISTRY, ability_export, cast,
+                                     item, observations, setup_fields, synthetic_token)
 from tests.support.evidence import export, write
 from tests.support.isolated import invoke, read_stream, receipt
+from vrfkit_tools.extract import write_view
 from vrfkit_tools.extract.ability_resources import build
 from vrfkit_tools.parquet import Export
 from vrfkit_tools.parquet.ability_history import Casts
@@ -56,6 +57,25 @@ class ResourceTests(unittest.TestCase):
         self.assertTrue(result.streams["casts"])
         self.assertTrue(all(c["source_player_state_net_guid"] is None for c in result.streams["casts"]))
         self.assertEqual(result.counts["observed_cast"], 0)
+
+    def test_streamed_clocks_preserve_duplicate_ticks_and_neighbor_controls(self):
+        rows = observations()
+        pos = next(i for i, row in enumerate(rows) if row["field_name"] == ELAPSED)
+        rows[pos:pos + 1] = [item(GAME, 20, ms, value) for ms, value in
+                             ((400, 0.25), (410, 0.25), (410, 0.5), (420, 0.75))]
+        root = ability_export(self.root, fields=rows)
+        expected = build(Export.open(root), with_checkpoints=True)
+        target = root.parent / "published"
+        write_view(root, view="ability_resources", out=target, with_checkpoints=True)
+        self.assertEqual(receipt(target)["counts"], expected.counts)
+        self.assertEqual(read_stream(target, "clocks"), expected.streams["clocks"])
+        spend, = read_stream(target, "spending")
+        observed = spend["observations"][0]["game_elapsed"]
+        self.assertEqual(observed["samples"], 2)
+        self.assertIsNone(observed["seconds"])
+        self.assertIsNone(observed["row_ordinal"])
+        self.assertIs(observed["previous_equal"], True)
+        self.assertIs(observed["next_equal"], False)
 
     def test_changed_target_and_replacement(self):
         rows = [*cast(), *cast(440, initial=False, amount=1.5, location=False), *cast(480, effect=False)]

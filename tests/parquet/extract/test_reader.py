@@ -9,6 +9,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from tests.support.evidence import export, field, write
+from vrfkit_tools.core.columnar import batch_records
 from vrfkit_tools.parquet import Export, discover_exports, match_labels, read_declarations, rows
 from vrfkit_tools.parquet._io import loads, staging
 from vrfkit_tools.parquet.reader import write_table
@@ -44,6 +45,19 @@ class ReaderTests(unittest.TestCase):
             list(rows(path, text=["field_name"]))
         with self.assertRaises(InputError):
             list(rows(path, ["group_path"]))
+
+    def test_dictionary_selection_preserves_nulls_offsets_and_integer_precision(self):
+        words = pa.array(["unused", "b", None, "a", "b"])
+        indices = pa.array([3, 1, None, 2, 4] * 40, type=pa.int8())
+        column = pa.DictionaryArray.from_arrays(indices, words)
+        batch = pa.RecordBatch.from_pydict({
+            "label": column,
+            "number": pa.array([2**64 - 1, None, 0, 2**53 + 1, 6] * 40, type=pa.uint64()),
+            "empty": pa.nulls(200, type=pa.string()),
+        })
+        selected = batch.slice(3, 185)
+        self.assertEqual(list(batch_records(selected)), selected.to_pylist())
+        self.assertEqual(list(batch_records(selected.slice(2, 19))), selected.slice(2, 19).to_pylist())
 
     def test_discovery_skips_unpublished_folders(self):
         for folder in ("case", ".case.vrfkit-staging-3-2", ".case.vrfkit-previous-5-4"):
@@ -81,6 +95,24 @@ class ReaderTests(unittest.TestCase):
             self.fail("output within source")
         with self.assertRaises(InputError), staging(self.root, self.work / "out", self.work / "out"):
             self.fail("repeated destination")
+
+    def test_projected_declarations_still_validate_unselected_physical_joins(self):
+        export(self.root)
+        key = dict(checkpoint_index=0, checkpoint_id="copy")
+        groups = [dict(key, ordinal=i, path_name_index=i, group_path=name, declared_slots=2)
+                  for i, name in enumerate(("/Target", "/Other"))]
+        fields = [dict(key, group_ordinal=i, path_name_index=i, handle=1,
+                       rendered_name="Test", compatible_checksum=3) for i in range(2)]
+        write(self.root, "checkpoint_export_groups", groups)
+        write(self.root, "checkpoint_export_fields", fields)
+        info = Export.open(self.root).info
+        result = read_declarations(self.root, info, ["/Target"])
+        self.assertEqual(result[0].members, {"/Target": {1: ("Test", 3)}})
+        for edit in (dict(checkpoint_id="other"), dict(group_ordinal=3), dict(path_name_index=0),
+                     dict(compatible_checksum=None), dict(rendered_name=None)):
+            write(self.root, "checkpoint_export_fields", [fields[0], fields[1] | edit])
+            with self.subTest(edit=edit), self.assertRaises(InputError):
+                read_declarations(self.root, info, ["/Target"])
 
     def test_json_depth_ignores_quoted_structures_and_limits_nesting(self):
         text = ('"[' + "\\" + '{') * 600

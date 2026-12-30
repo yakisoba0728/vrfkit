@@ -119,7 +119,8 @@ def build(source: Export) -> Report:
     counts["rejected"] = reasons.total() + ground.counts["rejected"]
     metadata = dict(rejection_reasons=reasons, ground_rejection_reasons=ground.metadata["rejection_reasons"],
                     unassigned_window_ordinals=unassigned,
-                    scope="Retrospective main-stream comparisons. Paths may span heights and later writes.")
+                    scope="Main-stream retrospective comparisons. Paths and fitted grids can use later rows "
+                          "and different heights. No inferred time of application or player contact.")
     return Report(dict(components=components, prefix=prefixes, fragments=fragments), counts, metadata,
                   nested={"ground": ground}, problems=tuple(sorted(set(reasons).union(ground.problems))),
                   stream_sizes=dict(components=len(patches), prefix=counts["prefix_rows"], fragments=counts["cell_writes"]))
