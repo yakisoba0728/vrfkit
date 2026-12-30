@@ -12,7 +12,7 @@ from typing import Any
 from ..core.columnar import batch_records as _projected_records
 from ..core.columnar import column_values, text_predicate
 from ..wire import CP_FIELDS, FIELDS, InputError, is_u32, require_u32_keys
-from ._io import PathArg, check_cancel, check_path, exists, manifest, require_file
+from ._io import ManifestReader, PathArg, check_cancel, check_path, exists, require_file
 
 Numbered = tuple[int, dict]
 Selector = Callable[[Any], Any]
@@ -233,8 +233,7 @@ class Export:
     @classmethod
     def open(cls, root: PathArg, *, optional: bool = False) -> Export:
         base = check_path(Path(root))
-        info = {} if optional and not exists(base / "manifest.json") else manifest(base)
-        return cls(base, info)
+        return cls(base, ManifestReader().read(base, optional=optional))
 
     @property
     def build(self) -> str:

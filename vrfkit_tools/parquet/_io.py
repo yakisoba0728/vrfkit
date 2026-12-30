@@ -12,7 +12,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 from concurrent.futures import CancelledError
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
-from functools import lru_cache, partial
+from functools import partial
 from pathlib import Path
 from typing import Any
 from unicodedata import normalize
@@ -130,6 +130,31 @@ def read_document(path: Path) -> dict:
 
 def manifest(root: PathArg) -> dict:
     return read_document(Path(root) / "manifest.json")
+
+
+class ManifestReader:
+    """Reuse a protected input spelling only while the manifest bytes agree."""
+
+    def __init__(self):
+        self._data = self._source = None
+
+    def _parse(self, data):
+        info = _document(data)
+        # Capture the value separately. A producer can modify its own info dict.
+        self._data, self._source = data, info.get("source_file")
+        return info
+
+    def read(self, root: Path, *, optional: bool = False) -> dict:
+        path = root / "manifest.json"
+        if optional and not exists(path):
+            return {}
+        require_file(path)
+        return self._parse(path.read_bytes())
+
+    def replay_source(self, data: bytes):
+        if data != self._data:
+            self._parse(data)
+        return self._source
 
 
 def _stat(path: Path) -> os.stat_result | None:
@@ -423,7 +448,7 @@ def _publish_pair(staged: list[Path], targets: tuple[Path, ...], previous: os.st
 @contextmanager
 def staging(root: PathArg, *destinations: PathArg, directory: bool = False,
             verify: Guard | None = None, allow_hardlink: bool = False,
-            refresh_derived: bool = False) -> Iterator[tuple[Path, ...]]:
+            refresh_derived: bool = False, manifest_reader: ManifestReader | None = None) -> Iterator[tuple[Path, ...]]:
     """Build in private sibling folders. Restore the first file if publishing its pair fails."""
     root = check_path(Path(root))
     if not root.is_dir():
@@ -432,12 +457,8 @@ def staging(root: PathArg, *destinations: PathArg, directory: bool = False,
     if len(targets) not in (1, 2) or (directory and len(targets) != 1):
         raise InputError("invalid set of outputs")
 
-    # Reread the file on every check. Reuse a parsed path only for identical
-    # bytes within this transaction, including when publishing a pair.
-    @lru_cache(maxsize=1)
-    def replay_source(data: bytes):
-        return _document(data).get("source_file")
-
+    # Reread the file on every check, including both destinations of a pair.
+    replay_source = (manifest_reader or ManifestReader()).replay_source
     _validate_outputs(root, targets, directory, allow_hardlink, refresh_derived, replay_source)
     original = tuple(_stat(path) for path in targets)
     stamps = tuple(file_stamp(path) if info else None for path, info in zip(targets, original, strict=True))

@@ -327,6 +327,23 @@ class ReaderTests(unittest.TestCase):
         self.assertFalse(first.exists())
         self.assertFalse(second.exists())
 
+    def test_protected_manifest_source_is_independent_of_the_producer_dict(self):
+        target = self.work / "protected"
+        path = self.root / "manifest.json"
+        path.write_text(json.dumps({"source_file": str(target)}), encoding="utf-8")
+        reader = _io.ManifestReader()
+        with patch.object(_io, "loads", wraps=_io.loads) as decode:
+            info = reader.read(self.root)
+            info["source_file"] = "other"
+            with self.assertRaisesRegex(InputError, "protected input"):
+                with staging(self.root, target, manifest_reader=reader):
+                    self.fail("published over a recorded input")
+            self.assertEqual(decode.call_count, 1)
+            path.write_bytes(b'{"source_file":"other"}')
+            with staging(self.root, target, manifest_reader=reader) as (out,):
+                out.write_bytes(b"ok")
+            self.assertEqual(decode.call_count, 2)
+
     def test_pair_restores_both_on_second_failure(self):
         first, second = self.work / "a", self.work / "b"
         for p in (first, second):

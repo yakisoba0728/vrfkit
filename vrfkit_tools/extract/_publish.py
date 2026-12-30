@@ -8,7 +8,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from ..parquet import Export
-from ..parquet._io import (CHECKPOINTS, MAIN, Guard, PathArg, check_hashes, check_path, check_tree, digest, exists, generation,
+from ..parquet._io import (CHECKPOINTS, MAIN, Guard, ManifestReader, PathArg, check_hashes, check_path, check_tree,
+                           digest, exists, generation,
                            hashes, read_document, source_hashes, staging, stream_writers, write_document,
                            write_streams)
 from ..parquet.reader import write_table
@@ -134,7 +135,11 @@ def write_view(root: PathArg, *, view: str, out: PathArg, tracks: PathArg | None
     stamps = generation(base, inputs) if directory else None
     before = hashes(base, inputs)
     sources = _sources if _sources is not None else source_hashes() if inputs else {}
-    source = Export.open(base, optional=view in {"rounds", "active_effects"})
+    manifest_reader = None if directory else ManifestReader()
+    if directory:
+        source = Export.open(base)
+    else:
+        source = Export(base, manifest_reader.read(base, optional=view in {"rounds", "active_effects"}))
     module = importlib.import_module(f"{__package__}.{view}")
     if view == "kill_ledger":
         options.update(inputs=before, sources=sources)
@@ -159,7 +164,7 @@ def write_view(root: PathArg, *, view: str, out: PathArg, tracks: PathArg | None
 
     refresh = view in {"active_effects", "spike_carrier"}
     with staging(base, *destinations, directory=directory, verify=guard,
-                 refresh_derived=refresh, allow_hardlink=refresh) as stage:
+                 refresh_derived=refresh, allow_hardlink=refresh, manifest_reader=manifest_reader) as stage:
         written = None
         if view in {"firing", "blinds", "ability_resources"}:
             # Only finalized witnesses may leave memory before the joins finish.
