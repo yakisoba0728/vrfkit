@@ -4,8 +4,8 @@
 //! already-running round. Native starts are joined only after these windows
 //! have been checked against their named RPCs.
 use crate::{
-    GameplayKind, MatchError, Projection, RecordProvenance, RoundPhase, RoundResultEvent, Spike,
-    Team, TeamResult, groups, identity::checked_guid, round_phase_event, spike_summary,
+    MatchError, Projection, RecordProvenance, RoundPhase, RoundResultEvent, Spike, Team,
+    TeamResult, events::decode_phase, groups, identity::checked_guid, spike_summary,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -394,15 +394,11 @@ impl Rounds {
         match field {
             RoundField::Phase => {
                 self.bind(row, true)?;
-                if let Some(GameplayKind::RoundPhaseObserved(phase)) =
-                    round_phase_event(row)?.map(|o| o.kind)
-                {
-                    self.phase(PhaseTransition {
-                        phase,
-                        time_ms: time,
-                        field_row_ordinal: ordinal,
-                    });
-                }
+                self.phase(PhaseTransition {
+                    phase: decode_phase(row)?,
+                    time_ms: time,
+                    field_row_ordinal: ordinal,
+                });
             }
             RoundField::Ceremony => {
                 self.bind(row, false)?;

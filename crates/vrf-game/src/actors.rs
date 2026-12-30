@@ -44,6 +44,11 @@ impl Actor {
             && self.closed.is_none_or(|end| end.covers(at))
     }
 
+    pub(crate) fn class_at(&self, row: &FieldRecord) -> Option<&str> {
+        (row.channel_index == self.channel && self.current(RecordProvenance::of(row)))
+            .then_some(&self.class)
+    }
+
     fn advance(&mut self, row: &ActorRecord, at: Stamp) -> bool {
         let latest = self.sleep.unwrap_or(self.last_open);
         if self.closed.is_some()
@@ -80,6 +85,13 @@ pub(crate) struct Actors {
 }
 
 impl Actors {
+    #[inline(never)]
+    pub(crate) fn observe_all(&mut self, rows: &[ActorRecord]) {
+        for row in rows {
+            self.observe(row, |_| true);
+        }
+    }
+
     pub fn observe(&mut self, row: &ActorRecord, accepts: impl FnOnce(&str) -> bool) {
         let at = Stamp {
             ordinal: self.rows,
@@ -122,9 +134,7 @@ impl Actors {
     }
 
     pub fn class_at(&self, row: &FieldRecord) -> Option<&str> {
-        let actor = self.get(row.actor_net_guid)?;
-        (row.channel_index == actor.channel && actor.current(RecordProvenance::of(row)))
-            .then_some(&actor.class)
+        self.get(row.actor_net_guid)?.class_at(row)
     }
 
     pub fn consistent(&self, source: RecordProvenance) -> bool {

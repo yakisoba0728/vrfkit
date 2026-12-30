@@ -62,7 +62,9 @@ macro_rules! sticky {
             Err(error)
         } else {
             let outcome = $result;
-            $this.error = outcome.as_ref().err().copied();
+            if let Err(error) = &outcome {
+                $this.error = Some(*error);
+            }
             outcome
         }
     }};

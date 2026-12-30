@@ -199,3 +199,69 @@ fn packed_guid_input_cannot_be_truncated_extended_or_self_referential() {
         ));
     }
 }
+
+#[test]
+fn reverse_claims_follow_last_writes_without_losing_earlier_packet_boundaries() {
+    let mut timeline = MainIdentityTimeline::new();
+    timeline
+        .observe_packet(
+            0,
+            &[
+                open(2, PLAYER),
+                open(4, BODY),
+                open(6, PLAYER),
+                open(8, BODY),
+            ],
+            &[spawned(6, 4)],
+        )
+        .unwrap();
+    timeline
+        .observe_packet(1, &[], &[at(spawned(2, 4), 1), at(spawned(6, 4), 1)])
+        .unwrap();
+    timeline
+        .observe_packet(
+            2,
+            &[],
+            &[
+                at(spawned(6, 8), 2),
+                at(spawned(6, 0), 2),
+                at(spawned(2, 8), 2),
+            ],
+        )
+        .unwrap();
+    timeline
+        .observe_packet(3, &[], &[at(spawned(2, 4), 3)])
+        .unwrap();
+
+    let other = ActorReference { net_guid: 8 };
+    assert!(matches!(
+        timeline.resolve_before_packet(PAWN, 4),
+        Resolution::Resolved(id) if id.player_state_net_guid == 2 && id.declaration.packet_id == 3
+    ));
+    assert!(matches!(
+        timeline.resolve_before_packet(other, 4),
+        Resolution::Unresolved(Reason::NoReference)
+    ));
+    assert!(matches!(
+        timeline.resolve_before_packet(PAWN, 3),
+        Resolution::Unresolved(Reason::NoReference)
+    ));
+    assert!(matches!(
+        timeline.resolve_before_packet(other, 3),
+        Resolution::Resolved(id) if id.player_state_net_guid == 2
+    ));
+    let Resolution::Ambiguous { declarations } = timeline.resolve_before_packet(PAWN, 2) else {
+        panic!()
+    };
+    assert_eq!(
+        declarations
+            .iter()
+            .map(|r| r.actor_net_guid)
+            .collect::<Vec<_>>(),
+        [2, 6]
+    );
+    assert!(matches!(
+        timeline.resolve_before_packet(PAWN, 1),
+        Resolution::Resolved(id) if id.player_state_net_guid == 6 && id.declaration.packet_id == 0
+    ));
+}

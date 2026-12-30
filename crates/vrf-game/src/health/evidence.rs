@@ -56,6 +56,25 @@ impl EvidenceKind {
         }
     }
 
+    #[inline]
+    fn candidates(
+        row: &FieldRecord,
+        spawn: u32,
+        include: impl Fn(&Self) -> bool,
+    ) -> Option<(Option<Self>, Option<Self>)> {
+        let slot = if row.object_net_guid.is_none() {
+            Self::at(row.handle, spawn).filter(&include)
+        } else {
+            None
+        };
+        let named = row
+            .field_name
+            .as_deref()
+            .and_then(Self::named)
+            .filter(include);
+        (slot.is_some() || named.is_some()).then_some((slot, named))
+    }
+
     pub(crate) fn relevant(self, class: &str) -> bool {
         match self {
             Self::PlayerState => class.ends_with("_PC_C"),
@@ -105,6 +124,7 @@ impl EvidenceKind {
 }
 
 impl Evidence {
+    #[inline]
     pub(crate) fn binding(
         actors: &Actors,
         spawn: u32,
@@ -112,12 +132,24 @@ impl Evidence {
         schema: PacketSchema<'_>,
         ordinal: u64,
     ) -> Option<Self> {
-        Self::capture(actors, spawn, row, schema, ordinal, |key, class| {
+        // Scores, ultimates and lives need only reciprocal identity writes.
+        // Filter both paths before touching the actor table, including writes
+        // with a valid handle but a conflicting name (and vice versa).
+        let keys = EvidenceKind::candidates(row, spawn, |kind| {
             matches!(
-                key,
+                kind,
                 EvidenceKind::PlayerState | EvidenceKind::SpawnedCharacter
-            ) && key.relevant(class)
-        })
+            )
+        })?;
+        Self::from_keys(
+            actors,
+            spawn,
+            row,
+            schema,
+            ordinal,
+            keys,
+            EvidenceKind::relevant,
+        )
     }
 
     pub(crate) fn capture(
@@ -128,20 +160,25 @@ impl Evidence {
         row_ordinal: u64,
         select: impl Fn(EvidenceKind, &str) -> bool,
     ) -> Option<Self> {
-        let by_slot = if row.object_net_guid.is_none() {
-            EvidenceKind::at(row.handle, spawn)
-        } else {
-            None
-        };
-        let named = row.field_name.as_deref().and_then(EvidenceKind::named);
-        if by_slot.is_none() && named.is_none() {
-            return None;
-        }
-        let class = actors.get(row.actor_net_guid)?.class.as_ref();
+        let keys = EvidenceKind::candidates(row, spawn, |_| true)?;
+        Self::from_keys(actors, spawn, row, schema, row_ordinal, keys, select)
+    }
+
+    fn from_keys(
+        actors: &Actors,
+        spawn: u32,
+        row: &FieldRecord,
+        schema: PacketSchema<'_>,
+        row_ordinal: u64,
+        (by_slot, named): (Option<EvidenceKind>, Option<EvidenceKind>),
+        select: impl Fn(EvidenceKind, &str) -> bool,
+    ) -> Option<Self> {
+        let actor = actors.get(row.actor_net_guid)?;
+        let class = actor.class.as_ref();
         let kind = by_slot
             .filter(|&k| class == row.group_path.as_ref() && select(k, class))
             .or_else(|| named.filter(|&k| select(k, class)))?;
-        let value = if named == Some(kind) && actors.class_at(row) == Some(&row.group_path) {
+        let value = if named == Some(kind) && actor.class_at(row) == Some(&row.group_path) {
             kind.decode(row, schema, spawn)
         } else {
             None
@@ -156,6 +193,22 @@ impl Evidence {
 }
 
 impl Builder {
+    // Secondary ability evidence is confined to ownership. Filtering on
+    // both spellings and slots still catches conflicting declarations.
+    #[inline]
+    pub(crate) fn ownership(
+        &self,
+        row: &FieldRecord,
+        schema: PacketSchema<'_>,
+        ordinal: u64,
+        select: impl Fn(EvidenceKind, &str) -> bool,
+    ) -> Option<Evidence> {
+        let keys = EvidenceKind::candidates(row, self.spawn, |kind| {
+            matches!(kind, EvidenceKind::Owner | EvidenceKind::Instigator)
+        })?;
+        Evidence::from_keys(&self.actors, self.spawn, row, schema, ordinal, keys, select)
+    }
+
     pub(crate) fn supporting(
         &self,
         row: &FieldRecord,

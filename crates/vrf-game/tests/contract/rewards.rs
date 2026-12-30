@@ -175,3 +175,109 @@ fn late_owners_corroborate_summary_but_do_not_rewrite_prior_direct_evidence() {
     );
     assert_eq!(game.rewards.unwrap().verified_player_state(4), Some(2));
 }
+
+#[test]
+fn renames_inherit_or_replace_text_without_changing_retired_lives() {
+    fn localized(key: &str) -> BitBuf {
+        let mut bits = BitBuf::new();
+        bits.u32(0)
+            .u8(11)
+            .bit(false)
+            .fstring("Rewards")
+            .i32(0)
+            .fstring(key);
+        bits
+    }
+
+    let mut first = edit(3);
+    first.insert(10, (29, localized("First")));
+    let (game, _) = build(
+        vec![
+            array(1, &[(0, first)]),
+            array(1, &[(0, vec![(28, label("Death"))])]),
+            array(
+                1,
+                &[(0, vec![(28, label("Kill")), (29, localized("Next"))])],
+            ),
+        ],
+        false,
+    );
+    let lives = game.rewards.unwrap().lives;
+    assert_eq!(lives.len(), 3);
+    for (life, (name, key)) in
+        lives
+            .iter()
+            .zip([("Kill", "First"), ("Death", "First"), ("Kill", "Next")])
+    {
+        assert_eq!(life.values.name.as_deref(), Some(name));
+        assert_eq!(life.values.instances, Some(1));
+        assert_eq!(life.values.words[5], Some(3u32.to_le_bytes()));
+        let Some(vrf_decode::FTextTree::StringTable { key: text, .. }) =
+            &life.values.localized_name
+        else {
+            panic!("missing reward text");
+        };
+        assert_eq!(text, key);
+    }
+}
+
+#[test]
+fn interleaved_actors_fold_each_window_in_its_own_clock_order() {
+    use vrf_decode::Routes;
+    use vrf_game::MatchBuilder;
+
+    let mut replay = summary(Routes::GAMEPLAY);
+    let mut builder = MatchBuilder::default();
+    builder
+        .observe(&ReplayEvent::Metadata(&replay.metadata))
+        .unwrap();
+    let mut rows = Vec::new();
+    let mut values = Vec::new();
+    for (actor, time, bits) in [
+        (6, 30, array(1, &[(0, vec![(28, label("Death"))])])),
+        (4, 20, array(1, &[(0, edit(3))])),
+        (6, 10, array(1, &[(0, edit(7))])),
+        (6, 50, array(0, &[])),
+    ] {
+        let (raw, length) = bits.finish();
+        let delta = tracked_rewards(&raw, length, 18).unwrap();
+        let mut row = at(field(actor, INFO, 18, "TrackedRewards", ROOT), time);
+        row.bit_count = length;
+        row.raw_bits = Some(raw.into());
+        let start = rows.len();
+        rows.push(row);
+        values.push(Observation {
+            route: Route::TrackedRewards,
+            fields: start..start + 1,
+            value: Ok(Value::TrackedRewards(delta)),
+        });
+    }
+    builder
+        .observe(&ReplayEvent::Records(ReplayRecords {
+            fields: &rows,
+            wire_routes: Routes::GAMEPLAY,
+            wire_values: Some(&values),
+            ..Default::default()
+        }))
+        .unwrap();
+    count(&mut replay, &rows, &[], &values);
+    let ledger = builder.finish(&replay).unwrap().rewards.unwrap();
+    assert_eq!(ledger.windows, 4);
+    let order: Vec<_> = ledger
+        .lives
+        .iter()
+        .map(|life| {
+            (
+                life.info_net_guid,
+                life.first.parent_row_ordinal,
+                life.values.name.as_deref().unwrap(),
+                u32::from_le_bytes(life.values.words[5].unwrap()),
+            )
+        })
+        .collect();
+    assert_eq!(
+        order,
+        [(6, 2, "Kill", 7), (6, 0, "Death", 7), (4, 1, "Kill", 3)]
+    );
+    assert!(matches!(ledger.lives[1].end, RewardEnd::Truncated(at) if at.time_ms == 50));
+}

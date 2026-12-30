@@ -1,8 +1,6 @@
 #![forbid(unsafe_code)]
 
-use crate::{
-    GameplayKind, GameplayObservation, RoundPhase, native_event_with_activity, round_phase_event,
-};
+use crate::{GameplayKind, RoundPhase, events::phase, native_event_with_activity};
 use vrf_base::{Cause, Fault, ReadError};
 use vrf_engine::{ReadOptions, ReplayEvent, ReplayReader, ReplayVisitor};
 
@@ -95,13 +93,12 @@ impl<'a, S: GameplayEventSink + ?Sized> EventStream<'a, S> {
         }
     }
 
-    fn emit(&mut self, observation: GameplayObservation<'_>) -> Result<(), ReadError<S::Error>> {
-        let kind = observation.kind;
+    fn emit(&mut self, time_ms: u32, kind: GameplayKind) -> Result<(), ReadError<S::Error>> {
         self.sink
             .on_event(GameplayEvent {
                 kind,
                 ordinal: self.counts.emitted,
-                time_ms: observation.time_ms(),
+                time_ms,
             })
             .map_err(ReadError::Consumer)?;
         self.counts.record(kind);
@@ -118,7 +115,7 @@ impl<S: GameplayEventSink + ?Sized> ReplayVisitor for EventStream<'_, S> {
                 let observation = native_event_with_activity(&chunk)
                     .map_err(|error| Fault::Container(Cause::new(error)))?;
                 if let Some(value) = observation {
-                    self.emit(value)?;
+                    self.emit(chunk.time1, value.kind)?;
                 } else {
                     self.counts.unknown_events += 1;
                 }
@@ -126,9 +123,9 @@ impl<S: GameplayEventSink + ?Sized> ReplayVisitor for EventStream<'_, S> {
             ReplayEvent::Records(packet) => {
                 for row in packet.fields {
                     if let Some(value) =
-                        round_phase_event(row).map_err(|error| Fault::Schema(Cause::new(error)))?
+                        phase(row).map_err(|error| Fault::Schema(Cause::new(error)))?
                     {
-                        self.emit(value)?;
+                        self.emit(row.time_ms, GameplayKind::RoundPhaseObserved(value))?;
                     }
                 }
             }

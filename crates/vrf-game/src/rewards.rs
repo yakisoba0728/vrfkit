@@ -3,11 +3,11 @@
 //! Sparse reward slots are scoped to a single information actor. A rename
 //! ends one life but retains values omitted from the replacement write.
 use crate::{MatchError, groups, identity::checked_guid};
-use std::collections::{BTreeMap, BTreeSet};
-use vrf_decode::{
-    Observation, Route, RouteCounts, Value,
-    replicated::{RewardWrite, TrackedRewards},
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
 };
+use vrf_decode::{Observation, Route, RouteCounts, Value, replicated::RewardWrite};
 use vrf_records::FieldRecord;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -60,15 +60,21 @@ impl RewardLedger {
         &mut self,
         info: u32,
         player: Option<u32>,
-        mut windows: Vec<(RewardPosition, TrackedRewards)>,
+        mut windows: Vec<Window>,
+        writes: &mut [RewardWrite],
     ) -> Result<(), MatchError> {
         self.info_actors += 1;
         self.linked_actors += u64::from(player.is_some());
         self.windows += windows.len() as u64;
-        windows.sort_unstable_by_key(|(at, _)| *at);
+        windows.sort_unstable_by_key(|window| window.at);
         let mut slots: Vec<Option<RewardLife>> = Vec::new();
-        for (at, delta) in windows {
-            let capacity = usize::from(delta.capacity);
+        for Window {
+            at,
+            capacity,
+            edits,
+        } in windows
+        {
+            let capacity = usize::from(capacity);
             if capacity < slots.len() {
                 for slot in slots.drain(capacity..).rev() {
                     if let Some(mut life) = slot {
@@ -80,7 +86,8 @@ impl RewardLedger {
                 }
             }
             slots.resize_with(capacity, || None);
-            for edit in delta.writes {
+            for write in &mut writes[edits] {
+                let edit = std::mem::take(write);
                 let slot = slots
                     .get_mut(usize::from(edit.index))
                     .ok_or(MatchError::Rewards)?;
@@ -97,9 +104,22 @@ impl RewardLedger {
                     }
                     Some(life) => {
                         if edit.name.is_some() && edit.name != life.values.name {
-                            let mut ended = life.clone();
-                            ended.end = RewardEnd::Renamed(at);
-                            self.lives.push(ended);
+                            // The new name replaces the old one. Only retain a
+                            // second text tree when the edit inherits it.
+                            let values = RewardWrite {
+                                name: life.values.name.take(),
+                                localized_name: if edit.localized_name.is_some() {
+                                    life.values.localized_name.take()
+                                } else {
+                                    life.values.localized_name.clone()
+                                },
+                                ..life.values
+                            };
+                            self.lives.push(RewardLife {
+                                end: RewardEnd::Renamed(at),
+                                values,
+                                ..*life
+                            });
                             life.first = at;
                         }
                         life.last = at;
@@ -136,11 +156,20 @@ pub(crate) fn merge(slot: &mut RewardWrite, edit: RewardWrite) {
     }
 }
 
+// The borrowed observations expire after each packet. Keep one contiguous
+// copy of the edits and sort only their windows. Each range is consumed once.
+struct Window {
+    at: RewardPosition,
+    capacity: u8,
+    edits: Range<usize>,
+}
+
 #[derive(Default)]
 pub(crate) struct Rewards {
     controllers: BTreeMap<u32, BTreeSet<u32>>,
     states: BTreeMap<u32, BTreeSet<u32>>,
-    windows: BTreeMap<u32, Vec<(RewardPosition, TrackedRewards)>>,
+    windows: BTreeMap<u32, Vec<Window>>,
+    writes: Vec<RewardWrite>,
 }
 
 impl Rewards {
@@ -198,10 +227,16 @@ impl Rewards {
                 packet_id: row.packet_id,
                 parent_row_ordinal: base + obs.fields.start as u64,
             };
+            let start = self.writes.len();
+            self.writes.extend_from_slice(&delta.writes);
             self.windows
                 .entry(row.actor_net_guid)
                 .or_default()
-                .push((pos, delta.clone()));
+                .push(Window {
+                    at: pos,
+                    capacity: delta.capacity,
+                    edits: start..self.writes.len(),
+                });
         }
         Ok(())
     }
@@ -239,8 +274,11 @@ impl Rewards {
             }
         }
         let mut actors: Vec<_> = std::mem::take(&mut self.windows).into_iter().collect();
-        actors.sort_unstable_by_key(|(_, windows)| windows[0].0.parent_row_ordinal);
-        let mut ledger = RewardLedger::default();
+        actors.sort_unstable_by_key(|(_, windows)| windows[0].at.parent_row_ordinal);
+        let mut ledger = RewardLedger {
+            lives: Vec::with_capacity(self.writes.len().min(2048)),
+            ..RewardLedger::default()
+        };
         for (info, windows) in actors {
             let linked = self.link(info);
             if let Some((player, true)) = linked {
@@ -248,7 +286,7 @@ impl Rewards {
                     ledger.verified.insert(info, player);
                 }
             }
-            ledger.fold(info, linked.map(|pair| pair.0), windows)?;
+            ledger.fold(info, linked.map(|pair| pair.0), windows, &mut self.writes)?;
         }
         if ledger.windows != counts.observed || ledger.windows != counts.decoded {
             return Err(MatchError::Incomplete);

@@ -296,3 +296,46 @@ fn checkpoint_clocks_are_checked_independently_and_cannot_initialize_main_builde
     assert_eq!(target.finish(&r).err(), Some(targets::Error::Clock));
     assert_eq!(r.non_finite_frame_times, 0);
 }
+
+#[test]
+fn empty_reward_capture_is_distinct_from_missing_capture_even_without_actors() {
+    let mut r = summary(Routes::GAMEPLAY);
+    let mut good = MatchBuilder::default();
+    good.observe(&ReplayEvent::Metadata(&r.metadata)).unwrap();
+    let fields = [
+        field(2, "/unrelated", 0, "", 0),
+        field(2, "/unrelated", 0, "subject", 0),
+        field(2, "/unrelated", 0, "Subjecx", 0),
+        field(2, "/unrelated", 0, &"S".repeat(64), 0),
+    ];
+    good.observe(&ReplayEvent::Records(ReplayRecords {
+        fields: &fields,
+        wire_routes: Routes::GAMEPLAY,
+        wire_values: Some(&[]),
+        ..Default::default()
+    }))
+    .unwrap();
+    count(&mut r, &fields, &[], &[]);
+    assert_eq!(good.finish(&r).unwrap().rewards.unwrap().windows, 0);
+
+    let conflict = [subject(2, 'a'), subject(2, 'b')];
+    for (fields, error) in [
+        (&[][..], MatchError::Incomplete),
+        (&conflict[..], MatchError::Roster(RosterError::Conflict)),
+    ] {
+        let mut missing = MatchBuilder::default();
+        missing
+            .observe(&ReplayEvent::Metadata(&r.metadata))
+            .unwrap();
+        assert_eq!(
+            missing.observe(&ReplayEvent::Records(ReplayRecords {
+                fields,
+                wire_routes: Routes::GAMEPLAY,
+                wire_values: None,
+                ..Default::default()
+            })),
+            Err(error)
+        );
+        assert_eq!(missing.finish(&r), Err(error));
+    }
+}

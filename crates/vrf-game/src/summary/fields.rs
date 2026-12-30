@@ -1,9 +1,9 @@
 #![forbid(unsafe_code)]
 
 //! A single lookup selects the owning projection before it validates the
-//! declaration and payload. The length mask comes from the same spellings.
-//! In particular, most expanded array members can be skipped without loading
-//! the heap-allocated name. A parent examines its own contiguous children.
+//! declaration and payload. A length mask per initial byte rejects unrelated
+//! names before the exact comparisons. Both stages use the same spellings.
+//! A parent examines its own contiguous children.
 use crate::{
     rounds::{Marker, RoundField},
     spike_summary::SpikeField,
@@ -25,11 +25,22 @@ macro_rules! fields {
     ($($name:literal => $target:expr),+ $(,)?) => {
         #[inline]
         pub(super) fn classify(name: &str) -> Option<Target> {
-            const LENGTHS: u64 = 0 $(| (1 << $name.len()))+;
+            const LENGTHS: [u64; 256] = {
+                let mut masks = [0; 256];
+                $(masks[$name.as_bytes()[0] as usize] |= 1 << $name.len();)+
+                masks
+            };
             let width = name.len();
-            if width >= u64::BITS as usize || LENGTHS & (1 << width) == 0 {
+            if width >= u64::BITS as usize
+                || LENGTHS[*name.as_bytes().first()? as usize] & (1 << width) == 0
+            {
                 return None;
             }
+            exact(name)
+        }
+
+        #[inline(never)]
+        fn exact(name: &str) -> Option<Target> {
             match name {
                 $($name => Some($target),)+
                 _ => None,

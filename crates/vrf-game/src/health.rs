@@ -180,13 +180,13 @@ impl Builder {
                 self.history.coverage.wire.routes = Routes::only(Self::WIRE_ROUTES);
             }
             if let ReplayEvent::Records(rows) = event {
-                self.accept(*rows)?;
+                self.accept(rows)?;
             }
             Ok(())
         })
     }
 
-    fn accept(&mut self, rows: ReplayRecords<'_>) -> Result<(), Error> {
+    fn accept(&mut self, rows: &ReplayRecords<'_>) -> Result<(), Error> {
         if !Self::WIRE_ROUTES
             .iter()
             .all(|&r| rows.wire_routes.contains(r))
@@ -206,8 +206,8 @@ impl Builder {
                 return Err(Error::Incomplete);
             }
         }
-        for actor in rows.actors {
-            self.actors.observe(actor, |_| true);
+        if !rows.actors.is_empty() {
+            self.actors.observe_all(rows.actors);
         }
         let next = self
             .fields

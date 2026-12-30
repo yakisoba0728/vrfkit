@@ -92,10 +92,11 @@ pub(crate) struct Stream {
 }
 
 impl Stream {
+    #[inline]
     pub fn record(&mut self, rows: ReplayRecords<'_>) -> Option<u64> {
         let first = self.order.record(rows)?;
-        for row in rows.actors {
-            self.actors.observe(row, |_| true);
+        if !rows.actors.is_empty() {
+            self.actors.observe_all(rows.actors);
         }
         Some(first)
     }
