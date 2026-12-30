@@ -38,6 +38,7 @@ fn receipt_sizes_and_table_bytes_match_in_both_modes() {
     let request = ExportRequest::new(&file, &first).with_checkpoints(true);
     let receipt: ExportReceipt = publish(request).unwrap();
     assert_eq!(receipt.destination, first);
+    assert!(receipt.retained_backup.is_none());
     assert_eq!(
         (receipt.replay_data_chunks, receipt.checkpoint_chunks),
         (1, 1)
@@ -94,6 +95,41 @@ fn receipt_sizes_and_table_bytes_match_in_both_modes() {
         );
     }
     assert_eq!(primary, other);
+}
+
+#[cfg(unix)]
+#[test]
+fn quiet_publish_reports_a_backup_that_cannot_be_removed() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = TestDir::temp();
+    let file = replay(&root);
+    let dir = root.join("tables");
+    let request = ExportRequest::new(&file, &dir);
+    publish(request).unwrap();
+    let original = fs::read(dir.join(MANIFEST)).unwrap();
+    let original_mode = fs::metadata(&dir).unwrap().permissions();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+    // Privileged CI can remove files in a read-only directory. The separate
+    // late-foreign-entry test injects a cleanup refusal on every platform.
+    let probe = dir.join("probe");
+    let privileged = fs::write(&probe, []).is_ok();
+    if privileged {
+        fs::remove_file(probe).unwrap();
+    }
+    let receipt = publish(request.with_checkpoints(true)).unwrap();
+    let mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+    fs::set_permissions(&dir, original_mode.clone()).unwrap();
+    if let Some(backup) = receipt.retained_backup {
+        fs::set_permissions(&backup, original_mode).unwrap();
+        assert_eq!(fs::read(backup.join(MANIFEST)).unwrap(), original);
+        assert_outputs(&backup, false);
+        assert!(!privileged);
+    } else {
+        assert!(privileged);
+    }
+    assert_eq!(mode, 0o555);
+    assert_outputs(&dir, true);
 }
 
 #[test]

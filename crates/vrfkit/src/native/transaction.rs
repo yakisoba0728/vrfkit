@@ -95,9 +95,11 @@ impl Transaction {
         fs::create_dir_all(containing).map_err(|e| at(containing, e))?;
         direct(&dest)?;
         let parent_id = Identity::directory(containing)?;
+        #[cfg(unix)]
+        let dest = siblings::anchor(containing, parent_id)?.join(name);
         let prior = Prior::inspect(&dest, input)?;
         siblings::scan(&dest, name, prior.is_none(), err);
-        parent_id.verify(containing)?;
+        parent_id.verify(parent(&dest))?;
         let stage = siblings::stage(&dest, name, prior.is_some()).map_err(|e| {
             io::Error::new(
                 e.kind(),
@@ -194,7 +196,7 @@ impl Transaction {
         self,
         request: ExportRequest<'_>,
         err: &mut dyn Write,
-    ) -> Result<(), CommandError> {
+    ) -> Result<Option<PathBuf>, CommandError> {
         self.commit_with(request, err, move_dir, sync_dir)
     }
 
@@ -204,7 +206,7 @@ impl Transaction {
         err: &mut dyn Write,
         mut rename: impl FnMut(&Path, &Path) -> io::Result<()>,
         mut sync: impl FnMut(&Path) -> io::Result<()>,
-    ) -> Result<(), CommandError> {
+    ) -> Result<Option<PathBuf>, CommandError> {
         if let Err(error) = request.check() {
             self.discard(err);
             return Err(error);
@@ -213,14 +215,14 @@ impl Transaction {
         self.cleanup = false;
         let published = self.install(request, &mut rename, &mut sync);
         match published {
-            Ok(Some(backup)) => self.release_backup(&backup, err, &mut sync),
-            Ok(None) => {}
+            Ok(Some(backup)) => Ok(self.release_backup(backup, err, &mut sync)),
+            Ok(None) => Ok(None),
             Err(CommandError::Io(error)) if exists(&self.stage).unwrap_or(true) => {
-                return Err(io::Error::new(
+                Err(io::Error::new(
                     error.kind(),
                     format!("{error}; completed export kept at {}", self.stage.display()),
                 )
-                .into());
+                .into())
             }
             Err(error) => {
                 // A late cancellation still discards the newly built tables.
@@ -228,10 +230,9 @@ impl Transaction {
                     self.cleanup = true;
                     self.discard(err);
                 }
-                return Err(error);
+                Err(error)
             }
         }
-        Ok(())
     }
 
     fn install(
@@ -373,15 +374,15 @@ impl Transaction {
 
     fn release_backup(
         &self,
-        backup: &Path,
+        backup: PathBuf,
         err: &mut dyn Write,
         sync: &mut impl FnMut(&Path) -> io::Result<()>,
-    ) {
-        let Some(old) = &self.prior else { return };
+    ) -> Option<PathBuf> {
+        let old = self.prior.as_ref()?;
         let remove = || {
             self.parent_id.verify(parent(&self.dest))?;
-            old.verify(backup)?;
-            old.contents.remove(backup)
+            old.verify(&backup)?;
+            old.contents.remove(&backup)
         };
         if let Err(e) = remove() {
             warn(
@@ -391,12 +392,15 @@ impl Transaction {
                     backup.display()
                 ),
             );
-        } else if let Err(e) = sync(parent(&self.dest)) {
+            return Some(backup);
+        }
+        if let Err(e) = sync(parent(&self.dest)) {
             warn(
                 err,
                 format!("export published, but backup removal could not be synced: {e}"),
             );
         }
+        None
     }
 }
 

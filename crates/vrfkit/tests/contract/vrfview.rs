@@ -172,6 +172,38 @@ mod cli_contract {
     }
 
     #[test]
+    fn stdout_reports_a_broken_pipe_without_writer_or_path_details() {
+        use std::io::{self, Write};
+        struct Closed;
+        impl Write for Closed {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "private-output"))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let dir = TestDir::temp();
+        let replay = input(&dir);
+        let args = argv(&["vrfview", "--", name(&replay)]);
+        let error = cli::run(&args, &mut Closed, &mut Vec::new()).unwrap_err();
+        assert_eq!(error.terminal_message(), "I/O error: Broken pipe");
+        assert!(!format!("{error:?}").contains("private-output"));
+        #[cfg(unix)]
+        {
+            let (mut writer, reader) = std::os::unix::net::UnixStream::pair().unwrap();
+            drop(reader);
+            let error = cli::run(&args, &mut writer, &mut Vec::new()).unwrap_err();
+            let vrfkit::CommandError::Io(error) = error else {
+                panic!()
+            };
+            assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+            assert!(error.raw_os_error().is_some());
+            assert!(!error.to_string().contains("private-input"));
+        }
+    }
+
+    #[test]
     fn completed_document_flush_errors_are_returned() {
         struct RefuseFlush;
         impl std::io::Write for RefuseFlush {

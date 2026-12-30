@@ -102,6 +102,9 @@ impl<'a> ExportRequest<'a> {
 #[non_exhaustive]
 pub struct ExportReceipt {
     pub destination: PathBuf,
+    /// Prior output left after publication because cleanup failed. Inspect
+    /// the directory before removal, as cleanup may have removed some files.
+    pub retained_backup: Option<PathBuf>,
     pub tables: TableStats,
     pub replay_data_chunks: u64,
     pub checkpoint_chunks: u64,
@@ -131,7 +134,7 @@ impl ExportReceipt {
 /// ```
 pub fn publish(request: ExportRequest<'_>) -> Result<ExportReceipt, CommandError> {
     if request.progress {
-        publish_to(request, &mut io::stderr().lock())
+        publish_to(request, &mut io::stderr())
     } else {
         publish_to(request, &mut io::sink())
     }
@@ -176,12 +179,13 @@ pub(crate) fn publish_to(
         }
     };
     let dropped = txn.dropped_tables(request.checkpoints);
-    txn.commit(request, err)?;
+    let retained_backup = txn.commit(request, err)?;
     request.stage(err, "complete");
     let _ = summary::print(err, request.destination, &written, &dropped);
     let main = &written.main;
     Ok(ExportReceipt {
         destination: request.destination.to_owned(),
+        retained_backup,
         replay_data_chunks: main.replay_data_chunks,
         checkpoint_chunks: written.saved.as_ref().map_or(0, |s| s.chunks),
         verdict: vrf_engine::verdict_from_stats(&main.net, main.replay_data_trailing_bytes),

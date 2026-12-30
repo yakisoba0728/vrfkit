@@ -45,6 +45,18 @@ pub enum CommandError {
 }
 
 impl CommandError {
+    // Process stdout has no file path. Keep system diagnostics, but never
+    // expose arbitrary text from a caller-supplied writer.
+    #[cfg(feature = "export")]
+    pub(crate) fn stdout(error: io::Error) -> Self {
+        let kind = error.kind();
+        Self::Io(match error.raw_os_error() {
+            Some(code) => io::Error::from_raw_os_error(code),
+            None if kind == io::ErrorKind::BrokenPipe => io::Error::new(kind, "Broken pipe"),
+            None => kind.into(),
+        })
+    }
+
     /// Preserve trusted multiline usage text. All other dynamic content is
     /// escaped for a single terminal line, including direction controls.
     pub fn terminal_message(&self) -> Cow<'_, str> {

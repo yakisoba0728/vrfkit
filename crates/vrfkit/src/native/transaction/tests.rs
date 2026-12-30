@@ -7,10 +7,13 @@ use vrf_testkit::TestDir;
 const OLD: &[u8] = br#"{"source_file":"synthetic","source_size_bytes":0,"replay_build":"test","quality":{"movement_rows":0},"net_field_export_groups":[]}"#;
 
 fn setup(root: &TestDir) -> (PathBuf, PathBuf, Transaction) {
+    setup_with(root, root.join("out"))
+}
+
+fn setup_with(root: &TestDir, dest: PathBuf) -> (PathBuf, PathBuf, Transaction) {
     let source = root.join("input");
-    let dest = root.join("out");
     fs::write(&source, b"input").unwrap();
-    fs::create_dir(&dest).unwrap();
+    fs::create_dir(root.join("out")).unwrap();
     fs::write(dest.join(MANIFEST), OLD).unwrap();
     let mut tx = Transaction::begin(&dest, &source, &mut Vec::new()).unwrap();
     for name in MAIN_TABLES {
@@ -18,6 +21,76 @@ fn setup(root: &TestDir) -> (PathBuf, PathBuf, Transaction) {
     }
     tx.table(MANIFEST).unwrap().write_all(b"completed").unwrap();
     (source, dest, tx)
+}
+
+#[cfg(unix)]
+#[test]
+fn rename_and_rollback_survive_a_parent_that_traverses_the_output() {
+    for fail_install in [false, true] {
+        let root = TestDir::temp();
+        let (src, dest, tx) = setup_with(&root, root.join("out/../out"));
+        let stage = tx.path().to_owned();
+        let resolved = root.join("out").canonicalize().unwrap();
+        assert_eq!(tx.dest, resolved);
+        assert_eq!(stage.parent(), resolved.parent());
+        let mut calls = 0;
+        let result = tx.commit_with(
+            ExportRequest::new(&src, &dest),
+            &mut Vec::new(),
+            |from, to| {
+                calls += 1;
+                if fail_install && calls == 2 {
+                    return Err(ErrorKind::PermissionDenied.into());
+                }
+                fs::rename(from, to)
+            },
+            sync_dir,
+        );
+        if fail_install {
+            let reason = result.unwrap_err().to_string();
+            assert!(reason.contains(&format!("restored to {}", resolved.display())));
+            assert!(reason.ends_with(&format!("kept at {}", stage.display())));
+            assert_eq!(calls, 3);
+            assert_eq!(contents(&resolved), OLD);
+            assert_eq!(contents(&stage), b"completed");
+        } else {
+            assert_eq!(result.unwrap(), None);
+            assert_eq!(calls, 2);
+            assert_eq!(contents(&resolved), b"completed");
+            assert!(!stage.exists());
+        }
+    }
+}
+
+#[test]
+fn only_a_post_close_directory_entry_can_complete_a_staged_writer() {
+    let root = TestDir::temp();
+    let mut writers = Writers::default();
+    let mut sink = writers.create(&root, MANIFEST).unwrap();
+    sink.write_all(OLD).unwrap();
+    sink.flush().unwrap();
+    assert!(
+        writers
+            .verify(&Inventory::read(&root).unwrap(), &root)
+            .is_err()
+    );
+    drop(sink);
+    writers
+        .verify(&Inventory::read(&root).unwrap(), &root)
+        .unwrap();
+
+    // Even restoring the very same file cannot supply a missing close stamp.
+    let path = root.join(MAIN_TABLES[0]);
+    let moved = root.join("moved");
+    let sink = writers.create(&root, MAIN_TABLES[0]).unwrap();
+    fs::rename(&path, &moved).unwrap();
+    drop(sink);
+    fs::rename(&moved, &path).unwrap();
+    assert!(
+        writers
+            .verify(&Inventory::read(&root).unwrap(), &root)
+            .is_err()
+    );
 }
 
 fn contents(dir: &Path) -> Vec<u8> {
@@ -430,21 +503,23 @@ fn late_foreign_entries_are_never_deleted_on_success_or_abort() {
     let stage = tx.path().to_owned();
     let mut backup = PathBuf::new();
     let mut err = Vec::new();
-    tx.commit_with(
-        ExportRequest::new(&src, &dest),
-        &mut err,
-        |a, b| {
-            fs::rename(a, b)?;
-            if a == dest {
-                backup = b.to_owned();
-            } else if a == stage {
-                fs::write(backup.join("keep"), b"note")?;
-            }
-            Ok(())
-        },
-        sync_dir,
-    )
-    .unwrap();
+    let retained = tx
+        .commit_with(
+            ExportRequest::new(&src, &dest),
+            &mut err,
+            |a, b| {
+                fs::rename(a, b)?;
+                if a == dest {
+                    backup = b.to_owned();
+                } else if a == stage {
+                    fs::write(backup.join("keep"), b"note")?;
+                }
+                Ok(())
+            },
+            sync_dir,
+        )
+        .unwrap();
+    assert_eq!(retained.as_ref(), Some(&backup));
     assert_eq!(contents(&dest), b"completed");
     assert_eq!(contents(&backup), OLD);
     assert_eq!(fs::read(backup.join("keep")).unwrap(), b"note");

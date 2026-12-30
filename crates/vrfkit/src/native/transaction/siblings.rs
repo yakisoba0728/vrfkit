@@ -15,6 +15,16 @@ use vrf_export::MANIFEST;
 const LIMIT: usize = 206;
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
+// An accepted parent such as out/.. must still resolve while out is
+// temporarily renamed. Anchor every sibling under the same verified path.
+#[cfg(unix)]
+pub(super) fn anchor(dir: &Path, id: super::Identity) -> io::Result<PathBuf> {
+    let resolved = fs::canonicalize(dir).map_err(|e| at(dir, e))?;
+    super::direct(&resolved)?;
+    id.verify(&resolved)?;
+    Ok(resolved)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Kind {
     Stage,
