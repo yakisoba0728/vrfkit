@@ -3,11 +3,14 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
-from tests.support.evidence import Window, delta, field, packed
+from tests.support.evidence import Window, actor, delta, export, field, packed, ref
 from tests.support.isolated import typed
+from tests.support.match import CACHE, declarations
 from tests.support.projectiles import PATH, STOP, motion, projectile_export
-from vrfkit_tools.extract.projectile_contacts import build
+from vrfkit_tools.extract.projectile_contacts import HOOK, WARNING, build
+from vrfkit_tools.parquet import projectile_forecast as hook
 from vrfkit_tools.parquet.check_checksum_types import (
     chain_checksum, compatible_checksum, compatible_enum_checksum, implied_parent, repeated_array_element,
 )
@@ -23,7 +26,7 @@ class Projectiles(unittest.TestCase):
     def setUp(self):
         reserve = TemporaryDirectory()
         self.addCleanup(reserve.cleanup)
-        self.root = Path(reserve.name) / "raw"
+        self.root = Path(reserve.name).resolve() / "raw"
 
     def test_earlier_exports_and_contradictory_children(self):
         for kind in ("verified", "absent", "invalid"):
@@ -72,6 +75,75 @@ assert bridge.STOP == 'MulticastStopProjectile'
         self.assertEqual(len(validate(root, [dict(rule, checksum=1)])["missing"]), 1)
         with self.assertRaisesRegex(InputError, "overlapping"):
             check_specifications([rule, {k: v for k, v in rule.items() if k != "checksum"}])
+
+
+class HookForecastTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve() / "hook"
+        # Use synthetic generated names and their two independent parent checksums.
+        members, nested, direct = [], {0: ("Trajectory Segment Data", 2444458738)}, {}
+        for i, (prefix, kind, _, _) in enumerate(hook._MEMBERS):
+            label = prefix + f"{i:032X}"
+            a = compatible_checksum(label, kind, parent=1119986117)
+            b = compatible_checksum(label, kind, parent=443358081)
+            members.append((prefix, kind, a, b))
+            nested[i + 1], direct[i] = (label, a), (label, b)
+        self.enterContext(patch.object(hook, "_MEMBERS", members))
+        self.groups = {
+            HOOK: {16: (hook.WARNINGS, 2680460988), 17: (hook.WARNINGS, 726413001)},
+            HOOK + CACHE: {2: (hook.FORECAST, 1352128170)}, HOOK + ":" + hook.FORECAST: nested,
+            WARNING + CACHE: {0: (hook.INITIALIZE, 4102054705)}, WARNING + ":" + hook.INITIALIZE: direct,
+        }
+        self.parts = [packed("3d", 1, 2, 3), packed("3d", 4, 5, 6), packed("3d", 0, 1, 0),
+                      packed("f", 0), packed("f", 9), (b"\0", 1), (b"\1", 1), (b"\1", 1)]
+        self.links = field(hook.WARNINGS, 100, 200, group=HOOK, handle=16, checksum=2680460988,
+                           bits=delta((0, [(17, ref(300))])))
+        self.init = [field(hook.INITIALIZE + "." + name, 100, 300, group=WARNING + CACHE,
+                           bits=self.parts[i], checksum=crc) for i, (name, crc) in direct.items()]
+
+    def call(self, *parts):
+        payload = delta(*((i, list(enumerate(segment, 1))) for i, segment in enumerate(parts or (self.parts,))))
+        return field(hook.SEGMENTS, 100, 200, group=HOOK + CACHE, handle=2, checksum=2444458738, bits=payload)
+
+    def read(self, rows):
+        actors = [actor(200, HOOK), actor(300, WARNING), actor(302, WARNING)]
+        return build(export(self.root, manifest=declarations(self.groups), actors=actors, fields=rows),
+                     with_placements=False)
+
+    def test_confirmed_hook_preserves_all_members_and_flags(self):
+        report = self.read([self.links, self.call(), *self.init])
+        self.assertFalse(report.refused)
+        forecast, = report.forecasts
+        self.assertEqual(forecast.segments, (((1., 2., 3.), (4., 5., 6.), (0., 1., 0.), 0., 9., False, True, True),))
+        self.assertEqual((forecast.references.row, forecast.at.row, forecast.warnings[0].row), (0, 1, 2))
+
+    def test_unconfirmed_warnings_do_not_discard_segments(self):
+        other = [dict(row, actor_net_guid=302, channel_index=151) for row in self.init]
+        changed = self.init.copy()
+        changed[3] = dict(changed[3], raw_bits=packed("f", -0.)[0])
+        for rows in ([], other, changed, self.init * 2, self.init[:-1]):
+            with self.subTest(rows=len(rows)):
+                forecast, = self.read([self.links, self.call(), *rows]).forecasts
+                self.assertEqual(forecast.warnings, (None,))
+                self.assertEqual(forecast.segments[0][-3:], (False, True, True))
+        for rows in ([self.call()], [self.call(), self.links], [self.links, self.links, self.call()],
+                     [self.links, self.call(self.parts, self.parts)]):
+            forecast, = self.read([*rows, *self.init]).forecasts
+            self.assertIsNone(forecast.references)
+            self.assertEqual(forecast.warnings, (None,) * len(forecast.segments))
+
+    def test_invalid_segments_and_declarations_are_refused(self):
+        for i, invalid in ((0, (bytes(24), 191)), (2, packed("3d", 0, float("inf"), 0)),
+                           (3, packed("f", float("nan"))), (4, packed("d", 1.)), (5, (b"\x02", 2))):
+            parts = self.parts.copy()
+            parts[i] = invalid
+            with self.subTest(i=i):
+                result = self.read([self.links, self.call(parts)])
+                self.assertFalse(result.forecasts)
+                self.assertEqual(result.refused[0].role, hook.SEGMENTS)
+        nested = self.groups[HOOK + ":" + hook.FORECAST]
+        nested[1] = nested[1][0], nested[2][1]
+        self.assertEqual(self.read([self.call()]).refused[0].reason, "segment_declaration")
 
 
 class Types(unittest.TestCase):
