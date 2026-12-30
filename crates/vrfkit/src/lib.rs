@@ -45,11 +45,12 @@ pub use vrf_decode::{
     BuildId, Counts, MovementMode, Observation, OverlayErrorRow, Route, Routes, wire,
 };
 pub use vrf_engine::{
-    CheckpointEvent, CheckpointMetadata, CheckpointMode, CheckpointStats, CheckpointSummary,
-    CheckpointTotals, DecodeStats, Decoded, DiagnosticSummary, PlayerIdentity, ReadOptions,
-    RecordOrder, RecordSink, ReplayEvent, ReplayReader, ReplayRecords, ReplaySummary,
-    ReplayVisitor, SchemaStats, ValidationSummary, Verdict as ValidationVerdict,
-    may_follow_rpc_params,
+    ActorListComparator, ActorListComparison, ActorListHistory, ActorListState,
+    CheckpointComparator, CheckpointComparison, CheckpointEvent, CheckpointMetadata,
+    CheckpointMode, CheckpointStats, CheckpointSummary, CheckpointTotals, ComparisonError,
+    DecodeStats, Decoded, DiagnosticSummary, PlayerIdentity, ReadOptions, RecordOrder, RecordSink,
+    ReplayEvent, ReplayReader, ReplayRecords, ReplaySummary, ReplayVisitor, SchemaStats,
+    ValidationSummary, Verdict as ValidationVerdict, may_follow_rpc_params,
 };
 pub use vrf_net::{FrameSkips, FrameTimeRange, FramingResiduals, NetStats};
 pub use vrf_records::{
