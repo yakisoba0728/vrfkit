@@ -54,6 +54,7 @@ struct Short {
     bytes: Cursor<Vec<u8>>,
     interrupt: bool,
     longest_request: usize,
+    fail_at: Option<u64>,
 }
 
 impl Short {
@@ -62,6 +63,7 @@ impl Short {
             bytes: Cursor::new(bytes.to_vec()),
             interrupt: true,
             longest_request: 0,
+            fail_at: None,
         }
     }
 }
@@ -69,12 +71,39 @@ impl Short {
 impl Read for Short {
     fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
         self.longest_request = self.longest_request.max(dst.len());
+        if self.fail_at.is_some_and(|pos| self.bytes.position() >= pos) {
+            return Err(io::ErrorKind::Other.into());
+        }
         if std::mem::take(&mut self.interrupt) {
             return Err(io::ErrorKind::Interrupted.into());
         }
         let len = dst.len().min(3);
         self.bytes.read(&mut dst[..len])
     }
+}
+
+#[test]
+fn count_only_event_reads_are_bounded_and_observe_body_errors() {
+    let mut replay = Replay::stored(BUILD);
+    replay.push_chunk(3, &vec![0xa5; 64 * 1024 + 7]);
+    let bytes = replay.finish();
+    let engine = reader();
+    let mut input = Short::new(&bytes);
+    let diag = engine.diagnose_seek(&mut input, false).unwrap();
+    assert_eq!(diag.event_chunks, 1);
+    assert_eq!(input.bytes.position(), bytes.len() as u64);
+    assert!(input.longest_request <= 8192);
+    input.fail_at = Some(bytes.len() as u64 - 100);
+    input.bytes.set_position(0);
+    assert!(matches!(
+        engine.validate_seek(&mut input),
+        Err(Fault::Io(_))
+    ));
+    input.bytes.set_position(0);
+    assert!(matches!(
+        engine.diagnose_seek(&mut input, false),
+        Err(Fault::Io(_))
+    ));
 }
 
 impl Seek for Short {

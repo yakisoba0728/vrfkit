@@ -283,6 +283,145 @@ fn diagnostic_prefetch_keeps_physical_order_for_checkpoint_errors() {
     }
 }
 
+const LARGE_PARAMETER_BITS: usize = 64 * 1024 * 8 + 5;
+
+fn movement_stream() -> Vec<u8> {
+    use vrf_testkit::{
+        BitWrite,
+        movement::{self, Move, SLOTS, Update},
+        schema::export_field_with_checksum,
+    };
+    let actor = Actor::new(BUILD, 2, 4);
+    let update = Update::new(38, [Move::new(1000, [0., 1., 0.], 121)]);
+    let args = movement::rpc(1, &[(0, update)], Some(false));
+    let mut partial = args[..args.len() - 8].to_vec();
+    partial.field(5, &[true, true, false]);
+    let block = actor.calls(SLOTS, &[(0, args)]);
+    let mut replay = Replay::stored(BUILD);
+    // Exercise the parallel schedule even with small synthetic frame bodies.
+    replay.push_chunk(1337, &vec![0; 1 << 20]);
+    let mut frame = Frame::new(1.);
+    frame
+        .schema(&movement::schema(7, 3))
+        .bunch(movement::opening(actor, 3, partial));
+    for _ in 0..780 {
+        frame.bunch(actor.update(block.clone()));
+    }
+    // One assembled, unaligned call exceeds the batch byte budget. It must
+    // be processed alone and leave the next declaration check in order.
+    let wide = vrf_testkit::replication::layout(&[(5, vec![true; LARGE_PARAMETER_BITS])]);
+    let parts = actor
+        .update(actor.calls(SLOTS, &[(0, wide)]))
+        .fragments(1024);
+    for part in parts {
+        frame.packet(part.packet());
+    }
+    replay.data(0, 1000, &frame.encode());
+    for (i, crc) in [10, 639_077_222].into_iter().enumerate() {
+        let mut frame = Frame::new(2.);
+        frame
+            .commands
+            .push(export_field_with_checksum(8, 3, "ComponentDataStream", crc));
+        frame.bunch(actor.update(block.clone()));
+        replay.data(1000 + i as u32, 1001 + i as u32, &frame.encode());
+    }
+    replay.finish()
+}
+
+#[test]
+fn table_movement_rows_and_raw_markers_match_the_record_visitor() {
+    use vrf_engine::MovementMode;
+    let data = movement_stream();
+    let dir = TestDir::temp();
+    let path = dir.join("synthetic.vrf");
+    fs::write(&path, &data).unwrap();
+    let mut moves = Vec::new();
+    let mut fields = Vec::new();
+    let options = ReadOptions::default()
+        .with_serial(true)
+        .with_movement(MovementMode::RowsWithWire);
+    let summary = ReplayReader::new(options)
+        .read(&data, &mut |event: ReplayEvent<'_>| {
+            if let ReplayEvent::Records(rows) = event {
+                moves.extend_from_slice(rows.movement);
+                fields.extend_from_slice(rows.fields);
+            }
+            Ok::<_, ()>(())
+        })
+        .unwrap();
+    assert!(!moves.is_empty());
+    assert!(fields.iter().any(|f| f.raw_bits.is_none()));
+    assert!(
+        fields
+            .iter()
+            .any(|f| f.raw_bits.as_ref().is_some_and(|b| b.len() > 64 * 1024))
+    );
+    // Table readers always emit main movements, regardless of the visitor's
+    // request for counts or a separate wire plane.
+    let mut actual_moves = Vec::new();
+    let mut actual_fields = Vec::new();
+    let stats = ReplayFile::open(&path)
+        .unwrap()
+        .write_main(
+            ReadOptions::default().with_movement(MovementMode::Counts),
+            |event| {
+                if let TableEvent::Records(rows) = event {
+                    actual_moves.append(rows.movement);
+                    actual_fields.append(rows.fields);
+                }
+                Ok::<_, ()>(())
+            },
+            |_, _| Ok(()),
+        )
+        .unwrap();
+    assert_eq!(stats.movement_rows, summary.movement_rows);
+    assert_eq!(stats.sink, summary.decode);
+    assert_eq!(actual_moves, moves);
+    assert_eq!(actual_fields, fields);
+}
+
+#[test]
+fn batched_movement_counts_follow_declarations_and_keep_the_first_error() {
+    let data = movement_stream();
+    let serial = ReplayReader::new(ReadOptions::default().with_serial(true))
+        .diagnose(&data, false)
+        .unwrap();
+    assert_eq!(serial.sink_main.movement_component_streams, 782);
+    assert_eq!(serial.sink_main.movement_rpc_errors, 2);
+    assert_eq!(
+        serial.sink_main.movement_skipped_property_bits,
+        LARGE_PARAMETER_BITS as u64 + 3
+    );
+    assert!(
+        serial
+            .sink_main
+            .movement_first_error
+            .as_deref()
+            .unwrap()
+            .contains("one RPC batch")
+    );
+    let dir = TestDir::temp();
+    let path = dir.join("synthetic.vrf");
+    fs::write(&path, &data).unwrap();
+    for parallel in [
+        reader().diagnose(&data, false).unwrap(),
+        reader().diagnose(&data, true).unwrap(),
+        reader().diagnose_path(path, false).unwrap(),
+    ] {
+        assert_eq!(parallel.sink_main, serial.sink_main);
+        assert_eq!(parallel.net_main.counters(), serial.net_main.counters());
+    }
+    // The inflate and movement workers must both terminate if the next
+    // body is truncated while a batch is in flight.
+    let mut truncated = data;
+    truncated.extend_from_slice(&[1, 0, 0, 0, 16, 0, 0, 0, 1]);
+    let expected = ReplayReader::new(ReadOptions::default().with_serial(true))
+        .diagnose(&truncated, true)
+        .unwrap_err();
+    let actual = reader().diagnose(&truncated, true).unwrap_err();
+    assert_eq!(actual.to_string(), expected.to_string());
+}
+
 #[test]
 fn malformed_checkpoint_and_changed_file_do_not_poison_other_index_entries() {
     let dir = TestDir::temp();

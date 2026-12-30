@@ -3,6 +3,8 @@
 //! Stable read-only files and bounded native decompression. The caller's
 //! visitor always runs on the calling thread and need not be Send.
 
+pub(crate) mod movement;
+
 use crate::packet::{Buffers, Mode};
 use crate::source::{Source, seek_to};
 use crate::walk::{Job, Outcome, Prefetch, Progress, SnapshotPass, Target, structural};
@@ -14,6 +16,7 @@ use crate::{
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::sync_channel;
 use std::thread;
@@ -58,7 +61,9 @@ impl ReplayReader {
 /// A fixed extent with the cursor immediately after the preamble. Keep the
 /// file unchanged until all walks, including reopened cursors, complete.
 pub struct ReplayFile {
-    pub(crate) metadata: Preamble,
+    // Reopened cursors share immutable header extensions until a summary
+    // needs ownership. A checkpoint-only pass never materializes a copy.
+    pub(crate) metadata: Arc<Preamble>,
     pub(crate) file: File,
     pub(crate) len: u64,
     path: PathBuf,
@@ -92,7 +97,7 @@ impl ReplayFile {
         let (mut file, len) = open_file(&path)?;
         let metadata = read_preamble_seek(&mut file)?;
         Ok(Self {
-            metadata,
+            metadata: Arc::new(metadata),
             file,
             len,
             path,
@@ -227,7 +232,7 @@ impl From<Outcome> for MainStats {
     fn from(out: Outcome) -> Self {
         let main = out.main;
         Self {
-            metadata: out.metadata,
+            metadata: Arc::unwrap_or_clone(out.metadata),
             file_size: out.len,
             packets: main.packets,
             frames: main.frames,
@@ -338,7 +343,7 @@ pub(crate) fn schedule<E>(
     let cancelled = AtomicBool::new(false);
     thread::scope(|scope| {
         let (tx, rx) = sync_channel(1);
-        let (resume, taken) = sync_channel(0);
+        let (resume, taken) = sync_channel(1);
         let stop = &cancelled;
         let worker = thread::Builder::new()
             .name("vrf-inflate".into())
@@ -353,6 +358,12 @@ pub(crate) fn schedule<E>(
                         let ready = match (kind, &mut snapshots, samples) {
                             (ChunkType::ReplayData, _, _) => {
                                 let trailing = source.data(size, context, &mut scratch)?;
+                                // A large chunk followed by smaller chunks should
+                                // not pin both high-water marks for the whole walk.
+                                // Keep some slack for normal size fluctuations.
+                                if scratch.capacity() - scratch.len() > 1 << 20 {
+                                    scratch.shrink_to(scratch.len() + (256 << 10));
+                                }
                                 Ready::Frames(std::mem::take(&mut scratch), trailing)
                             }
                             (ChunkType::Checkpoint, Some(pass), Some(retain)) => {
@@ -389,6 +400,13 @@ pub(crate) fn schedule<E>(
                 snapshots
             })?;
         let guard = Cancel(&cancelled);
+        // Counting moves inline is always available if the OS cannot
+        // provision another worker. The inflate thread takes priority.
+        let (movements, counter) = if samples.is_some() && len.saturating_sub(pos) > 1 << 20 {
+            movement::Queue::start(scope).ok().unzip()
+        } else {
+            (None, None)
+        };
         let receive = || {
             rx.recv()
                 .map_err(|_| io::Error::other("the decompression thread stopped"))?
@@ -414,13 +432,20 @@ pub(crate) fn schedule<E>(
             Some(Prefetch {
                 data: &data,
                 checkpoint: samples.map(|_| &checkpoint as &dyn Fn() -> Result<(), Fault>),
+                movements,
             }),
         );
         drop(guard);
         drop(resume);
         drop(rx);
         let joined = worker.join();
+        let counted = counter.map(thread::ScopedJoinHandle::join);
         let mut outcome = result?;
+        if let Some(totals) = counted {
+            let totals = totals.map_err(|_| io::Error::other("the movement thread stopped"))?;
+            outcome.main.moves += totals.moves;
+            outcome.main.decode.merge_from(&totals.stats);
+        }
         if let Some(pass) =
             joined.map_err(|_| io::Error::other("the decompression thread stopped"))?
         {

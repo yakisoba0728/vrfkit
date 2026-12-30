@@ -12,10 +12,6 @@ fn integer(n: impl Into<i64>) -> FieldValue {
     FieldValue::I64(n.into())
 }
 
-fn label(s: &str) -> FieldValue {
-    FieldValue::Str(s.into())
-}
-
 impl Decoder<'_> {
     pub(super) fn multi(&mut self, raw: &[u8], bits: u32) {
         let mut stats = ArrayDecodeStats::default();
@@ -50,6 +46,16 @@ impl Decoder<'_> {
     }
 
     fn results(&mut self, parent: &str, row: structs::RoundResult) {
+        let rows = self.mode.rows();
+        // A present enum still counts as a child in diagnostics, but it
+        // needs neither an owned label nor a formatted team prefix.
+        let label = |s: &str| {
+            if rows {
+                FieldValue::Str(s.into())
+            } else {
+                FieldValue::None
+            }
+        };
         let index = row.round_number;
         self.members(
             parent,
@@ -66,7 +72,11 @@ impl Decoder<'_> {
             ],
         );
         if let Some(teams) = row.team_results {
-            let prefix = format!("{parent}[{index}].TeamResults");
+            let prefix = if rows {
+                format!("{parent}[{index}].TeamResults")
+            } else {
+                String::new()
+            };
             for team in teams {
                 self.members(
                     &prefix,

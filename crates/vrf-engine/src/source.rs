@@ -15,6 +15,13 @@ use vrf_records::CheckpointIdentity;
 #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
 use std::fs::File;
 
+#[cfg(all(feature = "native", not(target_arch = "wasm32"), unix))]
+mod positioned;
+#[cfg(all(feature = "native", not(target_arch = "wasm32"), unix))]
+use positioned::FileCursor;
+#[cfg(all(feature = "native", not(target_arch = "wasm32"), not(unix)))]
+type FileCursor<'a> = &'a mut File;
+
 pub(crate) trait ReadSeek: Read + Seek {}
 impl<T: Read + Seek> ReadSeek for T {}
 
@@ -30,7 +37,7 @@ enum Input<'a> {
     Slice(&'a [u8]),
     Seek(&'a mut dyn ReadSeek),
     #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
-    File(&'a mut File),
+    File(FileCursor<'a>),
 }
 
 pub(crate) fn at_checkpoint(index: u32, id: Option<&str>, error: impl Into<Fault>) -> Fault {
@@ -109,6 +116,8 @@ impl<'a> Source<'a> {
 
     #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
     pub fn file(input: &'a mut File, len: u64, pos: u64) -> Self {
+        #[cfg(unix)]
+        let input = FileCursor::new(input, pos);
         Self::new(Input::File(input), len, pos)
     }
 
@@ -126,7 +135,7 @@ impl<'a> Source<'a> {
                 if remaining == 0 && file.metadata()?.len() != self.len {
                     return Err(io::Error::other("replay length changed while reading").into());
                 }
-                read_chunk_header(*file, remaining)?
+                read_chunk_header(file, remaining)?
             }
         };
         if let Some((kind, size)) = header {
@@ -146,7 +155,7 @@ impl<'a> Source<'a> {
             Input::Slice(_) => {}
             Input::Seek(input) => seek_to(*input, self.pos)?,
             #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
-            Input::File(file) => seek_to(*file, self.pos)?,
+            Input::File(file) => seek_to(file, self.pos)?,
         }
         Ok(())
     }
@@ -157,12 +166,33 @@ impl<'a> Source<'a> {
             Input::Slice(data) => return Ok(&data[end - size..end]),
             Input::Seek(input) => *input,
             #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
-            Input::File(file) => *file,
+            Input::File(file) => file,
         };
         size_limit(size)?;
         reserve(buf, size)?;
         input.read_exact(&mut buf[..size])?;
         Ok(&buf[..size])
+    }
+
+    /// Count-only readers still observe body I/O failures. Do not grow the
+    /// frame allocation just to discard an uninterpreted event.
+    pub fn discard_event(&mut self, size: usize, scratch: &mut Vec<u8>) -> Result<(), Fault> {
+        let input: &mut dyn ReadSeek = match &mut self.inner {
+            Input::Slice(_) => return Ok(()),
+            Input::Seek(input) => *input,
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Input::File(file) => file,
+        };
+        size_limit(size)?;
+        let window = size.min(8192);
+        reserve(scratch, window)?;
+        let mut left = size;
+        while left > 0 {
+            let n = left.min(window);
+            input.read_exact(&mut scratch[..n])?;
+            left -= n;
+        }
+        Ok(())
     }
 
     pub fn data(
@@ -184,7 +214,7 @@ impl<'a> Source<'a> {
                 inflate_seek(input, size, context, buf)?
             }
             #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
-            Input::File(file) => inflate_seek(*file, size, context, buf)?,
+            Input::File(file) => inflate_seek(file, size, context, buf)?,
         };
         Ok(info.trailing_bytes)
     }
@@ -215,7 +245,7 @@ impl<'a> Source<'a> {
             }
             Input::Seek(input) => *input,
             #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
-            Input::File(file) => *file,
+            Input::File(file) => file,
         };
         size_limit(size)?;
         let cp = read_checkpoint_header_with_id(&mut *input, size)

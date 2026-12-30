@@ -100,7 +100,11 @@ fn bounded_failure_keys_keep_existing_cells_and_limit_byte_samples() {
         assert_eq!(sample.payload_hex, "ff".repeat(MAX_SAMPLE_PAYLOAD_BYTES));
         assert_eq!(sample.record_offset, Some(0));
     }
-    assert_eq!(reader().validate(&data).unwrap().stream_failures.len(), 32);
+    let validation = reader().validate(&data).unwrap();
+    let rows = reader().read(&data, &mut accept).unwrap();
+    assert_eq!(validation.stream_failures.len(), 32);
+    assert_eq!(validation.stream_failures, rows.stream_failures);
+    assert_eq!(validation.network.counters(), rows.network.counters());
 }
 
 #[test]

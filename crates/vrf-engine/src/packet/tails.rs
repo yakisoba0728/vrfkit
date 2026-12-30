@@ -3,7 +3,7 @@
 //! A tail is a bounded subwindow of the property block. Only a complete
 //! single-call envelope from the measured component can replace the raw row.
 
-use super::{Decoder, Field, Raw};
+use super::{Decoder, FAILURE_LINES, Field, Mode, Raw};
 use vrf_base::{BitSpan, Cursor};
 use vrf_data::{GameplayEffectSource, Route};
 use vrf_decode::{
@@ -117,12 +117,12 @@ impl Decoder<'_> {
         failure: &StreamFailure,
         payload: BitSpan<'_>,
     ) {
-        if self.lines.len() < 32 {
+        if (FRAMING || self.mode == Mode::Records) && self.lines.len() < FAILURE_LINES {
             if FRAMING {
-                if let Some((ctx, header)) = self.pending_layout.take() {
+                if let Some(key) = self.pending_block.take() {
                     self.binding = self
                         .resolver
-                        .resolve(registry, &mut self.names, &ctx, &header)
+                        .resolve(registry, &mut self.names, key, Clone::clone)
                         .0;
                 }
             }
