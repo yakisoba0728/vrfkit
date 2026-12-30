@@ -493,6 +493,32 @@ fn other_decoders_keep_their_quantum_rules() {
 }
 
 #[test]
+fn terminal_distance_overflow_is_rejected_before_output_allocation() {
+    for method in [5, 11] {
+        let mut stream = vec![0x8c, method, 0x3f, 255, 0, 0];
+        // Every zero contributes 128 times the current scale. The final
+        // digit fits at its shift by itself, but overflows with the carry.
+        let mut shift = 15;
+        while shift + 7 < usize::BITS {
+            stream.push(0);
+            shift += 7;
+        }
+        stream.push(0x80 | (usize::MAX >> shift) as u8);
+        for _ in 1..16 {
+            stream.extend([0x7f, 255, 1]);
+        }
+        stream.extend(FILL.repeat(7));
+        let size = 8 * BLOCK;
+        let body = archive_bytes(size as u32, &stream);
+        let mut out = Vec::new();
+        let err = inflate(&body, InflateContext::checkpoint(true, false), &mut out).unwrap_err();
+        assert_eq!(out.capacity(), 0);
+        assert!(matches!(err, Error::OodleDecompression(msg) if msg.contains("distance overflow")));
+        check(&stream, size, Err("distance overflow"));
+    }
+}
+
+#[test]
 fn small_vendor_quanta_keep_their_own_stored_and_distance_framing() {
     for method in [5, 11] {
         let raw = [0x8c, method, 0xbf, 255, 1, 2, 3, 4];
