@@ -63,7 +63,7 @@ pub(super) enum Command<'a> {
 #[cfg(feature = "export")]
 pub(super) struct Viewer<'a> {
     pub file: &'a str,
-    pub hz: u16,
+    pub rate: crate::vrfview::SampleRate,
     pub gzip: bool,
     pub force: bool,
     pub out: Option<&'a str>,
@@ -146,18 +146,20 @@ impl<'a> Command<'a> {
                         ("--out", "--out requires a file path"),
                     ],
                 )?;
-                let hz = rate
-                    .unwrap_or("12")
-                    .parse::<u16>()
-                    .ok()
-                    .filter(|hz| *hz <= 1000)
-                    .ok_or_else(|| Usage(RATE.into()))?;
+                let rate = match rate {
+                    None => crate::vrfview::SampleRate::default(),
+                    Some(value) => value
+                        .parse::<u16>()
+                        .ok()
+                        .and_then(|hz| crate::vrfview::SampleRate::try_from(hz).ok())
+                        .ok_or_else(|| Usage(RATE.into()))?,
+                };
                 if force && out.is_none() {
                     return Err(Usage("--force requires --out <file>".into()));
                 }
                 Self::Viewer(Viewer {
                     file,
-                    hz,
+                    rate,
                     gzip,
                     force,
                     out,

@@ -11,6 +11,11 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 
+#[cfg(feature = "export")]
+mod view;
+#[cfg(feature = "export")]
+pub(super) use view::ViewFile;
+
 pub(super) struct ReportFile(PathBuf);
 
 impl ReportFile {
@@ -45,7 +50,7 @@ impl ReportFile {
 
     pub fn write(self, document: &[u8]) -> Result<(), CommandError> {
         let path = &self.0;
-        let (mut staged, mut file) = reserve(path)?;
+        let (mut staged, mut file) = reserve(path, "diag")?;
         let result = file.write_all(document).and_then(|_| file.sync_all());
         drop(file);
         result
@@ -110,13 +115,13 @@ impl Drop for Staged {
     }
 }
 
-fn reserve(target: &Path) -> io::Result<(Staged, File)> {
+fn reserve(target: &Path, stem: &str) -> io::Result<(Staged, File)> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     for n in 0..64 {
-        let name = format!(".vrfkit-diag-{}-{n}.tmp", std::process::id());
+        let name = format!(".vrfkit-{stem}-{}-{n}.tmp", std::process::id());
         if target
             .file_name()
             .is_some_and(|f| f.eq_ignore_ascii_case(OsStr::new(&name)))
