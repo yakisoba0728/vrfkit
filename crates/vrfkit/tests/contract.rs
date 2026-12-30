@@ -10,8 +10,13 @@ mod arguments;
 mod export;
 #[path = "contract/facade.rs"]
 mod facade;
+#[path = "contract/gameplay.rs"]
+mod gameplay;
 #[path = "contract/reports.rs"]
 mod reports;
+#[cfg(feature = "vrfview")]
+#[path = "contract/vrfview.rs"]
+mod vrfview;
 
 use std::fs;
 use std::path::{Path, PathBuf};

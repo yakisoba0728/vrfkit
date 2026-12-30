@@ -1,6 +1,13 @@
 #![forbid(unsafe_code)]
 
-//! Replay metadata, ordered borrowed records and optional native publishing.
+//! Read a completed match with [gameplay::read] or subscribe in source
+//! order with [gameplay::stream]. Match summaries retain private evidence.
+//! Use [gameplay::MatchSummary::write_json] to publish gameplay v1.
+//!
+//! For a redacted 2D bundle, enable `vrfview` and call
+//! `vrfview::read(bytes, vrfview::Options::default())`. The `vrfview-gzip`
+//! and `vrfview-browser` features select the native gzip writer and the
+//! bounded, two-pass browser projection independently.
 //!
 //! A [ReplayReader] is reusable. Each call creates new decoding state. Packet
 //! slices and schema views last for one callback. Consumers that finalize a
@@ -53,7 +60,9 @@ pub use vrf_records::{
 pub use vrf_base::Fault as ReplayError;
 #[cfg(feature = "vrfview-browser")]
 pub use vrf_engine::browser;
+/// Completed matches, event subscriptions and opt-in evidence histories.
 pub use vrf_game as gameplay;
+/// Redacted 2D projection and serialization.
 #[cfg(feature = "vrfview")]
 pub use vrf_view as vrfview;
 
