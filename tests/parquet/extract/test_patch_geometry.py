@@ -26,6 +26,9 @@ class PatchGeometryTests(unittest.TestCase):
     def test_radii_and_nested_provenance_from_isolated_cwd(self):
         result = invoke("patch_geometry", ground_export(self.root, geometry=True))
         outer, ground = receipt(result), receipt(result / "ground")
+        self.assertIn("No inferred time of application or player contact.", outer["scope"])
+        self.assertIn("resolved_names by exact (name, checksum)", ground["scope"])
+        self.assertIn("no ability or player semantics.", ground["scope"])
         self.assertEqual(outer["schema_version"], 1)
         self.assertEqual(ground["counts"]["changed_items"], 1)
         self.assertEqual(outer["ground_receipt_sha256"], sha256((result / "ground" / "receipt.json").read_bytes()).hexdigest())

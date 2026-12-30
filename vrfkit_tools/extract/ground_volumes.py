@@ -108,5 +108,7 @@ def build(source: Export, *, prefixes=None) -> Report:
                 errors[window["status"]] += 1
             items.extend(_annotate(item, wanted, objects, owners, counts, source.build) for item in changes)
     metadata = dict(schema_version=2, declarations=schema.describe(), rejection_reasons=errors,
-                    scope="Replay-declared ground cells. Only the 13.06 Status enum is named.")
+                    scope="GroundVolumeComponent FragmentInfo cells decoded with the replay's own declared names; "
+                          "resolved_names by exact (name, checksum); Status enumerator names for the 13.06 "
+                          "declaration only; no ability or player semantics.")
     return Report(dict(windows=windows, items=items), counts, metadata, problems=tuple(sorted(errors)))

@@ -156,5 +156,6 @@ def build(source):
     counts["attribute_declaration_pairs"] = len(pairs)
     return Report(dict(windows=windows, histories=histories), counts,
                   dict(routes=routes, rejection_reasons=errors, attribute_bindings=pairs,
-                       scope="Observed FastArray writes, deletions and continuous main-stream histories."),
+                       scope="FastArray observations and main-stream item histories. Only an explicit deletion "
+                             "closes an observed item. No cast counts, player credit or inferred expiry."),
                   problems=tuple(sorted(errors)))
