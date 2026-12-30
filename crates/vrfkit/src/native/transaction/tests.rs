@@ -261,6 +261,66 @@ fn cancellation_after_move_aside_rolls_back_and_cleans_staging() {
     assert!(!stage.exists());
 }
 
+#[cfg(unix)]
+#[test]
+fn late_cancellation_can_discard_a_stage_with_read_only_destination_mode() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = TestDir::temp();
+    let (src, dest, tx) = setup(&root);
+    let stage = tx.path().to_owned();
+    let cancel = root.join("stop");
+    let prior_mode = fs::metadata(&dest).unwrap().permissions();
+    fs::set_permissions(&dest, fs::Permissions::from_mode(0o555)).unwrap();
+    let mut warnings = Vec::new();
+    let error = tx
+        .commit_with(
+            ExportRequest::new(&src, &dest).with_cancel_file(Some(&cancel)),
+            &mut warnings,
+            |a, b| {
+                fs::rename(a, b)?;
+                if a == dest {
+                    fs::write(&cancel, [])?;
+                }
+                Ok(())
+            },
+            sync_dir,
+        )
+        .unwrap_err();
+    let restored = fs::metadata(&dest).unwrap().permissions().mode() & 0o777;
+    fs::set_permissions(&dest, prior_mode).unwrap();
+    assert_eq!(restored, 0o555);
+    assert_eq!(error.to_string(), "export cancelled before publication");
+    assert_eq!(contents(&dest), OLD);
+    assert!(!stage.exists());
+    assert!(warnings.is_empty());
+}
+
+#[test]
+fn cancellation_before_install_warns_if_cleanup_cannot_proceed() {
+    let root = TestDir::temp();
+    let (src, dest, tx) = setup(&root);
+    let stage = tx.path().to_owned();
+    let cancel = root.join("stop");
+    fs::write(&cancel, []).unwrap();
+    fs::write(stage.join("foreign"), b"keep").unwrap();
+    let mut warnings = Vec::new();
+    let error = tx
+        .commit(
+            ExportRequest::new(&src, &dest).with_cancel_file(Some(&cancel)),
+            &mut warnings,
+        )
+        .unwrap_err();
+    assert_eq!(error.to_string(), "export cancelled before publication");
+    assert_eq!(contents(&dest), OLD);
+    assert_eq!(fs::read(stage.join("foreign")).unwrap(), b"keep");
+    assert!(
+        String::from_utf8(warnings)
+            .unwrap()
+            .contains("could not be removed")
+    );
+}
+
 #[test]
 fn replacement_of_a_writer_file_or_destination_is_detected() {
     // Same-tick rename-and-recreate with identical length relies on Unix
@@ -276,6 +336,7 @@ fn replacement_of_a_writer_file_or_destination_is_detected() {
             "extra",
             "missing",
             "truncated",
+            "rewritten",
         ]
     } else {
         &[
@@ -314,6 +375,16 @@ fn replacement_of_a_writer_file_or_destination_is_detected() {
             "extra" => fs::write(stage.join(CHECKPOINT_TABLES[1]), b"unexpected").unwrap(),
             "missing" => fs::remove_file(&file).unwrap(),
             "truncated" => fs::write(&file, b"x").unwrap(),
+            "rewritten" => {
+                fs::write(&file, b"edited").unwrap();
+                // Ensure a distinct time even with a coarse filesystem clock.
+                fs::File::options()
+                    .write(true)
+                    .open(&file)
+                    .unwrap()
+                    .set_modified(std::time::UNIX_EPOCH)
+                    .unwrap();
+            }
             _ => unreachable!(),
         }
         let error = tx

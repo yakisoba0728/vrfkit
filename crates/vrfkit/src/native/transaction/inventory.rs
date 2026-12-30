@@ -320,7 +320,24 @@ impl Inventory {
 pub(in crate::native) struct Sink {
     file: File,
     bytes: u64,
-    closed: Arc<OnceLock<u64>>,
+    closed: Arc<OnceLock<Written>>,
+}
+
+struct Written {
+    bytes: u64,
+    // On Windows LastWriteTime may not be final until after CloseHandle.
+    #[cfg(unix)]
+    modified: Option<SystemTime>,
+}
+
+impl Written {
+    fn matches(&self, stamp: &Stamp) -> bool {
+        #[cfg(unix)]
+        if self.modified != stamp.modified {
+            return false;
+        }
+        self.bytes == stamp.bytes
+    }
 }
 
 impl Write for Sink {
@@ -338,13 +355,22 @@ impl Write for Sink {
 
 impl Drop for Sink {
     fn drop(&mut self) {
-        let _ = self.closed.set(self.bytes);
+        #[cfg(unix)]
+        let Ok(metadata) = self.file.metadata() else {
+            // Without an ownership record, neither publish nor remove it.
+            return;
+        };
+        let _ = self.closed.set(Written {
+            bytes: self.bytes,
+            #[cfg(unix)]
+            modified: metadata.modified().ok(),
+        });
     }
 }
 
 struct Writer {
     id: Identity,
-    closed: Arc<OnceLock<u64>>,
+    closed: Arc<OnceLock<Written>>,
 }
 
 #[derive(Default)]
@@ -378,7 +404,7 @@ impl Writers {
         }
         for (&name, output) in &self.0 {
             if !current.files.get(name).is_some_and(|stamp| {
-                output.id == stamp.id && output.closed.get() == Some(&stamp.bytes)
+                output.id == stamp.id && output.closed.get().is_some_and(|w| w.matches(stamp))
             }) {
                 return Err(changed(&stage.join(name)));
             }
