@@ -161,6 +161,18 @@ fn info(doc: &mut Document, data: &ReplayInfo, hide: bool) {
     versions(doc, &data.custom_versions);
 }
 
+fn rate(doc: &mut Document, key: &'static str, value: f32) {
+    // Whole rates and frame limits have the same spelling as short
+    // integers. Keep the float formatter off that startup path. Compare
+    // bits so negative zero still uses the original representation.
+    let integer = value as i16;
+    if f32::from(integer).to_bits() == value.to_bits() {
+        doc.add(key, i32::from(integer));
+    } else {
+        doc.optional(key, finite(value));
+    }
+}
+
 fn header(doc: &mut Document, data: &ReplayHeader, hide: bool) {
     let v = &data.replay_version;
     doc.add("network_version", data.network_version);
@@ -197,13 +209,10 @@ fn header(doc: &mut Document, data: &ReplayHeader, hide: bool) {
     doc.add("build_config", data.build_config);
     doc.add("build_target_type", data.build_target_type);
     doc.add("trailing_bytes", data.trailing_bytes);
-    doc.optional("min_record_hz", finite(data.min_record_hz));
-    doc.optional("max_record_hz", finite(data.max_record_hz));
-    doc.optional("frame_limit_in_ms", finite(data.frame_limit_in_ms));
-    doc.optional(
-        "checkpoint_limit_in_ms",
-        finite(data.checkpoint_limit_in_ms),
-    );
+    rate(doc, "min_record_hz", data.min_record_hz);
+    rate(doc, "max_record_hz", data.max_record_hz);
+    rate(doc, "frame_limit_in_ms", data.frame_limit_in_ms);
+    rate(doc, "checkpoint_limit_in_ms", data.checkpoint_limit_in_ms);
     versions(doc, &data.custom_versions);
     doc.optional(
         "valorant_header_extension",
@@ -228,4 +237,30 @@ fn header(doc: &mut Document, data: &ReplayHeader, hide: bool) {
             write!(s, "{}", value.len()).unwrap();
         },
     );
+}
+
+#[cfg(test)]
+#[test]
+fn header_rates_keep_float_spelling_at_integer_boundaries() {
+    for value in [
+        f32::NEG_INFINITY,
+        -32769.0,
+        -32768.0,
+        -0.0,
+        0.0,
+        f32::from_bits(1),
+        59.94,
+        60.0,
+        32767.0,
+        32768.0,
+        f32::MAX,
+        f32::INFINITY,
+        f32::NAN,
+    ] {
+        let mut doc = Document::new(32);
+        rate(&mut doc, "rate", value);
+        let mut expected = Document::new(32);
+        expected.optional("rate", finite(value));
+        assert_eq!(doc.finish(), expected.finish());
+    }
 }

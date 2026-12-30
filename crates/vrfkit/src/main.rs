@@ -17,11 +17,17 @@ fn main() -> std::process::ExitCode {
         }
     }));
 
-    let args: Result<Vec<_>, _> = std::env::args_os().map(|s| s.into_string()).collect();
-    let Ok(args) = args else {
-        let _ = writeln!(io::stderr().lock(), "error: argument is not valid UTF-8");
-        return ExitCode::from(2);
-    };
+    // Keep ordinary argument lists inline. For longer commands preserve
+    // the exact count through fallible UTF-8 conversion.
+    let input = std::env::args_os();
+    let mut args = smallvec::SmallVec::<[String; 8]>::with_capacity(input.len());
+    for raw in input {
+        let Ok(arg) = raw.into_string() else {
+            let _ = writeln!(io::stderr().lock(), "error: argument is not valid UTF-8");
+            return ExitCode::from(2);
+        };
+        args.push(arg);
+    }
     match vrfkit::cli::run_cli(&args) {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
