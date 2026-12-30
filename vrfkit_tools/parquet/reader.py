@@ -124,7 +124,9 @@ def _mask(batch, select: Selector):
     result = select(batch)
     if not isinstance(result, (pa.Array, pa.ChunkedArray)) or result.type != pa.bool_() or len(result) != len(batch):
         raise InputError("invalid row selection")
-    return result
+    # A selector may combine several chunks. Arrow requires a contiguous
+    # mask for replacement when a deferred selection has to be reread.
+    return result.combine_chunks() if isinstance(result, pa.ChunkedArray) else result
 
 
 def batch_records(batch) -> Iterator[dict]:

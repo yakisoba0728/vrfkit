@@ -147,6 +147,23 @@ class ReaderTests(unittest.TestCase):
                 with self.assertRaisesRegex(InputError, "selection"):
                     list(invalid.where(lambda b: pa.array([False])))
 
+    def test_chunked_masks_keep_nulls_and_offsets_on_reread(self):
+        source = Export.open(export(self.root, fields=[field("A", i) for i in range(6)]))
+
+        def select(batch):
+            return pa.chunked_array([[True, None], [True, False, True, True]])
+
+        def refine(batch):
+            self.assertEqual(batch["time_ms"].to_pylist(), [0, 2, 4, 5])
+            return pa.chunked_array([[False], [True, None], [True]])
+
+        for budget in (0, FieldScan.BUFFER_BYTES):
+            with self.subTest(budget=budget), patch.object(FieldScan, "BUFFER_BYTES", budget):
+                scan = FieldScan(source)
+                later = scan.defer(mask=select, columns=["time_ms"])
+                self.assertEqual([i for i, _ in scan.fields(mask=select)], [0, 2, 4, 5])
+                self.assertEqual(list(later.where(refine)), [(2, {"time_ms": 2}), (5, {"time_ms": 5})])
+
     def test_shared_fields_cannot_publish_partial_results(self):
         source = Export.open(export(self.root, fields=[field("A"), field("B")]))
         scan = FieldScan(source)
