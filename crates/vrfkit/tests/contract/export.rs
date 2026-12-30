@@ -607,16 +607,24 @@ fn conversion_preserves_order_across_batches_interleaved_events_and_the_final_dr
     let file = root.join("long");
     let mut source = Replay::default();
     let packet = unresolved_packet_with(10, &[true, false, true, false, true]);
+    // Mix inline, small spilled and large payloads across recycled batches.
+    let wide = unresolved_packet_with(10, &[true; 137]);
+    let large = unresolved_packet_with(10, &[false; 1025]);
+    let opens = [&packet, &wide, &large];
     let close = vrf_testkit::packet::Bunch::close(10, 0).packet();
+    // Each open/close pair emits one field and two actor rows. End a full
+    // batch immediately before the partial, with no intervening event.
+    let per_chunk = 1536;
     for chunk in 0..4 {
         let mut frames = Vec::new();
-        for i in 0..1500 {
-            let id = chunk * 1500 + i + 10;
-            frames.extend_from_slice(&frame(id as f32, &[], 0, &[&packet, &close]));
+        for i in 0..per_chunk {
+            let id = chunk * per_chunk + i + 10;
+            let open = opens[i as usize % opens.len()];
+            frames.extend_from_slice(&frame(id as f32, &[], 0, &[open, &close]));
         }
         source
-            .data(chunk, chunk + 1, &frames)
-            .event(&EventKind::RoundStarted(0).at(chunk));
+            .event(&EventKind::RoundStarted(0).at(chunk))
+            .data(chunk, chunk + 1, &frames);
     }
     let tail = frame(6500., &[], 0, &[&unfinished_partial_packet()]);
     source.data(4, 5, &tail);
@@ -626,7 +634,8 @@ fn conversion_preserves_order_across_batches_interleaved_events_and_the_final_dr
     let a = publish(ExportRequest::new(&file, &inline).with_low_resource(true)).unwrap();
     let b = publish(ExportRequest::new(&file, &queued)).unwrap();
     assert_eq!(a.tables, b.tables);
-    assert_eq!(a.tables.fields.rows, 6000);
+    assert_eq!(a.tables.fields.rows, 6144);
+    assert_eq!(a.tables.actors.rows, 12288);
     assert_eq!(a.tables.events.rows, 4);
     assert_eq!(a.tables.main_partials.rows, 1);
     for table in MAIN_TABLES {
