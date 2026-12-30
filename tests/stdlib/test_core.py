@@ -408,6 +408,29 @@ assert not {'numpy', 'pyarrow'}.intersection(sys.modules)
         self.assertEqual(result.returncode, 0)
         self.assertEqual((result.stdout, result.stderr), (b"", b""))
 
+    def test_analytics_and_table_commands_skip_unrelated_converters(self):
+        script = """
+import io
+import sys
+from contextlib import redirect_stdout
+from vrfkit_tools import cli
+
+with redirect_stdout(io.StringIO()):
+    assert cli.main(["card", "--help"]) == 0
+    assert "vrfkit_tools.convert" not in sys.modules
+    assert "vrfkit_tools.parquet" not in sys.modules
+    assert "vrfkit_tools.ops.release" not in sys.modules
+    assert cli.main(["jsonl", "--help"]) == 0
+    assert "vrfkit_tools.convert.valplay" not in sys.modules
+    assert cli.main(["valplay", "--help"]) == 0
+    assert "vrfkit_tools.convert.valplay" not in sys.modules
+from vrfkit_tools.convert import valplay_bundle
+assert callable(valplay_bundle)
+assert not {"pyarrow", "numpy"}.intersection(sys.modules)
+"""
+        subprocess.run([sys.executable, "-B", "-S", "-W", "error", "-c", script],
+                       cwd=Path(__file__).resolve().parents[2], check=True)
+
     def test_help_and_optional_hook(self):
         module = ModuleType("vrfkit_tools.cli.bridge")
 
