@@ -78,8 +78,13 @@ def _read_command(run, reader, ledger, shots):
 
 
 def _inputs(source, roster, ledger, selected):
+    def wanted(action):
+        # Keep all releases to recognize reset batches. A skipped press still
+        # breaks adjacency because the batch requires contiguous field ordinals.
+        return action.get("pressed") is False or action["tag"] == 0 and action["code"] in (0, 1)
+
     reader, buttons = Inputs(source, roster.declared), context.Buttons()
-    for call in releases(reader.records(selected), source.build):
+    for call in releases(reader.records(selected, want=wanted), source.build):
         edge = buttons.observe(call, roster)
         if edge:
             ledger.emit("buttons", edge)

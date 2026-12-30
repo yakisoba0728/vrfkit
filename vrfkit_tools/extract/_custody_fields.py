@@ -158,15 +158,16 @@ def pickup(roster, run):
 
 def inputs(source, roster, controls):
     """A drop or relinquish input needs a reciprocal body on the same controller."""
+    def wanted(action):
+        return action["tag"] == 8 or action["tag"] == 0 and action["code"] == 6 and action["pressed"]
+
     reader = Inputs(source, roster.declared)
     observations = []
-    for item in reader.records(controls):
+    for item in reader.records(controls, want=wanted):
         action, link, row = item["input"], item["association"], item["identity"]
         if not action or link["status"] != "mapped" or row["object_net_guid"] is not None:
             continue
-        button = action["tag"] == 0 and action["code"] == 6 and action["pressed"]
-        if not button and action["tag"] != 8:
-            continue
+        button = action["tag"] == 0
         live = roster.actors.on_channel(row)
         if not live or live["class_path"] + CACHE != CONTROLLER:
             continue
