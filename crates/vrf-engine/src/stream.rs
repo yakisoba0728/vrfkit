@@ -3,8 +3,8 @@
 //! One replication namespace. The frame parser can still report a structural
 //! fault after a packet callback failed. Keep the two outcomes separate.
 
-use crate::packet::{Decoder, Mode, Packet};
-use crate::walk::Target;
+use crate::packet::{Decoder, Framing, Limit, Mode};
+use crate::walk::{Target, structural};
 use crate::{
     CheckpointMetadata, Counts, DecodeStats, FailureAggregate, Fault, FrameSkips, FrameTimeRange,
     NetStats, PlayerIdentity, ReadError, ReadOptions,
@@ -70,6 +70,11 @@ impl<'a> Stream<'a> {
         self.decoder.stats.overlay.error_report = previous;
     }
 
+    #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+    pub fn defer_movements(&mut self, queue: Option<crate::native::movement::Queue>) {
+        self.decoder.movement_queue = queue;
+    }
+
     pub fn walk<E>(
         &mut self,
         frames: &[u8],
@@ -97,17 +102,18 @@ impl<'a> Stream<'a> {
                 delivery = Err(overflow("packet ID").into());
                 return;
             };
-            if !FRAMING {
+            let packet = if FRAMING {
+                self.network
+                    .process_packet(pkt.data, id, registry, &mut Framing(decoder))
+                    .map_err(|e| ReadError::Replay(structural(e)))
+            } else {
                 decoder.begin(pkt.time_ms, self.packets);
-            }
-            let packet = self.network.process_packet(
-                pkt.data,
-                id,
-                registry,
-                &mut Packet::<FRAMING>(decoder),
-            );
+                self.network
+                    .process_packet(pkt.data, id, registry, decoder)
+                    .map_err(packet_error)
+            };
             if let Err(error) = packet {
-                delivery = Err(packet_error(error));
+                delivery = Err(error);
                 return;
             }
             self.packets += 1;
@@ -140,12 +146,17 @@ impl<'a> Stream<'a> {
 
     pub fn finish<E>(mut self, target: &mut Target<'_, E>) -> Result<Completed, ReadError<E>> {
         let mut decoder = self.decoder;
+        #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+        if let Some(mut queue) = decoder.movement_queue.take() {
+            queue.flush();
+        }
         if decoder.mode == Mode::Framing {
             self.network.finish();
         } else {
             decoder.begin(0, self.packets);
             self.network
-                .finish_with_sink(&self.registry, &mut Packet::<false>(&mut decoder))?;
+                .finish_with_sink(&self.registry, &mut decoder)
+                .map_err(Fault::from)?;
             if decoder.mode.rows() && !decoder.buffers.partials.is_empty() {
                 target
                     .packet(&mut decoder.buffers, &self.registry, decoder.checkpoint)
@@ -181,9 +192,10 @@ fn overflow(counter: &'static str) -> Fault {
     FrameError::CountOverflow { counter }.into()
 }
 
-fn packet_error<E>(error: ReadError<Fault>) -> ReadError<E> {
+fn packet_error<E>(error: ReadError<Limit>) -> ReadError<E> {
     match error {
-        ReadError::Replay(fault) | ReadError::Consumer(fault) => ReadError::Replay(fault),
+        ReadError::Replay(fault) => ReadError::Replay(fault),
+        ReadError::Consumer(error) => ReadError::Replay(error.into()),
         ReadError::InputLimit { limit } => ReadError::InputLimit { limit },
     }
 }

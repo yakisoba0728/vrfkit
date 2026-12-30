@@ -56,7 +56,7 @@ impl CheckpointReader {
     pub fn open_with_limit(path: impl AsRef<Path>, limit: usize) -> Result<Self, Fault> {
         let replay = ReplayFile::open(path)?;
         let mut file = replay.file;
-        let metadata = replay.metadata;
+        let metadata = std::sync::Arc::unwrap_or_clone(replay.metadata);
         let len = replay.len;
         let mut offset = metadata.remaining_offset as u64;
         let mut entries = Vec::new();

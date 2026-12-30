@@ -4,16 +4,19 @@
 //! always identifies the function. A parameter's own slot is used to resolve
 //! its name, checksum, overlay and optional capture.
 
-use super::{Decoder, Field, Mode, plans::Parameters};
+use super::{Decoder, Field, Mode, plans::Function};
 use std::sync::Arc;
 use vrf_base::{BitSpan, Cursor, Fault};
-use vrf_decode::{apply_overlay_resolved, movement, validate_overlay_resolved};
+use vrf_decode::{
+    MovementMode, RpcDecodeReport, apply_overlay_resolved, movement, validate_overlay_resolved,
+};
 use vrf_records::{FieldRecord, FieldValue, MovementSource, NetFieldExportGroup, Registry};
 
 pub(super) struct Invocation<'a> {
-    pub function: &'a str,
+    pub function: &'a Arc<str>,
     pub handle: u32,
-    pub group: Arc<str>,
+    pub group: &'a Arc<str>,
+    pub generation: (u64, u64),
     pub declaration: Option<&'a NetFieldExportGroup>,
 }
 
@@ -44,13 +47,9 @@ impl Decoder<'_> {
         let index = self.stamp.rpc_index;
         self.stamp.rpc_index += 1;
         let start = self.buffers.fields.len();
-        let plan = self.plans.property(
-            &mut self.names,
-            self.catalog,
-            registry,
-            &self.binding,
-            handle,
-        );
+        let plan = self
+            .plans
+            .function(&mut self.names, registry, &self.binding, handle);
         let mut call = self.buffers.capture.as_ref().and_then(|capture| {
             capture.capture_call(
                 &self.binding.path,
@@ -63,28 +62,14 @@ impl Decoder<'_> {
             let class = self.actor_class(registry);
             call = call.map(|c| c.with_actor_class(class));
         }
-        let moves = plan.name.as_deref() == Some(movement::RPC) && !payload.is_empty();
-        let params = plan
-            .name
-            .as_ref()
-            .filter(|_| call.is_some() || (!moves && !payload.is_empty()))
-            .and_then(|function| {
-                self.plans.parameters(
-                    &mut self.names,
-                    registry,
-                    &self.binding.path,
-                    handle,
-                    function,
-                )
-            });
         // An empty call always has a marker. A movement call has a marker
         // even on success, with raw bytes only for incomplete coverage.
-        let marker = if moves {
-            Some(self.move_batch(registry, handle, index, plan.crc, payload))
-        } else if payload.is_empty() {
+        let marker = if payload.is_empty() {
             Some(false)
+        } else if plan.movement {
+            Some(self.move_batch(registry, handle, index, plan.crc, payload))
         } else if let Some(name) = &plan.name {
-            self.needs_envelope(registry, handle, name, params.as_ref(), payload)
+            self.needs_envelope(registry, handle, name, &plan, payload)
                 .then_some(true)
         } else {
             Some(true)
@@ -97,7 +82,7 @@ impl Decoder<'_> {
             };
             self.emit(|_| Field {
                 handle,
-                name: plan.name,
+                name: plan.name.clone(),
                 bits: payload.bit_len() as u32,
                 raw,
                 ..Field::default()
@@ -110,7 +95,7 @@ impl Decoder<'_> {
                 registry,
                 &self.buffers.fields,
                 start,
-                params.as_ref().map(|p| p.path.as_ref()),
+                plan.resolved.then_some(plan.path.as_ref()),
                 captured,
             );
         }
@@ -137,39 +122,53 @@ impl Decoder<'_> {
         crc: Option<u32>,
         payload: BitSpan<'_>,
     ) -> bool {
-        if crc != Some(movement::RPC_CRC) || !self.valid_movement(registry) {
-            self.stats.movement_rpc_errors += 1;
-            self.stats
-                .movement_first_error
-                .get_or_insert_with(|| "movement RPC or parameter declaration mismatch".into());
+        let valid = crc == Some(movement::RPC_CRC) && self.valid_movement(registry);
+        #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+        if let Some(queue) = &mut self.movement_queue {
+            debug_assert!(matches!(self.mode, Mode::Diagnostics(_)));
+            queue.push(payload, valid);
+            // Count-only markers never retain raw bytes.
+            return false;
+        }
+        if !valid {
+            self.stats.movement_mismatch();
             return true;
         }
         let stamp = &self.stamp;
-        let source = stamp.context.and_then(|ctx| {
-            Some(MovementSource {
-                initial_packet_id: ctx.initial_packet_id.try_into().ok()?,
-                completion_packet_id: ctx.completion_packet_id.try_into().ok()?,
-                channel_index: stamp.channel,
-                actor_net_guid: stamp.actor,
-                object_net_guid: stamp.object,
-                bunch_index: ctx.bunch_index,
-                block_index: ctx.block_index,
-                rpc_index: index,
-                rpc_handle: handle,
-            })
-        });
         let buffers = &mut self.buffers;
-        let report = movement::decode(payload, buffers.movement_mode, |mv, position, wire| {
-            buffers
-                .movement
-                .push(mv.record(stamp.time_ms, stamp.packet));
-            if self.mode == Mode::Records {
+        let report = if buffers.movement_mode == MovementMode::Counts {
+            RpcDecodeReport::decode(&mut payload.cursor(), |_, _| {})
+        } else if self.mode == Mode::Tables {
+            // Tables do not expose the per-move provenance or wire planes.
+            RpcDecodeReport::decode(&mut payload.cursor(), |mv, _| {
+                buffers
+                    .movement
+                    .push(mv.record(stamp.time_ms, stamp.packet));
+            })
+        } else {
+            let source = stamp.context.and_then(|ctx| {
+                Some(MovementSource {
+                    initial_packet_id: ctx.initial_packet_id.try_into().ok()?,
+                    completion_packet_id: ctx.completion_packet_id.try_into().ok()?,
+                    channel_index: stamp.channel,
+                    actor_net_guid: stamp.actor,
+                    object_net_guid: stamp.object,
+                    bunch_index: ctx.bunch_index,
+                    block_index: ctx.block_index,
+                    rpc_index: index,
+                    rpc_handle: handle,
+                })
+            });
+            movement::decode(payload, buffers.movement_mode, |mv, position, wire| {
+                buffers
+                    .movement
+                    .push(mv.record(stamp.time_ms, stamp.packet));
                 buffers.provenance.push(position.provenance(source));
                 if let Some(raw) = wire {
                     buffers.wire.push(raw);
                 }
-            }
-        });
+            })
+        };
         let count = u64::from(report.counts.total_moves);
         buffers.moves += count;
         self.moves += count;
@@ -183,8 +182,8 @@ impl Decoder<'_> {
         &mut self,
         registry: &Registry,
         handle: u32,
-        function: &str,
-        params: Option<&Parameters>,
+        function: &Arc<str>,
+        plan: &Function,
         payload: BitSpan<'_>,
     ) -> bool {
         let mut cursor = payload.cursor();
@@ -195,8 +194,9 @@ impl Decoder<'_> {
         let invocation = Invocation {
             handle,
             function,
-            group: params.map_or(&self.binding.path, |p| &p.path).clone(),
-            declaration: params.and_then(|p| p.index).map(|i| &registry.groups()[i]),
+            group: &plan.path,
+            generation: registry.declaration_generation(),
+            declaration: plan.index.map(|i| &registry.groups()[i]),
         };
         let mut empty = true;
         loop {
@@ -234,12 +234,9 @@ impl Decoder<'_> {
         let plan = self
             .plans
             .argument(&mut self.names, self.catalog, call, slot);
-        let group = &call.group;
+        let group = call.group;
         let bits = payload.bit_len() as u32;
-        if !self.mode.rows()
-            && plan.children.is_none()
-            && (plan.effect.is_none() || !plan.overlay.is_typed())
-        {
+        if !self.mode.rows() && (plan.effect.is_none() || !plan.overlay.is_typed()) {
             validate_overlay_resolved(
                 plan.overlay,
                 group,
@@ -256,6 +253,12 @@ impl Decoder<'_> {
                     bits,
                 );
             }
+            if let Some(children) = plan.children {
+                let qualified = plan.qualified.clone();
+                self.with_array_bytes(payload, |d, bytes| {
+                    d.argument_rows(call, slot, children, &qualified, bytes, bits);
+                });
+            }
             self.stats.fields_emitted += 1;
             return;
         }
@@ -269,23 +272,25 @@ impl Decoder<'_> {
             &mut self.stats.overlay,
         )
         .unwrap_or_default();
+        let crc = plan.crc;
+        let qualified = plan.qualified.clone();
         if let Some(bytes) = raw.as_deref() {
             if let Some(kind) = plan.effect.filter(|_| value == FieldValue::None) {
                 let result = self
                     .effects
                     .render(&mut self.buffers.pool, kind, bytes, bits);
-                if let Some(text) = self.stats.effect(result, group, &plan.qualified, bits) {
+                if let Some(text) = self.stats.effect(result, group, &qualified, bits) {
                     value = FieldValue::Str(text);
                 }
             }
             if let Some(children) = plan.children {
-                self.argument_rows(call, slot, children, &plan.qualified, bytes, bits);
+                self.argument_rows(call, slot, children, &qualified, bytes, bits);
             }
         }
         self.emit(|_| Field {
             handle: call.handle,
-            name: Some(plan.qualified),
-            crc: plan.crc,
+            name: Some(qualified),
+            crc,
             bits,
             raw,
             value,

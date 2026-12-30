@@ -5,6 +5,7 @@
 //! The two cache populations and their hit flag are visible in saved blocks.
 
 use super::names::Names;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use vrf_net::{ContentBlockContext, ContentBlockHeader};
 use vrf_records::{
@@ -23,15 +24,43 @@ pub(super) struct Binding {
     pub width_source: &'static str,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct Key {
+impl Binding {
+    pub fn update(&mut self, next: &Self) {
+        // Adjacent blocks often have the same interned owner. Their width,
+        // resolution source and group index can still have changed.
+        if !Arc::ptr_eq(&self.path, &next.path) {
+            self.path = next.path.clone();
+        }
+        self.index = next.index;
+        self.source = next.source;
+        self.functions = next.functions;
+        self.width_source = next.width_source;
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Key {
     channel: u32,
     actor: u32,
     class: u32,
     object: u32,
-    archetype: Option<u32>,
+    // Only valid (nonzero) archetypes enter the channel map.
+    archetype: u32,
     actor_block: bool,
     properties: bool,
+}
+
+impl Hash for Key {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        // Mix two identifiers at a time, retaining every bit of the key.
+        state.write_u64(u64::from(self.channel) << 32 | u64::from(self.actor));
+        state.write_u64(u64::from(self.class) << 32 | u64::from(self.object));
+        state.write_u64(
+            u64::from(self.archetype) << 2
+                | u64::from(self.actor_block) << 1
+                | u64::from(self.properties),
+        );
+    }
 }
 
 #[derive(Default)]
@@ -46,7 +75,7 @@ impl Population {
         self.bytes = 0;
     }
 
-    fn insert(&mut self, key: Key, binding: &Binding) {
+    fn insert(&mut self, key: Key, binding: Binding) {
         const MAX: usize = 8 << 20;
         if binding.path.len() > MAX {
             return;
@@ -55,7 +84,7 @@ impl Population {
             self.reset();
         }
         self.bytes += binding.path.len();
-        self.items.insert(key, binding.clone());
+        self.items.insert(key, binding);
     }
 }
 
@@ -98,26 +127,34 @@ impl Resolver {
         (class, path)
     }
 
-    pub fn resolve(
-        &mut self,
-        registry: &Registry,
-        names: &mut Names,
-        ctx: &ContentBlockContext,
-        h: &ContentBlockHeader,
-    ) -> (Binding, bool) {
-        let key = Key {
+    #[inline]
+    pub fn key(&self, ctx: &ContentBlockContext, h: &ContentBlockHeader) -> Key {
+        Key {
             channel: ctx.channel_index,
             actor: ctx.actor_net_guid.0,
             class: h.class_net_guid.0,
             object: h.object_net_guid.0,
-            archetype: if h.is_actor {
-                self.archetype(ctx.channel_index, ctx.actor_net_guid.0)
+            archetype: if !h.is_actor {
+                0
+            } else if ctx.archetype_net_guid.is_valid() {
+                ctx.archetype_net_guid.0
             } else {
-                None
+                // Reopening a dormant actor can omit its old archetype.
+                self.archetype(ctx.channel_index, ctx.actor_net_guid.0)
+                    .unwrap_or_default()
             },
             actor_block: h.is_actor,
             properties: h.has_rep_layout,
-        };
+        }
+    }
+
+    pub fn resolve<T>(
+        &mut self,
+        registry: &Registry,
+        names: &mut Names,
+        key: Key,
+        select: impl FnOnce(&Binding) -> T,
+    ) -> (T, bool) {
         let stamps = (
             registry.schema_generation(),
             registry.guid_mutate_generation(),
@@ -136,20 +173,21 @@ impl Resolver {
             .get(&key)
             .or_else(|| self.pending.items.get(&key))
         {
-            return (found.clone(), true);
+            return (select(found), true);
         }
         let mut search = Search {
             registry,
             missed: false,
-            properties: h.has_rep_layout,
+            properties: key.properties,
         };
         let binding = search.lookup(key, names, &mut self.scratch);
+        let result = select(&binding);
         if search.missed {
-            self.pending.insert(key, &binding);
+            self.pending.insert(key, binding);
         } else {
-            self.resolved.insert(key, &binding);
+            self.resolved.insert(key, binding);
         }
-        (binding, false)
+        (result, false)
     }
 }
 
@@ -246,8 +284,8 @@ impl<'a> Search<'a> {
         'a: 's,
     {
         let (outer, class) = match key.archetype {
-            Some(id) => (self.outer(id), self.path(id)),
-            None => (None, None),
+            0 => (None, None),
+            id => (self.outer(id), self.path(id)),
         };
         let combined = combined_candidate(outer, class).map(|parts| {
             scratch.clear();
@@ -309,11 +347,11 @@ impl<'a> Search<'a> {
                 (names.format(format_args!("<unknown:{id}>")), why)
             }
         };
+        let mut index = self.registry.group_index_by_path(&path);
         let (functions, width_source) = if self.properties {
             (0, "rep_layout_not_applicable")
-        } else if let Some(group) = self
-            .registry
-            .get_group_by_path(&path)
+        } else if let Some(group) = index
+            .map(|i| &self.registry.groups()[i])
             .filter(|g| g.path.ends_with(CLASS_NET_CACHE_SUFFIX))
         {
             (group.len(), "current_resolved_group")
@@ -327,17 +365,16 @@ impl<'a> Search<'a> {
             {
                 Some(group) => {
                     path = names.get(&group.path);
+                    index = self.registry.group_index_by_path(&path);
                     source = "class_net_cache_instance_name";
                     (group.len(), source)
                 }
                 None => (0, "unresolved_class_net_cache"),
             }
         };
-        let index = if path.starts_with("<unknown:") {
-            None
-        } else {
-            self.registry.group_index_by_path(&path)
-        };
+        if path.starts_with("<unknown:") {
+            index = None;
+        }
         if scratch.capacity() > 4096 {
             *scratch = String::new();
         }

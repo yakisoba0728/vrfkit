@@ -14,10 +14,9 @@ use super::{
 use smallvec::SmallVec;
 use vrf_data::{Catalog, DeclarationKey, DeclarationKind};
 use vrf_decode::{
-    ABILITY_CASTS_SCHEMA, ArrayDecodeStats, ArrayMember, FieldType, FlattenedField, GroupHashState,
-    OVERLAY_TABLE, StructArrayDecoder,
+    ABILITY_CASTS_SCHEMA, ArrayDecodeStats, ArrayMember, FieldType, FlattenedField,
+    StructArrayDecoder,
     continuous_effects::{EffectSource, Layout},
-    group_hash_state, resolve_field_type_with_checksum_hashed,
 };
 use vrf_records::FieldValue;
 
@@ -88,46 +87,36 @@ fn locations(catalog: Catalog, group: &Group) -> bool {
 }
 
 struct Types<'a> {
-    path: &'a str,
-    hash: GroupHashState,
+    generation: (u64, u64),
     group: Option<&'a Group>,
     layout: Layout,
     legacy: bool,
-    // Restrict the linear memo to common repeated slots. Distinct untrusted
-    // handles must never turn the lookup into a quadratic scan.
-    cache: SmallVec<[(u32, Option<FieldType>); 16]>,
 }
 
 impl Types<'_> {
     fn select(
-        &mut self,
+        &self,
+        decoder: &mut Decoder<'_>,
         kind: Expansion,
         nested: bool,
         field: &FlattenedField,
-        refusals: &mut u64,
     ) -> Option<Leaf> {
         let h = field.handle;
         let declaration = self.group.and_then(|g| g.get_field(h));
         let name = declaration.map(|d| d.name.as_str());
-        let ty = match self.cache.iter().find(|e| e.0 == h) {
-            Some(hit) => hit.1,
-            None => {
-                let ty = resolve_field_type_with_checksum_hashed(
-                    &OVERLAY_TABLE,
-                    self.path,
-                    self.hash,
-                    name,
-                    Some(h),
-                    None,
-                );
-                if self.cache.len() < 16 {
-                    self.cache.push((h, ty));
-                }
-                ty
-            }
-        };
+        let ty = decoder
+            .plans
+            .member(&decoder.binding.path, self.generation, h, name);
         if let Expansion::Route(route) = kind {
-            return rules::select(route, self.layout, nested, field, declaration, ty, refusals);
+            return rules::select(
+                route,
+                self.layout,
+                nested,
+                field,
+                declaration,
+                ty,
+                &mut decoder.stats.array_leaf_refusals,
+            );
         }
         match ty {
             None if matches!(kind, Expansion::Rounds) => {
@@ -230,19 +219,15 @@ impl Decoder<'_> {
         let Some(rows) = self.stats.accept_array(&stats, rows) else {
             return;
         };
-        let path = self.binding.path.clone();
-        let mut types = Types {
-            path: &path,
-            hash: group_hash_state(&path),
+        let types = Types {
+            generation: storage.generation,
             group,
             layout,
             legacy: self.catalog.build.version() < "13.10",
-            cache: SmallVec::new(),
         };
-        let leaves: SmallVec<[_; 16]> = rows
-            .iter()
-            .map(|f| types.select(kind, false, f, &mut self.stats.array_leaf_refusals))
-            .collect();
+        let leaves = &mut storage.leaves;
+        leaves.clear();
+        leaves.extend(rows.iter().map(|f| types.select(self, kind, false, f)));
         if route.is_some_and(|r| r.expansion().exact_members) && leaves.iter().any(Option::is_none)
         {
             self.stats.array_leaf_decode_errors += 1;
@@ -251,7 +236,7 @@ impl Decoder<'_> {
         let has_locations =
             matches!(kind, Expansion::Ability) && group.is_some_and(|g| locations(self.catalog, g));
         let before = self.stats.fields_emitted;
-        for (f, leaf) in rows.iter().zip(leaves) {
+        for (f, &leaf) in rows.iter().zip(leaves.iter()) {
             let value = leaf.map_or(FieldValue::None, |ty| {
                 leaves::decode(
                     ty,
@@ -264,14 +249,14 @@ impl Decoder<'_> {
             if has_locations && f.handle == 9 {
                 self.nested(
                     &mut storage.nested,
-                    &mut types,
+                    &types,
                     Route::AbilityEffectLocations,
                     parent,
                     f,
                     &[],
                 );
             } else if let (Some(Leaf::Nested), Some(route)) = (leaf, route) {
-                self.nested(&mut storage.nested, &mut types, route, parent, f, &names);
+                self.nested(&mut storage.nested, &types, route, parent, f, &names);
             }
         }
         if let Some(r) = route {
@@ -282,7 +267,7 @@ impl Decoder<'_> {
     fn nested(
         &mut self,
         decoder: &mut StructArrayDecoder,
-        types: &mut Types<'_>,
+        types: &Types<'_>,
         route: Route,
         parent: &str,
         container: &FlattenedField,
@@ -323,12 +308,7 @@ impl Decoder<'_> {
                 };
                 values.push(value);
             } else {
-                let leaf = types.select(
-                    Expansion::Route(route),
-                    true,
-                    f,
-                    &mut self.stats.array_leaf_refusals,
-                );
+                let leaf = types.select(self, Expansion::Route(route), true, f);
                 let Some(Leaf::Scalar(ty)) = leaf else {
                     self.stats.array_leaf_decode_errors += 1;
                     return;

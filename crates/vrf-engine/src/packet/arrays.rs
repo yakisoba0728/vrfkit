@@ -15,6 +15,7 @@ pub(super) use leaves::{scalar, vector};
 
 use super::{DecodeStats, Decoder, Field};
 use smallvec::SmallVec;
+use vrf_base::BitSpan;
 use vrf_data::{Catalog, DeclarationKey, DeclarationKind, arrays::ArrayRoute};
 use vrf_decode::{FlattenedField, StructArrayDecoder, canonical_group};
 use vrf_records::{FieldValue, NetFieldExportGroup as Group, Registry};
@@ -74,14 +75,20 @@ impl Expansion {
 pub(super) struct Scratch {
     pub outer: StructArrayDecoder,
     nested: StructArrayDecoder,
+    leaves: Vec<Option<leaves::Leaf>>,
+    generation: (u64, u64),
+    packed: Vec<u8>,
 }
 
 type Slots<'a> = SmallVec<[Option<&'a str>; 128]>;
 
 fn slots(group: Option<&Group>) -> Slots<'_> {
+    let Some(group) = group else {
+        return Slots::new();
+    };
     group
-        .into_iter()
-        .flat_map(|g| &g.fields)
+        .fields
+        .iter()
         .map(|entry| entry.as_ref().map(|d| d.name.as_str()))
         .collect()
 }
@@ -93,11 +100,39 @@ fn declares(group: &Group, slot: u32, name: &str, crc: u32) -> bool {
 }
 
 impl Decoder<'_> {
+    /// Count-only array decoders need a packed parent only during the call.
+    /// Reuse an unaligned copy and always pass the exact zero-padded extent.
+    pub(super) fn with_array_bytes(
+        &mut self,
+        payload: BitSpan<'_>,
+        walk: impl FnOnce(&mut Self, &[u8]),
+    ) {
+        if payload.is_empty() {
+            return;
+        }
+        if let Some(bytes) = payload.as_bytes() {
+            return walk(self, bytes);
+        }
+        let mut bytes = std::mem::take(&mut self.arrays.packed);
+        let n = payload.byte_len();
+        if bytes.len() < n {
+            bytes.resize(n, 0);
+        }
+        payload.copy_to(&mut bytes[..n]).expect("packed extent");
+        walk(self, &bytes[..n]);
+        if bytes.capacity() <= 64 << 10 {
+            self.arrays.packed = bytes;
+        }
+    }
+
     pub(super) fn array_walk<T>(&mut self, walk: impl FnOnce(&mut Self, &mut Scratch) -> T) -> T {
         let mut storage = std::mem::take(&mut self.arrays);
         let result = walk(self, &mut storage);
         storage.outer.trim();
         storage.nested.trim();
+        if storage.leaves.capacity() > 2048 {
+            storage.leaves = Vec::new();
+        }
         self.arrays = storage;
         result
     }
@@ -128,13 +163,14 @@ impl Decoder<'_> {
         raw: &[u8],
         bits: u32,
     ) {
-        let group = registry.get_group_by_path(&self.binding.path);
+        let group = self.binding.index.map(|i| &registry.groups()[i]);
         match expansion {
             Expansion::Multi => self.multi(raw, bits),
             Expansion::Info | Expansion::Results | Expansion::Economy => {
                 self.struct_rows(group, expansion, parent, raw, bits);
             }
             _ => self.array_walk(|sink, storage| {
+                storage.generation = registry.declaration_generation();
                 sink.flattened(storage, group, expansion, (handle, parent), (raw, bits));
             }),
         }

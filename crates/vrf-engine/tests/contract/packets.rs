@@ -207,6 +207,94 @@ fn partial_movement_keeps_the_envelope_and_a_late_parameter_edit_invalidates_the
 }
 
 #[test]
+fn rpc_slots_follow_function_renames_parameter_edits_and_uncached_handles() {
+    use vrf_testkit::{replication::layout, schema::export_field_with_checksum};
+    let actor = Actor::new(BUILD, 3, 5);
+    let schema = Snapshot {
+        guids: vec![Guid::new(5, 0, MAIN)],
+        groups: vec![
+            Group::cache(1, MAIN, 1026)
+                .field(1, "First", 4)
+                .field(2, "Second", 4)
+                .field(1025, "High", 5),
+            Group::new(2, format!("{MAIN}:Renamed"), 1026)
+                .field(7, "Prior", 9)
+                .field(1025, "Extra", 10),
+        ],
+    };
+    // Both ungrouped functions initially use the same parameter slot. Its
+    // generated name must always follow the current function.
+    let args = layout(&[(7, vec![true])]);
+    let block = actor.calls(
+        1026,
+        &[
+            (1, args.clone()),
+            (2, args.clone()),
+            (1, args.clone()),
+            (1025, args),
+        ],
+    );
+    let mut frames = Frame::new(1.)
+        .schema(&schema)
+        .bunch(actor.open(None, &block))
+        .encode();
+    let params = layout(&[(7, vec![false]), (1025, vec![true])]);
+    let call = actor.calls(1026, &[(1, params)]);
+    for (i, (group, slot, name, crc)) in [
+        (1, 1, "Renamed", 4),
+        (1, 2, "Other", 5),
+        (2, 7, "Updated", 9),
+        (2, 7, "Updated", 11),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut frame = Frame::new(i as f32 + 2.);
+        frame
+            .commands
+            .push(export_field_with_checksum(group, slot, name, crc));
+        frame
+            .bunch(actor.update(call.clone()))
+            .write_to(&mut frames);
+    }
+    let data = data_replay(&frames);
+    let mut rows = Vec::new();
+    let summary = reader()
+        .read(&data, &mut |event: ReplayEvent<'_>| {
+            if let ReplayEvent::Records(batch) = event {
+                rows.extend_from_slice(batch.fields);
+            }
+            Ok::<_, ()>(())
+        })
+        .unwrap();
+    let actual: Vec<_> = rows
+        .iter()
+        .map(|row| (row.field_name.as_deref().unwrap(), row.compatible_checksum))
+        .collect();
+    assert_eq!(
+        actual,
+        [
+            ("First._h7", None),
+            ("Second._h7", None),
+            ("First._h7", None),
+            ("High._h7", None),
+            ("Renamed.Prior", Some(9)),
+            ("Renamed.Extra", Some(10)),
+            ("Renamed.Prior", Some(9)),
+            ("Renamed.Extra", Some(10)),
+            ("Renamed.Updated", Some(9)),
+            ("Renamed.Extra", Some(10)),
+            ("Renamed.Updated", Some(11)),
+            ("Renamed.Extra", Some(10)),
+        ]
+    );
+    assert_eq!(
+        summary.decode,
+        reader().diagnose(&data, false).unwrap().sink_main
+    );
+}
+
+#[test]
 fn valid_arguments_precede_raw_fallback_only_when_the_grammar_requires_it() {
     use vrf_engine::may_follow_rpc_params;
     use vrf_testkit::{pack, replication::layout};

@@ -1,12 +1,9 @@
 #![forbid(unsafe_code)]
 
-use super::{Decoder, Resolver};
+use super::{Decoder, FAILURE_LINES, Limit, Mode, Resolver};
 use std::sync::Arc;
-use vrf_base::Fault;
-use vrf_net::{
-    ActorChannelState, BlockDecision, ContentBlockContext, ContentBlockHeader, FrameError,
-};
-use vrf_records::{ActorRecord, CheckpointBlockRecord, Registry, SchemaError};
+use vrf_net::{ActorChannelState, BlockDecision, ContentBlockContext, ContentBlockHeader};
+use vrf_records::{ActorRecord, CheckpointBlockRecord, Registry};
 
 /// All three columns are either present or null, including after narrowing.
 fn columns(value: Option<[f32; 3]>) -> [Option<f32>; 3] {
@@ -81,35 +78,67 @@ impl Decoder<'_> {
     }
 
     #[inline]
-    pub(super) fn start_block<const FRAMING: bool>(
+    pub(super) fn frame_block(
         &mut self,
         registry: &Registry,
         ctx: &ContentBlockContext,
         h: &ContentBlockHeader,
-    ) -> Result<BlockDecision, Fault> {
+    ) -> BlockDecision {
+        // Validation only needs the width to walk an RPC, and the object
+        // GUID to classify a property tail. Resolve names lazily on failure.
+        if h.has_rep_layout {
+            self.stamp.object = (!h.is_actor).then_some(h.object_net_guid.0);
+            if self.lines.len() < FAILURE_LINES {
+                self.pending_block = Some(self.resolver.key(ctx, h));
+            }
+            return BlockDecision::Continue;
+        }
+        let key = self.resolver.key(ctx, h);
+        if self.lines.len() < FAILURE_LINES {
+            self.pending_block = Some(key);
+        }
+        let (count, _) = self
+            .resolver
+            .resolve(registry, &mut self.names, key, |b| b.functions);
+        BlockDecision::FunctionCount(count)
+    }
+
+    #[inline]
+    pub(super) fn start_block(
+        &mut self,
+        registry: &Registry,
+        ctx: &ContentBlockContext,
+        h: &ContentBlockHeader,
+        bit_count: u32,
+    ) -> Result<BlockDecision, Limit> {
         self.stats.content_blocks += 1;
-        // Zero is an on-wire object identifier. Only an actor has no object.
-        self.stamp.object = (!h.is_actor).then_some(h.object_net_guid.0);
-        if FRAMING && h.has_rep_layout {
-            // Property framing has no schema-dependent width. Only a sampled
-            // failure will need to name this block.
-            self.pending_layout = Some((*ctx, *h));
+        if !self.mode.rows() && bit_count == 0 {
+            // Empty blocks have neither fields nor failure evidence. Only
+            // row-producing sinks can observe their resolver cache effects.
             return Ok(BlockDecision::Continue);
         }
-        self.pending_layout = None;
-        self.stamp.context = Some(*ctx);
-        self.stamp.channel = ctx.channel_index;
-        self.stamp.actor = ctx.actor_net_guid.0;
+        // Zero is an on-wire object identifier. Only an actor has no object.
+        self.stamp.object = (!h.is_actor).then_some(h.object_net_guid.0);
+        if self.mode.rows() {
+            if self.mode == Mode::Records {
+                self.stamp.context = Some(*ctx);
+            }
+            self.stamp.channel = ctx.channel_index;
+            self.stamp.actor = ctx.actor_net_guid.0;
+        }
         let mut hit = false;
         if !h.is_deleted {
-            if !FRAMING {
-                self.buffers.end_block(registry);
-            }
-            (self.binding, hit) = self.resolver.resolve(registry, &mut self.names, ctx, h);
+            self.buffers.end_block(registry);
+            let key = self.resolver.key(ctx, h);
+            (_, hit) = self
+                .resolver
+                .resolve(registry, &mut self.names, key, |next| {
+                    self.binding.update(next);
+                });
         }
         // Count-only passes never deliver or clear the per-packet buffers.
         // Their block count comes directly from content_blocks.
-        if !FRAMING && self.mode.rows() && self.checkpoint.is_some() {
+        if self.mode.rows() && self.checkpoint.is_some() {
             self.block_row(registry, h, hit)?;
         }
         Ok(if h.has_rep_layout || h.is_deleted {
@@ -124,7 +153,7 @@ impl Decoder<'_> {
         registry: &Registry,
         h: &ContentBlockHeader,
         hit: bool,
-    ) -> Result<(), Fault> {
+    ) -> Result<(), Limit> {
         let Some(checkpoint) = self.checkpoint else {
             return Ok(());
         };
@@ -153,13 +182,8 @@ impl Decoder<'_> {
                 self.binding.width_source,
             )
         };
-        let block_index = u32::try_from(self.stats.content_blocks - 1).map_err(|_| {
-            FrameError::Schema(SchemaError::ResourceLimit {
-                resource: "checkpoint blocks",
-                requested: self.stats.content_blocks as usize,
-                limit: u32::MAX as usize,
-            })
-        })?;
+        let block_index = u32::try_from(self.stats.content_blocks - 1)
+            .map_err(|_| Limit::CheckpointBlocks(self.stats.content_blocks as usize))?;
         self.buffers.blocks.push(CheckpointBlockRecord {
             checkpoint: checkpoint.identity.clone(),
             block_index,

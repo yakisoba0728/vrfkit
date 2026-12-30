@@ -153,11 +153,14 @@ impl Pool {
                 n,
             ));
         }
-        let mut raw = self
-            .raw
-            .get_mut(n.wrapping_sub(17))
-            .and_then(Vec::pop)
-            .unwrap_or_else(|| smallvec![0; n]);
+        let mut raw = if n <= 16 {
+            SmallVec::from_buf_and_len([0; 16], n)
+        } else {
+            self.raw
+                .get_mut(n - 17)
+                .and_then(Vec::pop)
+                .unwrap_or_else(|| smallvec![0; n])
+        };
         payload
             .copy_to(&mut raw)
             .expect("buffer matches the validated span");

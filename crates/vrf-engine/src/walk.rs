@@ -14,6 +14,7 @@ use crate::{
 };
 use std::convert::Infallible;
 use std::io;
+use std::sync::Arc;
 use vrf_container::{ChunkType, InflateContext, parse_event_chunk};
 use vrf_data::BuildId;
 use vrf_decode::OverlayErrorReport;
@@ -32,6 +33,8 @@ pub(crate) struct Prefetch<'a> {
     /// A diagnostic pass can also finish snapshots on the inflate thread.
     /// Their failures are observed only at the corresponding physical header.
     pub checkpoint: Option<&'a dyn Fn() -> Result<(), Fault>>,
+    #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+    pub movements: Option<crate::native::movement::Queue>,
 }
 
 pub(crate) enum Target<'a, E> {
@@ -149,7 +152,7 @@ impl<E> Target<'_, E> {
 }
 
 pub(crate) struct Job<'a> {
-    pub metadata: Preamble,
+    pub metadata: Arc<Preamble>,
     pub source: Source<'a>,
     pub options: ReadOptions,
     #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
@@ -157,7 +160,7 @@ pub(crate) struct Job<'a> {
 }
 
 pub(crate) struct Outcome {
-    pub metadata: Preamble,
+    pub metadata: Arc<Preamble>,
     pub len: u64,
     pub main: Completed,
     pub chunks: u64,
@@ -176,7 +179,7 @@ impl Outcome {
         ReplaySummary::assemble(
             self.main,
             ReplayDetails {
-                metadata: self.metadata,
+                metadata: Arc::unwrap_or_clone(self.metadata),
                 replay_data_chunks: self.chunks,
                 skipped_checkpoint_chunks: self.skipped,
                 checkpoints: self.totals,
@@ -199,9 +202,13 @@ pub(crate) fn structural(error: ReadError<Infallible>) -> Fault {
 }
 
 impl<'a> Job<'a> {
-    pub fn new(metadata: Preamble, source: Source<'a>, options: ReadOptions) -> Self {
+    pub fn new(
+        metadata: impl Into<Arc<Preamble>>,
+        source: Source<'a>,
+        options: ReadOptions,
+    ) -> Self {
         Self {
-            metadata,
+            metadata: metadata.into(),
             source,
             options,
             #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
@@ -214,7 +221,7 @@ impl<'a> Job<'a> {
             .run(Target::Validation, &mut |_, _| Ok(()))
             .map_err(structural)?;
         Ok(ValidationSummary {
-            metadata: out.metadata,
+            metadata: Arc::unwrap_or_clone(out.metadata),
             replay_data_chunks: out.chunks,
             replay_data_trailing_bytes: out.trailing,
             skipped_checkpoint_chunks: out.skipped,
@@ -232,7 +239,7 @@ impl<'a> Job<'a> {
             .run(Target::Diagnostics(include_payloads), &mut |_, _| Ok(()))
             .map_err(structural)?;
         Ok(DiagnosticSummary {
-            metadata: out.metadata,
+            metadata: Arc::unwrap_or_clone(out.metadata),
             file_size: out.len,
             include_payloads,
             replay_data_chunks: out.chunks,
@@ -292,6 +299,11 @@ impl<'a> Job<'a> {
             None,
             0,
         );
+        #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+        let next = next.map(|mut prefetch| {
+            main.defer_movements(prefetch.movements.take());
+            prefetch
+        });
         let mut snapshots = SnapshotPass::new(&metadata, build, options, mode);
         let (mut chunks, mut trailing, mut skipped, mut unknown) = (0, 0, 0, 0);
         let (mut events, mut event_trailing) = (0, 0);
@@ -314,9 +326,10 @@ impl<'a> Job<'a> {
                     trailing += unread as u64;
                 }
                 ChunkType::Event if !snapshots_only => {
-                    let body = source.event(size, &mut scratch)?;
                     if mode.rows() {
-                        event_trailing += target.event(body)?;
+                        event_trailing += target.event(source.event(size, &mut scratch)?)?;
+                    } else {
+                        source.discard_event(size, &mut scratch)?;
                     }
                     events += 1;
                 }

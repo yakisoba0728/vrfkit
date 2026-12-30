@@ -22,19 +22,43 @@ use crate::{
 use names::{Names, Pool, Raw};
 use paths::{Binding, Resolver};
 use plans::{Plans, PlayerField};
+use std::convert::Infallible;
 use std::sync::Arc;
 use vrf_base::BitSpan;
 use vrf_data::{BuildId, Catalog, Scope};
 use vrf_decode::{Capture, apply_overlay_resolved, validate_overlay_resolved};
-use vrf_net::{
-    BlockDecision, BlockEvent, BlockSink, ContentBlockContext, ContentBlockHeader, FrameError,
-};
+use vrf_net::{BlockDecision, BlockEvent, BlockSink, ContentBlockContext, FrameError};
 use vrf_records::{
     ActorRecord, CheckpointBlockRecord, FieldRecord, FieldValue, FxHashMap, MovementProvenance,
     MovementRecord, MovementWire, PartialRecord, Registry, SchemaError,
 };
 
 const PACKET_LIMIT: usize = 64 << 20;
+const FAILURE_LINES: usize = 32;
+
+// Carry only the exceeded limit and measured size through the transport.
+// Construct the public fault once at the packet boundary.
+#[derive(Clone, Copy)]
+pub(crate) enum Limit {
+    FieldBytes(usize),
+    CheckpointBlocks(usize),
+}
+
+impl From<Limit> for Fault {
+    #[cold]
+    fn from(error: Limit) -> Self {
+        let (resource, requested, limit) = match error {
+            Limit::FieldBytes(n) => ("packet field bytes", n, PACKET_LIMIT),
+            Limit::CheckpointBlocks(n) => ("checkpoint blocks", n, u32::MAX as usize),
+        };
+        FrameError::Schema(SchemaError::ResourceLimit {
+            resource,
+            requested,
+            limit,
+        })
+        .into()
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Mode {
@@ -133,13 +157,15 @@ pub(crate) struct Decoder<'a> {
     pub failures: Option<FailureAggregate>,
     pub lines: Vec<String>,
     pub players: FxHashMap<u32, PlayerIdentity>,
+    #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+    pub movement_queue: Option<crate::native::movement::Queue>,
     field_offset: u64,
     packet_bytes: usize,
-    refusal: Option<SchemaError>,
+    refusal: Option<Limit>,
     stamp: Stamp,
     catalog: Catalog,
     binding: Binding,
-    pending_layout: Option<(ContentBlockContext, ContentBlockHeader)>,
+    pending_block: Option<paths::Key>,
     resolver: Resolver,
     plans: Plans,
     names: Names,
@@ -188,6 +214,8 @@ impl<'a> Decoder<'a> {
             },
             lines: Vec::new(),
             players: FxHashMap::default(),
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            movement_queue: None,
             packet_bytes: 0,
             refusal: None,
             stamp: Stamp::default(),
@@ -199,7 +227,7 @@ impl<'a> Decoder<'a> {
                 functions: 0,
                 width_source: "",
             },
-            pending_layout: None,
+            pending_block: None,
             resolver: Resolver::default(),
             plans: Plans::default(),
             names: Names::default(),
@@ -228,7 +256,7 @@ impl<'a> Decoder<'a> {
             handle,
         );
         let bits = payload.bit_len() as u32;
-        if !self.mode.rows() && plan.children.is_none() {
+        if !self.mode.rows() {
             validate_overlay_resolved(
                 plan.overlay,
                 &self.binding.path,
@@ -237,9 +265,17 @@ impl<'a> Decoder<'a> {
                 bits,
                 &mut self.stats.overlay,
             );
+            if let Some(expansion) = plan.children {
+                if let Some(parent) = plan.name.clone() {
+                    self.with_array_bytes(payload, |d, bytes| {
+                        d.expand(registry, expansion, handle, &parent, bytes, bits);
+                    });
+                }
+            }
             self.stats.fields_emitted += 1;
             return;
         }
+        let plan = plan.into_owned();
         let raw = self.buffers.pool.copy(payload);
         if let (Some(expansion), Some(parent), Some(bytes)) =
             (plan.children, plan.name.as_deref(), raw.as_deref())
@@ -255,7 +291,7 @@ impl<'a> Decoder<'a> {
             &mut self.stats.overlay,
         )
         .unwrap_or_default();
-        if self.checkpoint.is_none() && self.mode.rows() {
+        if self.checkpoint.is_none() {
             if let Some(player) = plan.player {
                 self.identity(player, &value);
             }
@@ -316,11 +352,7 @@ impl<'a> Decoder<'a> {
             .saturating_add(size_of::<FieldRecord>())
             .saturating_add(row.variable_bytes());
         if requested > PACKET_LIMIT {
-            self.refusal = Some(SchemaError::ResourceLimit {
-                resource: "packet field bytes",
-                requested,
-                limit: PACKET_LIMIT,
-            });
+            self.refusal = Some(Limit::FieldBytes(requested));
             return;
         }
         self.packet_bytes = requested;
@@ -331,20 +363,62 @@ impl<'a> Decoder<'a> {
     }
 }
 
-/// Constant specialization eliminates overlay, memo and row work in the
-/// network-only pass. Keep the dispatch small for the transport's hot loop.
-pub(crate) struct Packet<'a, 's, const FRAMING: bool>(pub &'a mut Decoder<'s>);
+/// Validation cannot reject a row. Keep its callback infallible so the
+/// transport need not carry a consumer error through every field and bunch.
+pub(crate) struct Framing<'a, 's>(pub &'a mut Decoder<'s>);
 
-impl<const FRAMING: bool> BlockSink for Packet<'_, '_, FRAMING> {
-    type Error = Fault;
+impl BlockSink for Framing<'_, '_> {
+    type Error = Infallible;
 
     #[inline(always)]
     fn block(
         &mut self,
         event: BlockEvent<'_>,
         registry: &Registry,
-    ) -> Result<BlockDecision, Fault> {
+    ) -> Result<BlockDecision, Infallible> {
         let d = &mut self.0;
+        match event {
+            BlockEvent::ActorOpen(open) => d.resolver.open(
+                open.channel_index,
+                open.actor_net_guid.0,
+                open.archetype_net_guid,
+            ),
+            BlockEvent::ActorClose {
+                channel_index,
+                dormant: false,
+                ..
+            } => {
+                d.resolver.retire(channel_index);
+            }
+            BlockEvent::ContentBlock {
+                context,
+                header,
+                bit_count,
+            } if bit_count != 0 => {
+                return Ok(d.frame_block(registry, context, header));
+            }
+            BlockEvent::RepLayoutTail { payload, .. } => {
+                return Ok(d.tail::<true>(registry, payload));
+            }
+            BlockEvent::StreamFailure { failure, payload } => {
+                d.failure::<true>(registry, failure, payload);
+            }
+            _ => {}
+        }
+        Ok(BlockDecision::Continue)
+    }
+}
+
+impl BlockSink for Decoder<'_> {
+    type Error = Limit;
+
+    #[inline(always)]
+    fn block(
+        &mut self,
+        event: BlockEvent<'_>,
+        registry: &Registry,
+    ) -> Result<BlockDecision, Limit> {
+        let d = self;
         let mut reply = BlockDecision::Continue;
         match event {
             BlockEvent::ActorOpen(open) => d.open(registry, open),
@@ -356,21 +430,21 @@ impl<const FRAMING: bool> BlockSink for Packet<'_, '_, FRAMING> {
                 d.close(registry, channel_index, actor_net_guid.0, dormant);
             }
             BlockEvent::ContentBlock {
-                context, header, ..
+                context,
+                header,
+                bit_count,
             } => {
-                reply = d.start_block::<FRAMING>(registry, context, header)?;
+                reply = d.start_block(registry, context, header, bit_count)?;
             }
-            BlockEvent::Field { handle, payload } if !FRAMING => {
-                d.property(registry, handle, payload)
-            }
-            BlockEvent::Rpc { handle, payload } if !FRAMING => d.rpc(registry, handle, payload),
+            BlockEvent::Field { handle, payload } => d.property(registry, handle, payload),
+            BlockEvent::Rpc { handle, payload } => d.rpc(registry, handle, payload),
             BlockEvent::RepLayoutTail { payload, .. } => {
-                reply = d.tail::<FRAMING>(registry, payload);
+                reply = d.tail::<false>(registry, payload);
             }
             BlockEvent::StreamFailure { failure, payload } => {
-                d.failure::<FRAMING>(registry, failure, payload);
+                d.failure::<false>(registry, failure, payload);
             }
-            BlockEvent::RejectedPartial(fragment) if !FRAMING => {
+            BlockEvent::RejectedPartial(fragment) => {
                 d.partials += 1;
                 if d.mode.rows() {
                     let mut row = fragment.to_record();
@@ -383,12 +457,9 @@ impl<const FRAMING: bool> BlockSink for Packet<'_, '_, FRAMING> {
                     d.buffers.partials.push(row);
                 }
             }
-            _ => {}
         }
-        if !FRAMING {
-            if let Some(error) = d.refusal.take() {
-                return Err(FrameError::Schema(error).into());
-            }
+        if let Some(error) = d.refusal {
+            return Err(error);
         }
         Ok(reply)
     }

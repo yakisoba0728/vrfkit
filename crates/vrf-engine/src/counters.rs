@@ -110,6 +110,12 @@ decode_stats! {
 }
 
 impl DecodeStats {
+    pub(crate) fn movement_mismatch(&mut self) {
+        self.movement_rpc_errors += 1;
+        self.movement_first_error
+            .get_or_insert_with(|| "movement RPC or parameter declaration mismatch".into());
+    }
+
     pub(crate) fn movement(&mut self, report: &RpcDecodeReport) {
         let c = &report.counts;
         self.movement_skipped_properties += u64::from(c.skipped_properties);
