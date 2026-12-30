@@ -415,6 +415,27 @@ class LifetimeTests(unittest.TestCase):
 
 
 class DispatcherTests(unittest.TestCase):
+    def test_every_module_imports_without_the_parquet_extra(self):
+        script = """
+from importlib import import_module
+from pkgutil import walk_packages
+import sys
+import vrfkit_tools
+
+for info in walk_packages(vrfkit_tools.__path__, vrfkit_tools.__name__ + "."):
+    import_module(info.name)
+assert "vrfkit_tools.parquet.reader" in sys.modules
+assert not {"pyarrow", "numpy"}.intersection(sys.modules)
+"""
+        result = subprocess.run(
+            [sys.executable, "-B", "-S", "-W", "error", "-c", script],
+            cwd=Path(__file__).resolve().parents[2],
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((result.stdout, result.stderr), (b"", b""))
+
     def test_domain_imports_are_lazy_without_installed_extras(self):
         script = """
 import sys
