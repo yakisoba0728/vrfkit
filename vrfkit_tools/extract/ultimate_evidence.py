@@ -4,6 +4,7 @@ from __future__ import annotations
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from dataclasses import dataclass
+from itertools import pairwise
 from operator import attrgetter
 from pathlib import Path
 from typing import NamedTuple
@@ -164,15 +165,30 @@ class Totals(NamedTuple):
         return cls(conditional_zero, n, baselines, rejected, count, gained, removed, mixed, flat)
 
 
-def compare(series, time_ms, amount, cost, *, after=None):
+def compare(series, time_ms, amount, cost, *, after=None, after_packet=None):
     """Only the first eligible gain can corroborate a delivery. Keep competing rises."""
+    # Deltas depend on physical order. Reordering a broken series would change their meaning.
+    if any(a.time_ms >= b.time_ms or a.last_row >= b.first_row or a.packet_id > b.packet_id
+           for a, b in pairwise(series)):
+        return Match(None, cost, (), None, None)
     lo = bisect_left(series, time_ms, key=attrgetter("time_ms"))
     hi = bisect_right(series, time_ms + 500, key=attrgetter("time_ms"))
     previous = series[lo - 1] if lo and series[lo - 1].status == "decoded" else None
-    candidates = tuple(item for item in series[lo:hi] if item.conditional and item.conditional.delta > 0
-                       and item.conditional.removed == 0 and (after is None or after < item.first_row))
+    candidates = tuple(item for item in series[lo:hi] if 0 <= item.time_ms - time_ms <= 500
+                       and (after is None or after < item.first_row)
+                       and (after_packet is None or after_packet <= item.packet_id)
+                       and item.conditional and item.conditional.delta > 0 and item.conditional.removed == 0)
     match = candidates[0] if candidates and candidates[0].conditional.delta == amount else None
     return Match(previous, cost, candidates, match, match.time_ms - time_ms if match else None)
+
+
+def _near_span(span, ms):
+    if span["start_ms"] > ms + span["association_lead_ms"]:
+        return False
+    through = span["association_through_ms"]
+    if span["interrupted"]:
+        return ms <= through
+    return through is None or ms <= through + ultimate_points.WINDOW_MS
 
 
 @dataclass(frozen=True, slots=True)
@@ -327,7 +343,8 @@ def build(root: Path, *, with_combat=True) -> History:
     for receipt in orbs.receipts:
         a, b = receipt.first, receipt.second
         amount = _cost(roster, mode, a.player, a.time_ms, a.packet_id, a.first_row)
-        pickups.append(Pickup(receipt, compare(index[a.player], a.time_ms, 1, amount, after=b.last_row)))
+        comparison = compare(index[a.player], a.time_ms, 1, amount, after=b.last_row, after_packet=b.packet_id)
+        pickups.append(Pickup(receipt, comparison))
         actions.append(Action(a.player, "O", a.time_ms, None, a.time_ms, a.first_row, b.last_row))
     actions.sort(key=attrgetter("time_ms"))
     result = []
@@ -341,8 +358,7 @@ def build(root: Path, *, with_combat=True) -> History:
         recent = tuple(a for a in actions if a.player == state and 0 <= ms - a.time_ms <= 500)
         near = tuple(e["event_row_ordinal"] for e in markers if e.get("payload_index") == 0
                      and e["player_state_net_guid"] == state and 0 <= ms - e["time_ms"] <= 50)
-        active = tuple(s["start_row_ordinal"] for s in spans if s["actor_net_guid"] == state and s["start_ms"] <= ms + 50
-                       and (s["end_ms"] is None or ms <= s["end_ms"] + 50))
+        active = tuple(s["start_row_ordinal"] for s in spans if s["actor_net_guid"] == state and _near_span(s, ms))
         cost = _cost(roster, mode, state, ms, item.packet_id, item.first_row)
         result.append(Step(item, step and step["phase"], number if number >= 0 else None, cost, recent, near, active))
     return History(orbs, tuple(pickups), tuple(result), markers, spans, tuple(actions), with_combat,

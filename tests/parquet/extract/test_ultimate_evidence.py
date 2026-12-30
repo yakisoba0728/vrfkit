@@ -1,4 +1,4 @@
-"""Objective calls need unique native timing and a live reciprocal player link."""
+"""Objective call attribution and timing bounds on ultimate activity."""
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -84,3 +84,35 @@ class ObjectiveTests(unittest.TestCase):
             with self.subTest(name=name):
                 history = build(self.source(fields, extra=extra), with_combat=False)
                 self.assertFalse(history.actions)
+
+
+class ActivityTests(unittest.TestCase):
+    def read(self, flags, timestamps):
+        root = Path(self.enterContext(TemporaryDirectory())).resolve() / "activity"
+        rows = [points(200, value, stamp) for stamp, value in flags]
+        rows.extend(points(h, n, stamp) for n, stamp in enumerate(timestamps, 1) for h in (201, 202))
+        rows.sort(key=lambda row: row["time_ms"])
+        return build(basic_export(root, fields=rows), with_combat=False)
+
+    def test_conflict_ends_association_immediately_even_after_a_new_start(self):
+        flags = [(100, True), (200, False), (200, True)]
+        for restart in (False, True):
+            with self.subTest(restart=restart):
+                history = self.read(flags + ([(300, True)] if restart else []), (199, 200, 60000))
+                interrupted = history.spans[0]
+                self.assertTrue(interrupted["interrupted"])
+                self.assertIsNone(interrupted["end_ms"])
+                self.assertEqual(interrupted["association_through_ms"], 199)
+                self.assertEqual(history.steps[0].span_starts, (interrupted["start_row_ordinal"],))
+                self.assertEqual(history.steps[1].span_starts, ())
+                final = (history.spans[1]["start_row_ordinal"],) if restart else ()
+                self.assertEqual(history.steps[-1].span_starts, final)
+
+    def test_clean_close_retains_50_ms_grace_and_open_span_stays_active(self):
+        history = self.read([(100, True), (200, False), (400, True)], (250, 251, 349, 350, 60000))
+        first, second = history.spans
+        self.assertEqual((first["end_ms"], first["interrupted"]), (200, False))
+        self.assertIsNone(second["association_through_ms"])
+        self.assertFalse(second["interrupted"])
+        start, resumed = first["start_row_ordinal"], second["start_row_ordinal"]
+        self.assertEqual([s.span_starts for s in history.steps], [(start,), (), (), (resumed,), (resumed,)])
