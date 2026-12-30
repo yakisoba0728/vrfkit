@@ -123,7 +123,7 @@ class PackedReviewTests(unittest.TestCase):
                 self.assertEqual((staged / table).read_bytes(), (self.saved / table).read_bytes())
         with TemporaryDirectory() as tmp:
             before = review_receipts.inputs(self.saved)
-            spatial = review_receipts._main_only(self.saved, tmp, before)
+            spatial = review_receipts._main_only(self.saved, Path(tmp).resolve(), before)
             self.assertEqual({p.name for p in spatial.iterdir()}, set(review_receipts.INPUTS))
             self.assertEqual(review_receipts.inputs(spatial), before)
         runs = self.live["review"]["projectileRuns"]

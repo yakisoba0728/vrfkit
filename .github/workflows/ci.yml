@@ -482,10 +482,10 @@ jobs:
           python -m pip install --no-build-isolation --no-deps
           "git+https://github.com/yakisoba0728/vrfview.git@e1359b63d851858e70c50cac4d01bf58a23dbc8b"
       - run: python -m pip check
-      - run: python -B -S dev/ci/bridge.py
-      - name: Public consumer integration
+      - run: python -B -S -W error dev/ci/bridge.py
+      - name: Public consumer integration against the installed wheel
         shell: bash
-        run: python -B -W error -m unittest discover -s tests/bridge 2>&1 | python -B -S dev/ci/suite.py
+        run: python -I -B -W error dev/ci/bridge.py --suite tests/bridge 2>&1 | python -B -S dev/ci/suite.py
       - *record
 
   public-linux:
@@ -503,7 +503,7 @@ jobs:
       - *bridge-install
       - *bridge-consumer
       - run: python -m pip check
-      - run: python -B -S dev/ci/bridge.py
+      - run: python -B -S -W error dev/ci/bridge.py
       - run: cargo +1.86.0 build --locked --release -p vrfkit --bin vrfkit
       # The smoke module owns the b51d6742 filenames, SHA-256 pins and cleanup.
       - name: Public 12.10, plus 12.11 and 13.00 on main, dispatch or tag
