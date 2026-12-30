@@ -84,6 +84,23 @@ class Bundle(unittest.TestCase):
         self.assertEqual(last["yaw"], 0.10000000149011612)
         self.assertEqual(self.manifest()["adapter"]["movement_rows_read"], 3)
 
+    def test_movement_late_duplicates_cross_token_blocks(self):
+        rows = samples()
+        rows[0].update(pos_x=math.inf)
+        rows[1].update(yaw=-0.0)
+        rows.append(dict(rows[0], pos_x=3.25))
+        self.read(movement=rows)
+        expected = self.contents()
+        with patch.object(valplay_movement, "TOKEN_ROWS", 4), patch.object(valplay_movement, "BLOCK_ROWS", 3), \
+                patch.object(valplay_movement, "BATCH_ROWS", 2):
+            report = valplay_bundle(self.root, out=self.out)
+        self.assertEqual(self.contents(), expected)
+        self.assertEqual(report["movement_written"], 6)
+        self.assertEqual(report["tally"]["non_finite_movement_rows"], 0)
+        movement = self.lines("movement")
+        self.assertEqual(math.copysign(1, movement[0]["yaw"]), -1)
+        self.assertEqual(movement[-1]["position"]["x"], 3.25)
+
     def test_absent_and_inconsistent_counts(self):
         info = dict(quality=dict(net_guid_rows=1, movement_rows=True))
         result = self.read(metadata=info)
