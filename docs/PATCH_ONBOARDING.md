@@ -102,19 +102,21 @@ vrfkit-tools patch onboard --baseline earlier --target later --out proposal.json
 vrfkit-tools patch onboard --baseline a.vrf --target b.vrf --vrfkit target/release/vrfkit
 ```
 
-Replay comparison runs redacted inspection and a temporary, serial
-checkpoint export using the explicitly supplied executable. Use the
-Parquet extra for export inputs. An unavailable export can leave header
-evidence and missing declarations. Keep diagnostic material local.
+For exports and replays install the [Parquet extra](USAGE.md#python-commands).
+For replays supply a trusted native executable built with `export` enabled.
+Adjust the example path if `CARGO_TARGET_DIR` is set. Comparison runs
+redacted inspection and a temporary serial checkpoint export. If export
+fails after inspection, the comparison can retain header evidence with
+`export_unavailable` and missing declarations. Keep diagnostics local.
 
-Read `header_changes`, changed groups and handles, new unparsed fields,
-enum codes and route reasons before examining `scaffold`. A changed CRC
-or shifted handle deserves its own investigation. `UNOBSERVED` means the
+Read `header_changes`, `groups`, handle `changes`, `new_unparsed`,
+`enum_codes` and the reasons under `routes` before examining `scaffold`.
+A changed CRC or shifted handle deserves its own investigation. `UNOBSERVED` means the
 required complete witness is missing. `HOLD` blocks an unsupported or
-ambiguous inference. `READY` is a route-level cross-check. The overall
-proposal stays on hold, `scaffold.admit` is false and newly proposed
-routes have `enabled: false`. An unknown branch or unavailable catalog
-cannot prove readiness.
+ambiguous inference. `READY` is a route-level cross-check. Even on exit 0,
+the overall `decision` stays `HOLD`, `scaffold.admit` is false and newly
+proposed routes have `enabled: false`. An unknown branch or unavailable
+catalog cannot prove readiness.
 
 Use this deliberately empty comparison as a negative control.
 
@@ -161,9 +163,12 @@ vrfkit-tools mode verify dossier.json
 
 `mode inspect` reads an export and checks an observed `Bomb` or `Swiftplay`
 profile at its measured build. Verify the game state, package link,
-sparse writes and the separate population counts. A recognized build does
-not imply both modes are evidenced there. For example, 13.09 is among
-the measured Swiftplay builds and outside the Bomb intake set.
+sparse writes and the separate population counts. Use `--expect` to require the observed mode
+and `--require-checkpoints` to require saved evidence. A refusal returns 1.
+
+- `Bomb` covers 28 catalog builds, all except 13.09.
+- `Swiftplay` covers 11.06, 13.01, 13.02, 13.04, 13.05, 13.09, 13.10,
+  13.11 and china-13.11.
 
 `mode verify` accepts an uncompressed JSON dossier of at most 64 MiB.
 Its top-level fields are `schema` (integer 1), `candidate` and `captures`.

@@ -10,8 +10,8 @@ and [patch guide](docs/PATCH_ONBOARDING.md) when a change spans layers.
 
 The root Cargo workspace has **14 members**. Eleven production crates
 form the decoder and CLI. The browser binding and two development tools
-complete the workspace. The table lists allowed internal production
-dependencies. Keep unused edges out.
+complete the workspace. The table lists the direct production dependencies
+within this checkout, excluding test helpers.
 
 | Layer | Crate | Responsibility | Direct internal dependencies |
 | --- | --- | --- | --- |
@@ -25,10 +25,11 @@ dependencies. Keep unused edges out.
 | L2 | `vrf-game` | Identities, rounds, combat, economy, abilities and events | base, data, records, decode, engine |
 | L2 | `vrf-view` | Viewer projection, movement sampling, JSON, gzip and browser | base, data, records, decode, engine, game |
 | L2 | `vrf-export` | Arrow schemas, bounded Parquet writers and manifest | base, container, records, net, engine |
-| L3 | `vrfkit` | Public facade, native transactions, reporting and binary | Earlier layers, with view and export optional |
+| L3 | `vrfkit` | Public facade, native transactions, reporting and binary | All L0 through L2 crates, with view and export optional |
 
-The remaining members are `vrfkit-wasm`, `dev/vrf-testkit` and
-`dev/extract_component_classes`. Bindings consume the facade. The
+The remaining members are `crates/vrfkit-wasm`, `dev/vrf-testkit` and
+`dev/extract_component_classes` (package `extract-component-classes`).
+Bindings consume the facade. The
 dependency-free testkit stays in development dependencies.
 The **four excluded standalone packages** each own a workspace and lock.
 
@@ -90,6 +91,7 @@ cargo +1.86.0 test -p vrf-container --no-default-features --locked
 cargo +1.86.0 test -p vrfkit --locked
 cargo +1.86.0 test --workspace --examples --locked
 cargo +1.86.0 test --workspace --doc --all-features --locked
+RUSTDOCFLAGS="-D warnings" cargo +1.86.0 doc --workspace --no-deps --locked
 RUSTDOCFLAGS="-D warnings" cargo +1.86.0 doc --workspace --all-features --no-deps --locked
 ```
 
@@ -100,7 +102,7 @@ unification from hiding a missing edge.
 rustup target add --toolchain 1.86.0 wasm32-unknown-unknown
 cargo +1.86.0 check --locked -p vrfkit --lib --no-default-features --target wasm32-unknown-unknown
 cargo +1.86.0 check --locked -p vrfkit --lib --no-default-features --features vrfview-browser --target wasm32-unknown-unknown
-cargo +1.86.0 tree --locked -p vrfkit-wasm --target wasm32-unknown-unknown -e normal,build
+python3 -B -S dev/ci/build.py browser
 cargo +1.86.0 build --locked -p vrfkit-wasm --release --target wasm32-unknown-unknown
 python3 -B -S dev/ci/build.py contract
 ```
@@ -110,11 +112,14 @@ with its own formatting, locked tests and Clippy checks. Build the CLI
 before synthetic tests, supply `VRFKIT_EXE` and respect the resilience
 suite's resource limits. Run the wheel smoke outside the checkout.
 Use the browser import, memory and callback checks on the **optimized**
-module. For ABI and packaging instructions see [bindings](docs/RUST_API.md#python-sdk).
+module with `python3 -B -S crates/vrfkit-wasm/build.py --boundary-only`.
+For tooling, ABI and packaging instructions see the [browser worker](docs/RUST_API.md#browser-worker),
+[Python SDK](docs/RUST_API.md#python-sdk) and [C ABI](docs/RUST_API.md#c-abi).
 
-Run the standard library suite before installing extras. For columnar
+Run the standard library suite without site-packages. For columnar
 checks use a virtual environment and the matching constraints under
-`dev/ci/`. Run the pinned bridge integration separately.
+`dev/ci/`. The example uses Python 3.12 on a POSIX host. Run the
+[pinned bridge integration](#bridge-installation) separately.
 
 `docs check` works offline with Python alone. In a complete checkout,
 `docs check --integrated` also type-checks Rust examples against the
@@ -126,15 +131,18 @@ public-fixture and binding smoke tests to verify behavior.
 
 ```sh
 python3 -B -S -W error -m unittest discover -s tests/stdlib
-.venv/bin/python -m pip install ".[parquet]"
+python3.12 -m venv .venv
+.venv/bin/python -m pip install --only-binary=":all:" -r dev/ci/python-3.12.txt
 .venv/bin/python -m pip check
 .venv/bin/python -B -W error -m unittest discover -s tests/parquet
+python3 -B -S -W error -m vrfkit_tools docs check
 python3 -B -S -W error -m vrfkit_tools docs check --integrated
 python3 -B -S -W error -m vrfkit_tools notices check --trees
 python3 -B -S -W error -m vrfkit_tools audit licenses
+python3 -B -S -W error -m vrfkit_tools audit ascii
 python3 -B -S -W error -m vrfkit_tools audit privacy
 python3 -B -S -W error -m vrfkit_tools audit graph
-python3 -B -m vrfkit_tools audit shims --check
+python3 -B -S -m vrfkit_tools audit shims --check
 ```
 
 Run [catalog regeneration](docs/PATCH_ONBOARDING.md#the-route-contract)
@@ -143,6 +151,26 @@ Review all changed dependency attributions in the
 [license ledger](dev/licenses/README.md) before packaging. Verify notice
 bytes inside the built artifacts. Report actual pass, failure and skip
 counts with the toolchain and revision.
+
+### Bridge installation
+
+Use a clean checkout and an active Python 3.12 virtual environment. The
+adapters reject package shadows, including a sibling `vrfkit_tools.egg-info`
+left by some in-place builds. The install helper builds a wheel from a
+temporary source copy. The following commands use the same dependencies
+and public consumer revision as CI. Installing the consumer requires Git
+and network access.
+
+```sh
+python -m pip install --only-binary=":all:" -r dev/ci/python-3.12.txt -r dev/ci/bridge.txt
+python -B -S dev/ci/bridge.py --install-tools
+python -m pip install --no-build-isolation --no-deps "git+https://github.com/yakisoba0728/vrfview.git@e1359b63d851858e70c50cac4d01bf58a23dbc8b"
+python -m pip check
+python -B -W error -m unittest discover -s tests/bridge
+```
+
+For the three-document and export controls, see
+[proving origin](docs/REVIEW_V1.md#proving-origin).
 
 ## CI and release evidence
 

@@ -16,13 +16,17 @@ a finished match, a subscription and record-level evidence.
   only after successful completion. Preserve physical order and independent
   checkpoint scope.
 
-Run the relevant checks from the checkout. The full release matrix and
-adapter regeneration order are in [Contributing](CONTRIBUTING.md).
+Run the relevant checks from the checkout. See [Contributing](CONTRIBUTING.md#verification)
+for the full verification matrix and adapter regeneration order. Run
+`docs check --integrated` for changes to the quick starts, signatures
+or command guide.
 
 ```sh
 cargo +1.86.0 fmt --all --check
 cargo +1.86.0 test --workspace --all-features --locked
 python3 -B -S -W error -m unittest discover -s tests/stdlib
 python3 -B -S -W error -m vrfkit_tools docs check
-python3 -B -m vrfkit_tools audit shims --check
+python3 -B -S -m vrfkit_tools audit ascii
+python3 -B -S -m vrfkit_tools audit privacy
+python3 -B -S -m vrfkit_tools audit shims --check
 ```

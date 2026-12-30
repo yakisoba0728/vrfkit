@@ -17,6 +17,7 @@ from tests.stdlib.review_fixture import complete, core, independent
 from tests.stdlib.test_aggregate import gameplay
 from tests.stdlib.test_analytics import viewer
 from vrfkit_tools.ops import docs
+from vrfkit_tools.ops.export_replays import BatchResult, Scope
 
 
 def store(name: str, value: dict) -> None:
@@ -107,6 +108,23 @@ class Examples(unittest.TestCase):
         self.assertFalse(json.loads(self.example(diff, expected=1))["equivalent"])
         Path("candidate.json").unlink()
         self.example(diff, expected=2)
+
+    def test_documented_exit_codes_for_failed_checks_and_input_errors(self):
+        store("damaged.json", {})
+        examples = (
+            ("--help", 0),
+            ("review damaged.json", 1),
+            ("review damaged.json --inspect --round-trip", 2),
+            ("aggregate --gameplay-json damaged.json --output summary.json", 3),
+            ("aggregate --gameplay-json missing.json --output summary.json", 4),
+        )
+        for command, expected in examples:
+            with self.subTest(command=command):
+                self.assertEqual(run(*shlex.split(command))[0], expected)
+                self.assertIn(f"| Python tools | {expected} |", self.usage)
+        cancelled = BatchResult(exported=0, skipped=0, failed=0, cancelled=1, scope=Scope(1, 0, 0))
+        self.assertIn(f"| `export-replays` | {cancelled.status} |", self.usage)
+        self.assertFalse(Path("summary.json").exists())
 
     def test_profile_controls_strict_and_quarantine(self):
         bundle = complete()

@@ -21,12 +21,13 @@ vrfkit = { path = "../vrfkit/crates/vrfkit", default-features = false }
 | `default-features = false` | Container, records, reader and gameplay. The engine enables portable Oodle decoding. | Native `inspect`, `validate`, `diag`, `gameplay` |
 | `vrfview` | Add viewer projection and plain JSON. | Core commands |
 | `vrfview-gzip` | Also enable reproducible gzip using the Rust flate2 backend. | Core commands |
-| `vrfview-browser` | Viewer plus browser read and projection limits. Select alone for bare Wasm. | Browser library path |
+| `vrfview-browser` | Viewer plus bounded browser traversal and projection. Select alone for bare Wasm. | Core commands on native targets |
 | `export` (default) | Include `vrfview-gzip` and native Arrow, Parquet and Zstandard export. | Native core plus `vrfview` and `export` |
 
 Cargo features combine. Disable defaults to avoid selecting export when
-requesting just one viewer feature. Native paths, prefetch, transactions and
-the binary are target-specific. The dedicated worker uses
+requesting just one viewer feature. Only `export` enables the two extra
+CLI commands. Native paths, prefetch, transactions and the CLI require a
+non-Wasm target. The dedicated worker uses
 `wasm32-unknown-unknown` with no WASI, files, native threads, gzip or
 columnar writer. For the framing-only container crate, disabling its own
 default `oodle` feature is a separate choice.
@@ -35,25 +36,35 @@ default `oodle` feature is a separate choice.
 
 ```rust
 use vrfkit::gameplay::{self, MatchError, MatchSummary};
-use vrfkit::ReadError;
+use vrfkit::{Decoded, ReadError};
 
-fn load_match(path: &str) -> Result<MatchSummary, ReadError<MatchError>> {
-    let decoded = gameplay::read_path(path)?;
-    Ok(decoded.value)
+fn load_match(path: &str) -> Result<Decoded<MatchSummary>, ReadError<MatchError>> {
+    gameplay::read_path(path)
+}
+
+fn gameplay_json(path: &str) -> Result<String, Box<dyn std::error::Error>> {
+    let decoded = load_match(path)?;
+    Ok(decoded.value.to_json(&decoded.summary)?)
 }
 ```
 
 Use `gameplay::read(&bytes)` for an in-memory slice. Both entry points
 return `Result<Decoded<MatchSummary>, ReadError<MatchError>>`. The `value`
-is the gameplay projection. The `summary` describes the replay traversal
-and can include sensitive metadata. Keep it private.
+is the gameplay projection. The `summary` describes the traversal. Both
+can contain private data. Keep the pair together for `to_json` or
+`decoded.value.write_json(&decoded.summary, &mut writer)`. Both formatters
+produce the redacted gameplay v1 document with one final LF and require
+tracked rewards from the same read.
 
 The match projection uses the main stream, tracked rewards, round results
 and movement counts. Use it for the final roster, played rounds versus
-unplayed awards, spike custody, corroborated deaths, actor wake evidence
-and late credit. A successful read may still contain ambiguous references,
-unknown signals and missing evidence. Consult coverage and loss counts
-before presenting rates. For a stable public JSON shape, use
+unplayed awards, spike custody, corroborated deaths and late credit.
+By default spike custody requires one physical spike open. To fold matching
+spike and proxy wakes after dormancy, use
+`gameplay::Options::default().with_custody_wakes(true)` and call its
+`read` or `read_path`. A successful read may still contain ambiguous
+references, unknown signals and missing evidence. Consult coverage and
+loss counts before presenting rates. For a stable public JSON shape, use
 [gameplay v1](USAGE.md#gameplay) or the SDK's `gameplay_json`.
 
 ## Subscribe to gameplay
@@ -68,19 +79,18 @@ fn run() -> Result<(), vrfkit::ReadError<()>> {
     Ok(())
 }
 
-fn main() {
-    if run().is_err() {
-        eprintln!("Discard provisional observations");
-    }
+fn main() -> Result<(), &'static str> {
+    run().map_err(|_| "Discard provisional observations")
 }
 ```
 
 `gameplay::stream(&bytes, &mut sink)` and native
 `gameplay::stream_path(path, &mut sink)` return
-`Result<EventCounts, ReadError<S::Error>>`. A matching `FnMut` implements
-`GameplayEventSink`. For a stateful subscriber, implement the trait
-directly. The following sink retains a scalar and rejects an observation
-before it would exceed its own budget.
+`Result<gameplay::EventCounts, vrfkit::ReadError<S::Error>>` for
+`S: gameplay::GameplayEventSink + ?Sized`. A closure implementing
+`FnMut(GameplayEvent) -> Result<(), E>` qualifies. For a stateful
+subscriber, implement the trait directly. This sink counts events and
+rejects the first observation beyond its budget.
 
 ```rust
 use vrfkit::gameplay::{GameplayEvent, GameplayEventSink};
@@ -103,9 +113,10 @@ impl GameplayEventSink for Counter {
 }
 ```
 
-Events are owned, redacted and main-stream only. `ordinal: u64` preserves
-delivery order, `time_ms: u32` is a replay time in milliseconds, and
-`kind: GameplayKind` identifies the observation.
+Events are owned, redacted and main-stream only. `ordinal: u64` starts at
+zero and preserves delivery order. `time_ms: u32` is replay time in
+milliseconds. `kind: gameplay::GameplayKind` identifies the observation.
+Include a wildcard arm when matching this non-exhaustive enum.
 
 | Observation | Interpretation |
 | --- | --- |
@@ -114,24 +125,40 @@ delivery order, `time_ms: u32` is a replay time in milliseconds, and
 | `SpikePlanted`, `SpikeDefused`, `SpikeExploded` | Objective signals. Resolve custody and round membership with the completed match. |
 
 The stream never reads checkpoints, generates identities or sorts by time.
-Unknown evidence contributes to counts. Unresolved references stay
-unresolved. The first sink rejection stops delivery and returns
-`ReadError::Consumer(error)`. A later decode failure invalidates success
-even if several callbacks ran. Stage derived results until the call
+Unknown native groups increment `unknown_events` without a callback.
+Unknown phase bytes still emit an event and increment `unknown_phases`.
+Keep unresolved references explicit. The first sink rejection stops
+delivery and returns `ReadError::Consumer(error)`. A later decode failure
+can invalidate earlier observations. Stage derived results until the call
 returns `Ok`. A callback that pushes every event into a vector takes memory
 proportional to the match.
 
 ### World doors
 
-`vrfkit::gameplay::doors` exposes the opt-in `Builder` from
-`vrf_game::world::doors`. Select its requirements on a dedicated reader,
-visit the records, then finish on a successful summary. Default gameplay,
-event subscriptions and the CLI do not request this projection.
+Use `vrfkit::gameplay::doors::read_path(path)` or `doors::read(&bytes)`
+for the opt-in main-stream projection. The facade re-exports
+`vrf_game::world::doors`. To configure a reader yourself, use the builder's
+requirements as shown below.
+
+```rust
+use vrfkit::{ReadError, ReplayReader, gameplay::doors};
+
+fn door_history(path: &str) -> Result<doors::History, ReadError<doors::Error>> {
+    let builder = doors::Builder::default();
+    let reader = ReplayReader::new(builder.requirements());
+    Ok(reader.project_path(path, builder)?.value)
+}
+```
+
+`History.map` is `None` outside the measured global 13.11 build or when
+the level cannot be resolved uniquely. A known map can still have an
+empty `events` vector. Default gameplay, subscriptions and the CLI do not
+request this projection.
 
 | Exact 13.11 observation | Property table | Independent function table |
 | --- | --- | --- |
 | Bind, Breeze and Fracture proximity door, `TimedDoorEvac_C` | `DoorState` handle 17 and `Transition` 18, bounded 3-bit and 2-bit values | Empty `MulticastRoundBegin`, function 0 |
-| Ascent A Heaven window, `RespawningDestructible_C` | `bHidden` 1 and `IsAlive` 15, including explicit false | Inherited `OnDie` 0 and empty `RoundBeginBroadcast` 1 |
+| Ascent A Heaven window, `RespawningDestructible_C` | `bHidden` 1 and `IsAlive` 15, including explicit false | `OnDie` 0 with `DamageCauser` in its own parameter table, and empty `RoundBeginBroadcast` 1 |
 
 Full receiver and function paths must match their declarations. A handle
 alone is insufficient. Do not infer a position, use a wall plate as a door
@@ -163,9 +190,12 @@ fn visit(bytes: &[u8]) -> Result<usize, vrfkit::ReadError<()>> {
 
 - `ReplayReader::default()` takes the default read options. Use
   `ReplayReader::new(options)` to configure an immutable reader.
-- `read` accepts `&[u8]`. `read_seek` uses a seekable source and `read_path`
-  opens a local file on native targets. Pass a mutable visitor last.
-  `read_bounded` buffers a nonseekable source up to the encoded byte limit
+- `read_metadata(&bytes)` returns a `Preamble` even for an unmeasured branch
+  with a valid header. `read(&bytes, &mut visitor)` traverses the replay.
+  `read_seek(reader, &mut visitor)` rewinds a stable `Read + Seek` source.
+  Native `read_path(path, &mut visitor)` opens a local file.
+  `read_bounded(reader, vrfkit::ByteLimit::new(n), &mut visitor)`
+  buffers a nonseekable source up to the encoded byte limit
   and probes one byte beyond the limit **before any callback**. The byte
   budget excludes consumer memory and decoded expansion.
 - A `ReplayVisitor` supplies `type Error` and
@@ -178,21 +208,24 @@ fn visit(bytes: &[u8]) -> Result<usize, vrfkit::ReadError<()>> {
 - On success a read returns a `ReplaySummary` after pending partials are
   finalized. A `RecordSink: ReplayVisitor` additionally defines `Output`
   and `finish(self, summary: &ReplaySummary) -> Result<Self::Output, Self::Error>`.
-  `project` and `project_path` consume the sink, call `finish` once after a
-  successful traversal and return `Decoded<Output>`. On failure discard all
-  provisional work.
+  `project`, `project_seek`, `project_bounded` and native `project_path`
+  consume the sink in place of the visitor, call `finish` once after a
+  successful traversal and return `Result<Decoded<S::Output>, ReadError<S::Error>>`.
+  On failure discard all provisional work.
 - A builder's `requirements()` describes the `ReadOptions` it needs.
-  Preserve the union of requested routes when combining consumers. Check
+  Combine requested routes with `Routes::union` and retain the most
+  detailed movement and checkpoint policies the consumers need. Check
   each builder's finish result before publishing any combined projection.
 
 ### Options, errors and units
 
 | Read option | Default and effect |
 | --- | --- |
-| `with_checkpoints` | `Skip`. `Include` enables independent snapshots in file order. |
-| `with_movement` | `Rows`. `Counts` retains totals without rows. `RowsWithWire` adds wire evidence. |
-| `with_routes` | Optional capture is disabled. A disabled capture differs from an enabled one with no matches. |
-| `with_schema_limits` | Bound schema storage and rebuild work per registry. Keep separate limits on bytes and retained consumer data. |
+| `with_checkpoints` | `CheckpointMode::Skip`. `Include` enables independent snapshots in file order. |
+| `with_movement` | `MovementMode::Rows`. `Counts` retains totals without rows. `RowsWithWire` adds wire evidence. |
+| `with_routes` | `Routes::NONE`. A disabled capture differs from an enabled one with no matches. |
+| `with_schema_limits` | `SchemaLimits::default()` permits 4,096 groups, 1,048,576 field slots, 256 lookup rebuilds, 1,000,000 GUIDs and 128 MiB of retained strings per registry. |
+| `with_serial` | Native only, default `false`. Pass `true` to disable ReplayData read-ahead. |
 
 `ReadError::InputLimit { limit }` identifies a bounded input refusal.
 `ReadError::Replay(fault)` covers replay and source errors.
@@ -208,25 +241,42 @@ today can be invalidated by the next schema generation.
 
 ### Checkpoints
 
-`CheckpointReader::open(path)` indexes native file locations.
+`vrfkit::CheckpointReader::open(path)` indexes up to 1,048,576 native
+file locations. Use `open_with_limit(path, limit)` for a custom count.
 `checkpoints()` preserves original ordinals. `at_or_before(time_ms)`
 chooses the latest header start at or before the query, breaking ties
 toward the later ordinal. `at_or_after(time_ms)` chooses the earliest
 eligible start and earlier ordinal. `in_window(range)` preserves file order
 and the requested inclusive or exclusive bounds.
 
-Call `read` on the selected index to decode the snapshot and obtain its
-own summary. Retry or select another checkpoint after an error. Header
-start time and decoded frame time can differ. Indexed field offsets start
-locally at zero. Streamed checkpoint offsets advance cumulatively. Keep
+Pass the location's zero-based `checkpoint_index` to the mutable reader.
+The explicit read ignores the sequential `CheckpointMode::Skip` default.
+
+```rust
+use vrfkit::{CheckpointEvent, CheckpointReader, CheckpointSummary, ReadError, ReadOptions};
+
+fn snapshot(path: &str, time_ms: u32) -> Result<Option<CheckpointSummary>, ReadError<()>> {
+    let mut index = CheckpointReader::open(path)?;
+    let Some(location) = index.at_or_before(time_ms) else {
+        return Ok(None);
+    };
+    let visit = |_: CheckpointEvent<'_>| Ok::<_, ()>(());
+    index.read(location.checkpoint_index, ReadOptions::default(), visit).map(Some)
+}
+```
+
+Retry or select another checkpoint after an error. Header start time and
+decoded frame time can differ. Indexed field offsets start locally at
+zero. Streamed checkpoint offsets advance cumulatively. Keep
 the original checkpoint ordinal in either case. Each snapshot starts a
 new registry, channel state and declarations. Preserve empty blocks and
 final partials. Never join actor identities across these streams.
 
 ## Viewer and export
 
-Add `features = ["vrfview-gzip"]` to the dependency for both JSON and gzip.
-Select the sample rate before decoding.
+Add `features = ["vrfview"]` to the dependency for JSON, or
+`features = ["vrfview-gzip"]` for JSON and native gzip. Select the sample
+rate before decoding.
 
 ```rust
 use vrfkit::vrfview::{self, Options, SampleRate};
@@ -237,25 +287,56 @@ fn render(path: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     let decoded = vrfview::read_path(path, options)?;
     let mut json = Vec::new();
     decoded.value.write_json(&mut json)?;
+    json.push(b'\n'); // Match the plain CLI output.
     Ok(json)
 }
 ```
 
-`vrfview::read(&bytes, options)` also returns a decoded `Bundle`.
-`Bundle::write_json` and, under `vrfview-gzip`, `Bundle::write_gzip` take
-`&mut impl Write`. Default 12 Hz, integer 1–1000 Hz or 0 for all distinct
-timestamps. A rate of 1001 is invalid. Ties use stable per-player ordinals.
-Forced samples and clock resets survive projection. Native JSON has a
-single trailing LF. Gzip encloses that same LF and uses level 5, mtime 0,
-OS 255 and no filename. Check final writer and flush errors.
+`vrfview::read(&bytes, options)` and native `vrfview::read_path(path, options)`
+return `Result<Decoded<Bundle>, ReadError<ViewError>>`. The default is 12 Hz.
+`Options::default().with_sample_hz(hz)` also validates a `u16` and
+returns `Result<Options, ViewError>`. Use 1–1000 Hz for sampling or
+`SampleRate::ALL` (0) for all distinct timestamps. A rate of 1001 is
+invalid. The last valid correction wins at
+a duplicate millisecond. Sampling preserves forced points around resets,
+life changes and round transitions.
 
-With `export` enabled, use `vrfkit::export` for the Arrow and Parquet
-surface and `vrfkit::native::publish(ExportRequest)` for a native
-transaction and `ExportReceipt`. Respect cancellation and preserve the old
-destination on failure. See the [table inventory](USAGE.md#export).
-For embedded CLI dispatch, `vrfkit::cli::run` accepts the argument slice
-**including argv[0]**, stdout and stderr writers. Inspect the returned exit
-code, especially for `validate`.
+| Viewer output | Bytes on success |
+| --- | --- |
+| Rust `Bundle::write_json(&mut writer)`, plain C, browser | Compact UTF-8 JSON ending in `}` |
+| Plain CLI and Python SDK | The same document followed by one LF |
+| Rust `Bundle::write_gzip(&mut writer)`, gzip CLI, Python and C | One gzip member containing the document **and** LF, level 5, mtime 0, OS 255, no filename |
+
+Both Rust writers accept a mutable `Write`, including a trait object.
+`write_json` returns `serde_json::Result<()>` and leaves flushing to the
+caller. Native `write_gzip` returns `std::io::Result<()>` including the final
+flush. Check both serialization and I/O errors.
+
+### Native publication and CLI dispatch
+
+With `export` enabled, use `vrfkit::export` for the Arrow schemas and
+Parquet writers. For a complete [directory export](USAGE.md#export), call
+`vrfkit::native::publish(request)` with a `vrfkit::ExportRequest<'_>`.
+It returns `Result<vrfkit::ExportReceipt, vrfkit::CommandError>`.
+For example, `vrfkit::ExportRequest::new("match.vrf", "tables").with_checkpoints(true)`
+requests all thirteen tables. The default is main only with parallel work,
+no progress messages and no cancellation file. Use `with_low_resource(true)`
+for serial work, `with_progress(true)` for stderr reports and
+`with_cancel_file(Some(path))` with a borrowed `&std::path::Path` to
+request cancellation if the file appears. The export module re-exports
+`publish`, `ExportRequest` and `ExportReceipt`.
+
+Use a stable input and a private parent directory. Check
+`receipt.verdict` and `receipt.manifest_path()` after success. If the final
+rename fails, the publisher attempts to restore the prior output. Retain
+any recoverable copies named in the error and keep those paths private.
+
+For embedded CLI dispatch, `vrfkit::cli::run(args, stdout, stderr)` takes
+`&[String]` **including argv[0]** and two `&mut dyn std::io::Write` arguments.
+It returns `Result<std::process::ExitCode, vrfkit::CommandError>`.
+`vrfkit::run_cli(args)` takes the same `&[String]` and uses the process
+streams. It returns `Result<u8, vrfkit::CommandError>`. Either function can
+return `Ok` with a nonzero [validation status](USAGE.md#exit-codes).
 
 ## Python SDK
 
@@ -280,70 +361,109 @@ counts = vrfkit.stream_gameplay(path, print)
 viewer = vrfkit.to_vrfview_bytes(path, sample_hz=12, gzip=True)
 ```
 
-- A source may be a local path or replay bytes. Prefer a path for large
-  inputs and immutable `bytes` for owned data. `max_input_bytes` defaults
-  to `vrfkit.MAX_INPUT_BYTES` (256 MiB). Use a positive integer no greater
-  than that limit. Mutable buffers can require a defensive copy.
-- `inspect` and `gameplay` return dictionaries. `inspect_json` and
-  `gameplay_json` return JSON text. `redact_identifiers=True` is the
-  default. Gameplay omits direct identifiers in either mode. Treat
-  inspection with redaction disabled as private.
-- `validate(source)` returns the main-stream verdict, status and counts.
-  Read the verdict even after a successful call. Use `version()`,
-  `abi_info()` and `supported_routes()` to identify the linked capabilities.
-- `stream_gameplay(source, on_event, *, max_input_bytes=MAX_INPUT_BYTES)`
-  returns `EventCounts`. Callbacks receive frozen events with snake_case
-  discriminants, matching Rust ordinals and milliseconds. Return `None`.
-  Raising stops the read immediately and preserves the original exception.
-  Decode releases the interpreter between callbacks and signal checks.
-- `to_vrfview_bytes(source, *, sample_hz=12, gzip=False, max_input_bytes=MAX_INPUT_BYTES)`
-  returns native JSON bytes with LF, optionally gzipped. Boolean options
-  require booleans. `sample_hz` must be an integer from 0 to 1000.
-- Catch `VrfError` for SDK failures. More specific exceptions include
-  `VrfInputError`, `VrfLimitError`, `VrfContainerError`, `VrfDecodeError`
-  and `VrfUnsupportedVersionError`. Handle application callback exceptions
-  separately. Avoid exposing exception contents in shared logs.
+### SDK signatures
+
+These are functions of `vrfkit`. Names after `*` are keyword-only.
+
+| Call | Return type |
+| --- | --- |
+| `version()` | `str` |
+| `abi_info()` | `dict[str, Any]` |
+| `supported_routes()` | `tuple[str, ...]` |
+| `inspect(source, *, redact_identifiers=True, max_input_bytes=MAX_INPUT_BYTES)` | `dict[str, Any]` |
+| `inspect_json(source, *, redact_identifiers=True, max_input_bytes=MAX_INPUT_BYTES)` | `str` |
+| `validate(source, *, max_input_bytes=MAX_INPUT_BYTES)` | `dict[str, Any]` |
+| `gameplay(source, *, redact_identifiers=True, max_input_bytes=MAX_INPUT_BYTES)` | `dict[str, Any]` |
+| `gameplay_json(source, *, redact_identifiers=True, max_input_bytes=MAX_INPUT_BYTES)` | `str` |
+| `stream_gameplay(source, on_event, *, max_input_bytes=MAX_INPUT_BYTES)` | `EventCounts` |
+| `to_vrfview_bytes(source, *, sample_hz=12, gzip=False, max_input_bytes=MAX_INPUT_BYTES)` | `bytes` |
+
+Pass a regular local file as `str` or `os.PathLike`, or supply replay data
+as `bytes`, `bytearray` or `memoryview`. Bare `bytes` always means data.
+Mutable buffers and views are copied. File-backed inspection, validation
+and streaming can avoid buffering the entire input. Gameplay reports and
+viewer conversion read the full file. Use a positive integer no larger
+than `vrfkit.MAX_INPUT_BYTES` (256 MiB) for the input limit. Empty inputs
+fail. Viewer output is limited to 512 MiB, including LF or the gzip member.
+Boolean options require booleans and `sample_hz` requires an integer 0–1000.
+
+Inspection with redaction disabled can expose private metadata. Gameplay
+omits direct identifiers in either mode. Check `validate(source)["verdict"]`
+and `["exit_code"]` even when no exception was raised. The gameplay
+document instead puts its verdict in `coverage.block_verdict`.
+
+`version()` returns the Python distribution version, also available as
+`vrfkit.__version__`. `abi_info()` reports the binding API, supported
+builds and capabilities.
+`supported_routes()` lists known decoder routes. Coverage depends on the
+specific build and stream.
+
+`on_event` has type `Callable[[GameplayEvent], None]`. Frozen events carry
+a snake_case `kind`, zero-based `ordinal`, `time_ms` and optional details
+such as an `ActorReference` or `RoundPhase`. For actor references,
+`net_guid` zero has status `null`. Other references have status
+`unresolved`. For phases, `wire_value` preserves the byte even when
+`kind` is `unknown`. The decoder releases the interpreter between
+callbacks and signal checks. Returning anything other than `None` raises
+`VrfInputError`. Raising in the callback stops delivery immediately and
+preserves the original exception. The final `EventCounts` includes `emitted`, one count per kind,
+`unknown_events` and `unknown_phases`.
+
+Catch `VrfError` for SDK failures. More specific exceptions include
+`VrfInputError`, `VrfLimitError`, `VrfContainerError`, `VrfDecodeError`
+and `VrfUnsupportedVersionError`. Handle application callback exceptions
+separately. Avoid exposing exception contents in shared logs.
 
 ## Browser worker
 
-Use the `@vrfkit/browser` ABI 1 ES module in a fresh dedicated worker.
-For a local build install the Wasm target, matching wasm-bindgen CLI 0.2.126
-and Binaryen 123. Build from the checkout root so Cargo applies the
-`--max-memory=268435456` linker setting. The following prepares web assets
-in a new local directory.
+Use the private `@vrfkit/browser` ABI 1 ES module in a fresh dedicated
+worker. Build from the checkout root so Cargo applies the
+`--max-memory=268435456` linker setting. Install Binaryen 123 (`wasm-opt`),
+Node 26 and Python 3.11+ alongside the Rust toolchain and its standard
+library notices. Set `OUT` to a private directory outside a clean checkout.
+The package directory, archive and checksum must all be new.
 
 ```sh
 rustup target add --toolchain 1.86.0 wasm32-unknown-unknown
 cargo +stable install --locked --version 0.2.126 wasm-bindgen-cli
-cargo +1.86.0 build --locked --release --target wasm32-unknown-unknown -p vrfkit-wasm
-wasm-bindgen --target web --out-dir build/web target/wasm32-unknown-unknown/release/vrfkit_wasm.wasm
-mv build/web/vrfkit_wasm_bg.wasm build/bound.wasm
-wasm-opt build/bound.wasm -O3 --strip-debug --strip-producers -o build/web/vrfkit_wasm_bg.wasm
+python3 -B -S crates/vrfkit-wasm/build.py --out-dir "${OUT:?set OUT first}/pkg"
 ```
 
-Serve `vrfkit_wasm.js` and the optimized module together, with the module
-named `vrfkit_wasm_bg.wasm` and served as `application/wasm`. Map the
-package import in the [quick start](../README.md#five-quick-starts) to
-that JS entry point in your bundler. For direct browser modules, save
-this worker beside the assets and load it with `{ type: "module" }`.
-Admit a single immutable local Blob, remove the name with `file.slice()`
-and request confirmation at 48 MiB or more before sending it to the worker.
+The [package builder](https://github.com/yakisoba0728/vrfkit/blob/main/crates/vrfkit-wasm/WASM_CONTRACT.md#verification-and-packaging)
+checks the optimized binding in a worker against native output. Use
+`--boundary-only` in place of `--out-dir ...` to test without retaining
+the package. Serve `vrfkit_wasm.js` beside `vrfkit_wasm_bg.wasm` with MIME
+type `application/wasm` for the Wasm file. In your bundler, map the
+[quick start](../README.md#five-quick-starts) package import to the JS
+entry point. The default `init()` loads the adjacent
+asset. For direct browser modules, save the worker below beside the assets.
+It passes an explicit same-origin response to the initializer.
+
+Admit one local file of 1 byte through 64 MiB without outer compression.
+Request confirmation at 48 MiB or more. Only then start the worker with
+`{ type: "module" }` and call `worker.postMessage(file.slice())` to send
+an immutable Blob without the filename.
 
 ```js
 import init, { abi_version, convert_vrf_to_vrfview_json } from "./vrfkit_wasm.js";
 
 self.onmessage = async ({ data: blob }) => {
+  self.onmessage = null;
   try {
+    if (!(blob instanceof Blob) || blob instanceof File) throw 1;
     const size = blob.size;
     if (!Number.isSafeInteger(size) || size < 1 || size > 64 * 1024 * 1024) throw 1;
-    const { memory } = await init();
+    const url = new URL("./vrfkit_wasm_bg.wasm", import.meta.url);
+    const response = await fetch(url, { mode: "same-origin" });
+    if (!response.ok) throw 0;
+    const { memory } = await init({ module_or_path: response });
     if (abi_version() !== 1) throw new Error("ABI mismatch");
     const reader = new FileReaderSync();
     const readAt = (offset, length) =>
       new Uint8Array(reader.readAsArrayBuffer(blob.slice(offset, offset + length)));
     const progress = (phase, done, total) => { self.postMessage({ phase, done, total }); };
     const json = convert_vrf_to_vrfview_json(size, readAt, progress, true);
-    if (memory.buffer.byteLength > 240 * 1024 * 1024) throw 10;
+    if (memory.buffer.byteLength >= 240 * 1024 * 1024) throw 10;
     self.postMessage({ json }, [json.buffer]);
   } catch (error) {
     const code = Number.isInteger(error) && error >= 1 && error <= 15 ? error : 0;
@@ -354,18 +474,30 @@ self.onmessage = async ({ data: blob }) => {
 };
 ```
 
-`convert_vrf_to_vrfview_json(fileBytes, readAt, progress, redact?)` is
-synchronous. Pass primitive `true` or omit the final argument. Other values
-except `undefined` fail before I/O. Each read must synchronously return
-an exact, fresh, zero-offset `Uint8Array` covering a fixed, unshared buffer
-disjoint from module memory. Never return a Promise or a view into Wasm.
+The named exports and callbacks have these TypeScript signatures.
+
+```text
+export function abi_version(): number;
+export type ReadAt = (offset: number, length: number) => Uint8Array;
+export type Progress = (phase: 1 | 2 | 3, done: number, total: number) => void;
+export function convert_vrf_to_vrfview_json(
+    fileBytes: number, readAt: ReadAt, progress: Progress, redact?: true
+): Uint8Array;
+```
+
+Conversion is synchronous. Omit the final argument or pass primitive
+`true` or `undefined`. All other values fail before I/O. Each read must
+synchronously return an exact, fresh, zero-offset `Uint8Array` covering a
+fixed, unshared buffer disjoint from module memory. Never return a Promise
+or a view into Wasm.
 Read windows are at most 256 KiB. Two passes over the same Blob can seek
 backward or skip ranges.
 
 Progress returns `undefined`. Phases 1 (evidence) and 2 (movement) run
 from 0 through the input length. Phase 3 (assembly) sends `(3, 0, 0)`.
 The host cancels by terminating the worker. Discard stale jobs and traps.
-On success, validate the transferred bytes and redacted provenance before
+On success, terminate the decoder and validate the transferred bytes and
+redacted provenance against the trusted `browser-policy.json` before
 replacing the current view. The result is independent of module memory,
 12 Hz, main only and uncompressed. Append one LF for native plain JSON
 byte comparison. Do not interpret catalog strings as network locations.
@@ -373,10 +505,10 @@ byte comparison. Do not interpret catalog strings as network locations.
 | Bound | Limit |
 | --- | --- |
 | Input and independent result | 64 MiB and 32 MiB |
-| Linear memory | 3,840 pages soft limit, 4,096 hard (240 and 256 MiB). JS allocations are separate. |
+| Linear memory | Refusal at 3,840 pages (240 MiB), maximum 4,096 pages (256 MiB). Budget separately for JS, including up to 512 retained input windows (128 MiB). |
 | Movement | Future minima per 256 moves, at most 8,192 pending, 384,000 retained samples |
 | Projection | 64 players, 256 rounds, 4,096 mapped resets, 128,000 states, 65,536 events and 16,384 loadouts |
-| Per pass | 65,536 chunks, 32 MiB per ReplayData body and plain chunk, 512 MiB total plain data, 1 MiB per event payload, 16 MiB total event payloads |
+| Per pass | 1 MiB header, 65,536 following chunks, 32 MiB per ReplayData body and plain chunk, 512 MiB total plain data, 1 MiB per event payload, 16 MiB total event payloads |
 
 Numeric failures are 1 input size, 2 read, 3 container, 4 version,
 5 encrypted, 6 decode, 7 roster, 8 movement, 9 timing, 10 budget,
@@ -393,8 +525,9 @@ link the matching target library. For example, save the client as
 
 ```sh
 cargo +1.86.0 build --locked --release --manifest-path crates/vrfkit-ffi/Cargo.toml
-cc -std=c11 -Wall -Wextra -Icrates/vrfkit-ffi/include client.c -Lcrates/vrfkit-ffi/target/release -lvrfkit_ffi -o client
-LD_LIBRARY_PATH=crates/vrfkit-ffi/target/release ./client
+libdir="${CARGO_TARGET_DIR:-crates/vrfkit-ffi/target}/release"
+cc -std=c11 -Wall -Wextra -Icrates/vrfkit-ffi/include client.c -L"$libdir" -lvrfkit_ffi -o client
+LD_LIBRARY_PATH="$libdir" ./client
 ```
 
 ```c
@@ -412,33 +545,61 @@ int main(void) {
     }
     int failed = fwrite(out.ptr, 1, out.len, stdout) != out.len;
     vrfkit_buffer_free(out);
-    return failed;
+    return failed || fflush(stdout) == EOF;
 }
 ```
 
-`vrfkit_abi_version` and `vrfkit_status_message` return an integer and a
-static string respectively. Never free the message. `vrfkit_version`,
-`vrfkit_inspect_path`, `vrfkit_validate_path`, `vrfkit_gameplay_path` and
-`vrfkit_vrfview_path` write an owned `VrfkitBuffer` on success. Inspection
-takes a redaction boolean. Viewer conversion takes a `uint16_t` sample rate
-and gzip boolean. For validation, OK means a report exists. Read its
-`block_verdict` before accepting the input.
+### C prototypes
+
+Include [`vrfkit.h`](https://github.com/yakisoba0728/vrfkit/blob/main/crates/vrfkit-ffi/include/vrfkit.h)
+for the ABI types, status constants and these eight declarations.
+
+```text
+uint32_t vrfkit_abi_version(void);
+const char *vrfkit_status_message(VrfkitStatus code);
+VrfkitStatus vrfkit_version(VrfkitBuffer *out);
+VrfkitStatus vrfkit_inspect_path(const char *path_utf8, bool redact_identifiers, VrfkitBuffer *out);
+VrfkitStatus vrfkit_validate_path(const char *path_utf8, VrfkitBuffer *out);
+VrfkitStatus vrfkit_gameplay_path(const char *path_utf8, VrfkitBuffer *out);
+VrfkitStatus vrfkit_vrfview_path(const char *path_utf8, uint16_t sample_hz, bool gzip, VrfkitBuffer *out);
+void vrfkit_buffer_free(VrfkitBuffer buf);
+```
+
+The status message is a borrowed, NUL-terminated ASCII string valid while
+the library remains loaded. Never free it. Each call taking `out` returns
+an owned buffer on success. `vrfkit_version` returns the package version
+as UTF-8 bytes. Inspection, validation and gameplay return compact JSON
+with `schema_version` 1 and no final LF.
+
+- Redacted inspection sets the friendly name, timestamp and branch to null.
+- For validation, OK means a report exists. Require `block_verdict` equal
+  to `passed` before accepting the result.
+- C gameplay exposes `players`, `rounds`, `deaths`, `awarded_rounds`,
+  `unknown_events` and a top-level `block_verdict`. Use the CLI or Python
+  SDK for the full gameplay v1 document consumed by the analytics tools.
+- Viewer conversion takes an explicit rate (12 for the default) and gzip
+  flag. Plain JSON ends at `}`. Gzip includes a final LF inside the member.
 
 Use a readable, NUL-terminated UTF-8 path disjoint from the writable,
-aligned and exclusive output slot. A valid output slot is cleared on
-failure. Results have an explicit byte length and no trailing NUL. Pass
-the original pointer and length pair **by value** exactly once to the
-same library's `vrfkit_buffer_free(out)`. The pointer form
+aligned and exclusive output slot. Keep the path and file stable until
+return. Release any previous allocation before reusing the slot.
+A valid output slot is cleared on failure. Results have an explicit byte
+length and no trailing NUL. Pass the original pointer and length pair
+**by value** exactly once to the same library's `vrfkit_buffer_free(out)`. The pointer form
 `vrfkit_buffer_free(&out)` is a type error in ABI 1. Never use the host
 allocator or reuse the bytes after release. A null data pointer or zero
 length is inert. Invalid non-null pointers violate the caller contract.
 
-| `VrfkitStatus` (32-bit unsigned) | Meaning |
-| --- | --- |
-| 0 | OK |
-| 1, 2, 3 | Null pointer, invalid UTF-8, invalid sample rate |
-| 4, 5, 6 | I/O, replay or serialization failure |
-| 7 | Internal panic |
+| `VrfkitStatus` (32-bit unsigned) | Header constant | Meaning |
+| --- | --- | --- |
+| 0 | `VRFKIT_STATUS_OK` | Report or version available |
+| 1 | `VRFKIT_STATUS_NULL_POINTER` | Null path or output slot |
+| 2 | `VRFKIT_STATUS_INVALID_UTF8` | Path is invalid UTF-8 |
+| 3 | `VRFKIT_STATUS_INVALID_RATE` | Sample rate exceeds 1000 |
+| 4 | `VRFKIT_STATUS_IO` | I/O failure |
+| 5 | `VRFKIT_STATUS_REPLAY` | Replay could not be decoded |
+| 6 | `VRFKIT_STATUS_SERIALIZATION` | Result could not be serialized |
+| 7 | `VRFKIT_STATUS_INTERNAL_PANIC` | Internal panic caught at the ABI boundary |
 
 On MSVC use the DLL's `.dll.lib` import library for dynamic linkage.
 The static `.lib` has separate link requirements. For static clients
@@ -457,8 +618,8 @@ matches. Pin a reviewed source revision.
 | Boolean checkpoint and movement flags | Select checkpoint scope and movement detail explicitly. Revisit schema limits and route requirements. |
 | Manual lifecycle and summary plumbing | Use `RecordSink::finish` after a successful traversal via `project` or `project_path`. Split `Decoded` into `value` and `summary`. |
 | Project raw native events in every packet callback | Subscribe with `GameplayEventSink` for owned observations. Keep the record visitor for evidence that needs raw context. |
-| `vrfview::Options::with_sample_hz` and reads on the options object | Validate `SampleRate` first and pass `Options` to `vrfview::read` or `read_path`. Write the returned bundle explicitly. |
-| `run_cli` writing to process streams | Pass argument zero and both writers to `cli::run`. Handle command errors separately from the validation verdict. |
+| `vrfview::Options::with_sample_hz` and reads on the options object | Both remain available. To reuse a validated `SampleRate`, pass it to `with_sample_rate` and call `vrfview::read` or `read_path` with those options. |
+| `run_cli` writing to process streams | Keep `run_cli` or use `cli::run` to supply writers. Include argument zero and handle command errors separately from the validation verdict. |
 | Standalone analysis scripts under `tools/` | Use [`vrfkit_tools` routes](USAGE.md#python-commands). Only the [24 bridge adapters](REVIEW_V1.md#bridge-adapters) keep their old filenames. |
 
 The browser and C ABIs stay at 1. The Python binding API stays at 1 and adds

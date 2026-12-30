@@ -11,9 +11,10 @@
 ## APIs
 
 - [Rust](https://github.com/yakisoba0728/vrfkit/blob/main/docs/RUST_API.md) exposes `vrfkit::gameplay::{read_path,stream_path,doors}`, `vrfview`, `ReplayReader`, `ReplayVisitor`, `RecordSink` and `CheckpointReader`.
+- [Native export](https://github.com/yakisoba0728/vrfkit/blob/main/docs/RUST_API.md#native-publication-and-cli-dispatch) uses `vrfkit::native::publish` for private Parquet tables and a manifest.
 - [Native Python](https://github.com/yakisoba0728/vrfkit/blob/main/docs/RUST_API.md#python-sdk) uses `vrfkit-py` with `vrfkit.gameplay`, `vrfkit.stream_gameplay` and `vrfkit.to_vrfview_bytes`.
 - [Dedicated worker](https://github.com/yakisoba0728/vrfkit/blob/main/docs/RUST_API.md#browser-worker) uses `@vrfkit/browser` ABI 1 and `convert_vrf_to_vrfview_json`.
-- [C ABI](https://github.com/yakisoba0728/vrfkit/blob/main/docs/RUST_API.md#c-abi) uses `vrfkit-ffi`, `vrfkit.h`, `vrfkit_gameplay_path` and `vrfkit_buffer_free`.
+- [C ABI](https://github.com/yakisoba0728/vrfkit/blob/main/docs/RUST_API.md#c-abi) uses `vrfkit-ffi`, `vrfkit.h`, `vrfkit_gameplay_path(path, &out)` and `vrfkit_buffer_free(out)` by value.
 - [Analytics](https://github.com/yakisoba0728/vrfkit/blob/main/docs/USAGE.md#analytics) uses `vrfkit-tools` and `vrfkit_tools.analytics` for tactical rates, cards, comparisons, maps and sessions.
 
 ## Evidence and development
@@ -22,4 +23,5 @@
 - [Patch onboarding](https://github.com/yakisoba0728/vrfkit/blob/main/docs/PATCH_ONBOARDING.md) covers `routes.v1.json`, build scope, drift and mode controls.
 - [AGENTS.md](https://github.com/yakisoba0728/vrfkit/blob/main/AGENTS.md) defines repository ownership and engineering rules.
 - [Contributing](https://github.com/yakisoba0728/vrfkit/blob/main/CONTRIBUTING.md) describes the crate graph, checks and release evidence.
-- [Notices](https://github.com/yakisoba0728/vrfkit/blob/main/NOTICE.md) records origins and third-party terms.
+- [Migration](https://github.com/yakisoba0728/vrfkit/blob/main/docs/RUST_API.md#migrating-from-v090) covers Rust source compatibility. The [change log](https://github.com/yakisoba0728/vrfkit/blob/main/CHANGELOG.md) lists unreleased changes.
+- [Notices](https://github.com/yakisoba0728/vrfkit/blob/main/NOTICE.md) cover origins and third-party terms.

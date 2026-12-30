@@ -13,7 +13,8 @@ uploaded to a third party.
 2. **Does the user need a finished score, roster or confirmed death?**
    Read a completed match. Use `vrfkit gameplay --json` for a local command,
    `vrfkit.gameplay` for a Python application, `vrfkit::gameplay::read_path`
-   in Rust or `vrfkit_gameplay_path` in C.
+   in Rust or `vrfkit_gameplay_path` in C. The C report is a subset. For
+   rewards and full coverage use the CLI, Rust formatter or Python SDK.
 3. **Should the application react before the read finishes?** Subscribe to
    main-stream observations with `vrfkit::gameplay::stream_path` or
    `vrfkit.stream_gameplay`. Keep events provisional.
@@ -24,8 +25,8 @@ uploaded to a third party.
 5. **Does the question require packet or checkpoint evidence?** Start with
    `vrfkit inspect`, `validate` or `diag`. Use `ReplayReader` for custom
    projections, `CheckpointReader` for a selected snapshot and `vrfkit export`
-   for offline table queries. Request `vrfkit::gameplay::doors` explicitly
-   for measured 13.11 door/window evidence.
+   for offline table queries. Opt in with `vrfkit::gameplay::doors::read_path`
+   for measured global 13.11 door and window evidence.
 6. **Is a new build or mode involved?** Read the exact branch and applicable
    scope. Use [patch and mode intake](PATCH_ONBOARDING.md). Keep any
    proposed additions disabled until independent review.
@@ -44,9 +45,11 @@ vrfkit gameplay --json -- match.vrf > gameplay.json
 ```
 
 Process the status before using output. In particular, `validate` returns
-2 when there were no classified blocks. A zero verdict does not prove that
-every gameplay route was observed. Inspect counters without copying the
-whole document into logs.
+2 when there were no classified blocks. A pass concerns framing. Check
+coverage separately for each gameplay route. In CLI and SDK gameplay
+reports use `coverage.block_verdict`. In the SDK validation result check
+`verdict` and `exit_code`. The C validation and gameplay reports have a
+top-level `block_verdict`. Keep the underlying evidence out of shared logs.
 
 ```python
 import json
@@ -76,6 +79,7 @@ def observe(event):
     seen += 1
 
 counts = vrfkit.stream_gameplay(path, observe)
+assert counts.emitted == seen
 print("Observations delivered", seen)
 ```
 
@@ -115,9 +119,11 @@ full client see [Rust subscriptions](RUST_API.md#subscribe-to-gameplay).
   The input limit is 64 MiB and the result limit is 32 MiB. Terminate
   the worker to cancel. Validate the result before replacing a current view.
 - For [C11 and C++17](RUST_API.md#c-abi), check `vrfkit_abi_version()`,
-  call `vrfkit_gameplay_path(path, &out)` and require `VRFKIT_STATUS_OK`.
+  initialize `VrfkitBuffer out = {NULL, 0};`, call
+  `vrfkit_gameplay_path(path, &out)` and require `VRFKIT_STATUS_OK`.
   Read exactly `out.len` bytes. Return the original buffer to the same
-  library with `vrfkit_buffer_free(out)` once. Never assume NUL termination.
+  library with `vrfkit_buffer_free(out)` once, even if writing the result
+  fails. Never assume NUL termination.
 
 ## Analysis and review
 
@@ -140,8 +146,9 @@ vrfkit-tools jsonl main --table events --out events.jsonl
 ```
 
 Keep main and checkpoint populations separate. For [Review v1](REVIEW_V1.md)
-select `AUTO` from complete coverage keys, require review only when needed
-and reserve `--inspect` for quarantined imports. A valid shape alone cannot
+use the default `AUTO` to select a strict profile from complete coverage
+keys. Require review only when needed and reserve `--inspect` for
+quarantined imports. A valid shape alone cannot
 prove the source. Use producer controls for an origin claim.
 
 ## Reporting uncertainty
