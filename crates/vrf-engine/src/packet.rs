@@ -26,7 +26,7 @@ use std::convert::Infallible;
 use std::sync::Arc;
 use vrf_base::BitSpan;
 use vrf_data::{BuildId, Catalog, Scope};
-use vrf_decode::{Capture, apply_overlay_resolved, validate_overlay_resolved};
+use vrf_decode::{Capture, validate_overlay_resolved};
 use vrf_net::{BlockDecision, BlockEvent, BlockSink, ContentBlockContext, FrameError};
 use vrf_records::{
     ActorRecord, CheckpointBlockRecord, FieldRecord, FieldValue, FxHashMap, MovementProvenance,
@@ -282,15 +282,17 @@ impl<'a> Decoder<'a> {
         {
             self.expand(registry, expansion, handle, parent, bytes, bits);
         }
-        let value = apply_overlay_resolved(
-            plan.overlay,
-            &self.binding.path,
-            plan.name.as_deref(),
-            raw.as_deref(),
-            bits,
-            &mut self.stats.overlay,
-        )
-        .unwrap_or_default();
+        let value = self
+            .stats
+            .overlay
+            .apply_with_buffer(
+                plan.overlay,
+                &self.binding.path,
+                plan.name.as_deref(),
+                payload,
+                |n| self.buffers.pool.text(n),
+            )
+            .unwrap_or_default();
         if self.checkpoint.is_none() {
             if let Some(player) = plan.player {
                 self.identity(player, &value);

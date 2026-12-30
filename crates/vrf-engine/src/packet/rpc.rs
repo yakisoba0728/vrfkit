@@ -7,9 +7,7 @@
 use super::{Decoder, Field, Mode, plans::Function};
 use std::sync::Arc;
 use vrf_base::{BitSpan, Cursor, Fault};
-use vrf_decode::{
-    MovementMode, RpcDecodeReport, apply_overlay_resolved, movement, validate_overlay_resolved,
-};
+use vrf_decode::{MovementMode, RpcDecodeReport, movement, validate_overlay_resolved};
 use vrf_records::{FieldRecord, FieldValue, MovementSource, NetFieldExportGroup, Registry};
 
 pub(super) struct Invocation<'a> {
@@ -263,15 +261,13 @@ impl Decoder<'_> {
             return;
         }
         let raw = self.buffers.pool.copy(payload);
-        let mut value = apply_overlay_resolved(
-            plan.overlay,
-            group,
-            plan.name(),
-            raw.as_deref(),
-            bits,
-            &mut self.stats.overlay,
-        )
-        .unwrap_or_default();
+        let mut value = self
+            .stats
+            .overlay
+            .apply_with_buffer(plan.overlay, group, plan.name(), payload, |n| {
+                self.buffers.pool.text(n)
+            })
+            .unwrap_or_default();
         let crc = plan.crc;
         let qualified = plan.qualified.clone();
         if let Some(bytes) = raw.as_deref() {

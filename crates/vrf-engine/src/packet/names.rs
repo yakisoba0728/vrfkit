@@ -167,8 +167,15 @@ impl Pool {
         Some(raw)
     }
 
+    pub fn text(&mut self, capacity: usize) -> String {
+        self.strings
+            .get_mut(capacity / 32)
+            .and_then(Vec::pop)
+            .unwrap_or_else(|| String::with_capacity(capacity))
+    }
+
     pub fn copy_text(&mut self, text: &str) -> String {
-        let mut output = self.strings[text.len() / 32].pop().unwrap_or_default();
+        let mut output = self.text(text.len());
         output.push_str(text);
         output
     }

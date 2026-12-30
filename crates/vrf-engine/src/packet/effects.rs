@@ -5,7 +5,7 @@ use smallvec::SmallVec;
 use vrf_base::BitSpan;
 use vrf_decode::{
     DecodeErrorKind as Kind, EffectArrayKind as Effect, EffectBlobError as Error, FieldType,
-    decode_effect_blob_json, validate_effect_blob_reader,
+    effect::decode_effect_blob_json_with_buffer, validate_effect_blob_reader,
 };
 use vrf_records::FxHashMap;
 
@@ -69,17 +69,17 @@ impl Effects {
         bytes: &[u8],
         bits: u32,
     ) -> Result<String, Error> {
-        if kind == Effect::Vector || bytes.len() > KEY_BYTES {
-            return decode_effect_blob_json(kind, bytes, bits);
+        let cache = kind != Effect::Vector && bytes.len() <= KEY_BYTES;
+        if cache {
+            if let Some(text) = self
+                .hit(bytes, kind, bits)
+                .and_then(|entry| entry.display.as_deref())
+            {
+                return Ok(pool.copy_text(text));
+            }
         }
-        if let Some(text) = self
-            .hit(bytes, kind, bits)
-            .and_then(|entry| entry.display.as_deref())
-        {
-            return Ok(pool.copy_text(text));
-        }
-        let text = decode_effect_blob_json(kind, bytes, bits)?;
-        if text.len() <= TEXT_BYTES {
+        let text = decode_effect_blob_json_with_buffer(kind, bytes, bits, |n| pool.text(n))?;
+        if cache && text.len() <= TEXT_BYTES {
             self.remember(bytes, kind, bits, Some(text.clone()));
         }
         Ok(text)

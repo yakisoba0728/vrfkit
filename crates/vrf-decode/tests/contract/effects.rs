@@ -43,6 +43,20 @@ fn tag_inference_and_exact_json_keep_holes_and_negative_zero() {
 }
 
 #[test]
+fn effect_json_replaces_recycled_text_and_validates_the_bit_extent_first() {
+    let (raw, n) = dense(&[pair(4, 90, &float(0.1))]).finish();
+    let kind = EffectArrayKind::Float;
+    let mut scratch = String::with_capacity(256);
+    scratch.push_str("previous property");
+    let address = scratch.as_ptr();
+    let json = decode_effect_blob_json_with_buffer(kind, &raw, n, |_| scratch).unwrap();
+    assert_eq!(json.as_ptr(), address);
+    assert_eq!(json, decode_effect_blob_json(kind, &raw, n).unwrap());
+    let bad = decode_effect_blob_json_with_buffer(kind, &[], 1, |_| unreachable!());
+    assert_eq!(bad, decode_effect_blob_json(kind, &[], 1));
+}
+
+#[test]
 fn typed_and_strict_effect_paths_track_distinct_failure_modes() {
     let payload = dense(&[vec![(7, guid(55)), (9, guid(200))]]);
     let values = with_bits(&payload, |mut r| decode_effect_floats(&mut r)).unwrap();
