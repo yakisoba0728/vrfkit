@@ -214,6 +214,26 @@ class AtomicTests(TemporaryTest):
         with self.assertRaises(InvalidInput):
             read_object(path)
 
+    def test_large_json_number_checks_cross_block_boundaries(self):
+        from vrfkit_tools.core.json_io import _BLOCK
+
+        for start in (_BLOCK - 3, _BLOCK - 2, _BLOCK - 1, _BLOCK):
+            prefix = " " * start
+            for bad in ("1e309", "1E+999", "1e00000309", "9" * 309 + ".0", "Infinity", "NaN"):
+                with self.subTest(start=start, token=bad[:6]), self.assertRaises(InvalidInput):
+                    strict_json_loads(prefix + bad)
+            valid = prefix + '[-0,-0.0,1e-320,9007199254740993,' + "9" * 308 + '.0]'
+            numbers = strict_json_loads(valid)
+            self.assertEqual(numbers, json.loads(valid))
+            self.assertIs(type(numbers[0]), int)
+            self.assertIs(type(numbers[3]), int)
+            signed = strict_json_loads(valid, preserve_negative_zero=True)
+            self.assertEqual([math.copysign(1, n) for n in signed[:2]], [-1, -1])
+            with self.assertRaises(InvalidInput):
+                strict_json_loads(prefix + "1e-999", reject_underflow=True)
+            with self.assertRaises(InvalidInput):
+                strict_json_loads(prefix + '{"a":2,"a":3}')
+
     def test_incremental_json_matches_standard_layout(self):
         for indent in (None, 0, 2, "\t"):
             doc = {"rows": JsonRows(2, lambda: [[1], [{"x": [2, 3]}]]), "count": 2}
