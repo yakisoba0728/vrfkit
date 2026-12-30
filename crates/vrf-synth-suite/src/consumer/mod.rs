@@ -13,7 +13,11 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Output},
 };
-use vrf_synth_suite::{MARKER, evidence::Evidence, generate, inventory};
+use vrf_synth_suite::{
+    MARKER,
+    evidence::{Evidence, document},
+    generate, inventory,
+};
 use vrf_testkit::TestDir;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -181,7 +185,7 @@ impl<'a> Run<'a> {
         }
         let bytes = &output.stdout;
         if route == Route::Inspect {
-            let d: Value = serde_json::from_slice(bytes)?;
+            let d = document(bytes)?;
             redacted(&serde_json::to_vec(&d)?, self.evidence)?;
             ensure(
                 d["file_size_bytes"] == self.input.len()
@@ -227,7 +231,7 @@ impl<'a> Run<'a> {
                 )
             }
             Route::Diag => {
-                let d: Value = serde_json::from_slice(bytes)?;
+                let d = document(bytes)?;
                 redacted(&serde_json::to_vec(&d)?, Some(e))?;
                 receipt::diagnostic(&d["net_main"], &d["sink_main"], &s.network, &s.decode)?;
                 receipt::diagnostic(

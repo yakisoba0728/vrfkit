@@ -5,12 +5,12 @@ use serde_json::Value;
 use vrf_engine::Verdict;
 use vrf_synth_suite::{
     CASES,
-    evidence::{Evidence, projections},
+    evidence::{Evidence, document, projections},
     scale,
 };
 
 pub fn gameplay(bytes: &[u8], e: &Evidence, case: &str) -> Result<()> {
-    let doc: Value = serde_json::from_slice(bytes)?;
+    let doc = document(bytes)?;
     redacted(&serde_json::to_vec(&doc)?, Some(e))?;
     let s = &e.summary;
     if case == "scale" {
@@ -68,7 +68,7 @@ pub fn gameplay(bytes: &[u8], e: &Evidence, case: &str) -> Result<()> {
 }
 
 pub fn viewer(bytes: &[u8], hz: u16, e: &Evidence, case: &str) -> Result<()> {
-    let doc: Value = serde_json::from_slice(bytes)?;
+    let doc = document(bytes)?;
     redacted(&serde_json::to_vec(&doc)?, Some(e))?;
     let players = doc["players"].as_array().ok_or("missing viewer roster")?;
     let tracks = doc["tracks"].as_array().ok_or("missing viewer tracks")?;

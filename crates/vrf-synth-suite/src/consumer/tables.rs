@@ -7,12 +7,12 @@ use std::{
     path::Path,
 };
 use vrf_export::{self as tables, CHECKPOINT_TABLES, MAIN_TABLES, MANIFEST, Table};
-use vrf_synth_suite::evidence::{Evidence, check_ipc};
+use vrf_synth_suite::evidence::{Evidence, check_ipc, document};
 
 pub fn verify(path: &Path, expected: &Evidence, size: u64, saved: bool) -> Result<()> {
     let s = &expected.summary;
     let cp = s.checkpoints;
-    let manifest: Value = serde_json::from_slice(&fs::read(path.join(MANIFEST))?)?;
+    let manifest = document(&fs::read(path.join(MANIFEST))?)?;
     let quality = &manifest["quality"];
     receipt::export(quality, &s.network, &s.decode)?;
     ensure(
@@ -179,7 +179,7 @@ pub fn same_export(a: &Path, b: &Path, saved: bool) -> Result<()> {
         }
     }
     let normalized = |dir: &Path| -> Result<Value> {
-        let mut doc: Value = serde_json::from_slice(&fs::read(dir.join(MANIFEST))?)?;
+        let mut doc = document(&fs::read(dir.join(MANIFEST))?)?;
         doc.as_object_mut()
             .ok_or("invalid manifest")?
             .remove("elapsed_ms")

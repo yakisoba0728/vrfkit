@@ -52,12 +52,17 @@ driver="$CARGO_TARGET_DIR/debug/vrf-synth"
 "$driver" benchmark --cli "$VRFKIT_EXE" --blocks 1 --out "$scratch/smoke.json"
 ```
 
-`identity` lists the case names in generation order. `check`, `conformance`
+`identity` lists the case names in generation order, the suite version,
+compiler version, target, profile, optimization level, architecture,
+operating system and debug assertion setting. Benchmark reports include
+the same generator identity and the initial pair order.
+`check`, `conformance`
 and the shorthand `vrf-synth --cli PATH` exercise all seven workloads. Each
 of 31 cases runs ten commands, for 310 invocations. These cover redacted
 inspection, validation and diagnostics, gameplay JSON, viewer JSON at 0 and
 12 Hz, viewer gzip at 12 Hz, main export and both parallel and serial checkpoint
-export. Exit status, stdout and stderr are checked separately. Reports must
+export. Exit status, stdout and stderr are checked separately. JSON reports
+and manifests must have unique member names at every depth. Reports must
 omit the synthetic input marker and account strings.
 Exports retain synthetic identifiers for joins. Keep all replay and export data
 in temporary storage.

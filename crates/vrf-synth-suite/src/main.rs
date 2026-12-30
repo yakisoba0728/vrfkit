@@ -23,6 +23,21 @@ fn publish(dir: &Path, id: &str, bytes: &[u8]) -> Result<()> {
     File::create_new(dir.join(format!("{id}.vrf")))?.write_all(bytes)?;
     Ok(())
 }
+
+fn identity() -> serde_json::Value {
+    json!({
+        "suite": env!("CARGO_PKG_VERSION"),
+        "compiler": env!("GENERATOR_COMPILER"),
+        "target": env!("GENERATOR_TARGET"),
+        "profile": env!("GENERATOR_PROFILE"),
+        "opt_level": env!("GENERATOR_OPT_LEVEL"),
+        "arch": env::consts::ARCH,
+        "os": env::consts::OS,
+        "debug_assertions": cfg!(debug_assertions),
+        "cases": inventory().collect::<Vec<_>>(),
+    })
+}
+
 fn run() -> Result<()> {
     let args: Vec<_> = env::args_os()
         .skip(1)
@@ -36,11 +51,7 @@ fn run() -> Result<()> {
     };
     match command {
         "--help" | "-h" if args.len() == 0 => println!("{HELP}"),
-        "identity" if args.len() == 0 => println!(
-            "{}",
-            json!({"suite":env!("CARGO_PKG_VERSION"),"arch":env::consts::ARCH,
-            "os":env::consts::OS,"debug_assertions":cfg!(debug_assertions),"cases":inventory().collect::<Vec<_>>()})
-        ),
+        "identity" if args.len() == 0 => println!("{}", identity()),
         "generate" | "scale" if args.len() == 2 => {
             let id = args.next().unwrap();
             let dir = Path::new(args.next().unwrap());

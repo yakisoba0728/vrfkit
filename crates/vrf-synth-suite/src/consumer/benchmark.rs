@@ -164,6 +164,7 @@ pub fn benchmark(cli: &Path, opts: Bench) -> Result<Value> {
     }
     Ok(
         json!({"schema_version":1,"verdict":"passed","input_bytes":bytes.len(),"work":work,
+        "generator":crate::identity(),"candidate_first":opts.candidate_first,
         "warmups":opts.warmups,"repeats":opts.repeats,"paired":programs.len()==2,"samples":samples}),
     )
 }
