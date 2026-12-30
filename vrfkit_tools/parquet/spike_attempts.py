@@ -28,6 +28,7 @@ MEMBERS = {fn: {name: {"PlantSite": "enum", "PlantLocation": "vector", "Progress
            for fn, args in rpc.ARGS.items() if fn.startswith(("BombPlant", "BombDefuse")) or fn == rpc.EXPLODE}
 MEMBERS[rpc.STOP] = {}
 RESET = {TIMER, rpc.STATE, rpc.DEFUSER, rpc.PROGRESS}
+_PLANT_SITES = frozenset((rpc.SITE, rpc.PLANT + ".PlantSite"))
 
 
 def _probe(beeps):
@@ -70,7 +71,7 @@ def scalar(row, kind, counts, source):
         return None
     elif kind == "ref" and raw:
         counts[source + " object references read from raw bits"] += 1
-    elif row["field_name"] in {rpc.SITE, rpc.PLANT + ".PlantSite"} and value not in rpc.SITE_LETTERS:
+    elif row["field_name"] in _PLANT_SITES and value not in rpc.SITE_LETTERS:
         raise InputError("unknown replicated plant site")
     return value
 
@@ -263,7 +264,7 @@ def _between(calls, writes, bombs, events):
 class Scan:
     """Collect contiguous invocations and apply state after checking each frame's RPCs."""
 
-    def __init__(self, source, counts, *, beeps=False):
+    def __init__(self, source, counts, *, beeps=False, spawns=None):
         self.counts = counts
         self.actors = Boundaries(source)
         self.beeps = spike_clock.Beeps(source) if beeps else None
@@ -274,7 +275,10 @@ class Scan:
         columns = (*PROPERTIES, "channel_index")
         if beeps:
             columns = (*columns, "handle", "compatible_checksum")
-        rows = source.fields(columns=columns, required=columns if beeps else PROPERTIES, mask=_probe(beeps))
+        mask = _probe(beeps)
+        if spawns is not None:
+            mask = spawns.observe(mask)
+        rows = source.fields(columns=columns, required=columns if beeps else PROPERTIES, mask=mask)
         for _, frame in groupby(rows, key=lambda pair: pair[1]["time_ms"]):
             self._frame(frame)
 

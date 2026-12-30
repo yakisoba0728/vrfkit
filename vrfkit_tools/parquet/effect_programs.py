@@ -294,10 +294,14 @@ def _smoke(actors, settings, invalid):
         yield SmokeProgram(life, *values)
 
 
-def read(source, roster) -> Programs:
+def select(scan):
+    return scan.defer(groups=ALIASES | TRAP_GROUPS | {TIMER + CACHE})
+
+
+def read(source, roster, rows) -> Programs:
     schema = rpc.Schema.read(source, roster, SLOTS.keys() | {TIMER + CACHE})
     timers, traps, refused, last = [], [], [], {}
-    for i, row in source.fields(groups=ALIASES | TRAP_GROUPS | {TIMER + CACHE}):
+    for i, row in rows:
         group = row["group_path"]
         if row["field_name"] != rpc.UNRESOLVED:
             if group in TRAPS and row["handle"] != 2 or group in ALIASES and row["handle"] != 0xffffffff:

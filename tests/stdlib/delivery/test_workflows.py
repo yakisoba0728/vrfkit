@@ -219,7 +219,7 @@ class WorkflowPolicy(unittest.TestCase):
         self.assertLess(script.index("-B -S -W error -m unittest discover -s tests/stdlib"), script.index("pip install"))
         self.assertLess(script.index("pip check"), script.index("-B -W error -m unittest discover -s tests/parquet"))
         self.assertIn("e1359b63d851858e70c50cac4d01bf58a23dbc8b", commands(self.jobs["bridge"]))
-        self.assertIn("tests/bridge", commands(self.jobs["bridge"]))
+        self.assertIn("python -I -B -W error dev/ci/bridge.py --suite tests/bridge", commands(self.jobs["bridge"]))
         for name in ("python-bridge", "python-sdk", "bridge", "public-linux", "synth-suite"):
             setup, = [step["with"] for step in self.jobs[name]["steps"]
                       if step.get("uses", "").startswith("actions/setup-python@")]
@@ -237,6 +237,15 @@ class WorkflowPolicy(unittest.TestCase):
             proc = subprocess.run([sys.executable, "-B", "-S", ROOT / "dev/ci/suite.py"],
                                   capture_output=True, check=False, input=f"Ran {total} tests in 0s\n".encode())
             self.assertEqual(proc.returncode == 0, total > 0)
+
+    def test_suite_guard_rejects_skipped_tests_even_if_unittest_reports_success(self):
+        for summary, ok in (("OK", True), ("OK (skipped=1)", False),
+                            ("OK (expected failures=1, skipped=2)", False)):
+            output = f"Ran 3 tests in 0.1s\n\n{summary}\n".encode()
+            process = subprocess.run([sys.executable, "-B", "-S", ROOT / "dev/ci/suite.py"],
+                                     capture_output=True, input=output, check=False)
+            self.assertEqual(process.stdout.splitlines(), output.splitlines())
+            self.assertEqual(process.returncode == 0, ok)
 
     def test_install_tools_keeps_setuptools_metadata_out_of_adapter_tree(self):
         for job in ("bridge", "public-linux"):

@@ -4,6 +4,7 @@ from __future__ import annotations
 import math
 import struct
 from collections.abc import Iterable, Iterator
+from dataclasses import dataclass
 
 from ..wire import (
     FIELD_IDENTITY, ExactBits, WireError, check_typed_column, raw_hex, require_vector_double, same_coordinates,
@@ -14,6 +15,7 @@ from .inventory_slots import row_reference
 TAGS = "NetworkGameplayTagNodeIndex"
 CACHE = "_ClassNetCache"
 Run = list[tuple[int, dict]]
+_SCALARS = {key: struct.Struct("<" + key) for key in "fdIiQq"}
 
 
 def split_calls(fields: Iterable[tuple[int, dict]], heads: set[str]) -> Iterator[Run]:
@@ -80,13 +82,15 @@ def fname(row, *, numbered=False):
     return result
 
 
-def scalar(row, layout, *, reason="effect_scalar_value"):
-    fmt = "<" + layout.lstrip("<")
-    column = "value_f64" if fmt[-1] in "fd" else "value_i64"
-    check_typed_column(row, column, reason)
-    if not valid_window(row["raw_bits"], row["bit_count"], 8 * struct.calcsize(fmt)):
+def scalar(row, layout, *, reason="effect_scalar_value", require_typed=False):
+    fmt = _SCALARS.get(layout) or struct.Struct("<" + layout.lstrip("<"))
+    column = "value_f64" if layout[-1:] in ("f", "d") else "value_i64"
+    if require_typed and row.get(column) is None:
+        raise WireError("report_columns")
+    check_typed_column(row, column, "report_columns" if require_typed else reason)
+    if not valid_window(row["raw_bits"], row["bit_count"], 8 * fmt.size):
         raise WireError("effect_scalar_width")
-    value, = struct.unpack(fmt, row["raw_bits"])
+    value, = fmt.unpack(row["raw_bits"])
     if not math.isfinite(value) or (row.get(column) is not None and not same_number(row[column], value)):
         raise WireError(reason)
     return value
@@ -95,10 +99,16 @@ def scalar(row, layout, *, reason="effect_scalar_value"):
 def small(row, width, *, boolean=False):
     column = "value_bool" if boolean else "value_i64"
     check_typed_column(row, column, "effect_small_value")
-    bits = ExactBits(row["raw_bits"], row["bit_count"])
-    bits.check_padding("effect_padding")
-    value = bits.read(width)
-    bits.finish()
+    raw, count = row["raw_bits"], row["bit_count"]
+    if type(width) is int and 1 <= width <= 8 and valid_window(raw, count, width):
+        value = raw[0]
+        if value >> width:
+            raise WireError("effect_padding")
+    else:
+        bits = ExactBits(raw, count)
+        bits.check_padding("effect_padding")
+        value = bits.read(width)
+        bits.finish()
     if row.get(column) is not None and row[column] != value:
         raise WireError("effect_small_value")
     return bool(value) if boolean else value
@@ -124,14 +134,21 @@ def ref(row):
 def witness(i, row, value):
     """Never attach private payload bytes to a diagnostic, even under a corrupt label."""
     group, name, h = row.get("group_path") or "", row.get("field_name"), row.get("handle")
-    result = {k: row.get(k) for k in FIELD_IDENTITY}
+    try:
+        result = {k: row[k] for k in FIELD_IDENTITY}
+    except KeyError:
+        result = {k: row.get(k) for k in FIELD_IDENTITY}
     result["physical_row_ordinal"] = i
     if (name in {"Subject", "UniqueId", "Rounds", "AbilityCastsThisRound"}
             or (group.endswith("PlayerState_C") and h in (20, 23))
             or (group.endswith(".Comp_AbilityStatisticsReplicator_C") and h in (2, 3))
             or (group.endswith(".Bomb_CombatReportComponent_C") and h in (2, 4, 10, 11))):
-        return dict(result, value=None, raw_bits_hex=None, redacted=True)
-    return dict(result, value=value, raw_bits_hex=raw_hex(row.get("raw_bits")))
+        result.update(value=None, raw_bits_hex=None, redacted=True)
+    else:
+        result["value"] = value
+        result["raw_bits_hex"] = raw_hex(row.get("raw_bits"))
+    return result
+
 
 def value_probe(names, crc, numbers, encode):
     """Use both the wire and its projection as independent evidence selectors."""
@@ -153,25 +170,64 @@ def value_probe(names, crc, numbers, encode):
     return probe
 
 
-def marked_calls(source, probe, heads, *, reason):
-    """Reconstruct contiguous runs without materializing unrelated packets."""
+_MARKERS = ("packet_id", "field_name", "compatible_checksum", "value_i64", "raw_bits")
+
+
+def markers(scan, names, checksums):
+    """Keep conflicting names and checksums until both sets of wire values are known."""
     import pyarrow as pa
     import pyarrow.compute as pc
 
-    keys = ("packet_id", "field_name", "compatible_checksum", "value_i64", "raw_bits")
-    hits = {i: r["packet_id"] for i, r in source.fields(columns=keys, mask=probe)}
-    if not hits:
-        return
-    packets = pa.array(sorted(set(hits.values())), type=pa.uint32())
-    rows = source.fields(mask=lambda batch: pc.is_in(batch["packet_id"], value_set=packets))
-    for run in split_calls(rows, heads):
-        indices = hits.keys() & {i for i, _ in run}
-        if indices:
-            for i in indices:
-                del hits[i]
-            yield run
-    if hits:
-        raise WireError(reason)
+    codes = pa.array(checksums, pa.uint32())
+    return scan.defer(names, mask=lambda b: pc.is_in(b["compatible_checksum"], value_set=codes), columns=_MARKERS)
+
+
+@dataclass(slots=True)
+class MarkedCalls:
+    hits: dict[int, int]
+    heads: set[str]
+    reason: str
+
+    def select(self, fields):
+        import pyarrow as pa
+        import pyarrow.compute as pc
+
+        packets = pa.array(sorted(set(self.hits.values())), type=pa.uint32())
+        # Materialize the entire packet. Neighbouring parameters can invalidate a hit.
+        return fields(mask=lambda batch: pc.is_in(batch["packet_id"], value_set=packets))
+
+    def runs(self, rows):
+        remaining = set(self.hits)
+        for run in split_calls(rows, self.heads):
+            indices = remaining.intersection(i for i, _ in run)
+            if indices:
+                remaining.difference_update(indices)
+                yield run
+        if remaining:
+            raise WireError(self.reason)
+
+
+def marked_calls(source, probe, heads, *, reason, selected=None):
+    candidates = source.fields(columns=_MARKERS, mask=probe) if selected is None else selected.where(probe)
+    hits = {i: r["packet_id"] for i, r in candidates}
+    return MarkedCalls(hits, heads, reason) if hits else None
+
+
+def call_streams(source, *plans):
+    """Read independent packet selections in order, deferring only later streams."""
+    from .reader import FieldScan
+
+    scan = FieldScan(source)
+    select = scan.fields
+    streams = []
+    for plan in plans:
+        if plan is None:
+            streams.append(())
+        else:
+            streams.append(plan.runs(plan.select(select)))
+            select = scan.defer
+    return streams
+
 
 def rotation(row):
     """Compressed rotator preserving present-axis ordering and float32 projection."""

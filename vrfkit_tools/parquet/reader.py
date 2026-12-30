@@ -2,15 +2,17 @@
 from __future__ import annotations
 
 import math
+from collections import deque
 from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from ..core.columnar import batch_records, text_predicate
+from ..core.columnar import batch_records as _projected_records
+from ..core.columnar import column_values, text_predicate
 from ..wire import CP_FIELDS, FIELDS, InputError, is_u32, require_u32_keys
-from ._io import PathArg, check_cancel, check_path, exists, manifest, require_file
+from ._io import ManifestReader, PathArg, check_cancel, check_path, exists, require_file
 
 Numbered = tuple[int, dict]
 Selector = Callable[[Any], Any]
@@ -75,8 +77,13 @@ def match_labels(column: str, names: Iterable[str] = (), prefixes: Iterable[str]
     import pyarrow as pa
     import pyarrow.compute as pc
 
-    keys = pa.array(sorted(set(names)), type=pa.string())
+    names = set(names)
     start, end = tuple(prefixes), tuple(suffixes)
+    if not names and len(start) + len(end) == 1:
+        # A single prefix or suffix needs no empty lookup or union mask.
+        predicate, label = (pc.starts_with, start[0]) if start else (pc.ends_with, end[0])
+        return lambda batch: text_mask(batch, column, predicate, label)
+    keys = pa.array(sorted(names), type=pa.string())
 
     def choose(values):
         mask = pc.is_in(values, value_set=keys.cast(values.type))
@@ -106,17 +113,51 @@ def union(*masks: Selector) -> Selector:
     import pyarrow.compute as pc
     from functools import reduce
 
+    if len(masks) == 1:
+        return masks[0]
     return lambda batch: reduce(pc.or_kleene, (mask(batch) for mask in masks))
 
 
-def _indices(batch, mask: Selector):
+def _mask(batch, select: Selector):
     import pyarrow as pa
-    import pyarrow.compute as pc
 
-    result = mask(batch)
+    result = select(batch)
     if not isinstance(result, (pa.Array, pa.ChunkedArray)) or result.type != pa.bool_() or len(result) != len(batch):
         raise InputError("invalid row selection")
-    return pc.indices_nonzero(result)
+    # A selector may combine several chunks. Arrow requires a contiguous
+    # mask for replacement when a deferred selection has to be reread.
+    return result.combine_chunks() if isinstance(result, pa.ChunkedArray) else result
+
+
+def batch_records(batch) -> Iterator[dict]:
+    """Build the common, full field projection without a Python loop per key."""
+    if tuple(batch.schema.names) != FIELDS:
+        yield from _projected_records(batch)
+        return
+    import pyarrow as pa
+
+    # Nulls in an integer array would promote to floats via NumPy, losing
+    # both their identity and precision for wide values. Keep those on Arrow.
+    columns = (col.to_numpy().tolist() if not col.null_count and pa.types.is_integer(col.type)
+               else column_values(col) for col in batch.columns)
+    for (time, packet, channel, actor, obj, group, handle, name, checksum, width,
+         raw, integer, number, flag, text) in zip(*columns, strict=True):
+        yield {"time_ms": time, "packet_id": packet, "channel_index": channel,
+               "actor_net_guid": actor, "object_net_guid": obj, "group_path": group,
+               "handle": handle, "field_name": name, "compatible_checksum": checksum,
+               "bit_count": width, "raw_bits": raw, "value_i64": integer,
+               "value_f64": number, "value_bool": flag, "value_str": text}
+
+
+def _numbered(base: int, indices, chosen) -> Iterator[Numbered]:
+    offsets = indices.to_numpy().tolist()
+    if not chosen.num_columns:
+        # Arrow take on an empty projection can drop the physical row count.
+        for offset in offsets:
+            yield base + offset, {}
+    else:
+        for offset, row in zip(offsets, batch_records(chosen), strict=True):
+            yield base + offset, row
 
 
 def rows(path: PathArg, columns: Sequence[str] | None = None, *, required: Sequence[str] | None = None,
@@ -156,20 +197,15 @@ def rows(path: PathArg, columns: Sequence[str] | None = None, *, required: Seque
                     keep = pc.and_kleene(keep, pc.greater_equal(values, low))
                 if high is not None:
                     keep = pc.and_kleene(keep, pc.less(values, high))
-                if select:
-                    more = select(batch)
-                    if len(more) != len(batch):
-                        raise InputError("invalid row selection")
-                    keep = pc.and_kleene(keep, more)
+                if select is not None:
+                    keep = pc.and_kleene(keep, _mask(batch, select))
                 indices = pc.indices_nonzero(keep)
             elif select is not None:
-                indices = _indices(batch, select)
+                indices = pc.indices_nonzero(_mask(batch, select))
             if indices is None:
                 yield from enumerate(batch_records(batch), start=base)
             elif len(indices):
-                chosen = batch.take(indices)
-                for offset, row in zip(indices.to_pylist(), batch_records(chosen), strict=True):
-                    yield base + offset, row
+                yield from _numbered(base, indices, batch.take(indices))
             base += len(batch)
 
 
@@ -185,6 +221,17 @@ def unique_names(pairs: Iterable[tuple[int, str | None]]) -> tuple[dict[int, str
     return result, conflicts
 
 
+def _field_mask(names, prefixes, groups, mask):
+    probes = []
+    if names or prefixes:
+        probes.append(match_labels("field_name", names, prefixes))
+    if groups:
+        probes.append(match_labels("group_path", groups))
+    if mask is not None:
+        probes.append(mask)
+    return union(*probes) if probes else None
+
+
 @dataclass(slots=True, frozen=True)
 class Export:
     root: Path
@@ -193,8 +240,7 @@ class Export:
     @classmethod
     def open(cls, root: PathArg, *, optional: bool = False) -> Export:
         base = check_path(Path(root))
-        info = {} if optional and not exists(base / "manifest.json") else manifest(base)
-        return cls(base, info)
+        return cls(base, ManifestReader().read(base, optional=optional))
 
     @property
     def build(self) -> str:
@@ -218,50 +264,178 @@ class Export:
                groups: Iterable[str] = (), checkpoint: bool = False,
                columns=None, required=None, mask: Selector | None = None) -> Iterator[Numbered]:
         """Combine conservative probes with OR so conflicting labels are still evidence."""
-        probes = []
-        if names or prefixes:
-            probes.append(match_labels("field_name", names, prefixes))
-        if groups:
-            probes.append(match_labels("group_path", groups))
-        if mask is not None:
-            probes.append(mask)
         if columns is None:
             columns = CP_FIELDS if checkpoint else FIELDS
         return self.records("checkpoint_fields" if checkpoint else "fields", columns,
-                            required=required, select=union(*probes) if probes else None, text=TEXT_FIELDS)
+                            required=required, select=_field_mask(names, prefixes, groups, mask),
+                            text=TEXT_FIELDS, batch_size=65536)
 
     def events(self, groups: Collection[str] = (), columns=None, *, required=None) -> Iterator[Numbered]:
         return self.records("events", columns, required=required, text=("group", "payload_name"),
                             select=match_labels("group", groups) if groups else None)
 
     def registry(self, *, checkpoint: bool = False) -> dict:
-        table = "checkpoint_net_guids" if checkpoint else "net_guids"
-        required = ("net_guid", "path", "outer_net_guid")
-        if checkpoint:
-            required = ("checkpoint_index", *required)
+        from .registry import guid_batches
+
         result = {}
-        for i, row in self.records(table, required, text=("path",)):
-            require_u32_keys(i, row, table, "net_guid")
-            key = row["net_guid"]
-            if checkpoint:
-                require_u32_keys(i, row, table, "checkpoint_index")
-                key = row["checkpoint_index"], key
-            if key in result:
+        for scopes, ids, values in guid_batches(self, checkpoint=checkpoint):
+            keys = zip(scopes, ids, strict=True) if checkpoint else ids
+            expected = len(result) + len(ids)
+            result.update(zip(keys, values, strict=True))
+            if len(result) != expected:
                 raise InputError("duplicate NetGUID")
-            if row["outer_net_guid"] is not None:
-                require_u32_keys(i, row, table, "outer_net_guid")
-            result[key] = row["path"], row["outer_net_guid"]
         return result
 
     def names(self, *, actors=False, predicate: Callable[[str], bool] | None = None,
-              optional=False) -> tuple[dict[int, str], set[int]]:
+              optional=False, select: Selector | None = None) -> tuple[dict[int, str], set[int]]:
         table, key, name = (("actors", "actor_net_guid", "class_path") if actors
                             else ("net_guids", "net_guid", "path"))
         if optional and not self.has(table):
             return {}, set()
-        records = self.records(table, [key, name], text=(name,))
-        return unique_names((r[key], r[name]) for _, r in records
-                            if r[name] and (predicate is None or predicate(r[name])))
+
+        def pairs(source):
+            for batch in source.iter_batches(columns=[key, name], use_threads=False):
+                check_cancel()
+                if select is not None:
+                    batch = batch.filter(_mask(batch, select))
+                    if not len(batch):
+                        continue
+                for guid, label in zip(column_values(batch[key]), column_values(batch[name]), strict=True):
+                    if label and (predicate is None or predicate(label)):
+                        yield guid, label
+
+        with projected_file(self.table(table), (key, name), text_columns=(name,)) as source:
+            return unique_names(pairs(source))
+
+
+def _compact(batch):
+    """Detach sparse matches from the complete row group's string dictionaries."""
+    import pyarrow as pa
+
+    columns = batch.columns
+    for i, column in enumerate(columns):
+        if isinstance(column, pa.DictionaryArray):
+            active = column.indices.dictionary_encode()
+            words = column.dictionary.take(active.dictionary)
+            columns[i] = pa.DictionaryArray.from_arrays(active.indices, words)
+    return pa.record_batch(columns, names=batch.schema.names)
+
+
+class _DeferredFields:
+    """A single-use projection whose final predicate can depend on earlier rows."""
+
+    def __init__(self, scan, select, columns):
+        self.scan, self.select, self.columns = scan, select, columns
+        self.buffered = deque()
+        self.remaining = scan.BUFFER_BYTES
+        self.consumed = False
+
+    def capture(self, base, batch):
+        import pyarrow.compute as pc
+
+        if self.remaining < 0:
+            return
+        indices = pc.indices_nonzero(_mask(batch, self.select))
+        if not len(indices):
+            return
+        if self.columns is not None:
+            batch = batch.select(self.columns)
+        hits = _compact(batch.take(indices))
+        self.remaining -= indices.nbytes + hits.get_total_buffer_size()
+        if self.remaining < 0:
+            self.buffered.clear()
+        else:
+            self.buffered.append((base, indices, hits))
+
+    def __iter__(self):
+        return self.where()
+
+    def where(self, refine=None) -> Iterator[Numbered]:
+        import pyarrow.compute as pc
+
+        if not self.scan._complete or self.consumed:
+            raise InputError("incomplete or consumed field scan")
+        self.consumed = True
+        if self.remaining < 0:
+            def both(batch):
+                selected = _mask(batch, self.select)
+                if refine is None:
+                    return selected
+                # Apply the delayed predicate to the same projected candidates
+                # in both paths, even when an unrelated row is malformed.
+                hits = batch.filter(selected)
+                if not len(hits):
+                    return selected
+                if self.columns is not None:
+                    hits = hits.select(self.columns)
+                return pc.replace_with_mask(selected, selected, _mask(hits, refine))
+
+            rows = self.scan.source.fields(mask=both)
+            if self.columns is None:
+                yield from rows
+            else:
+                for i, row in rows:
+                    yield i, {key: row[key] for key in self.columns}
+        while self.buffered:
+            check_cancel()
+            base, indices, hits = self.buffered.popleft()
+            if refine is not None:
+                keep = pc.indices_nonzero(_mask(hits, refine))
+                if not len(keep):
+                    continue
+                indices, hits = indices.take(keep), hits.take(keep)
+            yield from _numbered(base, indices, hits)
+
+
+class FieldScan:
+    """Read main fields once for dependent joins with independent selectors.
+
+    The primary stream is consumed immediately. Later projections keep only
+    matching Arrow rows, with original ordinals. A dense projection exceeding
+    its budget is read separately instead of buffering an unbounded export.
+    """
+
+    BUFFER_BYTES = 16 << 20
+
+    def __init__(self, source: Export):
+        self.source = source
+        self._pending = []
+        self._started = self._complete = False
+
+    def defer(self, names=(), *, prefixes=(), groups=(), mask=None, columns=None) -> _DeferredFields:
+        select = _field_mask(names, prefixes, groups, mask)
+        if self._started or select is None:
+            raise InputError("expected a field selection before the scan")
+        if columns is not None:
+            columns = tuple(columns)
+            if not columns or len(set(columns)) != len(columns) or not set(columns) <= set(FIELDS):
+                raise InputError("invalid deferred projection")
+        selected = _DeferredFields(self, select, columns)
+        self._pending.append(selected)
+        return selected
+
+    def fields(self, names=(), *, prefixes=(), groups=(), mask=None) -> Iterator[Numbered]:
+        if self._started:
+            raise InputError("field scan already started")
+        self._started = True
+        select = _field_mask(names, prefixes, groups, mask)
+        if select is None:
+            raise InputError("missing primary field selection")
+        base = 0
+
+        def choose(batch):
+            nonlocal base
+            selected = select(batch)
+            for projection in self._pending:
+                projection.capture(base, batch)
+            base += len(batch)
+            return selected
+
+        try:
+            yield from self.source.fields(mask=choose)
+            self._complete = True
+        finally:
+            self._pending.clear()
 
 
 def schema(layout: str):

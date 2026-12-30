@@ -36,6 +36,9 @@ separate [verification gates](CONTRIBUTING.md#ci-and-release-evidence).
   operations in `vrfkit_tools`. Retain 24 generated `vrfview` bridge
   adapters with provenance checks. Use closed Review v1 profiles and
   family quarantine for inspection.
+- Share bounded Parquet scans across related evidence joins. Preserve
+  row order, exact integer values and signed zero. Verify nested receipts
+  and staged streams before directory publication.
 - Generate [`routes.v1.json`](docs/PATCH_ONBOARDING.md#the-route-contract)
   from the Rust catalog for Python consumers. Patch and mode
   reports keep new proposals disabled pending review.
@@ -43,7 +46,8 @@ separate [verification gates](CONTRIBUTING.md#ci-and-release-evidence).
 ### Delivery
 
 - Split hosted checks across parallel Rust, Python, browser, ABI, bridge
-  and release jobs. Verify the packaged Windows binary independently.
+  and release jobs. Run bridge tests against the installed tools wheel
+  and reject skipped suites. Verify the packaged Windows binary independently.
 - Rebuild [notices](NOTICE.md) from a reviewed package ledger, license
   texts and locked target inventories. Add offline documentation and
   attribution checks plus a portable Markdown build. Check command flags,

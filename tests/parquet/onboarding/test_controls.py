@@ -20,7 +20,7 @@ from vrfkit_tools.review import controls
 
 class ControlsTests(unittest.TestCase):
     def setUp(self):
-        self.root = Path(self.enterContext(TemporaryDirectory()))
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
         self.main = self.root / "main"
         self.full = self.root / "full"
         self.tools = self.root / "tools"
@@ -54,6 +54,7 @@ class ControlsTests(unittest.TestCase):
         self.assertEqual(tools, self.tools.resolve())
         if folder == self.full:
             return self.bundle if review else core()
+        self.assertEqual(folder, folder.resolve())
         self.assertEqual(folder.parent, self.work)
         self.assertFalse(
             json.loads((folder / "manifest.json").read_bytes())["quality"]["checkpoints_enabled"]

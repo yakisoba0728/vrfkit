@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from copy import deepcopy
 
 from ..parquet import Export
 from ..parquet.ability_history import EFFECT
@@ -58,7 +57,7 @@ def _history(source, shape, counts, observations):
                     counts[DUPLICATES] += rank > 0
                     entries[key] = dict(first_seen_ms=ms)
                 item = entries[key]
-                item.update(last_seen_ms=ms, cast=deepcopy(cast))
+                item.update(last_seen_ms=ms, cast=cast.snapshot())
                 if witness:
                     _observe(item, cast, witness)
     for key in sorted(entries, key=lambda k: k[:6]):

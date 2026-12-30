@@ -4,11 +4,13 @@ from __future__ import annotations
 import math
 from bisect import bisect_left
 from collections import defaultdict
-from typing import NamedTuple
 from pathlib import Path
+from typing import NamedTuple
 
+from ..core.domain_lifetimes import channel_matches as matches_channel, lifetime_index as lifetime_index
 from ..wire import ACTOR_COORDINATES, InputError, is_u32, require_u32_keys
 from .reader import Export, match_labels, projected_file, u32_column
+from .registry import scoped_guids
 from .replication_schema import snapshot_index
 
 ACTORS = (*ACTOR_COORDINATES, "event", "class_path")
@@ -177,14 +179,14 @@ class Actors:
 
     def at(self, actor, row):
         t, p = row.get("time_ms"), row.get("packet_id")
-        if not all(map(is_u32, (actor, t, p))) or actor in self.conflicts:
+        if not is_u32(actor) or not is_u32(t) or not is_u32(p) or actor in self.conflicts:
             return None
         start, end = self.opens.get(actor), self.closes.get(actor)
         if (not start or start["time_ms"] > t or start["packet_id"] > p
                 or (not actor & 1 and not start["class_path"])
                 or (end and (end["time_ms"] < t or end["packet_id"] < p))):
             return None
-        if self.woken(actor):
+        if actor in self._wakes:
             for edge in reversed(self._channels[actor]):
                 if edge["event"] == "open" and edge["time_ms"] <= t and edge["packet_id"] <= p:
                     return dict(start, channel_index=edge.get("channel_index"))
@@ -197,7 +199,10 @@ class Actors:
             return None
         if first.get("channel_index") != channel and not (self._optional and first.get("channel_index") is None):
             return None
-        for edge in reversed(self._channels[actor]):
+        history = self._channels[actor]
+        if len(history) == 1:
+            return first
+        for edge in reversed(history):
             if edge["event"] == "close":
                 continue
             if edge["time_ms"] <= row["time_ms"] and edge["packet_id"] <= row["packet_id"]:
@@ -212,26 +217,20 @@ def checkpoint_registries(export, scopes, *, include_static=False, labels=None):
     if not all(map(is_u32, wanted)):
         raise InputError("invalid checkpoint scope")
     actors = {k: Actors(include_static=include_static) for k in wanted}
-    guids = {k: {} for k in wanted}
+    guids = {}
     labels = {} if labels is None else labels
     if wanted:
         source = Export(Path(export), {})
-        for table in ("checkpoint_actors", "checkpoint_net_guids"):
-            for i, row in source.records(table, text=("class_path", "path", "event", "checkpoint_id")):
-                require_u32_keys(i, row, table, "checkpoint_index")
-                key = row["checkpoint_index"]
-                if key not in wanted:
-                    continue
-                if "checkpoint_id" in row:
-                    snapshot_index(row, labels)
-                if table.endswith("_actors"):
-                    actors[key].add(i, row)
-                else:
-                    require_u32_keys(i, row, table, "net_guid")
-                    guid, outer = row["net_guid"], row["outer_net_guid"]
-                    if guid in guids[key] or (outer is not None and not is_u32(outer)):
-                        raise InputError("ambiguous or invalid checkpoint NetGUID")
-                    guids[key][guid] = row["path"], outer
+        table = "checkpoint_actors"
+        for i, row in source.records(table, text=("class_path", "path", "event", "checkpoint_id")):
+            require_u32_keys(i, row, table, "checkpoint_index")
+            key = row["checkpoint_index"]
+            if key not in wanted:
+                continue
+            if "checkpoint_id" in row:
+                snapshot_index(row, labels)
+            actors[key].add(i, row)
+        guids = dict(scoped_guids(source, labels, wanted=wanted))
     return guids, actors
 
 
@@ -380,12 +379,6 @@ class Movement:
                     upward_transition=abs(a["vel_z"]) < 10 and b["vel_z"] > 250,
                     landing_transition=a["vel_z"] < -100 and abs(b["vel_z"]) < 10)
 
-def lifetime_index(history, position):
-    from bisect import bisect_right
-    from operator import itemgetter
-
-    return bisect_right(history, position, key=itemgetter(0))
-
 
 class Boundaries:
     """Allow multiple lifetimes per actor, with separate channel windows for wakes."""
@@ -400,18 +393,4 @@ class Boundaries:
                 seq.sort(key=lambda point: point[0])
 
     def channel_matches(self, actor, position, channel):
-        history = self.channels.get(actor, ())
-        k = lifetime_index(history, position)
-        if not k:
-            return False
-        (start, first, _), action, expected = history[k - 1]
-        ms, packet, _ = position
-        if action != "open" or first > packet or first == packet and start != ms:
-            return False
-        if k < len(history):
-            (end, last, _), closing, _ = history[k]
-            if last != -1 and (last < packet or last == packet and (end != ms or closing == "open")):
-                return False
-        if expected == -1:
-            return None
-        return is_u32(channel) and expected == channel
+        return matches_channel(self.channels.get(actor, ()), position, channel)

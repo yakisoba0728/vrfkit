@@ -6,7 +6,7 @@ from collections import Counter, defaultdict
 from ..wire import WireError, require_u32_keys
 from . import life_stream, round_participants, tactical_signals as signals, team_state
 from .events import event_candidate, event_issue, event_rows, round_starts
-from .reader import Export, group_slots, union
+from .reader import Export, FieldScan, group_slots, union
 from .ultimate_points import group_payloads
 
 OBJECTIVES = {"spikePlanted": "plant_ms", "spikeExploded": "explode_ms", "spikeDefused": "defuse_ms"}
@@ -37,15 +37,19 @@ def _routes(roster, life):
     return result
 
 
-def _fields(source, life):
+def _fields(scan, life):
     routes = _routes(life.roster, life)
     calls = {4: signals.ALARM, 14: signals.END, 23 if life.reset == 31 else 25: signals.PHASE}
     selected = union(group_slots(life_stream.CACHES, (*calls, *life.handles)),
                      group_slots({g for g, _ in routes}, {h for _, h in routes}),
-                     round_participants.selection(source.build))
-    records = source.fields((*signals.PROPERTIES, *team_state.GAME_NAMES, "AssignedTeamState"),
-                            groups=(team_state.BASE, team_state.TEAM, team_state.INFO),
-                            prefixes=(*signals.PARAMETERS, *life_stream.ROUTES), mask=selected)
+                     round_participants.selection(life.roster.build))
+    records = scan.defer((*signals.PROPERTIES, *team_state.GAME_NAMES, "AssignedTeamState"),
+                         groups=(team_state.BASE, team_state.TEAM, team_state.INFO),
+                         prefixes=(*signals.PARAMETERS, *life_stream.ROUTES), mask=selected)
+    return _validated(records, routes, calls)
+
+
+def _validated(records, routes, calls):
     for i, row in records:
         require_u32_keys(i, row, "fields", "packet_id", "time_ms")
         path, h = row["group_path"], row["handle"]
@@ -77,8 +81,11 @@ class Match:
         self.participants = round_participants.Participants(source.info, self.starts,
                                                           {None: self.roster.declared}, {None: self.roster.actors})
         self.life = []
-        combat.read(source, events=events, compact=self._reject)
-        self._scan(source)
+        scan = FieldScan(source)
+        life = life_stream.Stream(self.roster)
+        selected = _fields(scan, life)
+        combat.read(source, events=events, compact=self._reject, scan=scan)
+        self._scan(selected, life)
         combat.link()
         self.counts["rejected"] = len(self.rejections)
 
@@ -127,10 +134,9 @@ class Match:
             if players is not None:
                 self.penalties[edit["round"]].append(dict(row_ordinal=i, time_ms=row["time_ms"], players=players))
 
-    def _scan(self, source):
-        life = life_stream.Stream(self.roster)
+    def _scan(self, selected, life):
         pending = []
-        for i, row, valid in _fields(source, life):
+        for i, row, valid in selected:
             name = row["field_name"] or ""
             if not valid:
                 self._reject("fields", "declaration_name", i)

@@ -8,10 +8,11 @@ from typing import Any
 
 from . import mode_fields as fields
 from .builds import CNC, GAME_STATES, INVENTORY, SCORE, TEAM_STATE
-from .columnar import records, selected_rows, table, text_predicate
+from .columnar import records, selected_rows, table, text_predicate, value_rows
 from .declarations import (
     Group,
     check_scope,
+    checked_index,
     checkpoint_groups,
     checkpoint_index,
     snapshots,
@@ -69,12 +70,13 @@ def _declare(root: Path, meta: dict, labels: dict, *, enabled: bool, count: int)
 def _registry(path: Path, labels: dict | None, scopes: set) -> dict:
     registries: defaultdict[int | None, dict[int, tuple[str | None, int | None]]] = defaultdict(dict)
     columns = ("net_guid", "path", "outer_net_guid")
-    for row in records(path, (*_INDEX, *columns) if labels is not None else columns):
-        scope = checkpoint_index(row, labels) if labels is not None else None
-        guid, parent, name = row["net_guid"], row["outer_net_guid"], row["path"]
-        ensure(scope in scopes and unsigned(guid) and guid not in registries[scope], "registry")
-        ensure((parent is None or unsigned(parent)) and (name is None or type(name) is str), "registry")
-        registries[scope][guid] = (name, parent)
+    with table(path) as file:
+        rows = value_rows(file, (*columns, *_INDEX), optional=_INDEX if labels is None else ())
+        for guid, name, parent, index, label in rows:
+            scope = checked_index(index, label, labels) if labels is not None else None
+            ensure(scope in scopes and unsigned(guid) and guid not in registries[scope], "registry")
+            ensure((parent is None or unsigned(parent)) and (name is None or type(name) is str), "registry")
+            registries[scope][guid] = (name, parent)
     ensure(registries.keys() == scopes, "registry")
     return registries
 

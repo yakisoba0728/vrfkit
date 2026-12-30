@@ -2,13 +2,14 @@ import math
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 
 from tests.support.evidence import actor, export, field
 from vrfkit_tools.extract import active_effects, write_view
-from vrfkit_tools.parquet import Export
+from vrfkit_tools.parquet import Export, _io
 from vrfkit_tools.wire import InputError
 
 SMOKE = "/Game/Characters/Wushu/S0/Ability_4/GameObject_Wushu_4_SmokeZone.GameObject_Wushu_4_SmokeZone_C"
@@ -20,7 +21,7 @@ class EffectsTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         fields = [field("ReplicatedMovement", 5, 10, '{"location":{"x":-0,"y":5,"z":6}}')]
         actors = [actor(10, SMOKE, spawn_x=1, spawn_y=2, spawn_z=3), actor(10, None, 6, "close")]
-        self.root = export(Path(temporary.name), fields=fields, actors=actors)
+        self.root = export(Path(temporary.name).resolve(), fields=fields, actors=actors)
         self.effects = self.root / "active_effects.parquet"
         self.tracks = self.root / "actor_tracks.parquet"
 
@@ -32,6 +33,23 @@ class EffectsTests(unittest.TestCase):
         self.assertEqual(math.copysign(1, record["x"]), -1)
         second = write_view(self.root, view="active_effects", out=self.effects, tracks=self.tracks)
         self.assertEqual(first.output_sha256, second.output_sha256)
+
+    def test_paired_outputs_parse_an_unchanged_manifest_once(self):
+        with patch.object(_io, "_document", wraps=_io._document) as parse:
+            write_view(self.root, view="active_effects", out=self.effects, tracks=self.tracks)
+            self.assertEqual(parse.call_count, 1)
+
+    def test_track_components_validate_unprojected_rotation_and_integer_precision(self):
+        def measurement(roll):
+            value = '{"location":{"x":-0,"y":1,"z":0},"rotation":{"pitch":2,"yaw":3,"roll":' + roll + '}}'
+            return active_effects._measurements(field("ReplicatedMovement", 5, 10, value))
+
+        measured = measurement("0")
+        self.assertEqual(measured, {"x": -0.0, "y": 1.0, "z": 0.0, "yaw": 3.0})
+        self.assertEqual(math.copysign(1, measured["x"]), -1)
+        for roll in ("true", "null", '"1"', "1e512", str(2**53 + 1)):
+            with self.subTest(roll=roll), self.assertRaises(InputError):
+                measurement(roll)
 
     def test_wrong_projection_keeps_sample_without_coordinates(self):
         path = self.root / "fields.parquet"

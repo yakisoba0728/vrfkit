@@ -367,6 +367,18 @@ class SpatialTests(unittest.TestCase):
         changed["events"][0]["t"] += 1
         self.assertEqual(api.map_analytics(changed)["layers"]["kills"]["unlocated"], 1)
 
+    def test_movement_validates_height_and_counts_each_role_once_per_round(self):
+        doc = viewer()
+        doc["events"] = []
+        doc["rounds"].append({"start": 1000, "end": 2000, "attack": "Red"})
+        for track in doc["tracks"]:
+            track["samples"] += [100, -1, 200, True, 0, 0, 200, -1, 200, 2**53, 0, 0,
+                                 1000, -1, 200, 2**53 - 1, 0, 0, 1200, -2, 200, 0, 0, 0]
+        movement = api.map_analytics(doc)["layers"]["movement"]
+        self.assertEqual((movement["located"], movement["unlocated"]), (7, 4))
+        self.assertEqual(movement["cells"], [{"x": -1, "y": 1, "count": 2,
+                                              "attack": 2, "defense": 2, "unknown": 0}])
+
     def test_cut_gap_and_life_reset(self):
         for field in ("cuts", "gaps"):
             data = viewer()

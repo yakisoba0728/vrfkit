@@ -15,16 +15,16 @@ from ..core.errors import ToolError, UsageError
 __all__ = ["build_parser", "main"]
 
 # The bridge extends audit with a shims subcommand if a sibling already owns audit.
-_OPTIONAL = (
-    "ops.audit",
-    "ops.release",
-    "ops.smoke",
-    "ops.docs",
-    "ops.notices",
-    "cli.bridge",
-    "cli.extract",
-    "cli.convert",
-)
+_OPTIONAL = {
+    "ops.audit": ("audit",),
+    "ops.release": ("release",),
+    "ops.smoke": ("smoke",),
+    "ops.docs": ("docs",),
+    "ops.notices": ("notices",),
+    "cli.bridge": ("audit",),
+    "cli.extract": ("extract", "match-report"),
+    "cli.convert": ("jsonl", "valplay"),
+}
 
 
 class _Parser(argparse.ArgumentParser):
@@ -38,15 +38,26 @@ class _Parser(argparse.ArgumentParser):
 
 
 def build_parser() -> argparse.ArgumentParser:
-    from . import analytics, operations, review
+    """Construct the full command tree, including every installed hook."""
+    return _parser_for(None)
 
+
+def _parser_for(command: str | None) -> argparse.ArgumentParser:
     parser = _Parser(
         prog="vrfkit-tools", description="Analyze replay evidence and publish anonymous reports."
     )
     routes = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
-    for module in (analytics, operations, review):
-        module.register(routes)
-    for name in _OPTIONAL:
+    # Top-level help and unknown commands still discover all installed hooks.
+    # A known command needs only its owners, in registration order.
+    selected = [name for name, commands in _OPTIONAL.items() if command in commands]
+    if not selected:
+        from . import analytics, operations, review
+
+        for module in (analytics, operations, review):
+            module.register(routes)
+        if command in routes.choices:
+            return parser
+    for name in selected or _OPTIONAL:
         full_name = "vrfkit_tools." + name
         try:
             plugin = import_module(full_name)
@@ -63,7 +74,8 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     route = None
     try:
-        args = build_parser().parse_args(argv)
+        words = sys.argv[1:] if argv is None else argv
+        args = _parser_for(words[0] if words else None).parse_args(words)
         route = args.command
         for name in ("func", "handler", "run", "_handler", "_run", "dispatch"):
             action = getattr(args, name, None)

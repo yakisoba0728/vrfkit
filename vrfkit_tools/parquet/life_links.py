@@ -21,14 +21,24 @@ INNER[temp.POINT].update((name, crc) for (name, _), crc in zip(damage._POINT, te
 INITIAL = re.compile(r"Rounds\[[0-9]+\]\.Reports\[0\]\.ResurrectorPlayerState")
 
 
-def resurrections(source, roster, calls):
+def resurrection_probe(roster):
+    return union(group_slots([reports.GROUP], [100 if roster.build in reports.LATE else 98]),
+                 match_labels("field_name", suffixes=[".ResurrectorPlayerState"]))
+
+
+def report_probe():
+    return union(match_labels("field_name", prefixes=["Rounds"]), match_labels("group_path", [reports.GROUP]))
+
+
+def resurrections(source, roster, calls, *, candidates=None, blocks=None):
     import pyarrow as pa
     import pyarrow.compute as pc
 
     stamps = {TIME(call) for call in calls if call["function"] == RAISE}
-    probe = union(group_slots([reports.GROUP], [100 if roster.build in reports.LATE else 98]),
-                  match_labels("field_name", suffixes=[".ResurrectorPlayerState"]))
-    for _, r in source.fields(mask=probe, columns=("time_ms", "group_path", "handle", "field_name", "value_i64")):
+    if candidates is None:
+        candidates = source.fields(mask=resurrection_probe(roster),
+                                   columns=("time_ms", "group_path", "handle", "field_name", "value_i64"))
+    for _, r in candidates:
         if r["value_i64"] != 0 or not INITIAL.fullmatch(r["field_name"] or ""):
             stamps.add(TIME(r))
     if not stamps:
@@ -38,14 +48,17 @@ def resurrections(source, roster, calls):
     if not all(map(is_u32, stamps)):
         raise InputError("invalid report time_ms")
     times = pa.array(sorted(stamps), type=pa.uint32())
-    report = union(match_labels("field_name", prefixes=["Rounds"]), match_labels("group_path", [reports.GROUP]))
-
     def at_report_time(batch):
-        # Keep the complete candidate blocks, including conflicting labels, at each observed time.
-        return pc.and_kleene(pc.is_in(batch["time_ms"], value_set=times), report(batch))
+        return pc.is_in(batch["time_ms"], value_set=times)
 
+    # Keep whole candidate blocks, including conflicting labels, at the observed times.
+    if blocks is None:
+        probe = report_probe()
+        selected = source.fields(mask=lambda b: pc.and_kleene(at_report_time(b), probe(b)))
+    else:
+        selected = blocks.where(at_report_time)
     decoder = reports.Decoder(roster.build, roster.declared, roster.actors, lambda *args: None)
-    for rows in reports.grouped(source.fields(mask=at_report_time)):
+    for rows in reports.grouped(selected):
         for j, r in rows:
             require_u32_keys(j, r, "fields", "time_ms", "packet_id")
         i, parent = rows[-1]
@@ -172,12 +185,12 @@ def _compare(call, hit, rows):
     return "full"
 
 
-def damage_rows(source, roster, index, temporary):
+def damage_rows(selected, roster, index, temporary):
     by_ms = defaultdict(list)
     for call in temporary.values():
         by_ms[TIME(call)].append(call)
     decoder = combat.decoder(roster)
-    for rows in damage.grouped(source.fields(mask=combat.damage_mask())):
+    for rows in damage.grouped(selected):
         _, head = rows[0]
         guid = head["actor_net_guid"]
         opening = roster.actors.at(guid, head)

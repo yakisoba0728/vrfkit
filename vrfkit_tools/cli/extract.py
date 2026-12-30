@@ -24,8 +24,11 @@ def add_paths(parser, *, optional_output=False, view=False):
 
 def execute(operation, *args, **kwargs):
     """Keep private paths, raw field values and replay identifiers out of CLI diagnostics."""
+    from ..parquet._io import arrow_errors
+
     try:
-        return operation(*args, **kwargs)
+        with arrow_errors():
+            return operation(*args, **kwargs)
     except CancelledError:
         message = "report cancelled"
     except ImportError:

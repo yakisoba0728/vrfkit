@@ -7,7 +7,7 @@ from operator import itemgetter
 
 from ..parquet import Export, spike_calls as rpc, spike_clock
 from ..parquet.export_scan import read_round_starts
-from ..parquet.player_identity import load_player_bodies, manifest_players
+from ..parquet.player_identity import PendingBodies, manifest_players
 from ..parquet.spike_attempts import SPECIAL, Scan, scalar
 from ..wire import InputError
 
@@ -280,11 +280,12 @@ def _tally(records, key):
 
 
 def build(source: Export, *, with_beeps=False):
-    starts, numbers = read_round_starts(source.root)
+    starts, numbers = read_round_starts(source)
     counts = Counter(dict.fromkeys(COUNT_KEYS, 0))
-    scan = Scan(source, counts, beeps=with_beeps)
+    spawns = PendingBodies()
+    scan = Scan(source, counts, beeps=with_beeps, spawns=spawns)
     scan.finish()
-    bodies = load_player_bodies(source.root, source.info).subjects
+    bodies = spawns.resolve(source).subjects
     subjects = sorted({p["subject"] for p in manifest_players(source.info) if p.get("subject")})
     streams = defaultdict(list)
     for call in scan.calls:

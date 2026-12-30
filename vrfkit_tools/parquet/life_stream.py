@@ -178,8 +178,8 @@ class Stream:
                     result["raw_bits_hex"] = None
                 yield result
 
-    def calls(self):
-        for run in _runs(self.rows):
+    def calls(self, selected=None):
+        for run in _runs(self.rows if selected is None else selected):
             i, first = run[0]
             record = dict(first_row_ordinal=i, last_row_ordinal=run[-1][0],
                           **{k: first[k] for k in (*GROUP_COORDINATES, "handle")})
@@ -199,8 +199,9 @@ class Stream:
             yield dict(record, windows=windows)
 
 
-def observed(source, roster):
-    """Reuse a caller's populated roster when collecting life barriers for other views."""
+def observed(source, roster, *, scan=None):
+    """Resolve life barriers when the caller has populated the roster."""
     stream = Stream(roster)
-    stream.rows = list(source.fields(prefixes=ROUTES, mask=group_slots(CACHES, stream.handles)))
-    yield from stream.calls()
+    select = source.fields if scan is None else scan.defer
+    selected = select(prefixes=ROUTES, mask=group_slots(CACHES, stream.handles))
+    return stream.calls(selected)

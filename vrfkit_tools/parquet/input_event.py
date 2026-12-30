@@ -4,7 +4,7 @@ from __future__ import annotations
 import math
 import struct
 
-from ..wire import Bits, WireError, valid_window
+from ..wire import WireError, valid_window
 from .export_scan import SAMPLED_12_10_TO_13_00, release_builds
 
 BUILDS = release_builds("12.08 12.09 12.10 12.11 13.00 13.01 13.02 13.04 13.05 13.06 13.08 13.09 13.10 13.11 china-13.11")
@@ -27,9 +27,8 @@ def _slot(code, build):
     raise WireError("slot_range")
 
 
-def _item(stream):
-    groups = stream.remaining() // 8
-    parts = [stream.read(8) for _ in range(groups)]
+def _item(payload, groups):
+    parts = [(payload >> (8 * index)) & 255 for index in range(groups)]
     if any(bool(v & 1) != (i + 1 < groups) for i, v in enumerate(parts)):
         raise WireError("reference_continuation")
     number = sum((part >> 1) << (7 * i) for i, part in enumerate(parts))
@@ -46,16 +45,18 @@ def decode(raw: bytes, width: int, build: str) -> dict:
     n = raw[0] >> 1
     if raw[0] & 1 or n < 4 or (n + 7) // 8 != len(raw) - 2:
         raise WireError("input_length")
-    stream = Bits(raw[1:-1], n)
-    tag = stream.read(4)
-    if n % 8 and raw[-2] >> (n % 8):
+    # Each variant fits in at most six little-endian bytes. Check the entire
+    # declared window before unpacking its fixed-width fields.
+    payload = int.from_bytes(raw[1:-1], "little")
+    tag = payload & 15
+    if payload >> n:
         raise WireError("input_padding")
     if raw[-1] and (tag, raw[-1]) != (4, 1):
         raise WireError("input_trailer")
     event = dict(tag=tag, bit_length=n)
     if (tag, n) == (0, 41):
-        pressed, code = bool(stream.read(1)), stream.read(4)
-        seconds, = struct.unpack("<f", stream.take_bytes(32))
+        pressed, code = bool(payload & 16), (payload >> 5) & 15
+        seconds, = struct.unpack("<f", (payload >> 9).to_bytes(4, "little"))
         if code == 15:
             raise WireError("button_code")
         if not math.isfinite(seconds) or seconds < 0 and seconds != -1:
@@ -63,22 +64,22 @@ def decode(raw: bytes, width: int, build: str) -> dict:
         return dict(event, kind="timed_button", pressed=pressed, code=code,
                     button_hint=HINTS.get(code), movement_time_seconds=seconds)
     if (tag, n) == (1, 15):
-        pressed = bool(stream.read(1))
-        slot, index = _slot(stream.read(10), build)
+        pressed = bool(payload & 16)
+        slot, index = _slot(payload >> 5, build)
         return dict(event, kind="slot_button", pressed=pressed, slot=slot, item_index=index)
     if (tag, n) == (3, 6):
-        flag = stream.read(2)
+        flag = payload >> 4
         if flag in (0, 1):
             return dict(event, kind="jump", pressed=bool(flag))
     if tag in (4, 8) and (n in (20, 28) or tag == 4 and n == 12):
         if tag == 8 and build in SAMPLED_12_10_TO_13_00:
             raise WireError("unvalidated_variant")
-        value = _item(stream)
+        value = _item(payload >> 4, (n - 4) // 8)
         if tag == 4:
             return dict(event, kind="equip", item_net_guid=value, trailer=bool(raw[-1]))
         return dict(event, kind="relinquish", item_net_guid=value)
     if (tag, n) == (10, 13):
-        value = stream.read(9)
+        value = payload >> 4
         if value in (1, 254, 255, 257, 510):
             return dict(event, kind="interaction", code=value & 255, pressed=bool(value >> 8))
     raise WireError("unsupported_variant")

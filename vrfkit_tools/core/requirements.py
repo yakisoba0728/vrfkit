@@ -197,7 +197,7 @@ class Targets:
         self.owners: set[str] = set()
         self.watched: set[str] = set()
         self.names: set[tuple[str, str]] = set()
-        self.generated: defaultdict[str, set[str]] = defaultdict(set)
+        generated: defaultdict[str, set[str]] = defaultdict(set)
         for route in routes:
             self.owners.update(rule.path for rule in route.groups)
             self.watched.update(route.watch)
@@ -206,18 +206,19 @@ class Targets:
                     if field in route.watched_fields:
                         self.watched.add(path)
                     elif field.spelling:
-                        self.generated[path].add(field.name[:-1])
+                        generated[path].add(field.name[:-1])
                     else:
                         self.names.add((path, field.name))
                     self.owners.add(path)
         self.owners.update(self.watched)
+        self.generated = {path: tuple(prefixes) for path, prefixes in generated.items()}
 
     @staticmethod
     def paths(field: Declaration, paths: set[str]) -> Iterable[str]:
         return (path for path in paths if field.accepts_group(path)) if field.family else (field.group,)
 
     def required(self, group: str, name: str) -> bool:
-        return (group, name) in self.names or any(name.startswith(p) for p in self.generated.get(group, ()))
+        return (group, name) in self.names or (group in self.generated and name.startswith(self.generated[group]))
 
     def covers(self, group: str, name: str) -> bool:
-        return group in self.watched or self.required(group, name)
+        return group in self.owners and (group in self.watched or self.required(group, name))

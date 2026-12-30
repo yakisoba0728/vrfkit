@@ -39,6 +39,44 @@ class WireTests(unittest.TestCase):
             with self.assertRaises(wire.WireError):
                 wire.Bits(bytes(16), 128).read(width)
 
+    def test_reference_windows_agree_with_checked_cursor_on_lengths_and_continuations(self):
+        rng = random.Random(44)
+
+        def reference(raw, width):
+            bits = wire.ExactBits(raw, width)
+            value = bits.packed()
+            if bits.remaining():
+                raise wire.InputError("ObjectNetGuid did not consume its leaf")
+            return value
+
+        def result(reader, raw, width):
+            try:
+                return reader(raw, width)
+            except wire.InputError as error:
+                return type(error), str(error)
+
+        for value in (0, 1, 127, 128, 16383, 16384, 2**21 - 1, 2**21, 2**32 - 1):
+            data = wire.packed_guid(value)
+            self.assertEqual(wire.exact_ref(data, 8 * len(data)), value)
+        for length in range(7):
+            width = 8 * length
+            for raw in (bytes(length), b"\xff" * length, *(rng.randbytes(length) for _ in range(160))):
+                for bits in (width, width - 1, width + 1, float(width)):
+                    self.assertEqual(result(wire.exact_ref, raw, bits), result(reference, raw, bits))
+
+    def test_unaligned_bytes_keep_only_declared_bits_across_block_boundaries(self):
+        rng = random.Random(12)
+        for width in (0, 1, 9, 32, 131071, 131072, 131073):
+            for offset in (0, 3, 7):
+                raw = rng.randbytes((width + offset + 7) // 8)
+                bits = wire.Bits(raw, offset + width)
+                bits.read(offset)
+                value = (int.from_bytes(raw, "little") >> offset) & ((1 << width) - 1)
+                self.assertEqual(bits.take_bytes(width), value.to_bytes((width + 7) // 8, "little"))
+                self.assertEqual(bits.remaining(), 0)
+        self.assertFalse(wire.valid_window(b"\x01", 1, True))
+        self.assertFalse(wire.valid_window(b"\x01", 8, 8.0))
+
     def test_sparse_array_loses_neither_empty_members_nor_bit_boundaries(self):
         value = delta((7, [(2, (b"", 0)), (1, (b"\x07", 3))]), (1, [(5, ref(400))]))
         parsed = wire.parse_array(*value, canonical=True)
@@ -73,6 +111,32 @@ class WireTests(unittest.TestCase):
                     cursor.packed(runaway_first=first)
                 self.assertEqual(cursor.remaining(), 0)
 
+    def test_bounded_member_headers_at_every_bit_offset(self):
+        for offset in range(8):
+            for handle in (0, 126, 127, 500):
+                for width in (0, 1, 32, 127, 128):
+                    message = Window().put(0, offset).packed(handle + 1, width)
+                    raw, total = message.put(0, width).put(7, 3).done()
+                    cursor = wire.ExactBits(raw, total)
+                    cursor.take(offset)
+                    field = cursor.member(handle)
+                    self.assertEqual(field.remaining(), width)
+                    self.assertEqual(field.take_int(width), 0)
+                    field.finish()
+                    self.assertEqual(cursor.read(3), 7)
+                    if width:
+                        cursor = wire.ExactBits(raw, total)
+                        cursor.take(offset)
+                        part = cursor.take(total - offset - 4)
+                        with self.assertRaisesRegex(wire.WireError, "payload_overrun"):
+                            part.member(handle)
+                        self.assertEqual(part.remaining(), width - 1)
+            invalid = Window().put(0, offset).raw(b"\x03\0\x02").done()
+            cursor = wire.ExactBits(*invalid)
+            cursor.take(offset)
+            with self.assertRaisesRegex(wire.WireError, "nonminimal_packed"):
+                cursor.member(0)
+
     def test_coordinate_checks_also_apply_to_the_anchor_and_ignored_handle(self):
         row = dict(time_ms=1, packet_id=2, actor_net_guid=4, object_net_guid=6,
                    channel_index=7, handle=8, group_path="Test", compatible_checksum=9)
@@ -98,6 +162,22 @@ class WireTests(unittest.TestCase):
             wire.fastarray_header(wire.Bits(*data.done()), max_items=0)
         theme = Window().put(1, 1).put(-2, 32).raw("K\0".encode("utf-16-le"))
         self.assertEqual(wire.weapon_theme(*theme.done()), "K")
+
+    def test_optional_projections_do_not_treat_falsy_columns_as_absent(self):
+        empty = dict.fromkeys(wire.VALUE_COLUMNS)
+        for name, value in zip(wire.VALUE_COLUMNS, (0, 0., False, ""), strict=True):
+            row = empty | {name: value}
+            wire.check_typed_column(row, name, "bad", expected=value)
+            wire.check_typed_column(empty, name, "bad", expected=value)
+            with self.assertRaisesRegex(wire.WireError, "^bad$"):
+                wire.check_typed_column(row, name, "bad", expected=1)
+            for other, wrong in zip(wire.VALUE_COLUMNS, (0, 0., False, ""), strict=True):
+                if other == name:
+                    continue
+                for invalid in (row | {other: wrong}, {name: wrong}):
+                    with self.assertRaisesRegex(wire.WireError, "^bad$"):
+                        wire.check_typed_column(invalid, name, "bad")
+        self.assertEqual(wire.owner_reference(dict(actor_net_guid=4, value_i64=None, bit_count=8, raw_bits=b"\x0a")), None)
 
     def test_no_projection_can_mask_a_disagreement(self):
         row = dict(value_i64=5, bit_count=8, raw_bits=b"\x0a")

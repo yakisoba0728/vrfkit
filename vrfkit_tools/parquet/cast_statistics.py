@@ -93,6 +93,13 @@ class Cast:
     locations: list = field(default_factory=list)
     writers: dict = field(default_factory=dict)
 
+    def snapshot(self) -> Cast:
+        """Detach the mutable lists and maps from subsequent sparse writes."""
+        effects = [dict(effect, targets=[target.copy() for target in effect["targets"]])
+                   for effect in self.effects]
+        # Coordinates and writer identifiers are immutable tuples.
+        return Cast(self.header.copy(), effects, self.locations.copy(), self.writers.copy())
+
 
 class Component:
     def __init__(self, shape: Layout, counts):

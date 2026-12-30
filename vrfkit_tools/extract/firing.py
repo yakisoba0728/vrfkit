@@ -7,9 +7,9 @@ from ..parquet import Export, combat_stream, damage_calls, firing_context as con
 from ..parquet.firing_geometry import Trajectories
 from ..parquet.firing_motion import Motion
 from ..parquet.hold_interactions import SPAWN
-from ..parquet.input_actions import Inputs
+from ..parquet.input_actions import NAMES as INPUT_NAMES, Inputs
 from ..parquet.input_releases import releases
-from ..parquet.reader import group_slots, match_labels, union
+from ..parquet.reader import FieldScan, group_slots, match_labels, union
 from ..parquet.roster import PLAYER_STATE, Roster
 from ..wire import OBJECT_COORDINATES, WireError
 from ._ledger import Ledger
@@ -77,9 +77,14 @@ def _read_command(run, reader, ledger, shots):
                 counts["other_plays"] += 1
 
 
-def _inputs(source, roster, ledger):
+def _inputs(source, roster, ledger, selected):
+    def wanted(action):
+        # Keep all releases to recognize reset batches. A skipped press still
+        # breaks adjacency because the batch requires contiguous field ordinals.
+        return action.get("pressed") is False or action["tag"] == 0 and action["code"] in (0, 1)
+
     reader, buttons = Inputs(source, roster.declared), context.Buttons()
-    for call in releases(reader.records(), source.build):
+    for call in releases(reader.records(selected, want=wanted), source.build):
         edge = buttons.observe(call, roster)
         if edge:
             ledger.emit("buttons", edge)
@@ -136,7 +141,9 @@ def build(source: Export, *, _sinks=None) -> Report:
     roster, ledger = Roster.read(source), Ledger(STREAMS, METRICS, sinks=_sinks)
     commands, damage = location.Decoder(roster), combat_stream.decoder(roster)
     kit, shots, points = context.Equipment(roster), [], []
-    for kind, records in groupby(_records(source), key=lambda x: x[0]):
+    scan = FieldScan(source)
+    controls = scan.defer(INPUT_NAMES)
+    for kind, records in groupby(_records(scan), key=lambda x: x[0]):
         fields = (entry for _, entry in records)
         if kind == "commands":
             for run in location.grouped(fields, source.build):
@@ -153,7 +160,7 @@ def build(source: Export, *, _sinks=None) -> Report:
             for i, row in fields:
                 if item := history.observe(i, row):
                     ledger.emit("history", item)
-    buttons = _inputs(source, roster, ledger)
+    buttons = _inputs(source, roster, ledger, controls)
     motion, rays = Motion.for_events(source, shots, points), Trajectories(shots, roster.registry)
     for hit in points:
         record = dict(rays.point(hit), motion=motion.point(hit))

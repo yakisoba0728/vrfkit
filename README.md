@@ -107,7 +107,7 @@ there if they decline or do not respond.
 | Convert in a browser | `@vrfkit/browser` | Local byte windows → UTF-8 JSON | Worker only, redacted, 64 MiB input and 32 MiB output. | [Worker](docs/RUST_API.md#browser-worker) |
 | Export for Arrow queries | `vrfkit export` or `vrfkit::export` | Replay → six Parquet tables and manifest | Private. Seven additional tables with `--checkpoints`. | [Export](docs/USAGE.md#export) |
 | Measure rounds and tactics | `vrfkit_tools.analytics`, `vrfkit-tools tactical` | Gameplay JSON or report → rates with denominators | Anonymous slots. Withhold rates without observations. | [Analytics](docs/USAGE.md#analytics) |
-| Verify viewer evidence | `vrfkit_tools.review` | Bundle → validated families or warnings | Review v1 profiles, 256 MiB decoded limit. | [Profiles](docs/REVIEW_V1.md#closed-profiles) |
+| Verify viewer evidence | `vrfkit-tools review`, `vrfkit_tools.review` | Bundle → validated families or warnings | Review v1 with 16 or 20 families, 256 MiB decoded limit. | [Profiles](docs/REVIEW_V1.md#closed-profiles) |
 | Track doors and a window | `vrfkit::gameplay::doors::read_path` | Replay → map and observed changes | Opt-in 13.11 main stream only. No default CLI changes. | [Doors](docs/RUST_API.md#world-doors) |
 
 ## From a replay to a tactical report

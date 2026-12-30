@@ -1,18 +1,19 @@
 """Keep main and checkpoint declarations in separate, explicitly keyed populations."""
 from __future__ import annotations
 
+from collections import defaultdict
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
 from ..wire import PROPERTY_SUFFIX, InputError, is_u32, require_u32_keys
 from .reader import Export
+from .registry import checkpoint_members, scoped_guids
 
 MemberMap = dict[int, tuple[str, int]]
 Signature = dict[str, MemberMap]
 _SCOPE = ("checkpoint_index", "checkpoint_id", "path_name_index")
 _GROUP_COLUMNS = (*_SCOPE, "ordinal", "group_path", "declared_slots")
-_MEMBER_COLUMNS = (*_SCOPE, "group_ordinal", "handle", "slot", "rendered_name", "compatible_checksum")
 
 
 def declaration_groups(info: dict, *, allow_missing_fields: bool = False) -> Iterator[tuple[str, list]]:
@@ -98,21 +99,16 @@ def checkpoint_groups(export: Export, *, labels=None, allow_missing_checksum=Fal
             raise InputError("ambiguous checkpoint group")
         wanted = paths is None or row["group_path"] in paths
         registry[key] = (row, [] if wanted else None)
-    for i, row in export.records(fields, _MEMBER_COLUMNS, required=(), text=("rendered_name", "checkpoint_id")):
-        key = _scope(i, row, fields, labels), row.get("group_ordinal")
-        require_u32_keys(i, row, fields, "group_ordinal", "handle")
+    rows = checkpoint_members(export, labels, allow_missing_checksum=allow_missing_checksum)
+    for scope, ordinal, index, handle, _, name, checksum in rows:
+        key = scope, ordinal
         if key not in registry:
             raise InputError("orphan checkpoint field")
         parent, members = registry[key]
-        if parent.get("path_name_index") != row.get("path_name_index"):
+        if parent.get("path_name_index") != index:
             raise InputError("conflicting checkpoint group path index")
-        if not allow_missing_checksum or "compatible_checksum" in row:
-            require_u32_keys(i, row, fields, "compatible_checksum")
-        if not row.get("rendered_name"):
-            raise InputError("missing checkpoint member name")
-        # Validate every physical join, including declarations we do not retain.
         if members is not None:
-            members.append((row["handle"], row["rendered_name"], row.get("compatible_checksum")))
+            members.append((handle, name, checksum))
     for (scope_id, _), (record, members) in registry.items():
         if members is not None:
             yield scope_id, record["group_path"], record.get("declared_slots"), members
@@ -170,33 +166,29 @@ def resolved_members(export, manifest, path, *, names=None, fallback=None):
                 fallback.append(h)
     return labels, main
 
-def registries(source, checkpoint=False, *, labels=None):
-    """Index unique open classes and final GUID labels for each independent population."""
-    from collections import defaultdict
 
+def registries(source, checkpoint=False, *, labels=None, main_registry=None):
+    """Index unique open classes and final GUID labels for each independent population."""
     if not isinstance(source, Export):
         source = Export.open(source, optional=True)
     labels = {} if labels is None else labels
-    guids, classes = defaultdict(dict), defaultdict(dict)
-    ambiguous = set()
-    for table, keys in (("net_guids", ("net_guid", "path", "outer_net_guid")),
-                        ("actors", ("actor_net_guid", "event", "class_path"))):
-        if checkpoint:
-            table = "checkpoint_" + table
-            keys = (*keys, "checkpoint_index")
-        columns = (*keys, "checkpoint_id") if checkpoint else keys
-        for i, row in source.records(table, columns, required=keys, text=("path", "class_path", "event", "checkpoint_id")):
-            scope = _scope(i, row, table, labels) if checkpoint else None
-            require_u32_keys(i, row, table, keys[0])
-            guid = row[keys[0]]
-            if keys[0] == "net_guid":
-                if row["outer_net_guid"] is not None:
-                    require_u32_keys(i, row, table, "outer_net_guid")
-                if guid in guids[scope]:
-                    raise InputError("NetGUID repeated in one registry")
-                guids[scope][guid] = row["path"], row["outer_net_guid"]
-            elif row["event"] == "open" and classes[scope].setdefault(guid, row["class_path"]) != row["class_path"]:
-                ambiguous.add((scope, guid))
+    guids = scoped_guids(source, labels) if checkpoint else defaultdict(dict)
+    if not checkpoint:
+        entries = source.registry() if main_registry is None else main_registry
+        if entries:
+            guids[None] = entries
+    classes, ambiguous = defaultdict(dict), set()
+    table = "checkpoint_actors" if checkpoint else "actors"
+    keys = ("actor_net_guid", "event", "class_path")
+    if checkpoint:
+        keys += ("checkpoint_index",)
+    columns = (*keys, "checkpoint_id") if checkpoint else keys
+    for i, row in source.records(table, columns, required=keys, text=("class_path", "event", "checkpoint_id")):
+        scope = _scope(i, row, table, labels) if checkpoint else None
+        require_u32_keys(i, row, table, "actor_net_guid")
+        guid = row["actor_net_guid"]
+        if row["event"] == "open" and classes[scope].setdefault(guid, row["class_path"]) != row["class_path"]:
+            ambiguous.add((scope, guid))
     for scope, guid in ambiguous:
         del classes[scope][guid]
     return guids, classes
@@ -227,7 +219,6 @@ def selected_declarations(source: Export, paths, *, optional_ordinal=False) -> I
         return key, row[ordinal]
 
     g = "path_name_index" if compact else "ordinal"
-    f = "path_name_index" if compact else "group_ordinal"
     for i, row in source.records(tables[0], _GROUP_COLUMNS, required=(), text=("checkpoint_id", "group_path")):
         key = identity(i, tables[0], row, g)
         if key in groups or row.get("group_path") is None:
@@ -235,23 +226,18 @@ def selected_declarations(source: Export, paths, *, optional_ordinal=False) -> I
         if "declared_slots" not in row or (row["declared_slots"] is not None and not is_u32(row["declared_slots"])):
             raise InputError("invalid checkpoint slot count")
         groups[key] = row, []
-    for i, row in source.records(tables[1], _MEMBER_COLUMNS, required=(), text=("checkpoint_id", "rendered_name")):
-        key = identity(i, tables[1], row, f)
-        require_u32_keys(i, row, tables[1], "handle", "compatible_checksum")
-        if "slot" in row:
-            require_u32_keys(i, row, tables[1], "slot")
-        if row.get("rendered_name") is None:
-            raise InputError("invalid checkpoint field name")
+    for scope, parent, index, handle, slot, name, checksum in checkpoint_members(
+            source, labels, strict=True, compact=compact):
+        key = scope, parent
         if key not in groups:
             continue
         header, fields = groups[key]
         if header["group_path"] not in paths:
             continue
-        index, limit = row["handle"], header["declared_slots"]
-        if (row["path_name_index"] != header["path_name_index"] or row.get("slot", index) != index
-                or (limit is not None and index >= limit)):
+        limit = header["declared_slots"]
+        if (index != header["path_name_index"] or slot != handle or (limit is not None and handle >= limit)):
             raise InputError("conflicting checkpoint slot")
-        fields.append((index, row["rendered_name"], row["compatible_checksum"]))
+        fields.append((handle, name, checksum))
     for (scope, _), (header, fields) in groups.items():
         if header["group_path"] in paths:
             yield scope, header["group_path"], header["declared_slots"], fields

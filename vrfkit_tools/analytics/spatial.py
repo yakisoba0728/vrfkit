@@ -18,6 +18,8 @@ from .models import MapOptions, MapReport
 MAX_BYTES = BUNDLE_BYTES
 MAX_CELLS = 32_768
 MAX_AXIS = 1_000_000
+_MAX_COORDINATE = 2**53 - 1
+_NUMERIC = (int, float)
 MAX_AGE_MS = 250
 PHASES = ("buy", "live", "post", "pre-plant", "post-plant")
 SITES = ("A", "B", "C", "unknown")
@@ -92,14 +94,17 @@ def _clock(time_ms: int) -> int:
     return time_ms
 
 
-def _point(value) -> tuple | None:
-    if (
-        isinstance(value, (list, tuple))
-        and len(value) in (2, 3)
-        and all(type(axis) in (float, int) and abs(axis) <= 2**53 - 1 for axis in value)
-    ):
-        return value[0], value[1]
+def _xy(x, y, z=0) -> tuple | None:
+    # The map is two-dimensional, but a malformed height invalidates the sample.
+    if (type(x) in _NUMERIC and abs(x) <= _MAX_COORDINATE
+            and type(y) in _NUMERIC and abs(y) <= _MAX_COORDINATE
+            and type(z) in _NUMERIC and abs(z) <= _MAX_COORDINATE):
+        return x, y
     return None
+
+
+def _point(value) -> tuple | None:
+    return _xy(*value) if isinstance(value, (list, tuple)) and len(value) in (2, 3) else None
 
 
 def _plant(row: dict) -> list:
@@ -260,18 +265,18 @@ def _track(track: dict) -> Iterator[tuple]:
     require(isinstance(samples, list) and len(samples) % 6 == 0)
     for key in ("gaps", "cuts"):
         require(isinstance(track.get(key, []), list))
-    cuts = sorted(_clock(t) for k in ("gaps", "cuts") for t in track.get(k, []))
-    previous, index = -1, 0
+    cuts = iter(sorted(_clock(t) for k in ("gaps", "cuts") for t in track.get(k, [])))
+    boundary, previous = next(cuts, None), -1
     for offset in range(0, len(samples), 6):
         time = _clock(samples[offset])
         require(previous < time)
         previous = time
-        while index < len(cuts) and cuts[index] <= time:
-            yield cuts[index], CUT, player, None
-            index += 1
-        yield time, SAMPLE, player, _point(samples[offset + 1 : offset + 4])
-    if index < len(cuts):
-        yield cuts[index], CUT, player, None
+        while boundary is not None and boundary <= time:
+            yield boundary, CUT, player, None
+            boundary = next(cuts, None)
+        yield time, SAMPLE, player, _xy(samples[offset + 1], samples[offset + 2], samples[offset + 3])
+    if boundary is not None:
+        yield boundary, CUT, player, None
 
 
 def _timeline(doc: dict, viewer: bool) -> Iterator[tuple]:
@@ -297,8 +302,9 @@ class _Density:
         self.size = size
         self.located = self.unlocated = self.excluded = 0
         self.x = self.y = 0
-        self.cells: dict[tuple[int, ...], dict[str, int]] = {}
-        self.last: dict[tuple[tuple[int, ...], str], object] = {}
+        self.cells: dict[tuple[int, int], dict[str, int]] = {}
+        self.round = None
+        self.seen: dict[tuple[int, int], set[str]] = {}
 
     def add(self, included, point, role=None, *, presence=None):
         if not included:
@@ -312,17 +318,28 @@ class _Density:
         self.y += point[1]
         if role is None:
             return
-        key = tuple(math.floor(coord / self.size) for coord in point)
-        check_limit(max(map(abs, key)) <= MAX_AXIS)
-        if key not in self.cells:
+        key = math.floor(point[0] / self.size), math.floor(point[1] / self.size)
+        check_limit(abs(key[0]) <= MAX_AXIS and abs(key[1]) <= MAX_AXIS)
+        cell = self.cells.get(key)
+        if cell is None:
             check_limit(len(self.cells) < MAX_CELLS)
-            self.cells[key] = {"x": key[0], "y": key[1], "count": 0, "attack": 0, "defense": 0, "unknown": 0}
-        for field_name in ("count", role):
-            if presence is not None:
-                if self.last.get((key, field_name)) == presence:
-                    continue
-                self.last[key, field_name] = presence
-            self.cells[key][field_name] += 1
+            cell = self.cells[key] = {"x": key[0], "y": key[1], "count": 0, "attack": 0, "defense": 0, "unknown": 0}
+        if presence is not None:
+            # Samples arrive in clock order. A cell counts once per input round,
+            # and each role in that cell also gets one independent witness.
+            if self.round != presence:
+                self.round = presence
+                self.seen.clear()
+            roles = self.seen.get(key)
+            if roles is None:
+                self.seen[key] = {role}
+            else:
+                if role not in roles:
+                    roles.add(role)
+                    cell[role] += 1
+                return
+        cell["count"] += 1
+        cell[role] += 1
 
     def report(self, top_k=None):
         center = [self.x / self.located, self.y / self.located] if self.located else None

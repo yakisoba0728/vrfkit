@@ -5,6 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from tests.support.commands import dispatch
 from tests.support.evidence import actor, field, ref
 from tests.support.kills import kill_export, update
 from tests.support.match import PAWN, observed, pair
@@ -12,6 +13,7 @@ from vrfkit_tools.extract import write_view
 from vrfkit_tools.extract.kill_ledger import build
 from vrfkit_tools.parquet import Export
 from vrfkit_tools.parquet.death_events import ActorIdentityIndex
+from vrfkit_tools.parquet.export_scan import RELEASE_PREFIX
 from vrfkit_tools.wire import InputError
 
 
@@ -19,7 +21,7 @@ class LedgerTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        self.root = Path(directory.name) / "data"
+        self.root = Path(directory.name).resolve() / "data"
 
     def result(self, **changes):
         return build(Export.open(kill_export(self.root, **changes)))
@@ -42,6 +44,19 @@ class LedgerTests(unittest.TestCase):
         self.assertEqual(match["resolution_difference_revision_indices"], [1])
         self.assertIn("events.parquet", ledger["provenance"]["input_sha256"])
         self.assertNotIn("events.parquet", ledger["source_observations"]["provenance"]["input_sha256"])
+
+    def test_unmeasured_build_refuses_even_a_well_formed_projection(self):
+        root = kill_export(self.root)
+        manifest = root / "manifest.json"
+        valid = json.loads(manifest.read_bytes())
+        dest = root.with_suffix(".json")
+        for patch in ("12.10", "12.11", "13.00"):
+            with self.subTest(patch=patch):
+                manifest.write_text(json.dumps(dict(valid, replay_build=RELEASE_PREFIX + patch)), encoding="utf-8")
+                status, _, error = dispatch("extract", "kill_ledger", "--export", root, "--out", dest)
+                self.assertEqual(status, 1)
+                self.assertNotIn(str(root), error)
+                self.assertFalse(dest.exists())
 
     def test_lag_and_independent_owner(self):
         for amount, expected in ((-1, 0), (0, 1), (50, 1), (51, 0)):

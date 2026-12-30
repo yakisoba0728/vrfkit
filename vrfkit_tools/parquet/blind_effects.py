@@ -10,7 +10,7 @@ from . import continuous_effects as fx
 from .blind_assets import EFFECTS, GUIDE
 from .blind_manager import window
 from .export_scan import SAMPLED_12_10_TO_13_00
-from .parameters import marked_calls, value_probe
+from .parameters import call_streams, marked_calls, markers, value_probe
 from .reader import union
 from .respawns import typed
 
@@ -23,14 +23,24 @@ COLUMNS = {k: fx.PROJECTIONS[k] for k in (
     "AllianceFilter", "EffectID", "SourceID", "bLocalEffect", "bTransient", "StartMovementTime", "StopMovementTime")}
 
 
-def _groups(source, roster, ids):
+def select(scan):
+    return markers(scan, (PLAY_HEAD, *IDENTITIES), [fx.ARGS[0][1], fx.ID[0][1]])
+
+
+def prepare(source, roster, entries, selected=None):
+    index = defaultdict(list)
+    for entry in entries:
+        if entry["checkpoint_index"] is None:
+            index[entry["values"]["EffectID"]].append(entry["entry_index"])
     assets = {n for n, (path, _) in roster.registry.items() if path in EFFECTS}
-    if assets or ids:
+    plan = None
+    if assets or index:
         probe = union(value_probe((PLAY_HEAD,), fx.ARGS[0][1], assets, packed_guid),
-                      value_probe(IDENTITIES, fx.ID[0][1], ids, lambda n: struct.pack("<q", n)))
+                      value_probe(IDENTITIES, fx.ID[0][1], index, lambda n: struct.pack("<q", n)))
         heads = {PLAY_HEAD, fx.CLIENT + ".EffectManagerComponent",
                  fx.STOP + (".SourceID" if roster.build in fx.SOURCE_FIRST else ".EffectID")}
-        yield from marked_calls(source, probe, heads, reason="blind_effect_boundary")
+        plan = marked_calls(source, probe, heads, reason="blind_effect_boundary", selected=selected)
+    return index, plan
 
 
 def _ids(run):
@@ -103,15 +113,17 @@ def _proof(calls, entry, point, index):
 
 
 class Effects:
-    def __init__(self, source, roster, entries):
+    @classmethod
+    def read(cls, source, roster, entries, *, selected=None):
+        index, plan = prepare(source, roster, entries, selected)
+        runs, = call_streams(source, plan)
+        return cls(roster, index, runs)
+
+    def __init__(self, roster, index, runs):
         self.by_entry = defaultdict(list)
         self.calls = []
-        index = defaultdict(list)
-        for entry in entries:
-            if entry["checkpoint_index"] is None:
-                index[entry["values"]["EffectID"]].append(entry["entry_index"])
         decoder = fx.Decoder(roster)
-        for run in _groups(source, roster, index):
+        for run in runs:
             result = command(run, lambda group: _decode(decoder, group))
             self.calls.append(result)
             keys = sorted(i for key in _ids(run) for i in index.get(key, ()))
@@ -162,7 +174,7 @@ def confirmed_refreshes(source, roster, population):
     if not candidates:
         return out
     arrays = {row["last_row_ordinal"]: row for row in population.writes if row["kind"] == "array"}
-    effects = Effects(source, roster, population.entries)
+    effects = Effects.read(source, roster, population.entries)
     for fresh in candidates:
         i = fresh["first_parent_ordinal"]
         gone = arrays[i]["state"]["departures"]

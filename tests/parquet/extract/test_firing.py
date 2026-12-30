@@ -19,7 +19,7 @@ class FiringTests(unittest.TestCase):
     def setUp(self):
         d = TemporaryDirectory()
         self.addCleanup(d.cleanup)
-        self.root = Path(d.name) / "input"
+        self.root = Path(d.name).resolve() / "input"
 
     def read(self, *parts, **options):
         if parts:
@@ -116,9 +116,22 @@ class FiringTests(unittest.TestCase):
         result = self.read([gear(STATE, 210, 1)], records, command(ms=530))
         self.assertEqual(result.counts["input_calls"], 11)
         self.assertEqual(result.streams["buttons"][0]["release_batch_index"], 0)
+        extra_press = records[:2] + calls(button(6), packet=500) + records[2:]
+        interrupted = self.read([gear(STATE, 210, 1)], extra_press, command(ms=530))
+        self.assertEqual(interrupted.counts["input_calls"], 12)
+        self.assertNotIn("release_batch_index", interrupted.streams["buttons"][0])
         records[2:4] = [field("other")]
         interrupted = self.read([gear(STATE, 210, 1)], records, command(ms=530))
         self.assertNotIn("release_batch_index", interrupted.streams["buttons"][0])
+
+    def test_unrelated_inputs_are_still_validated_and_counted(self):
+        result = self.read(calls(button(6)), calls(button(6), trailer=1), calls(button(1)))
+        self.assertEqual(result.counts["input_calls"], 3)
+        self.assertEqual(result.counts["button_edges"], 1)
+        refused, secondary = result.streams["buttons"]
+        self.assertEqual(refused["status"], "input_trailer")
+        self.assertIsNotNone(refused["data_parameter"]["raw_bits_hex"])
+        self.assertEqual(secondary["input"]["code"], 1)
 
     def test_actor_profile_and_parser_refusals_retain_witnesses(self):
         cases = [
@@ -154,11 +167,12 @@ class FiringTests(unittest.TestCase):
         target = root.parent / "published"
         original = firing._inputs
 
-        def after_commands(source, roster, ledger):
+        def after_commands(source, roster, ledger, selected):
             self.assertGreater(ledger.counts["commands"], 0)
             self.assertFalse(any(ledger.streams.values()))
             self.assertFalse(target.exists())
-            return original(source, roster, ledger)
+            with patch.object(Export, "fields", side_effect=AssertionError("unexpected second field scan")):
+                return original(source, roster, ledger, selected)
 
         with patch.object(firing, "_inputs", after_commands):
             write_view(root, view="firing", out=target)

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import sys
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
+from itertools import repeat
 from pathlib import Path
 from typing import Any
 
@@ -38,14 +40,33 @@ def table(source: PathArg, *, required: Sequence[str] = ()) -> Iterator[Any]:
         raise InvalidInput("unreadable columnar data") from None
 
 
-def _column_values(column: Any) -> list:
+_INTEGER_FORMAT = {8: "b", 16: "h", 32: "i", 64: "q"}
+
+
+def column_values(column: Any) -> list:
     """Reuse immutable strings when the same dictionary entry occurs in many rows."""
     import pyarrow as pa
 
     size = len(column)
     if column.null_count == size:
         return [None] * size
+    if isinstance(column, pa.ChunkedArray):
+        # A table can retain different string dictionaries per row group.
+        result = []
+        for chunk in column.iterchunks():
+            result.extend(column_values(chunk))
+        return result
     kind = column.type
+    if not column.null_count and sys.byteorder == "little" and pa.types.is_integer(kind):
+        # Read only the visible range of the fixed-width buffer. Going via
+        # a floating array would round large uint64 values around nulls.
+        fmt = _INTEGER_FORMAT[kind.bit_width]
+        if pa.types.is_unsigned_integer(kind):
+            fmt = fmt.upper()
+        width = kind.bit_width // 8
+        start = width * column.offset
+        data = memoryview(column.buffers()[1])[start:start + width * size]
+        return data.cast(fmt).tolist()
     if pa.types.is_dictionary(kind):
         if size - column.null_count >= 64 and kind.value_type in (pa.string(), pa.large_string()):
             # A selection retains the whole source dictionary. Decode only the
@@ -56,14 +77,14 @@ def _column_values(column: Any) -> list:
             if indices.null_count:
                 words.append(None)
                 indices = indices.fill_null(-1)
-            return list(map(words.__getitem__, indices.to_pylist()))
+            return list(map(words.__getitem__, column_values(indices)))
         return column.dictionary_decode().to_pylist()
     return column.to_pylist()
 
 
 def batch_records(batch: Any) -> Iterator[dict]:
     """Yield projected rows in physical order, including empty projections."""
-    columns = tuple(zip(batch.schema.names, map(_column_values, batch.columns), strict=True))
+    columns = tuple(zip(batch.schema.names, map(column_values, batch.columns), strict=True))
     for index in range(len(batch)):
         yield {name: values[index] for name, values in columns}
 
@@ -80,6 +101,16 @@ def text_predicate(column: Any, predicate: Callable, *args: Any) -> Any:
     if pa.types.is_null(column.type):
         column = column.cast(pa.string())
     return predicate(column, *args)
+
+
+def value_rows(file: Any, names: Sequence[str], *, optional: Sequence[str] = ()) -> Iterator[tuple]:
+    """Project tuples from an open table, padding only absent optional columns."""
+    available = set(file.schema_arrow.names)
+    require(set(names) <= available | set(optional), "missing columns")
+    columns = [key for key in names if key in available]
+    for batch in file.iter_batches(columns=columns, use_threads=False):
+        values = (column_values(batch[key]) if key in available else repeat(None, len(batch)) for key in names)
+        yield from zip(*values, strict=True)
 
 
 def records(

@@ -22,7 +22,7 @@ class JsonLines(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.base = Path(temp.name)
+        self.base = Path(temp.name).resolve()
         self.root = self.base / "input"
         self.root.mkdir()
         self.source = self.root / "fields.parquet"
@@ -85,6 +85,17 @@ class JsonLines(unittest.TestCase):
             if row["data"] is not None:
                 row["data"] = row["data"].hex()
             self.assertEqual(lines[i + 1], json.dumps(dict(type="row", values=row), separators=(",", ":")).encode())
+
+    def test_text_tokens_preserve_null_and_duplicate_dictionary_words(self):
+        words = ['"\\\n\u0000\u2603', None, "", "unused", "", '"\\\n\u0000\u2603']
+        indices = pa.array([3, 2, 0, None, 4, 5, 1]).slice(1)
+        for kind in (pa.string(), pa.large_string()):
+            selected = pa.DictionaryArray.from_arrays(indices, pa.array(words, type=kind))
+            expected = [None if v is None else json.dumps(v, ensure_ascii=False) for v in selected.to_pylist()]
+            for values in (selected, selected.dictionary_decode()):
+                tokens = jsonl.column_fragments(values, "json_string", kind)
+                self.assertEqual(tokens.type, kind)
+                self.assertEqual(tokens.to_pylist(), expected)
 
     def test_row_first_error_over_projection_order(self):
         table = pa.table({"later": [1., 1., 2., math.inf], "earlier": [1., None, math.nan, -math.inf]})

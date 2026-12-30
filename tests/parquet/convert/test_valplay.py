@@ -14,6 +14,7 @@ from tests.support.firing import firing_export, samples
 from tests.support.match import observed
 from tests.support.valplay import CACHE, damage, direct_shot, rpc, tied
 from vrfkit_tools.convert import _bundle_io, valplay, valplay_bundle, valplay_events, valplay_movement
+from vrfkit_tools.parquet.bundle_shots import load_net_guids
 from vrfkit_tools.wire import InputError
 
 
@@ -21,7 +22,7 @@ class Bundle(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name) / "input"
+        self.root = Path(temp.name).resolve() / "input"
         self.out = self.root.parent / "bundle"
 
     def read(self, **options):
@@ -82,6 +83,23 @@ class Bundle(unittest.TestCase):
         self.assertEqual(last["position"]["x"], 2382.2)
         self.assertEqual(last["yaw"], 0.10000000149011612)
         self.assertEqual(self.manifest()["adapter"]["movement_rows_read"], 3)
+
+    def test_movement_late_duplicates_cross_token_blocks(self):
+        rows = samples()
+        rows[0].update(pos_x=math.inf)
+        rows[1].update(yaw=-0.0)
+        rows.append(dict(rows[0], pos_x=3.25))
+        self.read(movement=rows)
+        expected = self.contents()
+        with patch.object(valplay_movement, "TOKEN_ROWS", 4), patch.object(valplay_movement, "BLOCK_ROWS", 3), \
+                patch.object(valplay_movement, "BATCH_ROWS", 2):
+            report = valplay_bundle(self.root, out=self.out)
+        self.assertEqual(self.contents(), expected)
+        self.assertEqual(report["movement_written"], 6)
+        self.assertEqual(report["tally"]["non_finite_movement_rows"], 0)
+        movement = self.lines("movement")
+        self.assertEqual(math.copysign(1, movement[0]["yaw"]), -1)
+        self.assertEqual(movement[-1]["position"]["x"], 3.25)
 
     def test_absent_and_inconsistent_counts(self):
         info = dict(quality=dict(net_guid_rows=1, movement_rows=True))
@@ -194,6 +212,16 @@ class Bundle(unittest.TestCase):
                          [None, None, {key: 0}, {key: {"BitCount": 1, "Data": "AQ=="}}, None])
         self.assertEqual(result["tally"]["non_finite_event_values"], 1)
         self.assertEqual(result["tally"]["empty_rpc_parameters"], 1)
+
+    def test_last_guid_write_clears_labels_and_parents_across_batches(self):
+        root = tied(self.root)
+        write(root, "net_guids", [
+            dict(net_guid=2, path="First", outer_net_guid=4),
+            dict(net_guid=4, path="Second", outer_net_guid=6),
+            dict(net_guid=2, path=None, outer_net_guid=8),
+            dict(net_guid=4, path="Last", outer_net_guid=None),
+        ], chunk=1)
+        self.assertEqual(load_net_guids(root), ({2: 8}, {4: "Last"}, 4))
 
     def test_strict_replicated_json(self):
         for value in ('{"n":1,"n":2}', '{"n":NaN}', "[0]"):

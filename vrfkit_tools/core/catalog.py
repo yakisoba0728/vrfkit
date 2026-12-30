@@ -11,6 +11,7 @@ import re
 import struct
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from functools import lru_cache
 from importlib import resources
 from pathlib import Path, PurePosixPath
 from types import MappingProxyType
@@ -254,16 +255,32 @@ def _validate_keys(fields: tuple[Declaration, ...], groups: tuple[GroupRule, ...
 
 
 def _routes(rows: list, builds: tuple) -> dict:
+    # Most builds repeat the same small scalar declarations. Cache within a
+    # snapshot only. Every value is a separate argument so True, 1 and 1.0
+    # cannot share an entry, and nested domains keep the full validation path.
+    @lru_cache(maxsize=2048, typed=True)
+    def scalar(keys, *values):
+        return _declaration(dict(zip(keys, values, strict=True)))
+
+    def declaration(row):
+        if type(row) is dict and "codes" not in row and "spelling" not in row:
+            try:
+                return scalar(tuple(row), *row.values())
+            except TypeError:
+                # Malformed unhashable values still need normal schema errors.
+                pass
+        return _declaration(row)
+
     routes: dict[tuple[str, str, str], Route] = {}
     for row in rows:
         branch, scope = row["branch"], row["scope"]
         require(branch in builds and scope in ("main", "checkpoint", "both"), "unknown build or scope")
-        required = _unique(_declaration(item) for item in _list(row["required"]))
+        required = _unique(declaration(item) for item in _list(row["required"]))
         groups = tuple(_group_rule(item) for item in _list(row.get("groups", [])))
         watched = _list(row["watch"])
         watch_fields: tuple[Declaration, ...] = ()
         if watched and isinstance(watched[0], Mapping):
-            watch_fields = _unique(_declaration(item) for item in watched)
+            watch_fields = _unique(declaration(item) for item in watched)
             watch = tuple(dict.fromkeys(item.group for item in watch_fields if not item.family))
         else:
             watch = _unique(_word(item) for item in watched)

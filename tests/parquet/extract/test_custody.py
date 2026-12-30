@@ -15,7 +15,7 @@ class CustodyTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        self.root = Path(directory.name) / "input"
+        self.root = Path(directory.name).resolve() / "input"
 
     def result(self, **options):
         return build(custody_export(self.root, **options), with_inputs=False, with_combat=False)

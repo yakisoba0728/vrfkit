@@ -3,6 +3,9 @@ from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
+
+import pyarrow.parquet as pq
 
 from tests.support.cellular import (BOX, GROUPS, LAYOUT, MAX_FLOAT, PARAMS, cellular_export,
                                     grid, node, pulse, samples, shot)
@@ -11,13 +14,14 @@ from tests.support.evidence import export, write
 from tests.support.isolated import invoke, read_stream, receipt
 from vrfkit_tools.extract import cellular_patches
 from vrfkit_tools.parquet import Export
+from vrfkit_tools.parquet.reader import FieldScan
 
 
 class CellularTests(unittest.TestCase):
     def setUp(self):
         d = TemporaryDirectory()
         self.addCleanup(d.cleanup)
-        self.root = Path(d.name) / "source"
+        self.root = Path(d.name).resolve() / "source"
 
     def read(self, **options):
         return cellular_patches.build(Export.open(cellular_export(self.root, **options)))
@@ -50,6 +54,18 @@ class CellularTests(unittest.TestCase):
         self.assertEqual(foot["movement"]["next"]["clock_difference"], 0)
         self.assertEqual(foot["movement"]["previous"]["speed_xy"], 5.)
         self.assertTrue(foot["movement"]["previous"]["square"]["has_state_3"])
+
+    def test_shared_shots_and_nested_effects_match_the_bounded_fallback(self):
+        source = Export.open(cellular_export(self.root))
+        reports = []
+        for budget, reads in [(FieldScan.BUFFER_BYTES, 1), (0, 3)]:
+            with self.subTest(budget=budget), patch.object(FieldScan, "BUFFER_BYTES", budget), \
+                    patch.object(pq, "ParquetFile", wraps=pq.ParquetFile) as opened:
+                reports.append(cellular_patches.build(source))
+                tables = [call.args[0].name for call in opened.call_args_list]
+                self.assertEqual(tables.count("fields.parquet"), reads)
+                self.assertEqual(tables.count("net_guids.parquet"), 1)
+        self.assertEqual(*reports)
 
     def test_changed_grid_refuses_to_reuse_the_previous_frame(self):
         report = self.read(fields=[*grid(), *grid()[:-1], pulse(empty=True), *shot()])

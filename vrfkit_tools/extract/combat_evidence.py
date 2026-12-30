@@ -10,6 +10,7 @@ from ..parquet import Export, combat_links, death_events, life_stream, tactical_
 from ..parquet.gameplay_effects import effect_changes
 from ..parquet.movement_evidence import Position
 from ..parquet.possession import Control, Source
+from ..parquet.reader import FieldScan
 from ..parquet.roster import Body, Roster
 from ..wire import WireError
 from .combat import Combat
@@ -176,13 +177,13 @@ class Evidence:
 
 
 class Alarms:
-    def __init__(self, source, roster):
+    def __init__(self, selected, roster):
         self.control = Control(roster)
         self.sightings, self.notifications = [], []
         self.alarms, self.kills = defaultdict(list), defaultdict(list)
         self.invalid = 0
         rows = []
-        for i, row in source.fields(["PlayerState", "Owner", "Instigator"], prefixes=[signals.ALARM, signals.KILL]):
+        for i, row in selected:
             if (row["field_name"] or "").partition(".")[0] in (signals.ALARM, signals.KILL):
                 rows.append((i, row))
             else:
@@ -350,11 +351,11 @@ def _members(hit, link, kill, reverse, number):
 
 
 class Claims:
-    def __init__(self, source, combat):
+    def __init__(self, source, combat, alarms, mappings, life):
         self.combat, self.roster = combat, combat.roster
-        self.alarms = Alarms(source, self.roster)
+        self.alarms = Alarms(alarms, self.roster)
         self.reports = Reports(combat.streams["reports"])
-        identity = death_events.ActorIdentityIndex.read(source)
+        identity = death_events.ActorIdentityIndex.read(source, mappings=mappings)
         self.rounds, events, _ = death_events.death_events(source, identity)
         self.events = {event["event_row_ordinal"]: event for event in events}
         self.strict, self.victim = self._matches(events, True), self._matches(events, False)
@@ -365,7 +366,7 @@ class Claims:
         self.by_round, self.victims = Counter(), Counter()
         self.prior = {}
         self.transitions = []
-        for call in life_stream.observed(source, self.roster):
+        for call in life:
             target = call.get("target") or {}
             self.transitions.append((call["first_row_ordinal"], target.get("player_state_net_guid"), bool(target)))
         for hit in self.fatal:
@@ -507,8 +508,13 @@ class Claims:
 
 def build(root: Path, *, with_effects=False) -> Evidence:
     source = Export.open(root)
-    reader = Combat(Roster.read(source), check_round=True).read(source)
-    claims = Claims(source, reader)
+    roster = Roster.read(source)
+    scan = FieldScan(source)
+    alarms = scan.defer(["PlayerState", "Owner", "Instigator"], prefixes=[signals.ALARM, signals.KILL])
+    mappings = scan.defer(["PlayerState"])
+    life = life_stream.observed(source, roster, scan=scan)
+    reader = Combat(roster, check_round=True).read(source, scan=scan)
+    claims = Claims(source, reader, alarms, mappings, life)
     deaths = tuple(claims.record(hit) for hit in claims.fatal)
     calls = claims.alarms
     failures = {name: sum(item.get("status", "decoded") != "decoded" for item in rows)

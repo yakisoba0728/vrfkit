@@ -4,7 +4,6 @@ from __future__ import annotations
 from ..parquet import gun_requests as requests
 from ..parquet.equippable_table import FIREARM_CLASSES
 from ..parquet.input_actions import CONTROLLER, Inputs
-from ..parquet.input_event import BUILDS as INPUT_BUILDS
 from ..parquet.inventory_slots import BUILDS, INVENTORY, LEGACY, SHIFTED, SINGLE, actor_ref, row_reference, slot_value
 from ..parquet.parameters import CACHE, parameters, ref, small, transform
 from ..parquet.tactical_signals import DIRECT
@@ -157,19 +156,18 @@ def pickup(roster, run):
     return Pickup(Write.read(first, row, item), run[-1][0], flag, body and body.state)
 
 
-def inputs(source, roster):
+def inputs(source, roster, controls):
     """A drop or relinquish input needs a reciprocal body on the same controller."""
-    if roster.build not in INPUT_BUILDS:
-        return (), None
+    def wanted(action):
+        return action["tag"] == 8 or action["tag"] == 0 and action["code"] == 6 and action["pressed"]
+
     reader = Inputs(source, roster.declared)
     observations = []
-    for item in reader.records():
+    for item in reader.records(controls, want=wanted):
         action, link, row = item["input"], item["association"], item["identity"]
         if not action or link["status"] != "mapped" or row["object_net_guid"] is not None:
             continue
-        button = action["tag"] == 0 and action["code"] == 6 and action["pressed"]
-        if not button and action["tag"] != 8:
-            continue
+        button = action["tag"] == 0
         live = roster.actors.on_channel(row)
         if not live or live["class_path"] + CACHE != CONTROLLER:
             continue

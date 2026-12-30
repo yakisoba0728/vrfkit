@@ -13,6 +13,8 @@ Row = Mapping[str, Any]
 Vector = tuple[float, float, float]
 VALUE_TYPES = {"value_i64": int, "value_f64": float, "value_bool": bool, "value_str": str}
 VALUE_COLUMNS = tuple(VALUE_TYPES)
+_SCALAR_COLUMNS = {"bool": "value_bool", "float": "value_f64"}
+_PROJECTION_ERROR = {name: f"invalid projection for {name}" for name in VALUE_COLUMNS}
 ACTOR_COORDINATES = ("time_ms", "packet_id", "channel_index", "actor_net_guid")
 OBJECT_COORDINATES = (*ACTOR_COORDINATES, "object_net_guid")
 GROUP_COORDINATES = (*OBJECT_COORDINATES, "group_path")
@@ -31,7 +33,8 @@ _FORMATS = {("float", 32): "<f", ("float", 64): "<d", ("int", 32): "<i", ("i64",
 
 def require_u32_keys(ordinal: int, row: Row, source: str, *keys: str) -> None:
     for key in keys:
-        if not is_u32(row.get(key)):
+        value = row.get(key)
+        if type(value) is not int or not 0 <= value < 2**32:
             raise InputError(f"{source} row {ordinal} has invalid {key}")
 
 
@@ -41,7 +44,7 @@ def require_field_keys(ordinal: int, row: Row, *, optional_clocks: bool = False)
         if value is None and (key == "object_net_guid" or
                               (optional_clocks and key in ("time_ms", "packet_id"))):
             continue
-        if not is_u32(value):
+        if type(value) is not int or not 0 <= value < 2**32:
             raise InputError(f"fields row {ordinal} has invalid {key}")
     if row.get("object_net_guid") and row["object_net_guid"] == row["actor_net_guid"]:
         raise InputError(f"fields row {ordinal} has invalid object_net_guid")
@@ -49,20 +52,24 @@ def require_field_keys(ordinal: int, row: Row, *, optional_clocks: bool = False)
 
 def same_coordinates(row: Row, first: Row, *, same_handle: bool = True) -> bool:
     try:
-        require_field_keys(0, row)
-    except InputError:
-        return False
-    crc = row.get("compatible_checksum")
-    if (not is_u32(row.get("handle")) or not is_u32(row.get("channel_index"))
-            or not isinstance(row.get("group_path"), str) or crc is not None and not is_u32(crc)):
-        return False
-    if row is first:
-        return True
-    keys = COORDINATE_COLUMNS if same_handle else GROUP_COORDINATES
-    for key in keys:
-        if row.get(key) != first.get(key):
+        time, packet = row["time_ms"], row["packet_id"]
+        actor, obj = row["actor_net_guid"], row.get("object_net_guid")
+        handle, channel = row["handle"], row["channel_index"]
+        group, crc = row["group_path"], row.get("compatible_checksum")
+        if row is not first and (
+            time != first["time_ms"] or packet != first["packet_id"]
+            or actor != first["actor_net_guid"] or obj != first.get("object_net_guid")
+            or channel != first["channel_index"] or group != first["group_path"]
+            or same_handle and handle != first["handle"]
+        ):
             return False
-    return True
+    except KeyError:
+        return False
+    return (type(time) is int and 0 <= time < 2**32 and type(packet) is int and 0 <= packet < 2**32
+            and type(actor) is int and 0 <= actor < 2**32
+            and (obj is None or is_u32(obj) and (not obj or obj != actor))
+            and type(handle) is int and 0 <= handle < 2**32 and type(channel) is int and 0 <= channel < 2**32
+            and isinstance(group, str) and (crc is None or is_u32(crc)))
 
 
 def field_scope(row: Row, scope: int | None) -> bool:
@@ -104,16 +111,22 @@ def empty_payload(row: Row) -> bool:
 
 
 def check_typed_column(row: Row, column: str | None, reason: str, *, expected: Any = None) -> None:
-    for key, kind in VALUE_TYPES.items():
-        value = row.get(key)
-        if value is not None and (column != key or type(value) is not kind
-                                  or (expected is not None and expected != value)):
+    integer, number = row.get("value_i64"), row.get("value_f64")
+    flag, text = row.get("value_bool"), row.get("value_str")
+    if (integer is not None and (column != "value_i64" or type(integer) is not int)
+            or number is not None and (column != "value_f64" or type(number) is not float)
+            or flag is not None and (column != "value_bool" or type(flag) is not bool)
+            or text is not None and (column != "value_str" or type(text) is not str)):
+        raise WireError(reason)
+    if expected is not None and column in VALUE_TYPES:
+        value = row.get(column)
+        if value is not None and expected != value:
             raise WireError(reason)
 
 
 def has_other_typed(row: Row) -> bool:
-    return (row.get("other_typed", False) is not False or
-            any(row.get(k) is not None for k in VALUE_COLUMNS[1:]))
+    return (row.get("other_typed", False) is not False or row.get("value_f64") is not None
+            or row.get("value_bool") is not None or row.get("value_str") is not None)
 
 
 def same_number(left: float, right: float) -> bool:
@@ -139,8 +152,8 @@ def _read_value(kind: str, raw: bytes, width: int, double: bool) -> float | int 
 
 def optional_scalar(row: Row, kind: str, *, allow_double: bool = False) -> tuple[Any, bool]:
     """Return the value and whether the only witness was the raw window."""
-    column = {"bool": "value_bool", "float": "value_f64"}.get(kind, "value_i64")
-    check_typed_column(row, column, f"invalid projection for {column}")
+    column = _SCALAR_COLUMNS.get(kind, "value_i64")
+    check_typed_column(row, column, _PROJECTION_ERROR[column])
     value = row.get(column)
     if value is not None and kind in _BOUNDS:
         low, high = _BOUNDS[kind]

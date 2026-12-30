@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 
-from ..wire import (ACTOR_COORDINATES, GROUP_COORDINATES, VALUE_COLUMNS, WireError,
+from ..wire import (ACTOR_COORDINATES, GROUP_COORDINATES, WireError,
                     has_other_typed, is_u32, raw_hex, require_u32_keys, valid_window)
 from .hold_interactions import SPAWN
 from .input_event import BUILDS, decode
@@ -115,17 +115,24 @@ class Inputs:
             raise WireError("unvalidated_build")
         if not self.valid:
             raise WireError("rpc_declaration")
-        if (player["group_path"] != CONTROLLER or any(type(r["handle"]) is not int or r["handle"] != 0 for r in (player, data))
+        if (player["group_path"] != CONTROLLER
+                or type(player["handle"]) is not int or player["handle"] != 0
+                or type(data["handle"]) is not int or data["handle"] != 0
                 or not is_u32(data["compatible_checksum"]) or data["compatible_checksum"] != DATA_CRC):
             raise WireError("route_identity")
         obj = player["object_net_guid"]
-        if (not all(is_u32(player[k]) for k in ACTOR_COORDINATES) or obj is not None and not is_u32(obj)
+        if (not is_u32(player["time_ms"]) or not is_u32(player["packet_id"])
+                or not is_u32(player["channel_index"]) or not is_u32(player["actor_net_guid"])
+                or obj is not None and not is_u32(obj)
                 or obj and obj == player["actor_net_guid"]):
             raise WireError("capture_coordinates")
         number = _player(player)
-        if any(data[k] is not None for k in VALUE_COLUMNS):
+        if (data["value_i64"] is not None or data["value_f64"] is not None
+                or data["value_bool"] is not None or data["value_str"] is not None):
             raise WireError("input_data_overlay")
-        action = decode(data["raw_bits"], data["bit_count"], self.source.build)
+        return number, decode(data["raw_bits"], data["bit_count"], self.source.build)
+
+    def _associate(self, player, number, action):
         link = self.actors.lookup(number, player)
         slot = None
         if action["tag"] in (4, 8):
@@ -136,9 +143,9 @@ class Inputs:
                                          at=(player["time_ms"], player["packet_id"]))
             item = slot.get("item_net_guid")
             slot["item_class"] = self.classes.get(item) if item else None
-        return number, link, action, slot
+        return link, slot
 
-    def _call(self, player, data):
+    def _call(self, player, data, want=None):
         self.calls += 1
         row = (player or data)[1]
         try:
@@ -146,7 +153,10 @@ class Inputs:
                 raise WireError("missing_player_id")
             if data is None:
                 raise WireError("missing_data")
-            number, link, action, slot = self._decode(player[1], data[1])
+            number, action = self._decode(player[1], data[1])
+            if want is not None and not want(action):
+                return None
+            link, slot = self._associate(player[1], number, action)
             status = "decoded"
         except WireError as exc:
             status = str(exc)
@@ -155,15 +165,18 @@ class Inputs:
                     data_parameter=_identity(data), player_id=number, association=link,
                     input=action, slot_observation=slot, status=status)
 
-    def records(self):
+    def records(self, selected=None, *, want=None):
+        """Validate and count every call. Join only requested actions, plus all refusals."""
         pending = None
-        for ordinal, row in self.source.fields(NAMES):
+        for ordinal, row in self.source.fields(NAMES) if selected is None else selected:
             name, path = row["field_name"], row["group_path"]
             if pending is not None:
                 first, pending = pending, None
                 if (name == DATA and first[0] + 1 == ordinal
                         and all(row[k] == first[1][k] for k in GROUP_COORDINATES)):
-                    yield self._call(first, (ordinal, row))
+                    call = self._call(first, (ordinal, row), want)
+                    if call is not None:
+                        yield call
                     continue
                 yield self._call(first, None)
             if name == PLAYER:

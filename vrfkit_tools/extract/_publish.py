@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import importlib
-from collections.abc import Mapping
+import os
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from ..parquet import Export
-from ..parquet._io import (CHECKPOINTS, MAIN, Guard, PathArg, check_hashes, check_path, check_tree, digest, exists,
+from ..parquet._io import (CHECKPOINTS, MAIN, Guard, ManifestReader, PathArg, check_hashes, check_path, check_tree,
+                           digest, exists, generation,
                            hashes, read_document, source_hashes, staging, stream_writers, write_document,
                            write_streams)
 from ..parquet.reader import write_table
@@ -43,7 +45,9 @@ def _inputs(name: str, checkpoints: bool) -> tuple[str, ...]:
 
 
 def _directory(folder: Path, report: Report, *, source: Export, before: dict,
-               sources: dict, extra_files=None, written=None) -> dict[str, str]:
+               sources: dict, extra_files=None, written=None) -> Callable[[dict], dict[str, str]]:
+    """Stage all output rows, then bind receipts to the final input digest map."""
+    original = folder.lstat()
     sizes, files = write_streams(folder, report.streams)
     if written is not None:
         sizes.update(written[0])
@@ -55,7 +59,7 @@ def _directory(folder: Path, report: Report, *, source: Export, before: dict,
         expected = report.stream_sizes.get(name, counts.get(name, size))
         if type(expected) is not int or size != expected:
             raise InputError("stream size disagrees with receipt")
-    nested, seals = {}, {}
+    children = {}
     for name, inner in report.nested.items():
         if not name.isidentifier():
             raise InputError("invalid report name")
@@ -64,23 +68,46 @@ def _directory(folder: Path, report: Report, *, source: Export, before: dict,
         inputs = before
         if name == "effects":
             inputs = {k: v for k, v in before.items() if k != "movement.parquet"}
-        child = _directory(path, inner, source=source, before=inputs, sources=sources)
-        nested.update({f"{name}/{key}": value for key, value in child.items()})
-        seals[name.removesuffix("s") + "_receipt_sha256"] = child["receipt.json"]
-    # Only producers with an optional checkpoint stream declare with_checkpoints.
-    receipt = dict(schema_version=1, replay_build=source.build, rejection_reasons={})
-    receipt.update(report.metadata)
-    receipt.update(seals)
-    receipt.update(counts=counts, input_sha256_before=before, input_sha256_after=hashes(source.root, before),
-                   output_sha256=files, source_sha256=sources)
-    if receipt["input_sha256_after"] != before:
-        raise InputError("export changed during read")
-    target = folder / "receipt.json"
-    checksum = write_document(target, receipt)
-    if read_document(target) != receipt:
-        raise InputError("invalid receipt")
-    check_hashes(folder, {**files, **nested})
-    return {**files, **nested, "receipt.json": checksum}
+        children[name] = _directory(path, inner, source=source, before=inputs, sources=sources)
+
+    def seal(after):
+        if check_path(folder) != folder or not folder.is_dir() or not os.path.samestat(folder.lstat(), original):
+            raise InputError("report directory changed before publication")
+        nested, seals = {}, {}
+        for name, finish in children.items():
+            child = finish(after)
+            nested.update({f"{name}/{key}": value for key, value in child.items()})
+            seals[name.removesuffix("s") + "_receipt_sha256"] = child["receipt.json"]
+        # Only producers with an optional checkpoint stream declare with_checkpoints.
+        receipt = dict(schema_version=1, replay_build=source.build, rejection_reasons={})
+        receipt.update(report.metadata)
+        receipt.update(seals)
+        receipt.update(counts=counts, input_sha256_before=before,
+                       input_sha256_after={key: after[key] for key in before},
+                       output_sha256=files, source_sha256=sources)
+        target = folder / "receipt.json"
+        if exists(target):
+            raise InputError("unexpected receipt before publication")
+        checksum = write_document(target, receipt)
+        if read_document(target) != receipt:
+            raise InputError("invalid receipt")
+        return {**files, **nested, "receipt.json": checksum}
+
+    return seal
+
+
+def _seal_directory(folder, source, before, stamps, seal):
+    # All streams are closed, including nested reports. Hash the complete input
+    # set once more, then verify every staged byte and guard against rewrites
+    # made during receipt serialization or the final tree check.
+    after = hashes(source.root, before)
+    if after != before:
+        raise InputError("evidence changed during extraction")
+    files = seal(after)
+    check_tree(folder, files)
+    if generation(source.root, before) != stamps:
+        raise InputError("evidence changed during extraction")
+    return files
 
 
 def write_view(root: PathArg, *, view: str, out: PathArg, tracks: PathArg | None = None,
@@ -105,9 +132,14 @@ def write_view(root: PathArg, *, view: str, out: PathArg, tracks: PathArg | None
         raise InputError("checkpoint fields are required")
     directory = view in ALL_DIRECTORIES
     inputs = _inputs(view, with_checkpoints)
+    stamps = generation(base, inputs) if directory else None
     before = hashes(base, inputs)
     sources = _sources if _sources is not None else source_hashes() if inputs else {}
-    source = Export.open(base, optional=view in {"rounds", "active_effects"})
+    manifest_reader = None if directory else ManifestReader()
+    if directory:
+        source = Export.open(base)
+    else:
+        source = Export(base, manifest_reader.read(base, optional=view in {"rounds", "active_effects"}))
     module = importlib.import_module(f"{__package__}.{view}")
     if view == "kill_ledger":
         options.update(inputs=before, sources=sources)
@@ -122,17 +154,17 @@ def write_view(root: PathArg, *, view: str, out: PathArg, tracks: PathArg | None
             _verify()
         elif sources and _sources is None and sources != source_hashes():
             raise InputError("implementation changed during read")
-        check_hashes(base, before)
         if directory:
-            check_tree(stage[0], files)
+            files.update(_seal_directory(stage[0], source, before, stamps, seal))
         else:
+            check_hashes(base, before)
             for file, checksum in zip(stage, files.values(), strict=True):
                 if digest(file) != checksum:
                     raise InputError("output changed before publication")
 
     refresh = view in {"active_effects", "spike_carrier"}
     with staging(base, *destinations, directory=directory, verify=guard,
-                 refresh_derived=refresh, allow_hardlink=refresh) as stage:
+                 refresh_derived=refresh, allow_hardlink=refresh, manifest_reader=manifest_reader) as stage:
         written = None
         if view in {"firing", "blinds", "ability_resources"}:
             # Only finalized witnesses may leave memory before the joins finish.
@@ -157,7 +189,7 @@ def write_view(root: PathArg, *, view: str, out: PathArg, tracks: PathArg | None
             if not directory:
                 raise InputError("unexpected directory report")
             counts, problems = data.counts, data.problems
-            files = _directory(stage[0], data, source=source, before=before, sources=sources, written=written)
+            seal = _directory(stage[0], data, source=source, before=before, sources=sources, written=written)
         elif isinstance(data, dict) and not directory:
             if view == "match_observations":
                 data["provenance"] = dict(input_sha256=before, source_sha256=sources)

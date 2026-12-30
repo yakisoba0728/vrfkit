@@ -166,8 +166,13 @@ python -m pip install --only-binary=":all:" -r dev/ci/python-3.12.txt -r dev/ci/
 python -B -S dev/ci/bridge.py --install-tools
 python -m pip install --no-build-isolation --no-deps "git+https://github.com/yakisoba0728/vrfview.git@e1359b63d851858e70c50cac4d01bf58a23dbc8b"
 python -m pip check
-python -B -W error -m unittest discover -s tests/bridge
+python -I -B -W error dev/ci/bridge.py --suite tests/bridge
 ```
+
+The suite loads both installed packages in isolated mode before making
+the checkout's test fixtures importable. It compares the installed
+`vrfkit_tools` files with the checkout, including package data. Reinstall
+the wheel after editing the package. CI rejects empty or skipped suites.
 
 For the three-document and export controls, see
 [proving origin](docs/REVIEW_V1.md#proving-origin).

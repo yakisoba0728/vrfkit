@@ -9,7 +9,7 @@ from . import continuous_effects as fx
 from .blind_assets import CAUSERS, DECOY, GUIDE
 from .blind_effects import COLUMNS, command
 from .export_scan import RELEASE_PREFIX, character_asset, release_builds
-from .parameters import CACHE, TAGS, marked_calls, parameters, ref, rotation, scalar, small, transform, value_probe
+from .parameters import CACHE, TAGS, marked_calls, markers, parameters, ref, rotation, scalar, small, transform, value_probe
 from .respawns import typed
 
 AT = "ReplayPlayOneShotEffectAtLocation"
@@ -100,17 +100,27 @@ def _decode(roster, run):
                 location=point, rotation_xyz=axes, yaw_degrees=yaw, movement_time=time)
 
 
+HEADS = {name + ".EffectContainer" for name in ROUTES}
+
+
+def select(scan):
+    return markers(scan, HEADS, [fx.ARGS[0][1]])
+
+
+def prepare(source, roster, selected):
+    candidates = {guid for guid, (name, _) in roster.registry.items() if name in BUILDS}
+    if not candidates:
+        return None
+    probe = value_probe(HEADS, fx.ARGS[0][1], candidates, packed_guid)
+    return marked_calls(source, probe, HEADS, reason="blind_effect_boundary", selected=selected)
+
+
 class Cues:
-    def __init__(self, source, roster):
+    def __init__(self, roster, runs):
         self.calls = []
         self.by_source = defaultdict(list)
         self.invalid = set()
-        candidates = {guid for guid, (name, _) in roster.registry.items() if name in BUILDS}
-        if not candidates:
-            return
-        heads = {name + ".EffectContainer" for name in ROUTES}
-        probe = value_probe(heads, fx.ARGS[0][1], candidates, packed_guid)
-        for run in marked_calls(source, probe, heads, reason="blind_effect_boundary"):
+        for run in runs:
             row = command(run, lambda group: _decode(roster, group))
             self.calls.append(row)
             if event := row["event"]:

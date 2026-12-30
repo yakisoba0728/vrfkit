@@ -11,7 +11,7 @@ from tests.support.evidence import BUILD, delta, export, packed
 from tests.support.match import declarations
 from vrfkit_tools.extract import ability_stats, write_view
 from vrfkit_tools.parquet import Export
-from vrfkit_tools.parquet.cast_statistics import DISAGREE, SHORT
+from vrfkit_tools.parquet.cast_statistics import Cast, DISAGREE, SHORT
 from vrfkit_tools.wire import InputError
 
 
@@ -19,7 +19,7 @@ class Statistics(unittest.TestCase):
     def setUp(self):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.base = Path(temp.name)
+        self.base = Path(temp.name).resolve()
 
     def read(self, rows, fields=DECLARED, build=BUILD, observations=False):
         manifest = dict(replay_build=build, players=[dict(actor_net_guid=6, subject=synthetic_token())])
@@ -44,6 +44,19 @@ class Statistics(unittest.TestCase):
         doc = self.read(cast() + cast(620, location=False, effect=False))
         self.assertEqual((doc["summary"]["effects"], doc["summary"]["effect_locations"]), (0, 0))
         self.assertEqual(doc["casts"][0]["last_seen_ms"], 620)
+
+    def test_snapshot_survives_a_later_sparse_write_and_shrink(self):
+        live = Cast({"slot": 1}, [{"stat": 2, "targets": [{"value": 3}]}], [(4, 5, 6)], {0: (7, 8)})
+        stored = live.snapshot()
+        live.header.clear()
+        live.effects[0]["stat"] = 0
+        live.effects[0]["targets"][0]["value"] = 0
+        live.effects[0]["targets"].clear()
+        live.effects.clear()
+        live.locations.clear()
+        live.writers.clear()
+        self.assertEqual(stored, Cast({"slot": 1}, [{"stat": 2, "targets": [{"value": 3}]}],
+                                      [(4, 5, 6)], {0: (7, 8)}))
 
     def test_bad_parent_invalidates_future_sparse_updates(self):
         bad = dict(cast(620)[-1], raw_bits=b"\0", bit_count=8)

@@ -19,10 +19,8 @@ from .errors import InvalidInput, check_limit, require
 PathArg = str | os.PathLike[str]
 BUNDLE_BYTES = 256 << 20
 RECEIPT_BYTES = 128 << 20
-# Consume strings and scalar tokens in the regex engine. Only delimiters
-# reach Python. Possessive repeats keep a long quoted value linear, and
-# the end-of-input alternative consumes the final run of scalar tokens.
-_DELIMITERS = re.compile(r'(?:"[^"\\]*+(?:\\.[^"\\]*+)*+"?|[^"\[\]{}]++)*+([\[\]{}]|\Z)')
+_BLOCK = 64 << 10
+_NONSTRUCTURAL = bytes(c for c in range(128) if c not in b'[]{}"')
 
 
 def exceeds_json_depth(text: str, limit: int) -> bool:
@@ -30,17 +28,48 @@ def exceeds_json_depth(text: str, limit: int) -> bool:
     if text.count("[") + text.count("{") <= limit:
         return False
     depth = 0
-    for match in _DELIMITERS.finditer(text):
-        symbol = match[1]
-        if not symbol:
-            break
-        if symbol in "[{":
-            depth += 1
-            if depth > limit:
-                return True
-        else:
-            depth -= 1
+    quoted = False
+    carry = ""
+    for start in range(0, len(text), _BLOCK):
+        # Remove paired backslashes first. A remaining backslash escapes the
+        # next character, which can be the first quote of the next block.
+        block = (carry + text[start:start + _BLOCK]).replace("\\\\", "")
+        carry = "\\" if block.endswith("\\") else ""
+        block = block.replace('\\"', "")
+        punctuation = block.encode("ascii", "ignore").translate(None, _NONSTRUCTURAL)
+        parts = punctuation.split(b'"')
+        # Alternate between outside and inside a string. Count only tokens
+        # outside strings, retaining bounded workspace for very large inputs.
+        for part in parts[int(quoted)::2]:
+            for symbol in part:
+                if symbol in b"[{":
+                    depth += 1
+                    if depth > limit:
+                        return True
+                else:
+                    depth -= 1
+        if len(parts) % 2 == 0:
+            quoted = not quoted
     return False
+
+
+_NUMBER_SHAPE = bytes.maketrans(b"123456789E", b"000000000e")
+_LONG_DIGITS = b"0" * (sys.float_info.max_10_exp + 1)
+
+
+def _bounded_numbers(text: str) -> bool:
+    """Prove that the built-in JSON number parsers cannot overflow."""
+    if len(text) < _BLOCK:
+        return False  # A separate scan only pays for large arrays.
+    # Without a positive exponent, a decimal with at most 308 integer
+    # digits is below 1e308. Normalize digit runs in bounded, overlapping
+    # blocks. Matches inside strings only select the checked parser.
+    width = _BLOCK + len(_LONG_DIGITS) - 1
+    for start in range(0, len(text), _BLOCK):
+        shape = text[start:start + width].encode("ascii", "replace").translate(_NUMBER_SHAPE)
+        if b"e0" in shape or b"e+0" in shape or _LONG_DIGITS in shape:
+            return False
+    return True
 
 
 def strict_json_loads(
@@ -79,12 +108,13 @@ def strict_json_loads(
         text = data if isinstance(data, str) else data.decode("utf-8")
         if exceeds_json_depth(text, max_depth):
             raise error("JSON nesting is too deep")
+        bounded = not reject_underflow and _bounded_numbers(text)
         return json.loads(
             text,
             object_pairs_hook=unique,
-            parse_float=number,
+            parse_float=None if bounded else number,
             parse_constant=number,
-            parse_int=integer,
+            parse_int=None if bounded and not preserve_negative_zero else integer,
         )
     except RecursionError:
         raise error("JSON nesting is too deep") from None

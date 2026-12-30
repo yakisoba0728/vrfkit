@@ -159,7 +159,7 @@ def main_control(export: PathArg, main_export: PathArg, *, scratch: PathArg | No
     """Keep the verified main stream and declaration tables in a private transient tree."""
     root, main = Path(export), Path(main_export)
     with TemporaryDirectory(dir=scratch) as tmp:
-        stage = Path(tmp)
+        stage = Path(tmp).resolve()
         try:
 
             def stamps():

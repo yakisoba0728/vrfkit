@@ -2,22 +2,39 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
+
+import pyarrow.parquet as pq
 
 from tests.support.effects import (ACTIVATE, BASE, BOT, CLOUD, SCREEN, STOP, actor, field, opening, phase_export, screen,
                                    stopped, toggle)
 from tests.support.evidence import packed
 from tests.support.isolated import typed
 from vrfkit_tools.extract.effect_phases import build
+from vrfkit_tools.parquet.reader import FieldScan
 
 
 class EffectPhaseTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        self.root = Path(directory.name) / "source"
+        self.root = Path(directory.name).resolve() / "source"
 
     def history(self, rows, **args):
         return build(phase_export(self.root, rows=rows, **args), with_programs=False, with_blinds=False, with_effects=False)
+
+    def test_joined_selections_preserve_competitors_and_positions(self):
+        rival = field(STOP + ".EffectID", 450, 8, 999, group="/Other", bits=packed("q", 1001))
+        source = phase_export(self.root, rows=opening() + stopped() + [rival])
+        histories = []
+        for budget in (FieldScan.BUFFER_BYTES, 0):
+            with self.subTest(budget=budget), patch.object(FieldScan, "BUFFER_BYTES", budget), \
+                    patch.object(pq, "ParquetFile", wraps=pq.ParquetFile) as opened:
+                histories.append(build(source))
+                tables = [call.args[0].name for call in opened.call_args_list]
+                self.assertEqual(tables.count("fields.parquet"), 1 if budget else 2)
+        self.assertEqual(*histories)
+        self.assertIsNone(histories[0].spans[0].first.loop.stop)
 
     def test_consumer_contract(self):
         typed("extract_effect_phases", source=phase_export(self.root), probe="""

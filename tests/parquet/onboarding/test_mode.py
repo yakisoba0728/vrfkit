@@ -167,7 +167,7 @@ class Export:
 
 class Observed(unittest.TestCase):
     def setUp(self):
-        self.root = Path(self.enterContext(TemporaryDirectory()))
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
         self.data = Export(self.root)
 
     def inspect(self, **kw):
@@ -194,6 +194,14 @@ class Observed(unittest.TestCase):
             self.inspect(expected="Bomb")
         self.change("checkpoint_actors", 1, checkpoint_id="different")
         with self.assertRaises(ops.Refusal):
+            self.inspect()
+
+    def test_unselected_group_still_needs_a_consistent_path_index(self):
+        self.data.groups["Auxiliary"] = {0: ("Other", 123)}
+        self.data.emit(1)
+        self.assertEqual(self.inspect()["mode"], "Swiftplay")
+        self.change("checkpoint_export_fields", 1, path_name_index=80)
+        with self.assertRaisesRegex(ops.Refusal, "declaration"):
             self.inspect()
 
     def test_join_and_declaration_integrity(self):

@@ -190,8 +190,10 @@ equality, hashable keys, physical order and refusals.
 | `combat_evidence.py` | `with_effects=False` | `confirmed_alarms()`, sightings and invalid signals |
 | `projectile_contacts.py` | `with_placements=False` | `PATH`, `STOP`, plans, paths, stops and movement |
 
-Last-seen evidence reuses the rounds and spike inputs. There is no
-additional adapter or package initializer in `tools/`.
+The consumer reserves an optional `last_seen.py` producer. This adapter
+set omits it, so `lastSeen` has `unavailable` coverage and a zero count.
+Keep its coverage key in the 20-family profile. Rounds and spike events
+cannot establish a last sighting. Keep `tools/` free of an initializer.
 
 ### Provenance and regeneration
 
@@ -204,8 +206,13 @@ Changed content, links, shadowed modules and stale executable artifacts
 must fail closed.
 
 For the match and ultimate-balance source map, the visible key is the
-adapter basename and the value is SHA-256 of its raw bytes. Keep that
-separate from the package pin. Verify the manifest and `actors`, `fields`,
+adapter basename and the value is SHA-256 of its raw bytes. Any package
+change updates the pin in each regenerated adapter, so this digest can
+change even when every observation is unchanged. A parent receipt also
+records the digest of each nested receipt. Verify those links against
+the exact files that produced the result.
+
+Verify the manifest and `actors`, `fields`,
 `events` and `net_guids` Parquet hashes before and after the call. Use
 verified main-only copies for spatial producers. Check output hashes and
 receipt witnesses, including for zero rows. Reject changed inputs,

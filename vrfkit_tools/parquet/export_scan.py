@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import re
 import stat
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from ..wire import InputError, is_u32
@@ -132,6 +131,8 @@ def scan_field_exports(scan, jobs, exports, *extra):
     work = zip(exports, *extra, strict=True)
     if jobs == 1:
         return list(map(one, work))
+    from concurrent.futures import ThreadPoolExecutor
+
     pool = ThreadPoolExecutor(max_workers=jobs)
     try:
         return list(pool.map(one, work))
@@ -154,7 +155,8 @@ def ordered_round_starts(items):
 def read_round_starts(export):
     from .reader import Export
 
-    events = Export.open(export, optional=True).events(["roundStarted"], ["group", "time1", "word0"])
+    source = export if isinstance(export, Export) else Export.open(export, optional=True)
+    events = source.events(["roundStarted"], ["group", "time1", "word0"])
     ordered = ordered_round_starts((row["time1"], row["word0"]) for _, row in events)
     return [x[0] for x in ordered], [x[1] for x in ordered]
 

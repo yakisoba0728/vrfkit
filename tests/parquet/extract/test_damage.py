@@ -5,9 +5,11 @@ from unittest.mock import patch
 
 import pyarrow.parquet as pq
 
+from tests.support.combat import combat_export, damage
 from tests.support.evidence import delta, event, export, field, packed, ref
 from vrfkit_tools.extract import damage_events, write_view
-from vrfkit_tools.parquet import Export, damage_arrays, damage_calls, player_identity
+from vrfkit_tools.parquet import Export, combat_stream, damage_arrays, damage_calls, parameters, player_identity
+from vrfkit_tools.parquet.roster import Roster
 from vrfkit_tools.wire import InputError, WireError
 
 
@@ -15,7 +17,35 @@ class DamageTests(unittest.TestCase):
     def setUp(self):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name) / "export"
+        self.root = Path(tmp.name).resolve() / "export"
+
+    def test_reused_signature_still_checks_nested_declarations(self):
+        roster = Roster.read(Export.open(combat_export(self.root)))
+        decoder = combat_stream.decoder(roster)
+        rows = list(enumerate(damage()))
+        baseline = decoder.decode(rows)
+        declared = roster.declared[damage_calls.BASE + ":" + damage_calls.DIRECT]
+        for slot in (0, 10, 11, 14):
+            saved = declared.pop(slot)
+            with self.subTest(slot=slot), self.assertRaisesRegex(WireError, "damage_parameter"):
+                decoder.decode(rows)
+            declared[slot] = saved
+            self.assertEqual(decoder.decode(rows), baseline)
+
+    def test_small_parameter_preserves_padding_and_typed_projection(self):
+        for width in range(1, 9):
+            value = (1 << width) - 1
+            row = field("a", value=value, bits=(bytes([value]), width))
+            self.assertEqual(parameters.small(row, width), value)
+            with self.assertRaisesRegex(WireError, "effect_small_value"):
+                parameters.small(dict(row, value_i64=0), width)
+            if width < 8:
+                with self.assertRaisesRegex(WireError, "effect_padding"):
+                    parameters.small(dict(row, raw_bits=b"\xff"), width)
+            with self.assertRaisesRegex(WireError, "residual_bits"):
+                parameters.small(row, width - 1)
+        with self.assertRaisesRegex(WireError, "effect_scalar_value"):
+            parameters.scalar(field("a", value=0., bits=packed("f", -0.)), "f")
 
     def test_delayed_body_evidence_and_bounded_fallback_agree(self):
         fields = [field(damage_calls.DIRECT + ".DamageTaken", 5, 42, 2.5, group=damage_calls.CNC),

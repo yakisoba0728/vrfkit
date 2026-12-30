@@ -61,7 +61,7 @@ class Equipment:
 
     def _read(self, row):
         roster = self.roster
-        name, actor, obj = (row[k] for k in ("field_name", "actor_net_guid", "object_net_guid"))
+        name, actor, obj = row["field_name"], row["actor_net_guid"], row["object_net_guid"]
         live = roster.actors.on_channel(row)
         if not live or actor & 1 or not same_coordinates(row, row) or roster.build not in BUILDS:
             raise WireError("equipment_actor")
@@ -93,7 +93,7 @@ class Equipment:
         return value
 
     def observe(self, ordinal, row):
-        name, actor, obj = (row[k] for k in ("field_name", "actor_net_guid", "object_net_guid"))
+        name, actor, obj = row["field_name"], row["actor_net_guid"], row["object_net_guid"]
         label = self.roster.registry.get(obj, (None,))[0]
         if not (name == EQUIP or name == STATE and label == MACHINE_LABEL
                 or name == AMOUNT and label in (MAGAZINE, RESERVE) or name == "Owner" and actor in self.items):
@@ -102,7 +102,8 @@ class Equipment:
             value, status = self._read(row), "decoded"
         except WireError as exc:
             value, status = None, str(exc)
-        record = dict(witness(ordinal, row, value), status=status, component_path=label)
+        record = witness(ordinal, row, value)
+        record["status"], record["component_path"] = status, label
         if name == EQUIP:
             self.held[actor].append(record)
         elif name == "Owner":

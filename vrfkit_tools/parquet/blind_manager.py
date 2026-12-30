@@ -332,8 +332,9 @@ def _read(rows, build, scopes, registries, actors, refresh=()):
     return Population(writes, entries)
 
 
-def population(source, roster, *, checkpoint=False):
-    rows = source.fields([LONGEST], prefixes=[ARRAY], groups=[GROUP], checkpoint=checkpoint)
+def population(source, roster, *, checkpoint=False, rows=None):
+    if rows is None:
+        rows = source.fields([LONGEST], prefixes=[ARRAY], groups=[GROUP], checkpoint=checkpoint)
     if checkpoint:
         rows = list(rows)
         if not rows:

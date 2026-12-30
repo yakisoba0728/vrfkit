@@ -2,12 +2,15 @@ import json
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+import pyarrow.parquet as pq
 
 from tests.support.evidence import actor, field, ref
 from tests.support.isolated import invoke
 from tests.support.spike import BOMB, POSITION, beep, defuse, plant, prop, rpc, spike_export
 from vrfkit_tools.extract.spike_interactions import build
-from vrfkit_tools.parquet import Export, spike_calls
+from vrfkit_tools.parquet import Export, player_identity, spike_calls
 from vrfkit_tools.parquet.roster import Roster
 from vrfkit_tools.parquet.spike_attempts import recovered_starts
 from vrfkit_tools.wire import InputError, WireError
@@ -17,7 +20,7 @@ class SpikeTests(unittest.TestCase):
     def setUp(self):
         temporary = TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name) / "export"
+        self.root = Path(temporary.name).resolve() / "export"
 
     def source(self, rows, **options):
         return Export.open(spike_export(self.root, rows=rows, **options))
@@ -38,6 +41,20 @@ class SpikeTests(unittest.TestCase):
         self.assertEqual(20, data["beeps"][1]["prior_clock"]["remaining_s"])
         self.assertEqual(19, data["beeps"][1]["next_clock"]["remaining_s"])
         self.assertEqual(0, data["beep_counts"]["band_miss"])
+
+    def test_body_write_scan_preserves_interleaving_and_conflicting_beep_slots(self):
+        spawn = field("SpawnedCharacter", 11, 2, 8, group=player_identity.PLAYER_STATE_GROUPS[0])
+        source = self.source([spawn, *plant(), *defuse()])
+        reports = []
+        for budget, reads in [(1 << 20, 1), (0, 2)]:
+            with self.subTest(budget=budget), patch.object(player_identity, "PENDING_LIMIT", budget), \
+                    patch.object(pq, "ParquetFile", wraps=pq.ParquetFile) as opened:
+                reports.append(build(source, with_beeps=True))
+                self.assertEqual(sum(call.args[0].name == "fields.parquet" for call in opened.call_args_list), reads)
+        self.assertEqual(*reports)
+        conflict = dict(prop(15, 700, 20.), field_name="SpawnedCharacter")
+        with self.assertRaisesRegex(InputError, "clock label"):
+            build(self.source([*plant(), conflict]), with_beeps=True)
 
     def test_damaged_beep_label_and_wrong_projection_fail(self):
         bad = dict(beep(700, 1), value_i64=2)

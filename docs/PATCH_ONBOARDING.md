@@ -118,6 +118,12 @@ the overall `decision` stays `HOLD`, `scaffold.admit` is false and newly
 proposed routes have `enabled: false`. An unknown branch or unavailable
 catalog cannot prove readiness.
 
+When comparing reports across tool versions, check the catalog revision
+and route names first. A changed set of routes can change verdict totals
+and the transition's `report_sha256` even when the underlying declaration
+counts agree. The reporter replaces unknown or private labels with stable
+`ref-` tags. Compare them locally and keep the original evidence private.
+
 Use this deliberately empty comparison as a negative control.
 
 ```python
@@ -163,8 +169,10 @@ vrfkit-tools mode verify dossier.json
 
 `mode inspect` reads an export and checks an observed `Bomb` or `Swiftplay`
 profile at its measured build. Verify the game state, package link,
-sparse writes and the separate population counts. Use `--expect` to require the observed mode
-and `--require-checkpoints` to require saved evidence. A refusal returns 1.
+sparse writes and the separate population counts. Use `--expect` to require
+the observed mode and `--require-checkpoints` to require saved evidence.
+A refusal returns 1. Successful inspection reports `profile_enabled` as
+false because inspection leaves the active rules unchanged.
 
 - `Bomb` covers 28 catalog builds, all except 13.09.
 - `Swiftplay` covers 11.06, 13.01, 13.02, 13.04, 13.05, 13.09, 13.10,

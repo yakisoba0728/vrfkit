@@ -119,6 +119,15 @@ class CatalogTests(unittest.TestCase):
             with patch("vrfkit_tools.core.catalog.resources.files", return_value=root):
                 self.assertEqual(load_catalog(), catalog)
 
+    def test_repeated_declarations_still_validate_types_and_shape(self):
+        for change in ({"handle": True}, {"crc": 5.0}, {"name": []}, {"unused": 0}):
+            doc = snapshot()
+            route, = doc["routes"]
+            entry, = route["required"]
+            doc["routes"].append(dict(route, name="second", required=[dict(entry, **change)]))
+            with self.subTest(change=change), self.assertRaises(InvalidInput):
+                load_catalog(doc)
+
     def test_malformed_catalog_is_refused(self):
         for keys, value in [
             (("schema_version",), True),
@@ -205,6 +214,26 @@ class AtomicTests(TemporaryTest):
         with self.assertRaises(InvalidInput):
             read_object(path)
 
+    def test_large_json_number_checks_cross_block_boundaries(self):
+        from vrfkit_tools.core.json_io import _BLOCK
+
+        for start in (_BLOCK - 3, _BLOCK - 2, _BLOCK - 1, _BLOCK):
+            prefix = " " * start
+            for bad in ("1e309", "1E+999", "1e00000309", "9" * 309 + ".0", "Infinity", "NaN"):
+                with self.subTest(start=start, token=bad[:6]), self.assertRaises(InvalidInput):
+                    strict_json_loads(prefix + bad)
+            valid = prefix + '[-0,-0.0,1e-320,9007199254740993,' + "9" * 308 + '.0]'
+            numbers = strict_json_loads(valid)
+            self.assertEqual(numbers, json.loads(valid))
+            self.assertIs(type(numbers[0]), int)
+            self.assertIs(type(numbers[3]), int)
+            signed = strict_json_loads(valid, preserve_negative_zero=True)
+            self.assertEqual([math.copysign(1, n) for n in signed[:2]], [-1, -1])
+            with self.assertRaises(InvalidInput):
+                strict_json_loads(prefix + "1e-999", reject_underflow=True)
+            with self.assertRaises(InvalidInput):
+                strict_json_loads(prefix + '{"a":2,"a":3}')
+
     def test_incremental_json_matches_standard_layout(self):
         for indent in (None, 0, 2, "\t"):
             doc = {"rows": JsonRows(2, lambda: [[1], [{"x": [2, 3]}]]), "count": 2}
@@ -260,6 +289,18 @@ class AtomicTests(TemporaryTest):
             strict_json_loads(json.dumps([text, []]), max_depth=1)
         with self.assertRaises(InvalidInput):
             strict_json_loads(json.dumps([text])[:-2], max_depth=1)
+
+    def test_depth_scan_respects_escape_parity_at_every_block_boundary(self):
+        for slashes in range(7):
+            value = ("\\\\" * slashes) + '"[]{}\\\u2603"'
+            inner = json.dumps({"[": [value]}, ensure_ascii=False)
+            outer = json.dumps([value, value, value], ensure_ascii=False)
+            for block in range(1, len(inner) + 1):
+                with self.subTest(slashes=slashes, block=block), patch("vrfkit_tools.core.json_io._BLOCK", block):
+                    self.assertEqual(strict_json_loads(outer, max_depth=1), [value] * 3)
+                    self.assertEqual(strict_json_loads(inner, max_depth=2), {"[": [value]})
+                    with self.assertRaisesRegex(InvalidInput, "nesting"):
+                        strict_json_loads(inner, max_depth=1)
 
     def test_depth_scan_counts_siblings_and_escaped_keys_independently(self):
         key = '"]}' + chr(92) + "[{"
@@ -374,6 +415,27 @@ class LifetimeTests(unittest.TestCase):
 
 
 class DispatcherTests(unittest.TestCase):
+    def test_every_module_imports_without_the_parquet_extra(self):
+        script = """
+from importlib import import_module
+from pkgutil import walk_packages
+import sys
+import vrfkit_tools
+
+for info in walk_packages(vrfkit_tools.__path__, vrfkit_tools.__name__ + "."):
+    import_module(info.name)
+assert "vrfkit_tools.parquet.reader" in sys.modules
+assert not {"pyarrow", "numpy"}.intersection(sys.modules)
+"""
+        result = subprocess.run(
+            [sys.executable, "-B", "-S", "-W", "error", "-c", script],
+            cwd=Path(__file__).resolve().parents[2],
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((result.stdout, result.stderr), (b"", b""))
+
     def test_domain_imports_are_lazy_without_installed_extras(self):
         script = """
 import sys
@@ -395,6 +457,37 @@ assert not {'numpy', 'pyarrow'}.intersection(sys.modules)
         )
         self.assertEqual(result.returncode, 0)
         self.assertEqual((result.stdout, result.stderr), (b"", b""))
+
+    def test_analytics_and_table_commands_skip_unrelated_converters(self):
+        script = """
+import io
+import sys
+from contextlib import redirect_stdout
+from vrfkit_tools import cli
+
+with redirect_stdout(io.StringIO()):
+    assert cli.main(["card", "--help"]) == 0
+    assert "vrfkit_tools.convert" not in sys.modules
+    assert "vrfkit_tools.parquet" not in sys.modules
+    assert "vrfkit_tools.ops.release" not in sys.modules
+    assert cli.main(["jsonl", "--help"]) == 0
+    assert "vrfkit_tools.convert.valplay" not in sys.modules
+    assert cli.main(["valplay", "--help"]) == 0
+    assert "vrfkit_tools.convert.valplay" not in sys.modules
+from vrfkit_tools.convert import valplay_bundle
+assert callable(valplay_bundle)
+assert not {"pyarrow", "numpy"}.intersection(sys.modules)
+"""
+        subprocess.run([sys.executable, "-B", "-S", "-W", "error", "-c", script],
+                       cwd=Path(__file__).resolve().parents[2], check=True)
+
+    def test_table_help_skips_analytics_and_review_registration(self):
+        with patch("vrfkit_tools.cli.analytics.register") as analytics, \
+                patch("vrfkit_tools.cli.review.register") as review, redirect_stdout(io.StringIO()):
+            for command in ("jsonl", "valplay", "extract", "match-report"):
+                self.assertEqual(cli.main([command, "--help"]), 0)
+            analytics.assert_not_called()
+            review.assert_not_called()
 
     def test_help_and_optional_hook(self):
         module = ModuleType("vrfkit_tools.cli.bridge")
@@ -431,6 +524,23 @@ assert not {'numpy', 'pyarrow'}.intersection(sys.modules)
         with redirect_stderr(stream):
             self.assertEqual(cli.main(["card", "--lang", "SENSITIVE_TEST_LABEL"]), 2)
         self.assertNotIn("SENSITIVE_TEST_LABEL", stream.getvalue())
+
+    def test_documented_commands_show_help_and_keep_unrecognized_options_private(self):
+        from vrfkit_tools.ops.docs import _PYTHON
+
+        commands = _PYTHON | {command.split()[0] for command in _PYTHON} | {""}
+        for command in sorted(commands):
+            out, err = io.StringIO(), io.StringIO()
+            with self.subTest(command=command), redirect_stdout(out), redirect_stderr(err):
+                args = command.split()
+                self.assertEqual(cli.main([*args, "--help"]), 0)
+                self.assertTrue(out.getvalue())
+                self.assertFalse(err.getvalue())
+                out.seek(0)
+                out.truncate()
+                self.assertEqual(cli.main([*args, "--unknown-SENSITIVE_TEST_LABEL"]), 2)
+                self.assertTrue(err.getvalue())
+                self.assertNotIn("SENSITIVE_TEST_LABEL", out.getvalue() + err.getvalue())
 
     def test_audit_hook_runs_before_bridge_extension(self):
         audit = ModuleType("vrfkit_tools.ops.audit")

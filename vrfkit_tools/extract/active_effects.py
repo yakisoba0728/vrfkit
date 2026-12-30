@@ -1,6 +1,7 @@
 """Observed effect openings and their independently measured movement samples."""
 from __future__ import annotations
 
+import math
 import re
 import struct
 from collections import Counter, defaultdict
@@ -127,11 +128,14 @@ def _measurements(record):
                                ("rotation", ("pitch", "yaw", "roll"), "")):
         component = data.get(key)
         if component is not None:
-            if not isinstance(component, dict) or not finite_measurements([component.get(k) for k in names]):
+            if not isinstance(component, dict):
                 raise InputError("incomplete movement")
             for axis in names:
-                number = float(component[axis])
-                if number != component[axis]:
+                value = component.get(axis)
+                if type(value) not in (int, float) or not math.isfinite(value):
+                    raise InputError("incomplete movement")
+                number = float(value)
+                if number != value:
                     raise InputError("movement loses precision")
                 if axis not in {"pitch", "roll"}:
                     out[prefix + axis] = number
@@ -143,15 +147,15 @@ def tracks(source: Export) -> Table:
     required = ("time_ms", "packet_id", "actor_net_guid", "group_path", "field_name", "value_str")
     optional = ("value_f64", "value_bool", "value_i64", "object_net_guid")
     selected = source.records("fields", (*required, *optional), required=required, text=("field_name", "group_path"),
-                              select=match_labels("field_name", TRACK_FIELDS))
+                              select=match_labels("field_name", TRACK_FIELDS), batch_size=65536)
     for index, row in selected:
         require_u32_keys(index, row, "fields", *required[:3])
         if not isinstance(row["group_path"], str):
             raise InputError("missing actor track group")
-        label = row["group_path"].split(".")[-1].removesuffix("_ClassNetCache")
+        label = row["group_path"].rpartition(".")[2].removesuffix("_ClassNetCache")
         record = dict.fromkeys(("x", "y", "z", "vx", "vy", "vz", "yaw"))
-        record.update((k, row[k]) for k in required[:3])
-        record.update(class_name=label, source=row["field_name"].partition(".")[0])
+        record.update(time_ms=row["time_ms"], packet_id=row["packet_id"], actor_net_guid=row["actor_net_guid"],
+                      class_name=label, source=row["field_name"].partition(".")[0])
         try:
             record.update(_measurements(row))
         except (ValueError, OverflowError):

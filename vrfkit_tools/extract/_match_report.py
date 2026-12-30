@@ -6,14 +6,14 @@ from dataclasses import replace
 from pathlib import Path
 
 from ..parquet import Export, tactical_ultimates
-from ..parquet._io import (MAIN, PathArg, cancellation, check_cancel, check_hashes, check_path, check_tree, digest,
+from ..parquet._io import (MAIN, PathArg, cancellation, check_cancel, check_path, digest, generation,
                            hashes, read_document, source_hashes, staging, write_document)
 from ..parquet.reader import write_table
 from ..parquet.tactical_rounds import SIDES
 from ..parquet.tactical_signals import ACTIVE
 from ..wire import InputError
 from . import engagements
-from ._publish import Publication, _directory
+from ._publish import Publication, _directory, _seal_directory
 
 METRICS = (*"""
 live_enemy_kills live_deaths opening_kills opening_deaths opening_team_wins first_contacts first_contacts_received
@@ -267,13 +267,15 @@ def _tables(folder, data):
 def publish(root: PathArg, *, out: PathArg, cancel=None, cancel_file=None) -> Publication:
     with cancellation(cancel, cancel_file):
         base = check_path(Path(root))
+        stamps = generation(base, MAIN)
         before = hashes(base, MAIN)
         sources = source_hashes()
         source = Export.open(base)
 
+        sealed = {}
+
         def verify():
-            check_hashes(base, before)
-            check_tree(folder, sealed)
+            sealed.update(_seal_directory(folder, source, before, stamps, seal))
             if source_hashes() != sources:
                 raise InputError("implementation changed during read")
 
@@ -284,5 +286,5 @@ def publish(root: PathArg, *, out: PathArg, cancel=None, cancel_file=None) -> Pu
             if not report.problems:
                 coverage, files = _tables(folder, data)
                 report = replace(report, metadata=dict(report.metadata, coverage=coverage))
-            sealed = _directory(folder, report, source=source, before=before, sources=sources, extra_files=files)
+            seal = _directory(folder, report, source=source, before=before, sources=sources, extra_files=files)
         return Publication("match_report", Path(out), report.counts, sealed, report.problems)

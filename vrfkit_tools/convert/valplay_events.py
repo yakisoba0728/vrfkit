@@ -135,9 +135,9 @@ def _properties(plan, fields, groups, labels, tally):
                 values = property_payload(fields, indices, tally, path, labels)
             payload = _event_json(values, tally)
         actor, obj = fields.actor[row], fields.obj[row]
-        return ('{"type":"export_group_received","time_ms":' + str(fields.time_ms[row]) +
-                ',"export_group_path":' + quote(path) + ',"actor_net_guid":' + str(actor) +
-                ',"object_net_guid":' + str(actor if obj < 0 else obj) + ',"payload":' + payload + "}")
+        return (f'{{"type":"export_group_received","time_ms":{fields.time_ms[row]},'
+                f'"export_group_path":{quote(path)},"actor_net_guid":{actor},'
+                f'"object_net_guid":{actor if obj < 0 else obj},"payload":{payload}}}')
 
     plan.add_source(event, np.asarray(fields.packet_id)[first], np.asarray(fields.time_ms)[first])
 
@@ -153,6 +153,7 @@ def _functions(plan, fields, groups, ctx, counts, tally):
     first = groups.first_rows()[ids]
     start = memoryview(first)
     one = memoryview(sizes[ids] == 1)
+    kept = memoryview(ids)
     quote = lru_cache(maxsize=4096)(ENCODE)
 
     def event(slot):
@@ -164,14 +165,14 @@ def _functions(plan, fields, groups, ctx, counts, tally):
                 and fields.typed[row] is None and fields.raw_bits[row] is None and not fields.multiple[row]):
             shot, payload = None, None
         else:
-            shot, name, payload = rpc_events(fields, groups.rows_of(ids[slot]), ctx, tally)
+            shot, name, payload = rpc_events(fields, groups.rows_of(kept[slot]), ctx, tally)
             if name is None:
                 raise InputError("lost RPC name")
         obj = fields.obj[row]
         body = "null" if payload is None else _event_json(payload, tally)
-        rpc = ('{"type":"rpc_received","time_ms":' + str(fields.time_ms[row]) +
-               ',"function_name":' + quote(name) + ',"actor_net_guid":' + str(fields.actor[row]) +
-               ',"object_net_guid":' + ("null" if obj < 0 else str(obj)) + ',"payload":' + body + "}")
+        rpc = (f'{{"type":"rpc_received","time_ms":{fields.time_ms[row]},'
+               f'"function_name":{quote(name)},"actor_net_guid":{fields.actor[row]},'
+               f'"object_net_guid":{"null" if obj < 0 else obj},"payload":{body}}}')
         if shot is None:
             return rpc
         counts.shots += 1
