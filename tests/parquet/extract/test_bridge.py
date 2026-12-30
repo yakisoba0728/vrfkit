@@ -50,6 +50,18 @@ class BridgeTests(unittest.TestCase):
             imported.update(alias.name for n in ast.walk(tree) if isinstance(n, ast.Import) for alias in n.names)
             self.assertFalse({p + ".py" for p in imported} & set(SHIMS))
 
+    def test_unrecognized_arguments_keep_private_values_out_of_diagnostics(self):
+        sentinel = "synthetic-argument-marker"
+        target = self.work / "result"
+        result = subprocess.run(
+            [sys.executable, "-I", "-B", REPO / "tools" / "extract_rounds.py",
+             "--export", self.root, "--out", target, "--unknown", sentinel],
+            cwd=self.work, env=self.env, capture_output=True, timeout=60)
+        self.assertEqual(result.returncode, 2)
+        self.assertNotIn(sentinel.encode(), result.stderr + result.stdout)
+        self.assertNotIn(os.fsencode(self.root), result.stderr + result.stdout)
+        self.assertFalse(target.exists())
+
     def test_parquet_views(self):
         for view, required in {"rounds": "winning_team", "spike_carrier": "carrier_pawn_guid",
                                "active_effects": "open_ms", "damage_events": "damager_player_state"}.items():

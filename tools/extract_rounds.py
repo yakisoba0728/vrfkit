@@ -12,36 +12,46 @@ import hashlib
 import importlib.util
 from pathlib import Path
 import stat
+from types import MappingProxyType
 
-_PIN = "047c0cc30182efa047aac69c3b662c356d196ea5486455f9b61a89fdad85bcf3"
-_ADAPTER = "cef3a4b3cb4e64160e7e17d75e50a9d3e672927fc9f1cdd829b80e6e54ff660f"
+_PIN = "cdec62103794c2e943974d4f9eaf603e9d2d9323bb3c098cb93bec4a05bb827c"
+_ADAPTER = "4388faa668bb9a19a59025da39eff00da5b7d80c4015e0203c5034e93b37b87a"
 _FILE = Path(__file__).absolute()
 _PACKAGE = _FILE.parents[1] / "vrfkit_tools"
 
 
-def _snapshot(package):
-    """Seal regular package files. The loader only executes source from this exact snapshot."""
+def _contents(package):
+    """Read every regular source with portable names and reject links at each level."""
     contents = {}
-    pending = [package]
+    pending = [(os.fspath(package), "")]
     while pending:
-        path = pending.pop()
-        info = path.lstat()
+        path, relative = pending.pop()
+        # DirEntry.stat can omit the link count on Windows.
+        info = os.lstat(path)
         mode = info.st_mode
         if stat.S_ISLNK(mode) or getattr(info, "st_file_attributes", 0) & 0x400:
             raise ValueError("linked package entry")
         if stat.S_ISDIR(mode):
-            pending.extend(path.iterdir())
+            prefix = relative + "/" if relative else ""
+            with os.scandir(path) as entries:
+                pending.extend((entry.path, prefix + entry.name) for entry in entries)
             continue
-        if not stat.S_ISREG(mode) or info.st_nlink != 1:
+        if not relative or not stat.S_ISREG(mode) or info.st_nlink != 1:
             raise ValueError("invalid package entry")
-        relative = path.relative_to(package)
-        if "__pycache__" in relative.parts:
-            if path.suffix.lower() in {".so", ".pyd", ".py", ".pyo", ".pyw", ".dll", ".dylib"}:
+        suffix = os.path.splitext(path)[1].lower()
+        if "__pycache__" in relative.split("/"):
+            if suffix in {".so", ".pyd", ".py", ".pyo", ".pyw", ".dll", ".dylib"}:
                 raise ValueError("unexpected cached executable")
             continue
-        if path.suffix.lower() in {".pyc", ".pyo", ".so", ".pyd", ".dll", ".dylib"}:
+        if suffix in {".pyc", ".pyo", ".so", ".pyd", ".dll", ".dylib"}:
             raise ValueError("unexpected compiled package artifact")
-        contents[relative.as_posix()] = path.read_bytes()
+        with open(path, "rb") as stream:
+            contents[relative] = stream.read()
+    return contents
+
+def _snapshot(package):
+    """Seal the exact source bytes from which the loader will execute."""
+    contents = _contents(package)
     result = hashlib.sha256()
     for name, raw in sorted(contents.items()):
         for part in (name.encode("utf-8"), raw):
@@ -66,7 +76,9 @@ def _check_file():
 
 
 def _verify():
-    if _check_file() != _SELF or _snapshot(_PACKAGE)[0] != _PIN:
+    # The immutable snapshot was pinned before import. Compare every file
+    # and byte again, including package data that has never been imported.
+    if _check_file() != _SELF or _contents(_PACKAGE) != _DATA:
         raise ValueError("adapter or package changed")
 
 
@@ -105,6 +117,7 @@ class _Sources:
 
 _SELF = _check_file()
 _digest, _DATA = _snapshot(_PACKAGE)
+_DATA = MappingProxyType(_DATA)
 if _digest != _PIN:
     raise ValueError("adjacent vrfkit_tools package differs from adapter pin")
 if any(k == "vrfkit_tools" or k.startswith("vrfkit_tools.") for k in sys.modules):

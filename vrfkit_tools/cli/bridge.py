@@ -28,29 +28,39 @@ SHIMS = tuple(name + ".py" for name in MODULES)
 REPO = Path(__file__).resolve().parents[2]
 
 
-def _snapshot(package):
-    """Seal regular package files. The loader only executes source from this exact snapshot."""
+def _contents(package):
+    """Read every regular source with portable names and reject links at each level."""
     contents = {}
-    pending = [package]
+    pending = [(os.fspath(package), "")]
     while pending:
-        path = pending.pop()
-        info = path.lstat()
+        path, relative = pending.pop()
+        # DirEntry.stat can omit the link count on Windows.
+        info = os.lstat(path)
         mode = info.st_mode
         if stat.S_ISLNK(mode) or getattr(info, "st_file_attributes", 0) & 0x400:
             raise ValueError("linked package entry")
         if stat.S_ISDIR(mode):
-            pending.extend(path.iterdir())
+            prefix = relative + "/" if relative else ""
+            with os.scandir(path) as entries:
+                pending.extend((entry.path, prefix + entry.name) for entry in entries)
             continue
-        if not stat.S_ISREG(mode) or info.st_nlink != 1:
+        if not relative or not stat.S_ISREG(mode) or info.st_nlink != 1:
             raise ValueError("invalid package entry")
-        relative = path.relative_to(package)
-        if "__pycache__" in relative.parts:
-            if path.suffix.lower() in {".so", ".pyd", ".py", ".pyo", ".pyw", ".dll", ".dylib"}:
+        suffix = os.path.splitext(path)[1].lower()
+        if "__pycache__" in relative.split("/"):
+            if suffix in {".so", ".pyd", ".py", ".pyo", ".pyw", ".dll", ".dylib"}:
                 raise ValueError("unexpected cached executable")
             continue
-        if path.suffix.lower() in {".pyc", ".pyo", ".so", ".pyd", ".dll", ".dylib"}:
+        if suffix in {".pyc", ".pyo", ".so", ".pyd", ".dll", ".dylib"}:
             raise ValueError("unexpected compiled package artifact")
-        contents[relative.as_posix()] = path.read_bytes()
+        with open(path, "rb") as stream:
+            contents[relative] = stream.read()
+    return contents
+
+
+def _snapshot(package):
+    """Seal the exact source bytes from which the loader will execute."""
+    contents = _contents(package)
     result = hashlib.sha256()
     for name, raw in sorted(contents.items()):
         for part in (name.encode("utf-8"), raw):
@@ -73,6 +83,7 @@ import hashlib
 import importlib.util
 from pathlib import Path
 import stat
+from types import MappingProxyType
 
 _PIN = "@PIN@"
 _ADAPTER = "@ADAPTER@"
@@ -99,7 +110,9 @@ def _check_file():
 
 
 def _verify():
-    if _check_file() != _SELF or _snapshot(_PACKAGE)[0] != _PIN:
+    # The immutable snapshot was pinned before import. Compare every file
+    # and byte again, including package data that has never been imported.
+    if _check_file() != _SELF or _contents(_PACKAGE) != _DATA:
         raise ValueError("adapter or package changed")
 
 
@@ -138,6 +151,7 @@ class _Sources:
 
 _SELF = _check_file()
 _digest, _DATA = _snapshot(_PACKAGE)
+_DATA = MappingProxyType(_DATA)
 if _digest != _PIN:
     raise ValueError("adjacent vrfkit_tools package differs from adapter pin")
 if any(k == "vrfkit_tools" or k.startswith("vrfkit_tools.") for k in sys.modules):
@@ -169,7 +183,7 @@ def _render(stem: str, pin: str) -> bytes:
                 f'    raise SystemExit(bridge_main("{key}", verify=_verify, sources={{_FILE.name: _SELF}}))\n')
     blank = "0" * 64
     raw = (_TEMPLATE.replace("@STEM@", stem).replace("@PIN@", pin).replace("@ADAPTER@", blank)
-           .replace("@SNAPSHOT@", inspect.getsource(_snapshot).strip())
+           .replace("@SNAPSHOT@", inspect.getsource(_contents) + "\n" + inspect.getsource(_snapshot).strip())
            .replace("@ENTRY@", entry).replace("@BODY@", body.rstrip()).encode("utf-8"))
     return raw.replace(blank.encode("ascii"), hashlib.sha256(raw).hexdigest().encode("ascii"), 1)
 
@@ -178,7 +192,7 @@ def sync_shims(*, write: bool = False, root=None) -> bool:
     base = REPO if root is None else Path(root).absolute()
     if base.resolve() != base or type(write) is not bool:
         raise InputError("invalid shim root or mode")
-    pin, _ = _snapshot(base / "vrfkit_tools")
+    pin, contents = _snapshot(base / "vrfkit_tools")
     directory = base / "tools"
     if directory.is_symlink():
         raise InputError("linked tools directory")
@@ -202,7 +216,7 @@ def sync_shims(*, write: bool = False, root=None) -> bool:
             candidate = Path(work) / target.name
             candidate.write_bytes(content)
             os.replace(candidate, target)
-    return pin == _snapshot(base / "vrfkit_tools")[0]
+    return contents == _contents(base / "vrfkit_tools")
 
 
 def check_shims(*, root=None) -> bool:
@@ -241,9 +255,11 @@ def register(subparsers):
 
 
 def bridge_main(name: str, *, verify, sources, argv=None) -> int:
+    from ..core.errors import UsageError
     from ..extract import write_view
+    from . import _Parser
 
-    cli = argparse.ArgumentParser(prog="extract_" + name, allow_abbrev=False)
+    cli = _Parser(prog="extract_" + name, allow_abbrev=False)
     directory = name in DIRECTORIES
     cli.add_argument("--export-dir" if directory else "--export", dest="root", type=Path, required=True)
     cli.add_argument("--out-dir" if directory else "--out", dest="out", type=Path, required=True)
@@ -252,11 +268,16 @@ def bridge_main(name: str, *, verify, sources, argv=None) -> int:
     for key, allowed in OPTIONS.items():
         if name in allowed:
             cli.add_argument("--" + key.replace("_", "-"), action="store_true")
-    args = vars(cli.parse_args(argv))
+    try:
+        args = vars(cli.parse_args(argv))
+    except UsageError:
+        print(f"{cli.prog}: invalid arguments", file=sys.stderr)
+        return 2
     try:
         result = write_view(**args, view=name, _verify=verify, _sources=sources)
         verify()
         return 1 if result.problems else 0
-    except (OSError, ImportError, LookupError, ValueError, TypeError, ArithmeticError, RecursionError) as exc:
+    except (OSError, ImportError, LookupError, ValueError, TypeError, ArithmeticError,
+            RecursionError, AttributeError, EOFError, MemoryError) as exc:
         print(f"FAILED: {name} rejected input or output ({type(exc).__name__})", file=sys.stderr)
         return 1

@@ -71,7 +71,15 @@ class ProvenanceTests(unittest.TestCase):
         (directory / "unused.pyc").write_bytes(b"stale")
         self.assertTrue(check_shims(root=self.copy))
         typed("ability_lineage", source=self.root, package=self.copy,
-              probe="assert bridge._DATA['__init__.py'] is not None")
+              probe="""
+assert bridge._DATA["__init__.py"] is not None
+try:
+    bridge._DATA["__init__.py"] = b""
+except TypeError:
+    pass
+else:
+    raise AssertionError("mutable snapshot")
+""")
         (directory / "unused.py").write_text("raise SystemExit(13)\n", encoding="utf-8")
         with self.assertRaises(ValueError):
             check_shims(root=self.copy)
