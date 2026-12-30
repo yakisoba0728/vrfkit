@@ -7,7 +7,12 @@ mod projections;
 
 use super::fixtures::{EVENT, NAME, populated, read, replay};
 use serde_json::Value;
-use std::{fs, path::Path, process::ExitCode};
+use std::{
+    fs,
+    io::{Seek, Write},
+    path::Path,
+    process::ExitCode,
+};
 use vrf_container::{ChunkIter, ChunkType, parse_event_chunk, preamble};
 use vrf_engine::{ReadOptions, ReplayEvent, ReplayReader};
 use vrf_testkit::{Header, Info, Replay, TestDir, chunk, frame::Frame, replay_info};
@@ -223,6 +228,9 @@ fn sweep(base_mask: u8) {
     let mut total = 0;
     for (fixture, (mut data, start)) in bases.into_iter().enumerate() {
         assert!(read(&data).is_ok());
+        // All edits preserve the size. Keep this writer open and let each
+        // command independently open the complete file for its own read.
+        let mut file = fs::File::create(&path).unwrap();
         let mut offsets = Vec::from_iter(start..start + 32);
         for i in 0..32 {
             let index = (data.len() - 32) * i / 32;
@@ -235,7 +243,8 @@ fn sweep(base_mask: u8) {
             for bit in 0..8 {
                 let mask = base_mask.rotate_left(bit);
                 data[offset] ^= mask;
-                fs::write(&path, &data).unwrap();
+                file.rewind().unwrap();
+                file.write_all(&data).unwrap();
                 let summary = reader.read(&data, &mut |_: ReplayEvent<'_>| Ok::<_, ()>(()));
                 let result = reader.validate(&data);
                 let inspected = preamble(&data).is_ok_and(|pre| {

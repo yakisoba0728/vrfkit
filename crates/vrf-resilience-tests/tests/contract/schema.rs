@@ -71,17 +71,22 @@ fn cyclic_outers_stop_before_repeating_a_guid_in_both_namespaces() {
     // The walk crosses the short-chain boundary at 16. A missing outer
     // and a back edge must both terminate without hiding a valid prefix.
     for length in [1, 2, 15, 16, 17, 32, 257] {
+        let mut snapshot = Snapshot {
+            guids: (1..=length).map(|id| Guid::new(id, id + 1, "G")).collect(),
+            groups: vec![],
+        };
+        let mut frame = Frame::new(0.);
+        frame.schema(&snapshot);
         for link in 1..=length + 1 {
-            let snapshot = Snapshot {
-                guids: (1..=length)
-                    .map(|id| Guid::new(id, if id == length { link } else { id + 1 }, "G"))
-                    .collect(),
-                groups: vec![],
-            };
+            // Only the closing edge varies. Both readers still rebuild their
+            // registries from the complete wire form on every iteration.
+            let last = snapshot.guids.last_mut().unwrap();
+            last.outer = link;
+            *frame.guids.last_mut().unwrap() = last.export(None);
             let mut main = Registry::new();
-            let frame = Frame::new(0.).schema(&snapshot).encode();
+            let bytes = frame.encode();
             assert_eq!(
-                main.apply(&mut Cursor::new(&frame[8..]))
+                main.apply(&mut Cursor::new(&bytes[8..]))
                     .unwrap()
                     .guid_exports,
                 length
