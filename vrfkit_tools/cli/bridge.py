@@ -28,7 +28,7 @@ SHIMS = tuple(name + ".py" for name in MODULES)
 REPO = Path(__file__).resolve().parents[2]
 
 
-def _contents(package):
+def _contents(package, expected=None):
     """Read every regular source with portable names and reject links at each level."""
     contents = {}
     pending = [(os.fspath(package), "")]
@@ -54,7 +54,26 @@ def _contents(package):
         if suffix in {".pyc", ".pyo", ".so", ".pyd", ".dll", ".dylib"}:
             raise ValueError("unexpected compiled package artifact")
         with open(path, "rb") as stream:
-            contents[relative] = stream.read()
+            if expected is None:
+                contents[relative] = stream.read()
+                continue
+            pinned = expected.get(relative)
+            if pinned is None or len(pinned) != info.st_size:
+                raise ValueError("adapter or package changed")
+            # Recheck every byte. Bound the extra copy for large package data.
+            block_size = 256 * 1024
+            if len(pinned) < block_size:
+                if stream.read(len(pinned) + 1) != pinned:
+                    raise ValueError("adapter or package changed")
+            else:
+                offset = 0
+                while block := stream.read(block_size):
+                    if not pinned.startswith(block, offset):
+                        raise ValueError("adapter or package changed")
+                    offset += len(block)
+                if offset != len(pinned):
+                    raise ValueError("adapter or package changed")
+            contents[relative] = pinned
     return contents
 
 
@@ -112,7 +131,7 @@ def _check_file():
 def _verify():
     # The immutable snapshot was pinned before import. Compare every file
     # and byte again, including package data that has never been imported.
-    if _check_file() != _SELF or _contents(_PACKAGE) != _DATA:
+    if _check_file() != _SELF or _contents(_PACKAGE, _DATA) != _DATA:
         raise ValueError("adapter or package changed")
 
 

@@ -120,6 +120,27 @@ bridge.build(root)
         self.assertIn(b"adapter or package changed", proc.stderr)
         self.assertTrue((self.package / "added").exists())
 
+    def test_recheck_validates_later_blocks_and_exact_length_of_unimported_data(self):
+        self.isolate()
+        entry = self.package / "contracts" / "synthetic.bin"
+        entry.write_bytes(b"a" * (512 * 1024) + b"end")
+        self.assertTrue(sync_shims(root=self.copy, write=True))
+        typed("ability_lineage", source=self.root, package=self.copy, probe="""
+entry = bridge._PACKAGE / "contracts" / "synthetic.bin"
+original = entry.read_bytes()
+for changed in (original[:-3] + b"new", original[:-1], original + b"x"):
+    bridge._verify()
+    entry.write_bytes(changed)
+    try:
+        bridge._verify()
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("accepted a changed package file")
+    entry.write_bytes(original)
+bridge._verify()
+""")
+
     def test_cli_rechecks_template_before_commit(self):
         self.isolate()
         proc = typed("extract_match_observations", source=self.root, package=self.copy, expect_failure=True, probe="""

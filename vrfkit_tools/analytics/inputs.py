@@ -199,8 +199,8 @@ def load_match(
     """Load gameplay, compact match JSON, or a report with its required companions.
 
     Analysis and tactical metrics verify the core report against its receipt.
-    Only analysis adds session companions. Cards can use sparse summaries and
-    table export can consume old reports without receipts.
+    Analysis also reads session companions. Cards can use sparse summaries and
+    table export can read older reports and their companions without receipts.
     """
     require(profile in (None, "gameplay", "report") and purpose in ("analysis", "tactical", "card", "tables"))
     requested = InputKind(kind)

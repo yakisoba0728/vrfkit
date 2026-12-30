@@ -9,7 +9,6 @@ from itertools import repeat
 from pathlib import Path
 from typing import Any
 
-from . import atomic_io
 from .errors import InvalidInput, MissingDependency, require
 from .json_io import PathArg
 
@@ -24,6 +23,8 @@ def parquet() -> Any:
 
 @contextmanager
 def table(source: PathArg, *, required: Sequence[str] = ()) -> Iterator[Any]:
+    from . import atomic_io
+
     path = Path(source)
     require(atomic_io.is_file(path) and not atomic_io.is_link(path), "expected regular table")
     reader = parquet()

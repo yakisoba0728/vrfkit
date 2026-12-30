@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import csv
-import subprocess
 import sys
 from collections.abc import Sequence
 from importlib import import_module
@@ -72,6 +70,9 @@ def _parser_for(command: str | None) -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    import csv
+    import subprocess
+
     route = None
     try:
         words = sys.argv[1:] if argv is None else argv

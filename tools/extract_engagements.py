@@ -14,13 +14,13 @@ from pathlib import Path
 import stat
 from types import MappingProxyType
 
-_PIN = "2667375870dc9d5ae258d980b217c8a3ab107172b16eb915ad8e3d5e718b4443"
-_ADAPTER = "fcf74911e1683130c60ba864ded09042f486e7f32eb69d1662c8b3ec05a98d6d"
+_PIN = "47d62c4a36476e80ab94d8684713fe5201ea0a2c966f17f08ef64cf30b11c676"
+_ADAPTER = "ab56c831502439cf22a964684bbacd58e557dcf082fd24231c75ee35e4e9a673"
 _FILE = Path(__file__).absolute()
 _PACKAGE = _FILE.parents[1] / "vrfkit_tools"
 
 
-def _contents(package):
+def _contents(package, expected=None):
     """Read every regular source with portable names and reject links at each level."""
     contents = {}
     pending = [(os.fspath(package), "")]
@@ -46,7 +46,26 @@ def _contents(package):
         if suffix in {".pyc", ".pyo", ".so", ".pyd", ".dll", ".dylib"}:
             raise ValueError("unexpected compiled package artifact")
         with open(path, "rb") as stream:
-            contents[relative] = stream.read()
+            if expected is None:
+                contents[relative] = stream.read()
+                continue
+            pinned = expected.get(relative)
+            if pinned is None or len(pinned) != info.st_size:
+                raise ValueError("adapter or package changed")
+            # Recheck every byte. Bound the extra copy for large package data.
+            block_size = 256 * 1024
+            if len(pinned) < block_size:
+                if stream.read(len(pinned) + 1) != pinned:
+                    raise ValueError("adapter or package changed")
+            else:
+                offset = 0
+                while block := stream.read(block_size):
+                    if not pinned.startswith(block, offset):
+                        raise ValueError("adapter or package changed")
+                    offset += len(block)
+                if offset != len(pinned):
+                    raise ValueError("adapter or package changed")
+            contents[relative] = pinned
     return contents
 
 def _snapshot(package):
@@ -78,7 +97,7 @@ def _check_file():
 def _verify():
     # The immutable snapshot was pinned before import. Compare every file
     # and byte again, including package data that has never been imported.
-    if _check_file() != _SELF or _contents(_PACKAGE) != _DATA:
+    if _check_file() != _SELF or _contents(_PACKAGE, _DATA) != _DATA:
         raise ValueError("adapter or package changed")
 
 
