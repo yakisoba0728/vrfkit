@@ -124,6 +124,28 @@ def select(rows, *keys):
     return [tuple(row[k] for k in keys) for row in rows]
 
 
+def damage_sources(source, clocks):
+    """Keep the physical pawn and damage type independent of credited kills."""
+    fields = pq.read_table(source / "fields.parquet").to_pylist()
+    links = [row for row in fields if row["actor_net_guid"] in (20, 40, 60)
+             and row["field_name"] in ("Owner", "Instigator", "PlayerState")]
+    require(select(links, "actor_net_guid", "field_name", "value_i64") == [
+        (40, "PlayerState", 20), (40, "Owner", 4), (20, "Owner", 4),
+        (60, "Owner", 4), (60, "Instigator", 40), (60, "PlayerState", 20),
+    ], "controlled pawn ownership")
+    require(all(row["bit_count"] == 8 and row["raw_bits"] == bytes([2 * row["value_i64"]])
+                for row in links), "packed control references")
+
+    def damage(key):
+        return [(row["time_ms"], row["value_i64"]) for row in fields
+                if row["field_name"] == "MulticastNotifyDamage_Point." + key]
+
+    pawns = [46] * 5 + [60, 50, 40, 44, 42, 42, 42]
+    require(damage("EventInstigatorPawn") == list(zip(clocks, pawns, strict=True)), "physical damage source")
+    expected = [(t, 507 if i < 5 or i == 8 else 503) for i, t in enumerate(clocks)]
+    require(damage("DamageType") == expected, "fall damage type")
+
+
 def projectile_evidence(source):
     """Cross-check the array parent, projected children and a single changed cell."""
     refused, counts = ability_arrays.check_export(source, True, require_blind_shape=True)
@@ -134,6 +156,21 @@ def projectile_evidence(source):
 
     def fields(name):
         return [row for row in rows if row["field_name"] == name]
+
+    actors = pq.read_table(source / "actors.parquet").to_pylist()
+    smoke = [r for r in actors if r["actor_net_guid"] in (88, 90)]
+    require(select(smoke, "actor_net_guid", "event", "time_ms", "spawn_x") == [
+        (88, "open", 8000, 0), (90, "open", 9300, 300),
+        (88, "close", 9400, None), (90, "close", 10750, None),
+    ], "smoke projectile and zone lifetimes")
+    owners = [r for r in fields("Owner") if r["actor_net_guid"] in (86, 88, 90)]
+    require(select(owners, "actor_net_guid", "value_i64") == [(86, 84), (88, 86), (90, 88)],
+            "item, projectile and zone ownership")
+    flight = [r for r in rows if r["actor_net_guid"] == 88 and r["field_name"] in
+              ("ReplicatedMovement", "MulticastStopProjectile")]
+    require(select(flight, "time_ms", "field_name")
+            == [(t, "ReplicatedMovement") for t in (8000, 8100, 8200, 8300)]
+            + [(8300, "MulticastStopProjectile")], "same-clock motion and stop")
 
     parent, = fields(path_field)
     forecast = ability_arrays.projectile_path(parent)
@@ -210,8 +247,9 @@ def domain_views(case, source):
                          assist_reports=1, credit_conflicts=1)
         streams("engagements", contacts=12, assist_entries=6, assist_type_disagreements=1)
         deaths = lines(combat, "deaths")
-        require([row["time_ms"] for row in deaths]
-                == [3000, 4050, 5051, 5950, 6949, 7500, 8000, 8500, 9000, 9500, 9990, 10010], "contact clocks")
+        clocks = [3000, 4050, 5051, 5950, 6949, 7500, 8000, 8500, 9000, 9500, 9990, 10010]
+        require([row["time_ms"] for row in deaths] == clocks, "contact clocks")
+        damage_sources(source, clocks)
         for i, row in enumerate(deaths):
             dealer = ([20] * 6 + [30, 20] + [22] * 4)[i]
             require(row["damager_player_state_net_guid"] == dealer
