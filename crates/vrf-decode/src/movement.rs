@@ -161,14 +161,14 @@ impl RpcDecodeReport {
         reader: &mut Cursor<'_>,
         mut emit: impl FnMut(MovementMove, MovementContext),
     ) -> Self {
-        Batch::run::<false>(reader, |raw, context| emit(raw.movement, context))
+        Batch::<_, true, false>::run(reader, |raw, context| emit(raw.movement, context))
     }
 
     pub fn decode_raw(
         reader: &mut Cursor<'_>,
         emit: impl FnMut(MovementMoveRaw, MovementContext),
     ) -> Self {
-        Batch::run::<true>(reader, emit)
+        Batch::<_, true, true>::run(reader, emit)
     }
 }
 
@@ -181,7 +181,7 @@ pub fn decode(
 ) -> RpcDecodeReport {
     let reader = &mut input.cursor();
     match mode {
-        MovementMode::Counts => RpcDecodeReport::decode(reader, |_, _| {}),
+        MovementMode::Counts => Batch::<_, false, false>::run(reader, |_, _| {}),
         MovementMode::Rows => RpcDecodeReport::decode(reader, |m, at| emit(m, at, None)),
         MovementMode::RowsWithWire => {
             RpcDecodeReport::decode_raw(reader, |raw, at| emit(raw.movement, at, Some(raw.wire)))
@@ -210,18 +210,20 @@ pub fn decode_movement_rpc_raw(
     RpcDecodeReport::decode_raw(reader, emit).into_result()
 }
 
-struct Batch<F> {
+struct Batch<F, const ROWS: bool, const WIRE: bool> {
     counts: RpcDecodeResult,
     emit: F,
 }
 
-impl<F: FnMut(MovementMoveRaw, MovementContext)> Batch<F> {
-    fn run<const WIRE: bool>(input: &mut Cursor<'_>, emit: F) -> RpcDecodeReport {
+impl<F: FnMut(MovementMoveRaw, MovementContext), const ROWS: bool, const WIRE: bool>
+    Batch<F, ROWS, WIRE>
+{
+    fn run(input: &mut Cursor<'_>, emit: F) -> RpcDecodeReport {
         let mut batch = Self {
             counts: RpcDecodeResult::default(),
             emit,
         };
-        let failure = batch.walk::<WIRE>(input).err();
+        let failure = batch.walk(input).err();
         RpcDecodeReport {
             counts: batch.counts,
             failure,
@@ -233,7 +235,7 @@ impl<F: FnMut(MovementMoveRaw, MovementContext)> Batch<F> {
         self.counts.skipped_property_bits += u64::from(bits);
     }
 
-    fn walk<const WIRE: bool>(&mut self, input: &mut Cursor<'_>) -> Result<(), MovementError> {
+    fn walk(&mut self, input: &mut Cursor<'_>) -> Result<(), MovementError> {
         if input.at_end() {
             return Ok(());
         }
@@ -250,7 +252,7 @@ impl<F: FnMut(MovementMoveRaw, MovementContext)> Batch<F> {
                 1 => {
                     // Capacity overflow aborts the RPC. A damaged index or member
                     // only abandons the rest of this one bounded array.
-                    match self.edits::<WIRE>(body.cursor(), ordinal) {
+                    match self.edits(body.cursor(), ordinal) {
                         Err(MovementError::Bit(_)) => self.counts.error_count += 1,
                         result => result?,
                     }
@@ -263,11 +265,7 @@ impl<F: FnMut(MovementMoveRaw, MovementContext)> Batch<F> {
         Ok(())
     }
 
-    fn edits<const WIRE: bool>(
-        &mut self,
-        mut input: Cursor<'_>,
-        array_ordinal: u32,
-    ) -> Result<(), MovementError> {
+    fn edits(&mut self, mut input: Cursor<'_>, array_ordinal: u32) -> Result<(), MovementError> {
         let capacity = input.packed()?;
         if capacity > 256 {
             return Err(MovementError::TooManyUpdates(capacity));
@@ -287,14 +285,14 @@ impl<F: FnMut(MovementMoveRaw, MovementContext)> Batch<F> {
                 break;
             }
             at.update_index = index - 1;
-            self.members::<WIRE>(&mut input, at, guid)?;
+            self.members(&mut input, at, guid)?;
             at.update_ordinal += 1;
         }
         self.counts.error_count += 1;
         Ok(())
     }
 
-    fn members<const WIRE: bool>(
+    fn members(
         &mut self,
         input: &mut Cursor<'_>,
         mut at: MovementContext,
@@ -316,7 +314,7 @@ impl<F: FnMut(MovementMoveRaw, MovementContext)> Batch<F> {
                         self.counts.error_count += 1;
                     } else {
                         self.counts.component_streams += 1;
-                        if self.component::<WIRE>(body.cursor(), guid, at).is_ok() {
+                        if self.component(body.cursor(), guid, at).is_ok() {
                             self.counts.component_complete += 1;
                         } else {
                             self.counts.component_errors += 1;
@@ -324,6 +322,13 @@ impl<F: FnMut(MovementMoveRaw, MovementContext)> Batch<F> {
                         }
                     }
                     at.component_ordinal += 1;
+                    // The component usually closes the edit. Leave any
+                    // longer terminator or following member to the parser.
+                    let mut end = input.clone();
+                    if end.read_u8() == Ok(0) {
+                        *input = end;
+                        break;
+                    }
                 }
                 _ => self.unknown(width),
             }
@@ -334,7 +339,7 @@ impl<F: FnMut(MovementMoveRaw, MovementContext)> Batch<F> {
 
 /// The common leading edit has one-byte packed fields followed by a GUID.
 /// Look ahead without consuming a long index or an unusual first property.
-#[inline]
+#[inline(always)]
 fn edit_prefix(input: &mut Cursor<'_>, capacity: u32) -> Result<(u32, u32), Fault> {
     let mut probe = input.clone();
     if let Ok(word) = probe.read_bits(56) {

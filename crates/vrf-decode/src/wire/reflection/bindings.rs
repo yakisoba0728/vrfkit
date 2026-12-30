@@ -10,9 +10,10 @@ use crate::{
     replicated::{self, delta, value},
     wire::Packet,
 };
+use std::fmt;
 use vrf_data::{
     Catalog, DeclarationKey as Key, DeclarationKind as K, enums,
-    reflection::{Bindings, Layout, LiveBinding},
+    reflection::{ANALYTICS, ARRAYS, Bindings, Layout, LiveBinding, PROPERTIES},
 };
 use vrf_records::{FieldDeclaration, FieldRecord, FieldValue, NetFieldExportGroup, PacketSchema};
 
@@ -28,6 +29,20 @@ pub struct ArrayUpdate {
     pub delta: Delta,
 }
 
+// Compare the canonical projection as it is written. A mismatch can stop
+// formatting even a nested text tree without allocating a second string.
+fn projected(text: &str, value: impl fmt::Display) -> bool {
+    struct Remaining<'a>(&'a str);
+    impl fmt::Write for Remaining<'_> {
+        fn write_str(&mut self, part: &str) -> fmt::Result {
+            self.0 = self.0.strip_prefix(part).ok_or(fmt::Error)?;
+            Ok(())
+        }
+    }
+    let mut remaining = Remaining(text);
+    fmt::write(&mut remaining, format_args!("{value}")).is_ok() && remaining.0.is_empty()
+}
+
 pub(super) fn consistent(field: &FieldValue, value: &Value) -> bool {
     use FieldValue as F;
     match (field, value) {
@@ -40,13 +55,13 @@ pub(super) fn consistent(field: &FieldValue, value: &Value) -> bool {
         (F::F64(x), Value::F64(v)) => x.to_bits() == v.to_bits(),
         (F::F64(x), Value::F32(v)) => x.to_bits() == f64::from(*v).to_bits(),
         (F::Str(x), Value::String(v)) => x == v,
-        (F::Str(x), Value::Vector(v)) => x == &v.to_string(),
-        (F::Str(x), Value::Rotation(v)) => x == &v.to_string(),
-        (F::Str(x), Value::Text(v)) => x == &v.to_json(),
+        (F::Str(x), Value::Vector(v)) => projected(x, v),
+        (F::Str(x), Value::Rotation(v)) => projected(x, v),
+        (F::Str(x), Value::Text(v)) => projected(x, v),
         (F::Str(x), Value::Name(name)) => match name {
-            Name::Index(i) => x == &i.to_string(),
+            Name::Index(i) => projected(x, i),
             Name::Inline { text, number: 0 } => x == text,
-            Name::Inline { text, number } => x == &format!("{text}_{}", number - 1),
+            Name::Inline { text, number } => projected(x, format_args!("{text}_{}", number - 1)),
         },
         _ => false,
     }
@@ -59,13 +74,19 @@ pub(in crate::wire) fn live<'a>(
     checksum: u32,
 ) -> Option<LiveBinding<'a>> {
     let path = row.group_path.as_ref();
-    let slots = schema.slot_count(path)?;
+    let group = schema.group(path)?;
     let parameter = field.group_path != path;
     let kind = if parameter { K::Parameter } else { K::Property };
     let physical = Key::new(field.group_path, field.name, field.handle, checksum, kind)?;
     let (receiver, parameter) = if parameter {
-        let (function, crc) = schema.field(path, row.handle)?;
-        let outer = Key::new(path, function, row.handle, crc, K::Function)?;
+        let function = group.get_field(row.handle)?;
+        let outer = Key::new(
+            path,
+            &function.name,
+            row.handle,
+            function.compatible_checksum,
+            K::Function,
+        )?;
         (
             outer,
             Some((physical, schema.slot_count(field.group_path)?)),
@@ -75,7 +96,7 @@ pub(in crate::wire) fn live<'a>(
     };
     Some(LiveBinding {
         receiver,
-        slots,
+        slots: group.len(),
         parameter,
         row_name: row.field_name.as_deref()?,
         actor: row.actor_net_guid,
@@ -86,6 +107,36 @@ pub(in crate::wire) fn live<'a>(
 fn counter(schema: PacketSchema<'_>, b: &Binding) -> bool {
     b.counter()
         .is_none_or(|key| schema.field(key.group(), key.handle()) == Some((key.name(), key.crc())))
+}
+
+// Most packet fields have no reflection descriptor. A 1 KiB filter per
+// catalog avoids searching both ends of an empty range. A hit never
+// authorizes a field: collisions still go through the full catalog checks.
+struct Checksums([u64; 128]);
+
+impl Checksums {
+    const fn new(rows: &[Binding]) -> Self {
+        let mut words = [0; 128];
+        let mut i = 0;
+        while i < rows.len() {
+            let crc = rows[i].compatible_checksum;
+            words[(crc >> 6) as usize & 127] |= 1u64 << (crc & 63);
+            i += 1;
+        }
+        Self(words)
+    }
+
+    fn possible(table: Bindings, crc: u32) -> bool {
+        static SCALAR: Checksums = Checksums::new(PROPERTIES);
+        static ARRAY: Checksums = Checksums::new(ARRAYS);
+        static METRIC: Checksums = Checksums::new(ANALYTICS);
+        let filter = match table {
+            Bindings::Properties => &SCALAR,
+            Bindings::Arrays => &ARRAY,
+            Bindings::Analytics => &METRIC,
+        };
+        filter.0[(crc >> 6) as usize & 127] & (1u64 << (crc & 63)) != 0
+    }
 }
 
 impl Decoder {
@@ -104,17 +155,23 @@ impl Decoder {
         scope: Scope,
     ) -> Option<Result<&'static Binding>> {
         let crc = row.compatible_checksum?;
-        if table.by_checksum(crc).len() == 0 {
+        if !Checksums::possible(table, crc) {
             return None;
         }
-        if table.by_receiver(crc, &row.group_path).len() == 0 {
-            return Some(Err(Error::Scope));
+        let candidates = table.by_receiver(crc, &row.group_path);
+        if candidates.len() == 0 {
+            return table.by_checksum(crc).next().map(|_| Err(Error::Scope));
         }
         let Some(field) = schema.declaration(row) else {
             return Some(Err(Error::Declaration));
         };
-        let binding = live(schema, row, field, crc)
-            .and_then(|context| self.catalog(scope).resolve(table, context));
+        let catalog = self.catalog(scope);
+        let binding = live(schema, row, field, crc).and_then(|context| {
+            let mut matching =
+                candidates.filter(|b| catalog.admits(b.coverage) && b.matches_live(context));
+            let first = matching.next()?;
+            matching.next().is_none().then_some(first)
+        });
         Some(binding.ok_or(Error::Scope))
     }
 

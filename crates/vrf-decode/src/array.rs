@@ -389,8 +389,15 @@ impl Walk<'_, '_> {
             }
             edits += 1;
             self.stats.elements_decoded += 1;
-            if self.objects.is_none() {
-                write!(self.rows.path, "[{index}]").expect("string output");
+            if self.objects.is_none() && self.remaining.is_some() {
+                let path = &mut self.rows.path;
+                if index < 10 {
+                    path.push('[');
+                    path.push(char::from(b'0' + index as u8));
+                    path.push(']');
+                } else {
+                    write!(path, "[{index}]").expect("string output");
+                }
             }
             self.fields::<UNIQUE>(r, index, schema, depth)?;
             self.rows.path.truncate(prefix);
@@ -413,20 +420,44 @@ impl Walk<'_, '_> {
         schema: Option<&ArrayFieldSchema>,
         depth: u32,
     ) -> Result<(), Stop> {
-        let mut seen = SmallVec::<[u32; 128]>::new();
+        // Common slots need one bit each. Keep sparse, arbitrarily large
+        // handles bounded by the field count, never by their numeric value.
+        let mut low = 0u64;
+        let mut high = SmallVec::<[u32; MAX_FIELDS_PER_ELEMENT as usize]>::new();
         let mut first = true;
         let mut n = 0;
-        while let Some(handle) = self.next(r, n == MAX_FIELDS_PER_ELEMENT)? {
-            let bits = self.key(r)?;
+        loop {
+            let limit = n == MAX_FIELDS_PER_ELEMENT;
+            let (handle, bits) = if limit || matches!(self.mode, Mode::Check(_)) {
+                // At the limit a nonzero handle belongs to the raw tail.
+                // Checked walks also require minimal encodings for both keys.
+                let Some(handle) = self.next(r, limit)? else {
+                    break;
+                };
+                (handle, self.key(r)?)
+            } else {
+                if r.at_end() {
+                    return Err(Stop::Implicit);
+                }
+                let Some(header) = r.read_packed_field_header().map_err(|_| Stop::Malformed)?
+                else {
+                    break;
+                };
+                header
+            };
             let span = r.take(bits.into()).map_err(|_| Stop::Malformed)?;
             n += 1;
             if UNIQUE {
-                if seen.last().is_none_or(|&h| h < handle) {
-                    seen.push(handle);
+                if handle < 64 {
+                    let bit = 1u64 << handle;
+                    self.refused |= low & bit != 0;
+                    low |= bit;
+                } else if high.last().is_none_or(|&h| h < handle) {
+                    high.push(handle);
                 } else {
-                    match seen.binary_search(&handle) {
+                    match high.binary_search(&handle) {
                         Ok(_) => self.refused = true,
-                        Err(at) => seen.insert(at, handle),
+                        Err(at) => high.insert(at, handle),
                     }
                 }
             }
@@ -460,8 +491,21 @@ impl Walk<'_, '_> {
         schema: Option<&ArrayFieldSchema>,
         depth: u32,
     ) {
-        let nested = schema.and_then(|s| s.nested(handle));
-        let schema_name = schema.and_then(|s| s.name(handle));
+        // Checked callbacks need the catalog label even if a live name
+        // overrides it. Other walks can skip the leaf lookup on a hit.
+        let (nested, schema_name, label) =
+            match schema.and_then(|s| s.arrays.iter().find(|a| a.0 == handle)) {
+                Some(&(_, name, child)) => (Some(child), Some(name), Some(name)),
+                None => {
+                    let declared = self.declared.get(handle as usize).copied().flatten();
+                    let name = if declared.is_none() || matches!(self.mode, Mode::Check(_)) {
+                        schema.and_then(|s| s.leaves.iter().find(|a| a.0 == handle).map(|a| a.1))
+                    } else {
+                        None
+                    };
+                    (None, name, declared.or(name))
+                }
+            };
         if let Mode::Check(accept) = &mut self.mode {
             if !accept(ArrayMember {
                 depth,
@@ -491,15 +535,6 @@ impl Walk<'_, '_> {
             }
             return;
         }
-        let label = if nested.is_some() {
-            schema_name
-        } else {
-            self.declared
-                .get(handle as usize)
-                .copied()
-                .flatten()
-                .or(schema_name)
-        };
         let path = &mut self.rows.path;
         let prefix = path.len();
         let minimum = prefix

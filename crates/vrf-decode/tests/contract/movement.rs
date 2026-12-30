@@ -143,6 +143,72 @@ fn markers_wrap_while_positions_count_physical_occurrences() {
 }
 
 #[test]
+fn counts_check_both_vector_windows_including_nonfinite_projections() {
+    let vectors = [
+        Vector::Packed {
+            components: [0, -1, 0],
+            scaled: false,
+        },
+        Vector::Packed {
+            components: [1 << 61, -3, 1],
+            scaled: true,
+        },
+        Vector::Double([0., 0., f64::MAX]),
+        Vector::Float([0., f32::INFINITY, 0.]),
+    ];
+    for (i, position) in vectors.into_iter().enumerate() {
+        for (j, value) in vectors.into_iter().enumerate() {
+            let m = Move {
+                position,
+                variant: Variant::Velocity { flag: true, value },
+                ..sample()
+            };
+            let bits = rpc(1, &[(0, Update::new(4, [sample(), m]))], None);
+            let (report, rows) = walk(&bits);
+            let (bytes, n) = bits.finish();
+            let counts = movement::decode(
+                BitSpan::with_bit_len(&bytes, n.into()).unwrap(),
+                MovementMode::Counts,
+                |_, _, _| panic!("unexpected row"),
+            );
+            assert_eq!(counts, report);
+            assert_eq!(rows.len(), if i < 2 && j < 2 { 2 } else { 1 });
+        }
+    }
+}
+
+#[test]
+fn every_footer_cut_keeps_the_move_and_only_complete_headers() {
+    let update = Update::new(4, [sample()]);
+    let component = update.component();
+    let unused = *component.finish().0.last().unwrap() as usize;
+    let body = &component[32..component.len() - 8 - unused];
+    for footer in 0..=35 {
+        let n = body.len() - 35 + footer;
+        let size = n.div_ceil(8);
+        let pad = size * 8 - n;
+        let mut truncated = BitBuf::new();
+        truncated
+            .i32(size as i32)
+            .extend_bits(&body[..n])
+            .repeat(true, pad)
+            .u8(pad as u8);
+        let fields = vec![(2, uint(4, 32)), (3, truncated)];
+        let (report, rows) = walk(&layout(&[(1, array(1, &[(0, fields)]))]));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            report.counts.component_input_headers,
+            u32::from(footer >= 27)
+        );
+        assert_eq!(
+            report.counts.component_discrepancy_headers,
+            u32::from(footer == 35)
+        );
+        assert_eq!(report.requires_raw(), !matches!(footer, 27 | 35));
+    }
+}
+
+#[test]
 fn native_envelope_distinguishes_unused_bits_from_trailing_bodies() {
     let mut edit = Update::new(4, [sample()]);
     let mut good = edit.component();

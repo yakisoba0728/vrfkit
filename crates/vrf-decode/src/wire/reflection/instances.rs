@@ -50,9 +50,12 @@ fn registered(
 }
 
 fn declared(schema: PacketSchema<'_>, group: &str, fields: &[(u32, &str, u32)]) -> bool {
-    fields
-        .iter()
-        .all(|&(h, name, crc)| schema.field(group, h) == Some((name, crc)))
+    let owner = schema.group(group);
+    fields.iter().all(|&(h, name, crc)| {
+        owner
+            .and_then(|g| g.get_field(h))
+            .is_some_and(|f| f.name == name && f.compatible_checksum == crc)
+    })
 }
 
 fn member_error(error: crate::replicated::Error) -> Error {

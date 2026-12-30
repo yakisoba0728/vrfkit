@@ -25,6 +25,37 @@ fn decoded(ty: T, bits: &BitBuf) -> Result<V, DecodeError> {
 }
 
 #[test]
+fn validation_agrees_with_decoding_at_fixed_width_boundaries() {
+    for &(ty, width) in &[
+        (T::Bool, 1),
+        (T::Byte, 8),
+        (T::EnumByte, 8),
+        (T::EnumRemainingBits, 32),
+        (T::Int32, 32),
+        (T::UInt32, 32),
+        (T::Float, 32),
+        (T::Int64, 64),
+        (T::UInt64, 64),
+        (T::Double, 64),
+        (T::Guid, 128),
+        (T::VectorFloat, 96),
+        (T::VectorDouble, 192),
+        (T::VectorNetQuantizeNormal, 48),
+        (T::Transform, 320),
+    ] {
+        for n in [0, 1, width - 1, width, width + 1] {
+            for byte in [0, 0xff, 0x55] {
+                let data = [byte; 42];
+                let mut reader = Cursor::with_bit_len(&data, n + 5).unwrap();
+                reader.skip_bits(5).unwrap();
+                let decoded = d::decode_span(ty, reader.remaining_span()).map(drop);
+                assert_eq!(d::validate_field_reader(ty, reader), decoded, "{ty:?} {n}");
+            }
+        }
+    }
+}
+
+#[test]
 fn enums_words_strings_and_objects_consume_their_whole_window() {
     for n in 0..=40 {
         let data = vec![true; n];
