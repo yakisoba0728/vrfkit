@@ -4,10 +4,10 @@ from __future__ import annotations
 import math
 from bisect import bisect_left
 from collections import defaultdict
-from typing import NamedTuple
 from pathlib import Path
+from typing import NamedTuple
 
-from ..core.domain_lifetimes import channel_matches as matches_channel, lifetime_index
+from ..core.domain_lifetimes import channel_matches as matches_channel, lifetime_index as lifetime_index
 from ..wire import ACTOR_COORDINATES, InputError, is_u32, require_u32_keys
 from .reader import Export, match_labels, projected_file, u32_column
 from .registry import scoped_guids

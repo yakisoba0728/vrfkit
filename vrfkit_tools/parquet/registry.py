@@ -93,24 +93,24 @@ def checkpoint_members(source, labels, *, allow_missing_checksum=False, strict=F
         required.add("path_name_index")
     if not allow_missing_checksum:
         required.add("compatible_checksum")
+
+    def numbers(batch, key):
+        return u32_column(batch, key, source=table).to_numpy().tolist()
+
     for batch, names in _batches(source, table, columns, ("checkpoint_id", "rendered_name")):
         if not required <= names:
             raise InputError("incomplete checkpoint member")
-
-        def numbers(key):
-            return u32_column(batch, key, source=table).to_numpy().tolist()
-
-        scopes = numbers("checkpoint_index")
+        scopes = numbers(batch, "checkpoint_index")
         _labels(batch, scopes, labels)
         size = len(batch)
-        parents, handles = numbers(parent), numbers("handle")
+        parents, handles = numbers(batch, parent), numbers(batch, "handle")
         indices = repeat(None, size)
         if strict:
-            indices = parents if compact else numbers("path_name_index")
+            indices = parents if compact else numbers(batch, "path_name_index")
         elif "path_name_index" in names:
             indices = column_values(batch["path_name_index"])
-        slots = numbers("slot") if strict and "slot" in names else handles
-        checksums = numbers("compatible_checksum") if "compatible_checksum" in names else repeat(None, size)
+        slots = numbers(batch, "slot") if strict and "slot" in names else handles
+        checksums = numbers(batch, "compatible_checksum") if "compatible_checksum" in names else repeat(None, size)
         fields = column_values(batch["rendered_name"])
         if None in fields or (not strict and "" in fields):
             raise InputError("missing checkpoint member name")

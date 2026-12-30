@@ -53,6 +53,7 @@ COUNT_KEYS = (
 
 def invocations(source: Export, counts, *, spawns: PendingBodies | None = None):
     last, key, group = -2, None, []
+    members = set()
     keys = (*OBJECT_COORDINATES, "group_path", "field_name")
     projection = (*keys, "raw_bits", "bit_count", *VALUE_COLUMNS)
     labels = ("SpawnedCharacter",) if spawns is not None else ()
@@ -72,8 +73,7 @@ def invocations(source: Export, counts, *, spawns: PendingBodies | None = None):
             counts["repeated-parameter splits"] += int(key == origin and last + 1 == i)
             yield group
             group = []
-        if not group:
-            members = set()
+            members.clear()
         members.add(parameter)
         group.append((i, row))
         last, key = i, origin
