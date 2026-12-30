@@ -9,11 +9,11 @@ import unittest
 from tests.support.combat import GROUPS, REGISTRY, alarm, combat_export, damage
 from tests.support.evidence import actor, delta, export, field, packed, ref
 from tests.support.isolated import typed
-from tests.support.match import STATE, basic_export, declarations, observed
+from tests.support.match import CACHE, GAME, PAWN, STATE, basic_export, declarations, observed
 from vrfkit_tools.extract import write_view
 from vrfkit_tools.extract.combat import Combat
 from vrfkit_tools.extract.combat_evidence import build
-from vrfkit_tools.parquet import Export
+from vrfkit_tools.parquet import Export, life_stream
 from vrfkit_tools.parquet.combat_reports import GROUP, History, Patch, Write, apply
 from vrfkit_tools.parquet.roster import OWNER, Roster
 
@@ -24,6 +24,47 @@ class CombatTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.folder = Path(directory.name).resolve()
         self.root = self.folder / "input"
+
+    def test_only_a_decoded_return_for_the_dealer_clears_the_prior_death(self):
+        from tests.support import lives
+        from tests.support.armor import LIGHT
+
+        components = ((26, "Damageable", 8), (200, "ShieldDamageSection", 8),
+                      (202, "AttachedDamageSection", 30), (204, "HealthDamageSection", 8))
+        registry = REGISTRY + [dict(net_guid=n, path=label, outer_net_guid=a) for n, label, a in components]
+        first = damage(350, 351, Character=8, ChangedComponent=204, EventInstigatorPawn=14,
+                       DamagerPlayerState=12, KillCreditPlayerState=12, DamageCauser=14)
+        for row in first:
+            row.update(actor_net_guid=8, channel_index=4, object_net_guid=26)
+        events = [observed("characterDeath", 345, 14, 8), observed("characterDeath", 495, 8, 14)]
+        people = [actor(12, STATE), actor(14, PAWN), actor(30, LIGHT)]
+        invalid = lives.reset()
+        invalid[0]["compatible_checksum"] = 1
+        for name, (rows, extra), earlier in (
+            ("base", lives.down_call(point=False), True),
+            ("point", lives.down_call(point=True), True),
+            ("other", (lives.revive(target=12), {}), True),
+            ("invalid", (invalid, {}), True),
+            ("reset", (lives.reset(), {}), False),
+            ("resurrection", (lives.revive(), {}), False),
+        ):
+            with self.subTest(transition=name):
+                groups = {**GROUPS, **lives.GROUPS, **extra}
+                cache = GAME + CACHE
+                groups[cache] = {**GROUPS[cache], **lives.GROUPS[cache], **extra.get(cache, {})}
+                path = combat_export(self.root, calls=[*first, *rows, *damage()], events=events, actors=people,
+                                     registry=registry, groups=groups)
+                source = Export.open(path)
+                call, = life_stream.observed(source, Roster.read(source).scan(source))
+                self.assertEqual(call["status"] == "decoded", name != "invalid", call["status"])
+                if name in ("base", "point"):
+                    self.assertIsNone(call["recovers_instantly"])
+                    self.assertEqual(call["target"]["player_state_net_guid"], 6)
+                prior, later = build(path).deaths
+                self.assertEqual((prior.victim, prior.round_number), (later.dealer, later.round_number))
+                self.assertLess(prior.hit_row, call["first_row_ordinal"])
+                self.assertLess(call["last_row_ordinal"], later.hit_row)
+                self.assertIs(later.dealer_died_earlier, earlier)
 
     def test_real_call_and_review_contract(self):
         source = combat_export(self.root)
