@@ -5,7 +5,8 @@ import unittest
 
 from tests.support.evidence import actor
 from tests.support.isolated import typed
-from tests.support.lineage import BINDINGS, CHILD, CONTROL, NESTED, lineage_export
+from tests.support.lineage import BINDINGS, CHILD, CONTROL, NESTED, PATHS, lineage_export
+from vrfkit_tools.extract import ability_lineage
 from vrfkit_tools.extract.ability_lineage import build
 
 
@@ -13,10 +14,23 @@ class LineageTests(unittest.TestCase):
     def setUp(self):
         reserve = TemporaryDirectory()
         self.addCleanup(reserve.cleanup)
-        self.root = Path(reserve.name) / "source"
+        self.root = Path(reserve.name).resolve() / "source"
 
     def child(self, *rows, **kwargs):
         return build(lineage_export(self.root, rows, **kwargs)).for_actor(12)
+
+    def test_spawn_slots_are_local_and_handles_take_precedence_over_names(self):
+        for slot, other in ((198, 199), (199, 198)):
+            common, paths = ability_lineage._role_maps(slot)
+            state, pawn = PATHS[2], PATHS[6]
+            self.assertEqual(paths[state][slot], "SpawnedCharacter")
+            self.assertNotIn(other, paths[state])
+            self.assertNotIn(slot, paths[pawn])
+            self.assertNotIn(14, common)
+            row = dict(group_path=pawn, handle=14, field_name="Owner")
+            self.assertEqual(ability_lineage._route(row, pawn, paths[pawn]), "PlayerState")
+            self.assertEqual(ability_lineage._route(row, state, paths[state]), "Owner")
+            self.assertIsNone(ability_lineage._route(dict(row, field_name="PlayerState"), state, paths[state]))
 
     def test_deferred_and_delayed_are_distinct(self):
         early = self.child(*BINDINGS, *CONTROL, (10, 14, 2), *NESTED)

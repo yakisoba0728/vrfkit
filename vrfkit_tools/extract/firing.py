@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from itertools import groupby
+from operator import itemgetter
 
 from ..parquet import Export, combat_stream, damage_calls, firing_context as context, location_effects as location
 from ..parquet.firing_geometry import Trajectories
@@ -9,7 +10,7 @@ from ..parquet.firing_motion import Motion
 from ..parquet.hold_interactions import SPAWN
 from ..parquet.input_actions import NAMES as INPUT_NAMES, Inputs
 from ..parquet.input_releases import releases
-from ..parquet.reader import FieldScan, group_slots, match_labels, union
+from ..parquet.reader import FieldScan, label_masks, match_labels
 from ..parquet.roster import PLAYER_STATE, Roster
 from ..wire import OBJECT_COORDINATES, WireError
 from ._ledger import Ledger
@@ -27,22 +28,39 @@ ROSTER = (PLAYER_STATE, "PlayerId", SPAWN)
 COORDS = (*OBJECT_COORDINATES, "first_row_ordinal", "last_row_ordinal")
 
 
-def _records(source):
+def _probe():
+    import pyarrow as pa
     import pyarrow.compute as pc
 
-    def matching(path, key):
-        label = match_labels("group_path", [path])
-        member = match_labels("field_name", [key])
-        return lambda batch: pc.and_kleene(label(batch), member(batch))
+    paths = (location.CNC, damage_calls.CNC, context.MACHINE, context.AMMO)
+    groups = label_masks("group_path", *(match_labels("group_path", [p]) for p in paths))
+    prefixes = [fn + "." for fn in location.COMMANDS]
+    names = match_labels("field_name", (*ROSTER, context.EQUIP, "Owner"), (*prefixes, *combat_stream.DAMAGE_PREFIXES))
+    fields = label_masks("field_name", names, match_labels("field_name", [context.STATE]),
+                         match_labels("field_name", [context.AMOUNT]))
+    command_slots = pa.array([0, 2], type=pa.uint32())
+    damage_slots = pa.array(combat_stream.DAMAGE_SLOTS, type=pa.uint32())
 
-    mask = union(group_slots([location.CNC], [0, 2]), combat_stream.damage_mask(),
-                 matching(context.MACHINE, context.STATE), matching(context.AMMO, context.AMOUNT))
-    rows = source.fields((*ROSTER, context.EQUIP, "Owner"), prefixes=[fn + "." for fn in location.COMMANDS], mask=mask)
-    for i, row in rows:
+    def select(batch):
+        command, damage, machine, ammo = groups(batch)
+        named, state, amount = fields(batch)
+        # Group and handle evidence must survive a conflicting field name.
+        both, either = pc.and_kleene, pc.or_kleene
+        handles = batch["handle"]
+        routed = either(both(command, pc.is_in(handles, value_set=command_slots)),
+                        both(damage, pc.is_in(handles, value_set=damage_slots)))
+        return either(either(named, routed), either(both(machine, state), both(ammo, amount)))
+
+    return select
+
+
+def _records(source):
+    for i, row in source.fields(mask=_probe()):
         name = row["field_name"] or ""
-        if row["group_path"] == location.CNC or name.partition(".")[0] in location.COMMANDS:
+        fn = name.partition(".")[0]
+        if row["group_path"] == location.CNC or fn in location.COMMANDS:
             yield "commands", (i, row)
-        elif combat_stream.selected(row):
+        elif combat_stream.selected(row, function=fn):
             yield "damage", (i, row)
         elif name not in ROSTER:
             yield "equipment", (i, row)
@@ -143,8 +161,8 @@ def build(source: Export, *, _sinks=None) -> Report:
     kit, shots, points = context.Equipment(roster), [], []
     scan = FieldScan(source)
     controls = scan.defer(INPUT_NAMES)
-    for kind, records in groupby(_records(scan), key=lambda x: x[0]):
-        fields = (entry for _, entry in records)
+    for kind, records in groupby(_records(scan), key=itemgetter(0)):
+        fields = map(itemgetter(1), records)
         if kind == "commands":
             for run in location.grouped(fields, source.build):
                 _read_command(run, commands, ledger, shots)

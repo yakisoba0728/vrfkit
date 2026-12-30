@@ -1,86 +1,18 @@
-"""Bomb event coordinates and the independent sources of plant site evidence."""
+"""Validate build-specific slot identities before decoding bomb RPCs."""
 from __future__ import annotations
 
-import re
-from collections import Counter
-
-from ..wire import VALUE_COLUMNS, WireError, check_typed_column, empty_payload, same_coordinates, valid_window
-from .export_scan import character_asset
+from ..wire import WireError, check_typed_column, empty_payload, same_coordinates
 from .hold_interactions import USER
 from .inventory_slots import BUILDS, row_reference
 from .parameters import parameters, scalar, small, split_calls, transform
 from .player_identity import GAME
-from .reader import match_labels
 
-BOMB = "/Game/GameModes/Bomb/TimedBomb.TimedBomb_C"
-EVENTS = "/Game/GameModes/Components/Comp_BombEvents.Comp_BombEvents_C"
-CACHE = EVENTS + "_ClassNetCache"
-BOT = character_asset("AggroBot/S0/Ability_Q/Pawn_Aggrobot_SeekerNade")
-BEGIN = "BombPlantStartRPC"
-PLANT = "BombPlantedRPC"
-CANCEL = "BombPlantCancelRPC"
-START = "BombDefuseStartRPC"
-HALF = "BombDefuseCheckpointReachedRPC"
-STOP = "BombDefuseStopRPC"
-DONE = "BombDefusedRPC"
-EXPLODE = "BombExplodedRPC"
-PICKUP, DROP = "BombPickedUpRPC", "BombDroppedRPC"
-PLANTER_KILLED = "BombPlanterKilledRPC"
-CARRIER_KILLED = "BombCarrierKilledRPC"
-DEFUSER_KILLED = "BombDefuserKilledRPC"
-SITE = "PlantedAtSite"
-STATE = "BombDefuseState"
-DEFUSER = "CurrentDefuser"
-SECTION = "CurrentDefuseSection"
-PROGRESS = "DefuseProgress"
-FLAG = "BombHasBeenDefused"
-SITE_EFFECT = "MulticastActivateBombSiteEffects.BombLocation"
-SITE_LETTERS = dict(enumerate("ABC"))
-
-
-def call_key(row):
-    return tuple(row.get(k) for k in ("actor_net_guid", "object_net_guid", "packet_id",
-                                      "time_ms", "channel_index", "group_path"))
-
-
-def scoped_call(key) -> bool:
-    actor, component, packet, _, _, group = key
-    return bool(actor and component and actor != component and packet is not None and group == CACHE)
-
-
-def empty_parameters(row) -> bool:
-    return (valid_window(row.get("raw_bits"), row.get("bit_count"), 9)
-            and row["raw_bits"] == bytes(2) and all(row.get(k) is None for k in VALUE_COLUMNS))
-
-
-def bomb_destinations(source, counts: Counter, key: str, *, optional=False):
-    select = match_labels("path", prefixes=("BombDestination_",))
-    names, conflicts = source.names(select=select, optional=optional)
-    counts[key] += len(conflicts)
-    return {guid: (match[1] if (match := re.match("BombDestination_([A-Z])", name)) else None, name)
-            for guid, name in names.items()}
-
-
-def plant_site_evidence(prop, rpc, destination, *, planted, complete, unreadable, ambiguous=False):
-    """Only an intact invocation can make omission an implicit A."""
-    observed = None
-    if ambiguous:
-        reason = "ambiguous"
-    elif prop is not None and rpc is not None and prop != rpc:
-        reason = "conflict"
-    elif prop is not None or rpc is not None:
-        observed = rpc if prop is None else prop
-        reason = "rpc" if prop is None else "property" if rpc is None else "both"
-    elif unreadable:
-        reason = "unreadable"
-    elif complete:
-        reason = "omitted"
-    else:
-        reason = "incomplete" if planted else None
-    site = 0 if reason == "omitted" else observed
-    agrees = SITE_LETTERS.get(site) == destination if destination and site is not None else None
-    return site, dict(observed_site_index=observed, site_source=reason,
-                      destination_site=destination, site_agrees_with_destination=agrees)
+# Keep the shared event names available through the existing decoder module.
+from .spike_events import (
+    ARGS, BEGIN, BOMB, BOT, CACHE, CANCEL, CARRIER_KILLED, DEFUSER, DEFUSER_KILLED, DONE, DROP, EVENTS,
+    EXPLODE, FLAG, HALF, PICKUP, PLANT, PLANTER_KILLED, PROGRESS, SECTION, SITE, SITE_EFFECT, SITE_LETTERS,
+    START, STATE, STOP, bomb_destinations, call_key, empty_parameters, plant_site_evidence, scoped_call,
+)
 
 USING, CLOCK = "CurrentUsingComponent", "CurrentUsingStartTime"
 ATTEMPT_CALLS = {PLANT, START, HALF, DONE, STOP}
@@ -89,17 +21,6 @@ ROUTES = dict(enumerate((
     (CARRIER_KILLED, 1497581421), (HALF, 1958841084), (DONE, 1471924892), (DEFUSER_KILLED, 1331773180),
     (START, 1686851053), (STOP, 3965614756), (DROP, 3946197854), (EXPLODE, 945187375), (PICKUP, 1351192292),
     (CANCEL, 2895353423), (PLANT, 3683940085), (PLANTER_KILLED, 2635604806), (BEGIN, 4239199107))))
-_SITE = ("PlantSite", 2721616182)
-_PLANTER = ("Planter", 3204108415)
-_DEFUSER = ("Defuser", 1324040165)
-ARGS = {
-    PLANT: (("PlantLocation", 2873175244), ("BombPlanter", 2737763130), _SITE),
-    BEGIN: (_PLANTER, _SITE), CANCEL: (_SITE,), EXPLODE: (_SITE,), START: (_DEFUSER,),
-    HALF: (_DEFUSER, ("CheckpointNumber", 4019761052), ("Progress", 1974666688)),
-    DONE: (("DefusingCharacter", 2403630779),), CARRIER_KILLED: (("OldCarrier", 3650253119),),
-    PLANTER_KILLED: (_PLANTER,), DEFUSER_KILLED: (("ShooterCharacter", 3160740819),),
-    PICKUP: (("NewBombHolder", 143321527),), DROP: (("OldBombHolder", 2540096549),),
-}
 PAWN_ARG = {fn: slots[int(fn == PLANT)][0] for fn, slots in ARGS.items() if fn not in SITE_ONLY}
 SLOTS = {
     USER: {2: (USING, 2976205367), 5: (CLOCK, 2319860043)},

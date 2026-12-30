@@ -6,8 +6,7 @@ from collections import Counter, defaultdict
 from itertools import groupby
 
 from ..parquet import Export, match_labels
-from ..parquet import spike_calls as bomb
-from ..parquet.spike_evidence import spike_evidence as spike_evidence
+from ..parquet import spike_events as bomb
 from ..wire import InputError, finite_vector_text, indexed_member, is_i64, is_u32, require_u32_keys
 from ._model import Table
 
@@ -22,6 +21,7 @@ COLUMNS = tuple(field.partition(":")[0] for field in LAYOUT.split())
 PHASE = "MulticastSetPhase.NewPhase"
 PHASES = dict(enumerate(("reset_ms", "start_ms", "buy_end_ms", "post_round_ms", "side_switch_ms"), 2))
 NAMED = {2: "ClientResetRound", 3: "ClientRoundStart", 4: "ClientBuyPhaseEnd", 6: "Multicast Side Switch Event"}
+NAMED_CALLS = frozenset(NAMED.values())
 SPIKE = {"spikePlanted": "plant_ms", "spikeExploded": "explode_ms", "spikeDefused": "defuse_ms"}
 RESULT = {"WinningTeam": "winning_team", "WinningTeamRole": "winning_role", "RoundResult": "result"}
 CORE = ("RoundNumber", *RESULT)
@@ -55,6 +55,13 @@ COUNT_KEYS = (
     "switchTeams events", "switchTeams events on a side-switch round", "switchTeams events after the last played round",
     "TeamResults entries", "TeamResults disagreeing with the winner",
 )
+
+
+def spike_evidence(export):
+    """Load the opt-in defuse evidence reader only when requested."""
+    from ..parquet.spike_evidence import spike_evidence as read
+
+    return read(export)
 
 
 def _results(writes: dict, counts: Counter):
@@ -184,7 +191,6 @@ def build(source: Export) -> Table:
             raise InputError("invalid round integer or reference")
         if name in (SITE_ARG, bomb.SITE) and value not in (None, 0, 1, 2):
             raise InputError("unknown plant site")
-        key = bomb.call_key(f)
         if (name in (bomb.SITE, bomb.DEFUSER, bomb.STATE, bomb.SECTION)
                 and (f.get("object_net_guid") is not None or f.get("group_path", bomb.BOMB) != bomb.BOMB)):
             counts["TimedBomb rows outside the actor scope"] += 1
@@ -198,26 +204,27 @@ def build(source: Export) -> Table:
                     rounds[-1][phase] = t
                 else:
                     counts["phase repeated in a round (first kept)"] += 1
-        elif name in NAMED.values():
+        elif name in NAMED_CALLS:
             named[name].append(t)
         elif name.startswith("RoundResults["):
             n, member = indexed_member(name, "RoundResults")
             if member.startswith("TeamResults["):
                 indexed_member(member, "TeamResults")
-            results[n].append((i, key, member, value, f["value_str"]))
+            results[n].append((i, bomb.call_key(f), member, value, f["value_str"]))
         elif name in (bomb.SITE, SITE_ARG):
             placed.append((t, "plant_site" if name == bomb.SITE else "rpc_site", value))
         elif name == bomb.SITE_EFFECT:
-            letter = sites.get(key[0], (None, None))[0]
+            letter = sites.get(f.get("actor_net_guid"), (None, None))[0]
             if letter:
                 placed.append((t, "site_effects", letter))
             else:
                 counts["BombLocation rows on an unnamed actor"] += 1
             placed.append((t, "effects_location", finite_vector_text(f["value_str"])))
         elif name == LOCATION:
-            location = i, key
+            location = i, bomb.call_key(f)
             placed.append((t, "rpc_location", finite_vector_text(f["value_str"])))
         elif name == PLANTER:
+            key = bomb.call_key(f)
             paired = bomb.scoped_call(key) and location == (i - 1, key)
             placed.append((t, "planter", (value, paired)))
         elif name == bomb.PLANT:
@@ -226,6 +233,7 @@ def build(source: Export) -> Table:
         elif name == CEREMONY and value:
             placed.append((t, "ceremony", value))
         elif name.startswith(bomb.BEGIN):
+            key = bomb.call_key(f)
             if previous_call and previous_call[:2] == (i - 1, key) and name not in previous_call[2]:
                 members = previous_call[2]
             else:
@@ -234,7 +242,7 @@ def build(source: Export) -> Table:
             members.add(name)
             previous_call = i, key, members
         elif name in (START, bomb.STOP):
-            (starts if name == START else stops)[t, key[0], key[1]] += 1
+            (starts if name == START else stops)[t, f.get("actor_net_guid"), f.get("object_net_guid")] += 1
         elif name == bomb.STATE:
             activity["defuse_taps"]
             if value == 1:
@@ -256,9 +264,11 @@ def build(source: Export) -> Table:
     starts_at = Counter(t for t, _, _ in starts.elements())
     counts["BombDefuseStartRPC invocations"] = starts_at.total()
     counts["BombDefuseState defusing writes"] = len(taps)
-    counts["defusing writes without a start RPC"] = (Counter(taps) - starts_at).total()
-    counts["defuse start RPCs without a defusing write"] = (starts_at - Counter(taps)).total()
-    paired = {t for t, a, c in starts.keys() & stops.keys() if a and c and a != c and starts_at[t] == 1 and t not in taps}
+    taps_at = Counter(taps)
+    counts["defusing writes without a start RPC"] = (taps_at - starts_at).total()
+    counts["defuse start RPCs without a defusing write"] = (starts_at - taps_at).total()
+    paired = {t for t, a, c in starts.keys() & stops.keys()
+              if a and c and a != c and starts_at[t] == 1 and t not in taps_at}
     if paired:
         from ..parquet.spike_attempts import recovered_starts
         recovered = recovered_starts(source)

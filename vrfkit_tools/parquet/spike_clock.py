@@ -9,7 +9,7 @@ from operator import itemgetter
 from ..wire import WireError, check_typed_column, same_coordinates, valid_window
 from .movement_evidence import Actors, lifetime_index
 from .replication_schema import main_declarations
-from .spike_calls import BOMB, DONE, EXPLODE, PLANT, empty_parameters
+from .spike_events import BOMB, DONE, EXPLODE, PLANT, empty_parameters
 
 TIMER = "TimeRemainingToExplode"
 INITIAL = "BombInitializeComplete"

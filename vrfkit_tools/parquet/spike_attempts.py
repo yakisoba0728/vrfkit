@@ -8,9 +8,9 @@ from itertools import groupby
 
 from ..wire import (VALUE_COLUMNS, InputError, check_typed_column, empty_payload, optional_scalar,
                     require_field_keys, valid_window, vector_double)
-from . import spike_calls as rpc, spike_clock
+from . import spike_clock, spike_events as rpc
 from .movement_evidence import LAST, Boundaries, lifetime_index
-from .reader import group_slots, match_labels, projected_file, union
+from .reader import group_slots, label_masks, match_labels, projected_file, union
 from .spike_clock import INITIAL, TIMER, Clock
 
 PROPERTIES = ("time_ms", "packet_id", "actor_net_guid", "object_net_guid", "group_path", "field_name",
@@ -41,19 +41,19 @@ def _probe(beeps):
         return match_labels("field_name", names)
 
     calls = match_labels("field_name", prefixes=(UNRESOLVED, "BombPlant", "BombDefuse", rpc.EXPLODE))
-    event = group(EVENTS)
-    bomb, props = group(TIMED), named(*BOUNDS)
-    destination, marker = group(DESTINATION), named(rpc.SITE_EFFECT)
-    proxy = named("Instigator")
+    groups = label_masks("group_path", group(EVENTS), group(TIMED), group(DESTINATION))
+    fields = label_masks("field_name", calls, named(*BOUNDS), named(rpc.SITE_EFFECT), named("Instigator"))
 
     def selected(batch):
         null = pc.is_null
         both = pc.and_kleene
         any_of = pc.or_kleene
-        function = both(event(batch), any_of(null(batch["field_name"]), calls(batch)))
-        location = both(destination(batch), marker(batch))
-        instigator = both(proxy(batch), null(batch["object_net_guid"]))
-        state = both(bomb(batch), props(batch))
+        event, bomb, destination = groups(batch)
+        call, props, marker, proxy = fields(batch)
+        function = both(event, any_of(null(batch["field_name"]), call))
+        location = both(destination, marker)
+        instigator = both(proxy, null(batch["object_net_guid"]))
+        state = both(bomb, props)
         return any_of(any_of(function, location), any_of(instigator, state))
 
     if not beeps:
@@ -324,7 +324,8 @@ class Scan:
             if self.beeps and name == TIMER:
                 raise InputError("incorrect timed bomb clock owner")
             return False
-        self.counts["TimedBomb rows without channel evidence"] += channel is None
+        if channel is None:
+            self.counts["TimedBomb rows without channel evidence"] += 1
         row["lifetime"] = guid, index
         row["value"] = scalar(row, BOUNDS[name], self.counts, "TimedBomb")
         if self.beeps and name == TIMER:
@@ -337,8 +338,10 @@ class Scan:
             require_field_keys(i, row)
             ms, packet = row["time_ms"], row["packet_id"]
             path, name = row["group_path"], row["field_name"]
-            self.counts["rows out of packet order"] += packet < self.packet
-            self.packet = max(self.packet, packet)
+            if packet < self.packet:
+                self.counts["rows out of packet order"] += 1
+            else:
+                self.packet = packet
             if self.beeps and (path == spike_clock.CACHE or (name or "").startswith(spike_clock.BEEP)):
                 self.beeps.observe(i, row)
             elif self.beeps and path == rpc.BOMB and row["handle"] == 15 and name != TIMER:

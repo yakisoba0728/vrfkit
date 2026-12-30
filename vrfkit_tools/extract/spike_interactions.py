@@ -5,7 +5,7 @@ from bisect import bisect_right
 from collections import Counter, defaultdict
 from operator import itemgetter
 
-from ..parquet import Export, spike_calls as rpc, spike_clock
+from ..parquet import Export, spike_clock, spike_events as rpc
 from ..parquet.export_scan import read_round_starts
 from ..parquet.player_identity import PendingBodies, manifest_players
 from ..parquet.spike_attempts import SPECIAL, Scan, scalar

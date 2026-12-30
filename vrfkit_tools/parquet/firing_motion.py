@@ -10,23 +10,25 @@ from .movement_evidence import BRACKET_MS, Movement
 
 def _forward(pitch, yaw):
     p, y = math.radians(pitch), math.radians(yaw)
-    return math.cos(p) * math.cos(y), math.cos(p) * math.sin(y), math.sin(p)
+    horizontal = math.cos(p)
+    return horizontal * math.cos(y), horizontal * math.sin(y), math.sin(p)
 
 
 def _offset(sample, origin):
-    x, y, z = (value - sample["pos_" + axis] for value, axis in zip(origin, "xyz", strict=True))
+    x, y, z = origin
+    x, y, z = x - sample["pos_x"], y - sample["pos_y"], z - sample["pos_z"]
     return dict(movement_row_ordinal=sample["physical_row_ordinal"], timestamp=sample["timestamp"],
                 time_ms=sample["time_ms"], packet_id=sample["packet_id"], horizontal_cm=math.hypot(x, y), height_cm=z)
 
 
-def _view(sample, shot):
+def _view(sample, shot, forward):
     if not sample:
         return None
-    a = _forward(*shot["rotation"][:2])
-    b = _forward(sample["pitch"], sample["yaw"])
-    cross = [a[i] * b[j] - a[j] * b[i] for i, j in ((1, 2), (2, 0), (0, 1))]
-    dot = sum(x * y for x, y in zip(a, b, strict=True))
-    angle = math.degrees(math.atan2(math.hypot(*cross), dot))
+    ax, ay, az = forward
+    bx, by, bz = _forward(sample["pitch"], sample["yaw"])
+    cross = math.hypot(ay * bz - az * by, az * bx - ax * bz, ax * by - ay * bx)
+    dot = sum((ax * bx, ay * by, az * bz))
+    angle = math.degrees(math.atan2(cross, dot))
     return dict(_offset(sample, shot["position"]), view_error_degrees=angle)
 
 
@@ -53,8 +55,12 @@ class Motion(Movement):
 
         super().__init__(table)
         times = ((self.data["character_net_guid"].astype(np.uint64) << 32) | self.data["time_ms"])[self.order]
-        self.positions = np.argsort(times, kind="stable")
-        self.times = times[self.positions]
+        if np.any(times[:-1] > times[1:]):
+            self.positions = np.argsort(times, kind="stable")
+            self.times = times[self.positions]
+        else:
+            self.positions = range(len(times))
+            self.times = times
 
     def control(self, actor, shifted):
         if not is_u32(actor) or not is_u32(shifted):
@@ -71,7 +77,9 @@ class Motion(Movement):
         actor = shot["firing"]["character_net_guid"]
         before, after = self.bracket(actor, shot) or (None, None)
         control = self.control(actor, shot["time_ms"] + 2000)
-        return dict(previous=_view(before, shot), next=_view(after, shot), plus_2s=_view(control, shot),
+        forward = _forward(*shot["rotation"][:2]) if before or after or control else None
+        return dict(previous=_view(before, shot, forward), next=_view(after, shot, forward),
+                    plus_2s=_view(control, shot, forward),
                     replay_minus_start_ms=shot["time_ms"] - 1000 * shot["movement_time"])
 
     def point(self, hit):

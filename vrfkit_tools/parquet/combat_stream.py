@@ -10,15 +10,18 @@ from .reader import group_slots, match_labels, union
 from .roster import COUNTERS, OWNER, PLAYER_STATE, SCORES, UNIQUE
 
 HISTORY = (*COUNTERS, "Owner", UNIQUE, "PlayerId", SPAWN, PLAYER_STATE)
+DAMAGE_SLOTS = (0, 1)
+DAMAGE_PREFIXES = tuple(key + "." for key in damage.CALLS)
 
 
 def damage_mask():
-    return union(group_slots([damage.CNC], (0, 1)), match_labels("field_name", prefixes=[key + "." for key in damage.CALLS]))
+    return union(group_slots([damage.CNC], DAMAGE_SLOTS), match_labels("field_name", prefixes=DAMAGE_PREFIXES))
 
 
-def selected(row):
-    return ((row.get("field_name") or "").partition(".")[0] in damage.CALLS
-            or row["group_path"] == damage.CNC and row["handle"] in (0, 1))
+def selected(row, *, function=None):
+    if function is None:
+        function = (row.get("field_name") or "").partition(".")[0]
+    return function in damage.CALLS or row["group_path"] == damage.CNC and row["handle"] in DAMAGE_SLOTS
 
 
 def history(row):
