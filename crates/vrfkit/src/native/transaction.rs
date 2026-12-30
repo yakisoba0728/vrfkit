@@ -163,6 +163,14 @@ impl Transaction {
             return Ok(());
         }
         self.check_stage()?;
+        // A cancelled install may already have copied a read-only mode
+        // from the prior output. Restore private access only on our own
+        // unpublished staging directory, never on the restored output.
+        #[cfg(unix)]
+        if self.prior.is_some() {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&self.stage, fs::Permissions::from_mode(0o700))?;
+        }
         let files = Inventory::read(&self.stage)?;
         self.writers.verify(&files, &self.stage)?;
         files.remove(&self.stage)
@@ -197,7 +205,10 @@ impl Transaction {
         mut rename: impl FnMut(&Path, &Path) -> io::Result<()>,
         mut sync: impl FnMut(&Path) -> io::Result<()>,
     ) -> Result<(), CommandError> {
-        request.check()?;
+        if let Err(error) = request.check() {
+            self.discard(err);
+            return Err(error);
+        }
         // Once complete, preserve the staging copy on a publication error.
         self.cleanup = false;
         let published = self.install(request, &mut rename, &mut sync);

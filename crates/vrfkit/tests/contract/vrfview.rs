@@ -179,17 +179,26 @@ mod cli_contract {
                 Ok(data.len())
             }
             fn flush(&mut self) -> std::io::Result<()> {
-                Err(std::io::ErrorKind::WriteZero.into())
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "private-output",
+                ))
             }
         }
         let dir = TestDir::temp();
         let replay = input(&dir);
-        let args = argv(&["vrfview", name(&replay)]);
-        let mut errors = vec![];
-        let status: Result<ExitCode, _> = cli::run(&args, &mut RefuseFlush, &mut errors);
-        assert!(
-            matches!(status, Err(vrfkit::CommandError::Io(e)) if e.kind() == std::io::ErrorKind::WriteZero)
-        );
-        assert!(errors.is_empty());
+        for args in [
+            argv(&["vrfview", name(&replay)]),
+            argv(&["vrfview", "--gzip", name(&replay)]),
+        ] {
+            let mut errors = vec![];
+            let status: Result<ExitCode, _> = cli::run(&args, &mut RefuseFlush, &mut errors);
+            let error = status.unwrap_err();
+            assert!(!format!("{error:?}").contains("private-output"));
+            assert!(
+                matches!(error, vrfkit::CommandError::Io(e) if e.kind() == std::io::ErrorKind::WriteZero)
+            );
+            assert!(errors.is_empty());
+        }
     }
 }

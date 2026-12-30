@@ -23,6 +23,7 @@ fn match_error(error: gameplay::MatchError, json: bool) -> CommandError {
     ))
 }
 
+#[inline(never)]
 pub(super) fn gameplay(file: &str, json: bool, out: &mut dyn Write) -> Result<(), CommandError> {
     let decoded = gameplay::read_path(file).map_err(|err| match err {
         ReadError::Consumer(e) => match_error(e, json),
@@ -97,6 +98,7 @@ fn view_error(error: ReadError<crate::vrfview::ViewError>) -> CommandError {
 }
 
 #[cfg(feature = "export")]
+#[inline(never)]
 pub(super) fn viewer(
     request: super::args::Viewer<'_>,
     out: &mut dyn Write,
@@ -127,7 +129,7 @@ pub(super) fn viewer(
         }
     };
     match target {
-        None => Ok(write(out)?),
+        None => write(out).map_err(|e| CommandError::Io(e).redacted()),
         Some(file) => file.publish(write),
     }
 }

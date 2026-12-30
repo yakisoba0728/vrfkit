@@ -5,7 +5,7 @@
 //! revalidate the file before publication. Never truncate the destination.
 
 use super::CommandError;
-use crate::command::{at, is_link, parent};
+use crate::command::{Identity, at, is_link, parent};
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
@@ -30,9 +30,15 @@ impl ReportFile {
                         "--json points to a symbolic link to nothing".into(),
                     ));
                 }
-                let name = path.file_name().ok_or_else(|| {
-                    CommandError::Usage("--json requires a file path, not a directory".into())
-                })?;
+                // file_name normalizes trailing separators and ".". Do
+                // not create a regular file at a requested directory path.
+                let name = path
+                    .file_name()
+                    .and_then(OsStr::to_str)
+                    .filter(|name| output.ends_with(name))
+                    .ok_or_else(|| {
+                        CommandError::Usage("--json requires a file path, not a directory".into())
+                    })?;
                 resolve(parent(path))?.join(name)
             }
             Err(e) => return Err(at(path, e).into()),
@@ -55,6 +61,7 @@ impl ReportFile {
         drop(file);
         result
             .and_then(|_| check_target(path))
+            .and_then(|_| staged.verify())
             .and_then(|_| fs::rename(&staged.path, path))
             .map_err(|e| at(path, e))?;
         staged.live = false;
@@ -104,12 +111,23 @@ fn check_target(path: &Path) -> io::Result<()> {
 
 struct Staged {
     path: PathBuf,
+    id: Identity,
     live: bool,
+}
+
+impl Staged {
+    fn verify(&self) -> io::Result<()> {
+        let metadata = fs::symlink_metadata(&self.path)?;
+        if !metadata.is_file() || is_link(&metadata) || Identity::new(&metadata) != self.id {
+            return Err(invalid("temporary output changed before publication"));
+        }
+        Ok(())
+    }
 }
 
 impl Drop for Staged {
     fn drop(&mut self) {
-        if self.live {
+        if self.live && self.verify().is_ok() {
             let _ = fs::remove_file(&self.path);
         }
     }
@@ -130,7 +148,17 @@ fn reserve(target: &Path, stem: &str) -> io::Result<(Staged, File)> {
         }
         let path = target.with_file_name(name);
         match options.open(&path) {
-            Ok(file) => return Ok((Staged { path, live: true }, file)),
+            Ok(file) => {
+                let id = Identity::new(&file.metadata()?);
+                return Ok((
+                    Staged {
+                        path,
+                        id,
+                        live: true,
+                    },
+                    file,
+                ));
+            }
             Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(at(target, e)),
         }
@@ -139,4 +167,18 @@ fn reserve(target: &Path, stem: &str) -> io::Result<(Staged, File)> {
         ErrorKind::AlreadyExists,
         "could not reserve a temporary diagnostic output file",
     ))
+}
+
+#[cfg(test)]
+#[test]
+fn a_missing_diagnostic_directory_is_not_a_file_name() {
+    let dir = vrf_testkit::TestDir::temp();
+    let source = dir.join("input");
+    fs::write(&source, b"synthetic").unwrap();
+    for suffix in ["/", "/.", "/./"] {
+        let file = dir.join("absent");
+        let path = format!("{}{suffix}", file.display());
+        assert!(ReportFile::prepare(source.to_str().unwrap(), &path).is_err());
+        assert!(!file.exists());
+    }
 }

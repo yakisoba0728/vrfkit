@@ -236,14 +236,19 @@ fn the_binary_adds_the_error_prefix_and_preserves_validation_status() {
 #[test]
 fn invalid_utf8_exits_two_without_the_argument() {
     use std::os::unix::ffi::OsStrExt;
-    let output = Command::new(env!("CARGO_BIN_EXE_vrfkit"))
-        .arg("inspect")
-        .arg(std::ffi::OsStr::from_bytes(b"private\xff"))
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(2));
-    assert!(output.stdout.is_empty());
-    assert_eq!(output.stderr, b"error: argument is not valid UTF-8\n");
+    // Validate the entire command before handling help, including the
+    // last argument of an inline list and the first that needs a heap.
+    for extra in [0, 5, 6, 64] {
+        let output = Command::new(env!("CARGO_BIN_EXE_vrfkit"))
+            .arg("inspect")
+            .args(std::iter::repeat_n("--help", extra))
+            .arg(std::ffi::OsStr::from_bytes(b"private\xff"))
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        assert_eq!(output.stderr, b"error: argument is not valid UTF-8\n");
+    }
 }
 
 #[cfg(target_os = "linux")]

@@ -1,12 +1,11 @@
 #![forbid(unsafe_code)]
 
-use super::json::Document;
+use super::json::{Document, hex, quoted, signed, unsigned};
 use crate::command::{open, safe};
 use crate::{ChunkType, CommandError, Preamble, ReplayFile, ReplayHeader, ReplayInfo};
-use std::fmt::Write as _;
 use std::io::{self, Write};
 use std::path::Path;
-use vrf_base::json::{Hex, Optional, ascii, finite};
+use vrf_base::json::finite;
 use vrf_net::{FLAG_GAME_SPECIFIC_FRAME_DATA, FLAG_HAS_STREAMING_FIXES};
 
 #[derive(Default)]
@@ -43,22 +42,21 @@ pub(super) fn run(
     let input = open(path)?;
     if json {
         let mut report = Document::new(4096);
-        report.add("file_size_bytes", input.len());
+        report.uint("file_size_bytes", input.len());
         report.object("replay_info", |d| info(d, &input.metadata().info, redact));
         report.object("header", |d| header(d, &input.metadata().header, redact));
         let chunks = count(input)?;
         report.object("chunks", |d| {
-            d.add(
-                "replay_data",
-                format_args!(
-                    "{{ \"count\": {}, \"bytes\": {} }}",
-                    chunks.data, chunks.bytes
-                ),
-            );
-            d.add("checkpoint", chunks.checkpoints);
-            d.add("event", chunks.events);
-            d.add("unknown", chunks.unknown);
-            d.add("header_extra", chunks.extra_headers);
+            let text = d.key("replay_data");
+            text.push_str("{ \"count\": ");
+            unsigned(text, chunks.data);
+            text.push_str(", \"bytes\": ");
+            unsigned(text, chunks.bytes);
+            text.push_str(" }");
+            d.uint("checkpoint", chunks.checkpoints);
+            d.uint("event", chunks.events);
+            d.uint("unknown", chunks.unknown);
+            d.uint("header_extra", chunks.extra_headers);
         });
         out.write_all(report.finish().as_bytes())?;
         out.flush()?;
@@ -130,88 +128,113 @@ fn text_header(out: &mut dyn Write, pre: &Preamble, size: u64, hide: bool) -> io
     writeln!(out, "\n=== Chunks ===")
 }
 
+fn guid(out: &mut String, words: [u32; 4]) {
+    out.push('[');
+    for (i, word) in words.into_iter().enumerate() {
+        if i != 0 {
+            out.push_str(", ");
+        }
+        unsigned(out, word.into());
+    }
+    out.push(']');
+}
+
 fn versions(doc: &mut Document, data: &[([u32; 4], i32)]) {
-    doc.array("custom_versions", data, |s, (words, version)| {
-        write!(s, "{{ \"guid\": {words:?}, \"version\": {version} }}").unwrap();
+    doc.array("custom_versions", data, |s, &(words, version)| {
+        s.push_str("{ \"guid\": ");
+        guid(s, words);
+        s.push_str(", \"version\": ");
+        signed(s, version.into());
+        s.push_str(" }");
     });
 }
 
 fn info(doc: &mut Document, data: &ReplayInfo, hide: bool) {
-    doc.add("length_in_ms", data.length_in_ms);
-    doc.add("network_version", data.network_version);
-    doc.add("changelist", data.changelist);
-    doc.add(
+    signed(doc.key("length_in_ms"), data.length_in_ms.into());
+    doc.uint("network_version", data.network_version);
+    doc.uint("changelist", data.changelist);
+    doc.optional(
         "friendly_name",
-        Optional((!hide).then(|| ascii(&data.friendly_name))),
+        (!hide).then_some(data.friendly_name.as_str()),
+        quoted,
     );
-    doc.add("is_live", data.is_live);
-    doc.add(
-        "timestamp_ticks",
-        Optional((!hide).then_some(data.timestamp)),
-    );
-    doc.add("compressed", data.compressed);
-    doc.add("encrypted", data.encrypted);
-    doc.add("encryption_key_bytes", data.encryption_key.len());
+    doc.boolean("is_live", data.is_live);
+    doc.optional("timestamp_ticks", (!hide).then_some(data.timestamp), signed);
+    doc.boolean("compressed", data.compressed);
+    doc.boolean("encrypted", data.encrypted);
+    doc.uint("encryption_key_bytes", data.encryption_key.len() as u64);
     versions(doc, &data.custom_versions);
+}
+
+fn rate(doc: &mut Document, key: &'static str, value: f32) {
+    // Whole rates and frame limits have the same spelling as short
+    // integers. Keep the float formatter off that startup path. Compare
+    // bits so negative zero still uses the original representation.
+    let integer = value as i16;
+    if f32::from(integer).to_bits() == value.to_bits() {
+        signed(doc.key(key), integer.into());
+    } else {
+        doc.add(key, finite(value));
+    }
 }
 
 fn header(doc: &mut Document, data: &ReplayHeader, hide: bool) {
     let v = &data.replay_version;
-    doc.add("network_version", data.network_version);
-    doc.add("network_checksum", data.network_checksum);
-    doc.add(
+    doc.uint("network_version", data.network_version);
+    doc.uint("network_checksum", data.network_checksum);
+    doc.uint(
         "engine_network_protocol_version",
         data.engine_network_protocol_version,
     );
-    doc.add(
+    doc.uint(
         "game_network_protocol_version",
         data.game_network_protocol_version,
     );
-    if hide {
-        doc.add("guid", "null");
-    } else {
-        doc.add("guid", format_args!("{:?}", data.guid));
-    }
-    doc.add(
-        "replay_version",
-        format_args!(
-            "{{ \"major\": {}, \"minor\": {}, \"patch\": {}, \"changelist\": {}, \"branch\": {} }}",
-            v.major,
-            v.minor,
-            v.patch,
-            v.changelist,
-            ascii(&v.branch),
-        ),
-    );
-    doc.add("ue4_version", data.ue4_version);
-    doc.add("ue5_version", data.ue5_version);
-    doc.add("package_version_license", data.package_version_license);
-    doc.add("flags", data.flags);
-    doc.add("platform", ascii(&data.platform));
-    doc.add("build_config", data.build_config);
-    doc.add("build_target_type", data.build_target_type);
-    doc.add("trailing_bytes", data.trailing_bytes);
-    doc.add("min_record_hz", finite(data.min_record_hz));
-    doc.add("max_record_hz", finite(data.max_record_hz));
-    doc.add("frame_limit_in_ms", finite(data.frame_limit_in_ms));
-    doc.add(
-        "checkpoint_limit_in_ms",
-        finite(data.checkpoint_limit_in_ms),
-    );
+    doc.optional("guid", (!hide).then_some(data.guid), guid);
+    let version = doc.key("replay_version");
+    version.push_str("{ \"major\": ");
+    unsigned(version, v.major.into());
+    version.push_str(", \"minor\": ");
+    unsigned(version, v.minor.into());
+    version.push_str(", \"patch\": ");
+    unsigned(version, v.patch.into());
+    version.push_str(", \"changelist\": ");
+    unsigned(version, v.changelist.into());
+    version.push_str(", \"branch\": ");
+    quoted(version, &v.branch);
+    version.push_str(" }");
+    doc.uint("ue4_version", data.ue4_version);
+    doc.uint("ue5_version", data.ue5_version);
+    doc.uint("package_version_license", data.package_version_license);
+    doc.uint("flags", data.flags);
+    quoted(doc.key("platform"), &data.platform);
+    doc.uint("build_config", data.build_config);
+    doc.uint("build_target_type", data.build_target_type);
+    doc.uint("trailing_bytes", data.trailing_bytes as u64);
+    rate(doc, "min_record_hz", data.min_record_hz);
+    rate(doc, "max_record_hz", data.max_record_hz);
+    rate(doc, "frame_limit_in_ms", data.frame_limit_in_ms);
+    rate(doc, "checkpoint_limit_in_ms", data.checkpoint_limit_in_ms);
     versions(doc, &data.custom_versions);
-    doc.add(
+    doc.optional(
         "valorant_header_extension",
-        Optional(data.valorant_header_extension.as_deref().map(ascii)),
+        data.valorant_header_extension.as_deref(),
+        quoted,
     );
-    doc.add(
+    doc.optional(
         "valorant_header_extension_hex",
-        Optional(data.valorant_header_extension_raw.as_deref().map(Hex)),
+        data.valorant_header_extension_raw.as_deref(),
+        hex,
     );
     doc.array(
         "level_names_and_times",
         &data.level_names_and_times,
         |s, (name, time)| {
-            write!(s, "{{ \"name\": {}, \"time_ms\": {time} }}", ascii(name)).unwrap();
+            s.push_str("{ \"name\": ");
+            quoted(s, name);
+            s.push_str(", \"time_ms\": ");
+            unsigned(s, (*time).into());
+            s.push_str(" }");
         },
     );
     // Roster data is never part of inspect, even in private mode.
@@ -219,7 +242,33 @@ fn header(doc: &mut Document, data: &ReplayHeader, hide: bool) {
         "game_specific_data_lengths",
         &data.game_specific_data,
         |s, value| {
-            write!(s, "{}", value.len()).unwrap();
+            unsigned(s, value.len() as u64);
         },
     );
+}
+
+#[cfg(test)]
+#[test]
+fn header_rates_keep_float_spelling_at_integer_boundaries() {
+    for value in [
+        f32::NEG_INFINITY,
+        -32769.0,
+        -32768.0,
+        -0.0,
+        0.0,
+        f32::from_bits(1),
+        59.94,
+        60.0,
+        32767.0,
+        32768.0,
+        f32::MAX,
+        f32::INFINITY,
+        f32::NAN,
+    ] {
+        let mut doc = Document::new(32);
+        rate(&mut doc, "rate", value);
+        let mut expected = Document::new(32);
+        expected.add("rate", finite(value));
+        assert_eq!(doc.finish(), expected.finish());
+    }
 }

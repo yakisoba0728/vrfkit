@@ -5,12 +5,22 @@ use std::io::Write;
 
 #[test]
 fn resumed_python_after_unwind() {
+    struct PanicOnDrop;
+    impl Drop for PanicOnDrop {
+        fn drop(&mut self) {
+            panic!("synthetic payload destructor");
+        }
+    }
+
     Python::initialize();
     Python::attach(|py| {
         let bytes = PyBytes::new(py, b"x");
         let err = input::run::<()>(py, &bytes, 1, |_| panic!("synthetic")).unwrap_err();
         assert!(err.is_instance_of::<error::VrfDecodeError>(py));
         assert_eq!(err.value(py).to_string(), "replay processing failed");
+        let err =
+            input::run::<()>(py, &bytes, 1, |_| std::panic::panic_any(PanicOnDrop)).unwrap_err();
+        assert!(err.is_instance_of::<error::VrfDecodeError>(py));
         assert_eq!(input::run(py, &bytes, 1, |_| Ok(7)).unwrap(), 7);
     });
 }

@@ -7,12 +7,14 @@ use pyo3::{
     types::{PyBytes, PyString},
 };
 use std::{
-    fs::File,
-    io::Read,
+    io::Cursor,
     panic::{AssertUnwindSafe, catch_unwind},
     path::PathBuf,
 };
-use vrfkit::{ReadError, ReadOptions, ReplayFile, ReplayReader, ReplaySummary, ReplayVisitor};
+use vrfkit::{
+    Decoded, Preamble, ReadError, ReadOptions, RecordSink, ReplayFile, ReplayReader, ReplaySummary,
+    ReplayVisitor,
+};
 
 pub const MAX_INPUT_BYTES: u64 = 1 << 28;
 
@@ -52,25 +54,12 @@ impl CheckedPath {
         check(file.len(), self.budget)?;
         Ok(file)
     }
+}
 
-    fn read(self) -> PyResult<Vec<u8>> {
-        self.preflight()?;
-        let mut file = File::open(self.path).map_err(|_| error::input())?;
-        let metadata = file.metadata().map_err(|_| error::input())?;
-        if !metadata.is_file() {
-            return Err(error::input());
-        }
-        check(metadata.len(), self.budget)?;
-        let size = metadata.len() as usize;
-        let mut bytes = Vec::new();
-        bytes.try_reserve_exact(size).map_err(|_| error::limit())?;
-        bytes.resize(size, 0);
-        file.read_exact(&mut bytes).map_err(|_| error::input())?;
-        if file.read(&mut [0]).map_err(|_| error::input())? != 0 {
-            return Err(error::input());
-        }
-        Ok(bytes)
-    }
+// Check the declared extent and limit before interpreting any header fields.
+// The general Rust slice API intentionally has no file-reader header ceiling.
+pub fn preamble(bytes: &[u8]) -> PyResult<Preamble> {
+    vrfkit::read_preamble_seek(&mut Cursor::new(bytes)).map_err(|e| error::classify(e.into()))
 }
 
 impl<'a> Source<'a> {
@@ -102,11 +91,30 @@ impl<'a> Source<'a> {
         })
     }
 
-    pub fn buffered<T>(self, operation: impl FnOnce(&[u8]) -> PyResult<T>) -> PyResult<T> {
-        match self {
-            Self::Buffer(bytes) => operation(bytes),
-            Self::Path(path) => operation(&path.read()?),
+    pub fn project<S: RecordSink>(
+        self,
+        options: ReadOptions,
+        mut sink: S,
+        refused: impl Fn(S::Error) -> PyErr,
+    ) -> PyResult<Decoded<S::Output>> {
+        let summary = match self {
+            Self::Buffer(bytes) => {
+                if bytes.len() > vrfkit::MAX_HEADER_CHUNK_BYTES {
+                    preamble(bytes)?;
+                }
+                ReplayReader::new(options).read(bytes, &mut sink)
+            }
+            // ReplayFile checks that the independent prefetch cursor has the
+            // same extent as the checked handle. Keep only the active chunks.
+            Self::Path(path) => path.open()?.read(options, &mut sink, |_, _| Ok(())),
         }
+        .map_err(|cause| match cause {
+            ReadError::Consumer(e) => refused(e),
+            ReadError::InputLimit { .. } => error::limit(),
+            ReadError::Replay(fault) => error::classify(fault),
+        })?;
+        let value = sink.finish(&summary).map_err(refused)?;
+        Ok(Decoded { value, summary })
     }
 }
 
@@ -121,8 +129,14 @@ pub fn run<T: Send>(
     let outcome = py.detach(move || {
         // All decoder state is local. Preserve callback errors even when a
         // signal arrives after the visitor has already stopped.
-        catch_unwind(AssertUnwindSafe(|| operation(source)))
-            .unwrap_or_else(|_| Err(error::decode()))
+        catch_unwind(AssertUnwindSafe(|| operation(source))).unwrap_or_else(|payload| {
+            // A custom panic payload can itself panic in Drop. Reclaim the
+            // original payload and never let a second unwind reach Python.
+            if let Err(secondary) = catch_unwind(AssertUnwindSafe(|| drop(payload))) {
+                std::mem::forget(secondary);
+            }
+            Err(error::decode())
+        })
     })?;
     py.check_signals()?;
     Ok(outcome)

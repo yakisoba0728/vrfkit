@@ -49,9 +49,17 @@ impl Encoder {
             let start = self.bytes.len();
             for n in values {
                 self.bytes.push(b',');
-                self.numbers
-                    .write_f64(&mut self.bytes, n)
-                    .map_err(Error::io)?;
+                let Some(entry) = self.numbers.decimal(n).map_err(Error::io)? else {
+                    serde_json::ser::CompactFormatter
+                        .write_f64(&mut self.bytes, n)
+                        .map_err(Error::io)?;
+                    continue;
+                };
+                // A fixed-size copy inlines, avoiding one variable-length
+                // memcpy per component. Never send the trailing scratch.
+                let end = self.bytes.len() + usize::from(entry.len);
+                self.bytes.extend_from_slice(&entry.bytes);
+                self.bytes.truncate(end);
             }
             previous = bits;
             pose = start..self.bytes.len();

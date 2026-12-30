@@ -142,7 +142,7 @@ class Reports(unittest.TestCase):
             path.write_bytes(raw)
             interleaved = bytearray(len(raw) * 2)
             interleaved[::2] = raw
-            for read in (sdk.inspect_json, sdk.inspect, sdk.validate, stream):
+            for read in (sdk.inspect_json, sdk.inspect, sdk.validate, stream, sdk.gameplay_json):
                 expected = read(raw)
                 for source in [path, str(path), FileName(), memoryview(interleaved)[::2],
                                bytearray(raw), memoryview(raw[::-1])[::-1]]:
@@ -202,6 +202,26 @@ class Failure(unittest.TestCase):
             self.check(sdk.VrfUnsupportedVersionError, read, raw[:4] + words(8) + raw[8:])
         self.check(sdk.VrfContainerError, sdk.validate, raw + chunk(1, b"x"))
         self.check(sdk.VrfLimitError, sdk.validate, raw + chunk(1, words(0, 1, 0, (256 << 20) + 1)))
+
+    def test_header_limit_precedes_header_decoding_on_paths_and_buffers(self):
+        raw = preamble()
+        payload = raw.index(words(0x2CF5A13D))
+        info = raw[:payload - 8]
+        limit = 16 << 20
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "synthetic"
+            for prefix in (raw[payload:], b"invalid"):
+                data = info + chunk(0, prefix.ljust(limit + 1, b"\0"))
+                path.write_bytes(data)
+                for read in READ:
+                    for source in (path, data):
+                        with self.subTest(read=read.__name__, source=type(source).__name__):
+                            self.check(sdk.VrfLimitError, read, source)
+
+        # The extent check still wins for a truncated oversized chunk.
+        truncated = info + words(0, limit + 1)
+        for read in READ:
+            self.check(sdk.VrfContainerError, read, truncated)
 
     def test_codec_diagnostic(self):
         body = bytes.fromhex("0c 0a 00 00 07 88 00 05") + bytes(5)

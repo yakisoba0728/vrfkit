@@ -37,8 +37,9 @@
 
 pub use vrf_base::{ByteLimit, Fault, ReadError};
 pub use vrf_container::{
-    ChunkHeader, ChunkType, ContainerError, EventChunk, EventKind, EventObservation,
-    EventObservationError, Preamble, ReplayHeader, ReplayInfo, ReplayVersion, preamble,
+    ChunkHeader, ChunkType, ContainerError, ContainerReadError, EventChunk, EventKind,
+    EventObservation, EventObservationError, MAX_HEADER_CHUNK_BYTES, Preamble, ReplayHeader,
+    ReplayInfo, ReplayVersion, preamble, read_preamble_seek,
 };
 pub use vrf_decode::{
     BuildId, Counts, MovementMode, Observation, OverlayErrorRow, Route, Routes, wire,

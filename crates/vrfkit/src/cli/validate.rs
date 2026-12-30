@@ -6,6 +6,7 @@ use std::io::{self, Write};
 use std::time::Instant;
 use vrf_net::stats::{DiagnosticEvent, SkipReason};
 
+#[inline(never)]
 pub(super) fn run(
     file: &str,
     mode: Mode,

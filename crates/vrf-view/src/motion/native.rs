@@ -14,17 +14,19 @@ type Key = (u32, u32);
 
 // A page is independent. A cache collision just causes the next move to
 // store any differing values again. Both sides start with all positive zeros.
-type Previous = [[u32; 5]; 64];
+const SLOTS: usize = 128;
+type Previous = [[u32; 5]; SLOTS];
 
 fn slot(body: u32) -> usize {
     // Body GUIDs are normally even.
-    (body as usize >> 1) & 63
+    (body as usize >> 1) & (SLOTS - 1)
 }
 
 // One header word is enough for most moves. The low 16 bits hold the body,
-// then seven bits of time, six of packet delta and three payload flags.
+// then seven bits of time, five of packet delta and four payload flags.
 // WIDE is followed by three full words for an arbitrary key and GUID.
 const WIDE: u32 = u16::MAX as u32;
+const MAX_PACKET_DELTA: u32 = packed::KEY >> 23;
 const MAX_WORDS: usize = 1 + 3 + 5;
 
 struct Page {
@@ -56,7 +58,7 @@ impl Page {
         let packet = row.packet.wrapping_sub(self.last.1);
         self.regressed |= row.key() < self.last;
         self.last = row.key();
-        let header = if ms < 128 && packet < 64 && row.body < WIDE {
+        let header = if ms < 128 && packet <= MAX_PACKET_DELTA && row.body < WIDE {
             row.body | (ms << 16) | (packet << 23)
         } else {
             WIDE
@@ -75,7 +77,7 @@ impl Page {
     }
 
     fn rows(self) -> impl Iterator<Item = Row> {
-        let mut previous = [[0; 5]; 64];
+        let mut previous = [[0; 5]; SLOTS];
         let mut offset = 0;
         let mut key = self.first;
         std::iter::from_fn(move || {
@@ -91,7 +93,7 @@ impl Page {
                 (input[3], 4)
             } else {
                 key.0 = key.0.wrapping_add((header >> 16) & 127);
-                key.1 = key.1.wrapping_add((header >> 23) & 63);
+                key.1 = key.1.wrapping_add((header >> 23) & MAX_PACKET_DELTA);
                 (header & WIDE, 1)
             };
             let values = &mut previous[slot(body)];
@@ -115,7 +117,7 @@ impl Page {
         let mut rows: Vec<_> = self.rows().collect();
         rows.sort_by_key(Row::key);
         let mut page = Self::new(rows[0].key(), size);
-        let mut previous = [[0; 5]; 64];
+        let mut previous = [[0; 5]; SLOTS];
         for row in rows {
             // Reordering may introduce new wide keys or different cache hits.
             if page.full() {
@@ -138,7 +140,9 @@ impl Motion {
         if rows.is_empty() {
             return;
         }
-        let previous = self.previous.get_or_insert_with(|| Box::new([[0; 5]; 64]));
+        let previous = self
+            .previous
+            .get_or_insert_with(|| Box::new([[0; 5]; SLOTS]));
         let mut remaining = rows;
         while let Some(head) = remaining.first() {
             let last = self.pages.last();
@@ -225,17 +229,19 @@ mod tests {
     use super::*;
     use crate::motion::tests::movement;
 
+    const COLLIDING_BODY: u32 = 2 + 2 * SLOTS as u32;
+
     #[test]
     fn stationary_moves_take_one_word_and_collisions_preserve_all_groups() {
         let mut page = Page::new((0, 0), 256);
-        let mut previous = [[0; 5]; 64];
+        let mut previous = [[0; 5]; SLOTS];
         let a = [1.0, -0.0, 3.0, 4.0, 5.0];
         let changes = [
             (2, a, 6),
             (2, a, 1),
             (2, [1.0, 0.0, 3.0, 4.0, 5.0], 3),
             (2, [1.0, 0.0, 3.1, 4.0, 5.0], 2),
-            (130, [1.0, 0.0, 3.1, 4.0, 0.0], 3),
+            (COLLIDING_BODY, [1.0, 0.0, 3.1, 4.0, 0.0], 3),
             (2, a, 6),
         ];
         for (body, values, count) in changes {
@@ -264,6 +270,7 @@ mod tests {
     fn compact_and_wide_entries_round_trip_all_keys_and_pose_bits() {
         let keys = [
             (0, 0, 0),
+            (127, 31, 65_534),
             (127, 63, 65_534),
             (255, 63, 2),
             (256, 127, 2),
@@ -275,7 +282,7 @@ mod tests {
             (1, 1, 2),
         ];
         let mut page = Page::new((0, 0), MAX_WORDS * keys.len());
-        let mut previous = [[0; 5]; 64];
+        let mut previous = [[0; 5]; SLOTS];
         for (ms, packet, body) in keys {
             let row = movement(ms, packet, body, f32::from_bits(0x7fc0_1234));
             page.push(Row::from(&row), &mut previous);
@@ -309,7 +316,7 @@ mod tests {
             }
             row.character_net_guid = match i % 5 {
                 0 => word(),
-                1 => 130,
+                1 => COLLIDING_BODY,
                 _ => 2,
             };
             if i % 2 == 0 {

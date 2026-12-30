@@ -84,8 +84,10 @@ The listener owns any event history it chooses to keep.
 Pass `str` or `os.PathLike` for regular files. Raw `bytes` are always replay
 content. Immutable bytes are borrowed, and mutable buffers and strided
 memoryviews are copied in logical C order. Keep files stable until return.
-Streaming on a path uses one handle without loading the complete file.
-The finalized projections may buffer a checked file. Limits must be positive
+Gameplay and viewer file reads can prefetch chunks with a second cursor
+whose file size must match the checked handle. Event streaming uses one
+handle. All operations check the 16 MiB header limit before decoding header
+fields, for both files and buffers. Input limits must be positive
 integers up to `MAX_INPUT_BYTES` (256 MiB). Total memory also depends on
 decoded data and concurrent reads.
 

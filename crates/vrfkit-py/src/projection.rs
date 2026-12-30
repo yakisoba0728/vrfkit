@@ -1,13 +1,10 @@
 #![forbid(unsafe_code)]
 //! Bound the serialized bytes, including the LF or the complete gzip member.
 
-use crate::error;
+use crate::{error, input::Source};
 use pyo3::prelude::*;
 use std::io::{self, Write};
-use vrfkit::{
-    ReadError,
-    vrfview::{Options, ViewError},
-};
+use vrfkit::vrfview::{Builder, Options, ViewError};
 
 pub const AVAILABLE: bool = true;
 
@@ -35,15 +32,12 @@ impl<const LIMIT: usize> Write for Output<LIMIT> {
     }
 }
 
-pub fn viewer(bytes: &[u8], options: Options, gzip: bool) -> PyResult<Vec<u8>> {
-    let bundle = options
-        .read(bytes)
-        .map_err(|err| match err {
-            ReadError::Replay(fault) => error::classify(fault),
-            ReadError::InputLimit { .. } | ReadError::Consumer(ViewError::Capacity) => {
-                error::limit()
-            }
-            ReadError::Consumer(_) => error::decode(),
+pub fn viewer(source: Source<'_>, options: Options, gzip: bool) -> PyResult<Vec<u8>> {
+    let builder = Builder::new(options);
+    let bundle = source
+        .project(builder.requirements(), builder, |err| match err {
+            ViewError::Capacity => error::limit(),
+            _ => error::decode(),
         })?
         .value;
     let mut output = Output::<MAX_OUTPUT>::default();

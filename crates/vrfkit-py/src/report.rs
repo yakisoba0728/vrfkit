@@ -62,13 +62,7 @@ pub fn inspect(source: Source<'_>, redact: bool) -> PyResult<String> {
             report
         }
         Source::Buffer(bytes) => {
-            let preamble = ReplayReader::default()
-                .read_metadata(bytes)
-                .map_err(error::classify)?;
-            // Same header ceiling as ReplayFile's seek reader.
-            if preamble.header.consumed_bytes + preamble.header.trailing_bytes > 16 << 20 {
-                return Err(error::limit());
-            }
+            let preamble = crate::input::preamble(bytes)?;
             inventory.scan(&bytes[preamble.remaining_offset..])?;
             metadata(&preamble, bytes.len() as u64, redact)
         }

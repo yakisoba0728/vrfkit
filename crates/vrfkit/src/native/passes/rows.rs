@@ -9,14 +9,13 @@ use super::{
     CommandError, MainStats, MainWriters, ReadError, ReadOptions, ReplayFile, Sink, TableEvent,
     from_read, unexpected,
 };
-use crate::{ActorRecord, FieldRecord, FieldValue, MovementRecord, PartialRecord};
+use crate::{ActorRecord, FieldRecord, MovementRecord, PartialRecord};
 use std::io;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::thread;
 use vrf_engine::TableBatch;
 use vrf_export::ExportError;
 
-// Leave room for the compact list of payload allocations in each batch.
 const ROWS: usize = 3072;
 const PAYLOAD: usize = 1 << 20;
 type Job<'a> = (&'a mut MainWriters<Sink>, Batch);
@@ -27,26 +26,13 @@ struct Batch {
     movement: Vec<MovementRecord>,
     actors: Vec<ActorRecord>,
     partials: Vec<PartialRecord>,
-    allocations: Vec<Vec<u8>>,
     count: usize,
     bytes: usize,
 }
 
 impl Batch {
     fn recycle(&mut self) {
-        // Drop shared paths here. Return only the backing allocations to
-        // their original thread to avoid contention with packet allocation.
-        // Both conversions transfer ownership without copying the bytes.
-        for row in self.fields.drain(..) {
-            if let FieldValue::Str(text) = row.value {
-                self.allocations.push(text.into_bytes());
-            }
-            if let Some(raw) = row.raw_bits {
-                if raw.spilled() {
-                    self.allocations.push(raw.into_vec());
-                }
-            }
-        }
+        self.fields.clear();
         self.movement.clear();
         self.actors.clear();
         self.partials.clear();
@@ -56,9 +42,8 @@ impl Batch {
 }
 
 fn convert<'a>(jobs: Receiver<Job<'a>>, ready: SyncSender<Job<'a>>) -> Result<(), ExportError> {
-    for (tables, mut rows) in jobs {
+    for (tables, rows) in jobs {
         tables.records(&rows.fields, &rows.movement, &rows.actors, &rows.partials)?;
-        rows.recycle();
         if ready.send((tables, rows)).is_err() {
             break;
         }
@@ -97,8 +82,9 @@ impl<'a> Queue<'a> {
             let (writer, spare) = self.take_writer()?;
             let batch = std::mem::replace(&mut self.pending, spare);
             self.send.send((writer, batch)).map_err(|_| stopped())?;
-            // Free the previous payloads while the worker converts this batch.
-            self.pending.allocations.clear();
+            // Release shared registry paths and payloads on their original
+            // thread while the worker converts the next batch.
+            self.pending.recycle();
         }
         Ok(())
     }

@@ -5,6 +5,27 @@ use std::borrow::Cow;
 use std::io;
 use std::path::{Path, PathBuf};
 
+/// Check a staged file or directory against the entry originally created.
+/// The portable metadata API does not expose Windows file indexes on MSRV.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Identity {
+    #[cfg(unix)]
+    device_inode: (u64, u64),
+    created: Option<std::time::SystemTime>,
+}
+
+impl Identity {
+    pub(crate) fn new(metadata: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            #[cfg(unix)]
+            device_inode: (metadata.dev(), metadata.ino()),
+            created: metadata.created().ok(),
+        }
+    }
+}
+
 /// Command failure. A validation verdict, including a failed verdict, is a
 /// successful command dispatch. Redacted commands discard private causes.
 #[derive(Debug, thiserror::Error)]
