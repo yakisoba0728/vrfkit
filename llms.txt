@@ -19,7 +19,8 @@
 
 ## Evidence and development
 
-- [Review v1](https://github.com/yakisoba0728/vrfkit/blob/main/docs/REVIEW_V1.md) explains closed profiles, quarantine and the 24 bridge adapters.
+- [Extraction and conversion](https://github.com/yakisoba0728/vrfkit/blob/main/docs/USAGE.md#extraction-conversion-and-batch-work) cover 24 CLI views, receipt checks, JSON Lines and Valplay.
+- [Review v1](https://github.com/yakisoba0728/vrfkit/blob/main/docs/REVIEW_V1.md) explains the 16- and 20-family profiles, quarantine and the viewer bridge with 18 subprocesses and six typed adapters.
 - [Patch onboarding](https://github.com/yakisoba0728/vrfkit/blob/main/docs/PATCH_ONBOARDING.md) covers `routes.v1.json`, build scope, drift and mode controls.
 - [AGENTS.md](https://github.com/yakisoba0728/vrfkit/blob/main/AGENTS.md) defines repository ownership and engineering rules.
 - [Contributing](https://github.com/yakisoba0728/vrfkit/blob/main/CONTRIBUTING.md) describes the crate graph, checks and release evidence.

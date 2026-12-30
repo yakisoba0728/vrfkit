@@ -232,8 +232,10 @@ vrfkit-tools export-replays --exe target/release/vrfkit --corpus inputs --out ba
 | `valplay` | Create a Valplay v2 bundle with `manifest.json`, `events.ndjson` and `movement.ndjson`. Pass `--verbose` (`-v`) for progress. The default folder under `out/valplay_bundle` beside the package can reveal a source filename. Only an existing bundle for the same source may be replaced. |
 | `export-replays` | Supply `--exe`, a top-level `--corpus` directory and separate `--out` root. `--checkpoints` and `--low-resource` forward native options. The batch verifies receipts before reusing unchanged results. `--watch SECONDS` rescans at intervals of at least five seconds. Interrupt to cancel. |
 
-Choose an output shape by view. See the [bridge contracts](REVIEW_V1.md#bridge-adapters)
-for the subset used by the viewer.
+The `extract` command offers 24 views. The viewer runs 18 of them and
+imports six additional [typed adapters](REVIEW_V1.md#bridge-adapters).
+The six CLI-only views are `ability_stats`, `combat`, `economy`,
+`kill_ledger`, `round_participants` and `round_rewards`.
 
 | Output | View names |
 | --- | --- |
@@ -252,7 +254,11 @@ actor, owner and inventory declarations to agree with the observed writes.
 The corresponding Python entry points are `vrfkit_tools.extract.write_view`,
 `extract.match_report`, `convert.export_jsonl`, `convert.valplay_bundle`
 and `ops.export_replays` under the same package. Use explicit keyword
-destinations and preserve receipts when moving results.
+destinations and preserve receipts when moving results. For directory
+views, check that `input_sha256_before` and `input_sha256_after` agree.
+Verify each stream against `output_sha256`, even when the stream has no
+rows. A matching hash proves the bytes agree with that receipt. Check
+the exit status and rejection counts separately.
 
 ### Review, patch and mode
 
