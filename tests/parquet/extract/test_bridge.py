@@ -19,7 +19,7 @@ class BridgeTests(unittest.TestCase):
     def setUp(self):
         reserve = TemporaryDirectory()
         self.addCleanup(reserve.cleanup)
-        self.work = Path(reserve.name)
+        self.work = Path(reserve.name).resolve()
         self.root = export(self.work / "source", manifest={"players": [
             dict(actor_net_guid=8, character_net_guid=20, subject="slot-1")]},
             actors=[actor(12, BOMB)],
