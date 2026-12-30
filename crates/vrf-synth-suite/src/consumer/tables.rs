@@ -153,15 +153,11 @@ pub fn verify(path: &Path, expected: &Evidence, size: u64, saved: bool) -> Resul
     Ok(())
 }
 
-/// The partials table merges the saved drain after the main drain. It can
-/// legitimately grow between E0 and EC. EC and ES must always be identical.
-pub fn equal(a: &Path, b: &Path, saved: bool, extra_partials: bool) -> Result<()> {
-    for file in MAIN_TABLES
-        .into_iter()
-        .chain(CHECKPOINT_TABLES)
-        .take(if saved { 13 } else { 6 })
-    {
-        if !saved && extra_partials && file == tables::PartialsTable::FILE_NAME {
+/// A checkpoint drain may add to the partials table. All other main files
+/// must remain byte-identical when snapshots are enabled.
+pub fn main_preserved(a: &Path, b: &Path, extra_partials: bool) -> Result<()> {
+    for file in MAIN_TABLES {
+        if extra_partials && file == tables::PartialsTable::FILE_NAME {
             continue;
         }
         ensure(
@@ -169,19 +165,26 @@ pub fn equal(a: &Path, b: &Path, saved: bool, extra_partials: bool) -> Result<()
             "table bytes changed between modes",
         )?;
     }
-    if saved {
-        let normalized = |dir: &Path| -> Result<Value> {
-            let mut doc: Value = serde_json::from_slice(&fs::read(dir.join(MANIFEST))?)?;
-            doc.as_object_mut()
-                .ok_or("invalid manifest")?
-                .remove("elapsed_ms")
-                .ok_or("missing elapsed time")?;
-            Ok(doc)
-        };
-        ensure(
-            normalized(a)? == normalized(b)?,
-            "serial and parallel receipts differ",
-        )?;
-    }
     Ok(())
+}
+
+pub fn same_export(a: &Path, b: &Path, saved: bool) -> Result<()> {
+    main_preserved(a, b, false)?;
+    if saved {
+        for file in CHECKPOINT_TABLES {
+            ensure(
+                fs::read(a.join(file))? == fs::read(b.join(file))?,
+                "checkpoint table bytes changed",
+            )?;
+        }
+    }
+    let normalized = |dir: &Path| -> Result<Value> {
+        let mut doc: Value = serde_json::from_slice(&fs::read(dir.join(MANIFEST))?)?;
+        doc.as_object_mut()
+            .ok_or("invalid manifest")?
+            .remove("elapsed_ms")
+            .ok_or("missing elapsed time")?;
+        Ok(doc)
+    };
+    ensure(normalized(a)? == normalized(b)?, "export receipts differ")
 }

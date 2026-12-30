@@ -85,8 +85,8 @@ const INPUT: &str = "synthetic-private-marker input.vrf";
 struct Run<'a> {
     id: &'a str,
     path: &'a Path,
-    size: u64,
-    evidence: Option<Evidence>,
+    input: &'a [u8],
+    evidence: Option<&'a Evidence>,
 }
 
 fn redacted(bytes: &[u8], evidence: Option<&Evidence>) -> Result<()> {
@@ -101,33 +101,38 @@ fn redacted(bytes: &[u8], evidence: Option<&Evidence>) -> Result<()> {
     Ok(())
 }
 
-impl Run<'_> {
-    fn stage<'a>(id: &'a str, path: &'a Path, bytes: &[u8]) -> Result<Run<'a>> {
-        fs::write(path.join(INPUT), bytes)?;
-        let evidence = if matches!(id, "truncated" | "bad-gzip" | "future") {
-            None
-        } else {
-            let e = Evidence::collect(bytes)?;
-            if id != "scale" {
-                e.check(id)?;
-            }
-            Some(e)
-        };
-        Ok(Run {
+impl<'a> Run<'a> {
+    fn stage(
+        id: &'a str,
+        path: &'a Path,
+        input: &'a [u8],
+        evidence: Option<&'a Evidence>,
+    ) -> Result<Self> {
+        fs::write(path.join(INPUT), input)?;
+        Ok(Self {
             id,
             path,
-            size: bytes.len() as u64,
+            input,
             evidence,
         })
     }
-    fn verify(&self, route: Route, output: Output) -> Result<()> {
+    fn verify(&self, route: Route, output: &Output) -> Result<()> {
         let code = output.status.code().ok_or("CLI terminated by signal")?;
-        if route.dir().is_none() {
+        ensure(
+            fs::read(self.path.join(INPUT))? == self.input,
+            "CLI modified input",
+        )?;
+        if route.dir().is_some() {
+            ensure(
+                output.stdout.is_empty() && !output.stderr.is_empty(),
+                "invalid export output channels",
+            )?;
+        } else {
             // The compressed payload is compared with the checked plain JSON.
             if route != Route::Gzip {
-                redacted(&output.stdout, self.evidence.as_ref())?;
+                redacted(&output.stdout, self.evidence)?;
             }
-            redacted(&output.stderr, self.evidence.as_ref())?;
+            redacted(&output.stderr, self.evidence)?;
         }
         let refused = match self.id {
             "bad-gzip" | "truncated" => true,
@@ -177,16 +182,16 @@ impl Run<'_> {
         let bytes = &output.stdout;
         if route == Route::Inspect {
             let d: Value = serde_json::from_slice(bytes)?;
-            redacted(&serde_json::to_vec(&d)?, self.evidence.as_ref())?;
+            redacted(&serde_json::to_vec(&d)?, self.evidence)?;
             ensure(
-                d["file_size_bytes"] == self.size
+                d["file_size_bytes"] == self.input.len()
                     && d["replay_info"].get("friendly_name") == Some(&Value::Null)
                     && d["replay_info"].get("timestamp_ticks") == Some(&Value::Null)
                     && d["header"].get("guid") == Some(&Value::Null),
                 "inspection metadata mismatch",
             )?;
             let chunks = &d["chunks"];
-            let (data, events, saved) = self.evidence.as_ref().map_or((1, 1, 0), |e| {
+            let (data, events, saved) = self.evidence.map_or((1, 1, 0), |e| {
                 (
                     e.summary.replay_data_chunks,
                     e.summary.event_chunks,
@@ -200,7 +205,7 @@ impl Run<'_> {
                 "inspection chunk mismatch",
             );
         }
-        let e = self.evidence.as_ref().ok_or("missing decoded evidence")?;
+        let e = self.evidence.ok_or("missing decoded evidence")?;
         let s = &e.summary;
         match route {
             Route::Validate => {
@@ -235,7 +240,7 @@ impl Run<'_> {
                     d["schema_version"] == 4
                         && d["file"] == "[redacted]"
                         && d["branch"] == "[redacted]"
-                        && d["file_size"] == self.size
+                        && d["file_size"] == self.input.len()
                         && d["chunks"]["event"] == s.event_chunks
                         && d["chunks"]["replay_data"] == s.replay_data_chunks
                         && d["chunks"]["replay_data_frames"] == s.frames
@@ -278,17 +283,16 @@ impl Run<'_> {
             }
             Route::Main | Route::Saved | Route::Serial => {
                 let dir = self.path.join(route.dir().unwrap());
-                tables::verify(&dir, e, self.size, route != Route::Main)?;
+                tables::verify(&dir, e, self.input.len() as u64, route != Route::Main)?;
                 if route == Route::Saved {
-                    tables::equal(
+                    tables::main_preserved(
                         &self.path.join("main"),
                         &dir,
-                        false,
                         s.checkpoints.partial_rows != 0,
                     )?;
                 }
                 if route == Route::Serial {
-                    tables::equal(&self.path.join("saved"), &dir, true, false)?;
+                    tables::same_export(&self.path.join("saved"), &dir, true)?;
                 }
                 Ok(())
             }
@@ -312,30 +316,48 @@ pub fn check(cli: &Path, python: Option<PathBuf>) -> Result<Value> {
     let cli = cli.canonicalize()?;
     let root = TestDir::temp();
     let mut count = 0;
+    let mut exports = Vec::new();
     for id in inventory() {
         let dir = root.join(id);
         fs::create_dir(&dir)?;
         let bytes = generate(id);
-        let run = Run::stage(id, &dir, &bytes).map_err(|e| format!("{id}: {e}"))?;
+        let evidence = if matches!(id, "truncated" | "bad-gzip" | "future") {
+            None
+        } else {
+            let e = Evidence::collect(&bytes).map_err(|err| format!("{id}: {err}"))?;
+            e.check(id).map_err(|err| format!("{id}: {err}"))?;
+            exports.push(id);
+            Some(e)
+        };
+        let run = Run::stage(id, &dir, &bytes, evidence.as_ref())?;
         for route in Route::MODES {
             let output = Command::new(&cli)
                 .current_dir(&dir)
                 .args(route.args())
                 .output()?;
-            run.verify(route, output)
+            run.verify(route, &output)
                 .map_err(|e| format!("{id} {route:?}: {e}"))?;
             count += 1;
         }
-        ensure(fs::read(dir.join(INPUT))? == bytes, "CLI modified input")?;
     }
     if let Some(program) = python {
         let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/interop.py");
-        let status = Command::new(program)
+        let output = Command::new(program)
             .args(["-B", "-W", "error"])
             .arg(script)
             .arg(root.path())
-            .status()?;
-        ensure(status.success(), "Python interoperability failed")?;
+            .output()?;
+        if !output.status.success() {
+            return Err(format!(
+                "Python interoperability failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            )
+            .into());
+        }
+        exports.sort_unstable();
+        let verified: Vec<String> = serde_json::from_slice(&output.stdout)
+            .map_err(|_| "missing Python interoperability receipt")?;
+        ensure(verified == exports, "Python export inventory mismatch")?;
     }
     Ok(
         json!({"cases":inventory().count(),"invocations":count,"gameplay":true,"vrfview":true,"verdict":"passed"}),

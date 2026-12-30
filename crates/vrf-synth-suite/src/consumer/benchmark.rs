@@ -7,7 +7,7 @@ use std::{
     process::Command,
     time::Instant,
 };
-use vrf_synth_suite::scale;
+use vrf_synth_suite::{evidence::Evidence, scale};
 use vrf_testkit::TestDir;
 
 pub struct Bench {
@@ -29,7 +29,32 @@ impl Default for Bench {
     }
 }
 
-fn measure(cli: &Path, run: &Run<'_>, route: Route) -> Result<Value> {
+// Only the validation report embeds a process-local duration in stdout.
+fn comparable(route: Route, mut bytes: Vec<u8>) -> Result<Vec<u8>> {
+    if route == Route::Validate {
+        let text = std::str::from_utf8(&bytes)?;
+        let marker = "\n  Elapsed: ";
+        let (before, rest) = text.split_once(marker).ok_or("missing elapsed time")?;
+        let (elapsed, after) = rest.split_once('\n').ok_or("missing validation verdict")?;
+        let number = ["ms", "\u{b5}s", "ns", "s"]
+            .into_iter()
+            .find_map(|unit| elapsed.strip_suffix(unit))
+            .ok_or("invalid elapsed time unit")?;
+        ensure(
+            number
+                .parse::<f64>()
+                .is_ok_and(|n| n.is_finite() && n >= 0.)
+                && after.starts_with("  VERDICT: ")
+                && !after.contains(marker),
+            "invalid validation timing",
+        )?;
+        let start = before.len() + marker.len();
+        bytes.drain(start..start + elapsed.len());
+    }
+    Ok(bytes)
+}
+
+fn measure(cli: &Path, run: &Run<'_>, route: Route) -> Result<(Value, Vec<u8>)> {
     // GNU time waits for this child only. On targets without it, retain the
     // elapsed duration and explicitly leave peak RSS unmeasured.
     let timer = Path::new("/usr/bin/time");
@@ -46,7 +71,7 @@ fn measure(cli: &Path, run: &Run<'_>, route: Route) -> Result<Value> {
     let output = cmd.output()?;
     let elapsed = start.elapsed().as_secs_f64();
     ensure(elapsed > 0., "timer failed")?;
-    run.verify(route, output)
+    run.verify(route, &output)
         .map_err(|e| format!("benchmark {route:?}: {e}"))?;
     let peak = if gnu {
         let kib = fs::read_to_string(run.path.join("rss"))?
@@ -57,12 +82,13 @@ fn measure(cli: &Path, run: &Run<'_>, route: Route) -> Result<Value> {
     } else {
         None
     };
-    let s = &run.evidence.as_ref().ok_or("absent workload")?.summary;
-    Ok(
+    let s = &run.evidence.ok_or("absent workload")?.summary;
+    Ok((
         json!({"mode":format!("{route:?}"),"wall_seconds":elapsed,"peak_rss_bytes":peak,
-        "input_MB_s":run.size as f64/1e6/elapsed,
+        "input_MB_s":run.input.len() as f64/1e6/elapsed,
         "movement_rows_s":s.movement_rows as f64/elapsed,"rpc_invocations_s":s.network.rpcs as f64/elapsed}),
-    )
+        comparable(route, output.stdout)?,
+    ))
 }
 
 pub fn benchmark(cli: &Path, opts: Bench) -> Result<Value> {
@@ -88,18 +114,24 @@ pub fn benchmark(cli: &Path, opts: Bench) -> Result<Value> {
         "non-deterministic workload",
     )?;
     let work = scale::witness(&bytes, opts.blocks)?;
+    let evidence = Evidence::collect(&bytes)?;
+    // Keep the first baseline export and one comparable stdout per mode.
+    // This also detects drift across unpaired repeats and warmups.
+    let first = TestDir::temp();
+    let mut outputs = vec![None; Route::MODES.len()];
     let mut samples = vec![];
     for trial in 0..opts.repeats + opts.warmups {
         let root = TestDir::temp();
         let mut runs = vec![];
-        let dirs = [root.join("baseline"), root.join("candidate")];
+        let baseline = if trial == 0 { &first } else { &root };
+        let dirs = [baseline.join("baseline"), root.join("candidate")];
         for dir in dirs.iter().take(programs.len()) {
             fs::create_dir(dir)?;
-            runs.push(Run::stage("scale", dir, &bytes)?);
+            runs.push(Run::stage("scale", dir, &bytes, Some(&evidence))?);
         }
         // Restart alternation at the first measured pair, regardless of warmups.
         let reverse = (trial.abs_diff(opts.warmups) % 2 == 1) ^ opts.candidate_first;
-        for mode in Route::MODES {
+        for (mode, reference) in Route::MODES.into_iter().zip(&mut outputs) {
             for index in 0..runs.len() {
                 let i = if reverse {
                     runs.len() - 1 - index
@@ -107,7 +139,14 @@ pub fn benchmark(cli: &Path, opts: Bench) -> Result<Value> {
                     index
                 };
                 let (label, exe) = &programs[i];
-                let mut sample = measure(exe, &runs[i], mode)?;
+                let (mut sample, stdout) = measure(exe, &runs[i], mode)?;
+                if let Some(previous) = reference {
+                    if *previous != stdout {
+                        return Err(format!("benchmark {mode:?} output changed").into());
+                    }
+                } else {
+                    *reference = Some(stdout);
+                }
                 if trial >= opts.warmups {
                     sample["program"] = json!(label);
                     sample["repeat"] = json!(trial - opts.warmups + 1);
@@ -115,14 +154,10 @@ pub fn benchmark(cli: &Path, opts: Bench) -> Result<Value> {
                     samples.push(sample);
                 }
             }
-            if runs.len() == 2 {
-                if let Some(dir) = mode.dir() {
-                    tables::equal(
-                        &dirs[0].join(dir),
-                        &dirs[1].join(dir),
-                        mode != Route::Main,
-                        false,
-                    )?;
+            if let Some(dir) = mode.dir() {
+                let original = first.join("baseline").join(dir);
+                for current in runs.iter().skip(usize::from(trial == 0)) {
+                    tables::same_export(&original, &current.path.join(dir), mode != Route::Main)?;
                 }
             }
         }

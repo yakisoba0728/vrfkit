@@ -235,8 +235,11 @@ def check_case(folder):
 if __name__ == "__main__":
     folders = sorted(p.parent for p in Path(sys.argv[1]).glob("*/saved"))
     require(len(folders) == 28, "expected 28 exportable cases")
+    verified = []
     for folder in folders:
         try:
             check_case(folder)
+            verified.append(folder.name)
         except Exception as exc:
             raise RuntimeError(f"{folder.name}: {exc}") from None
+    print(json.dumps(verified))
