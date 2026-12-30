@@ -139,6 +139,29 @@ fn parameter_errors_precede_eof_and_leave_state_intact() {
 }
 
 #[test]
+fn byte_and_word_reads_respect_logical_and_physical_tails() {
+    let sample = [0x87, 0x65, 0x43, 0x21, 0xab];
+    for offset in 0usize..8 {
+        for len in 0..=32 {
+            for bytes in [&sample[..(offset + len).div_ceil(8)], sample.as_slice()] {
+                let span = BitSpan::new(bytes, offset as u64, len as u64).unwrap();
+                for width in [8, 32] {
+                    let mut reader = span.cursor();
+                    let result = if width == 8 {
+                        reader.read_u8().map(u64::from)
+                    } else {
+                        reader.read_u32().map(u64::from)
+                    };
+                    let mut scalar = span.cursor();
+                    assert_eq!(result, scalar.read_bits(width));
+                    assert_eq!(reader.bit_pos(), scalar.bit_pos());
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn fixed_reads_follow_little_endian_even_when_unaligned() {
     let mut raw = Vec::from([255]);
     raw.extend(32901u16.to_le_bytes());

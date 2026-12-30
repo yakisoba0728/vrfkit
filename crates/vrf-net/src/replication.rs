@@ -175,7 +175,7 @@ impl Stream {
         &mut self,
         packet: &mut Packet<'_, S>,
         index: u32,
-        h: BunchHeader,
+        h: &BunchHeader,
         payload: BitSpan<'_>,
     ) -> Result<(), S::Error> {
         let stats = &mut self.stats;
@@ -196,11 +196,11 @@ impl Stream {
             };
             if !h.partial {
                 self.blocks
-                    .bunch(&h, payload, position, channel, stats, packet)?;
-            } else if let Some(chain) = self.fragments.push(h, payload, channel, stats, |row| {
+                    .bunch(h, payload, position, channel, stats, packet)?;
+            } else if let Some(chain) = self.fragments.push(*h, payload, channel, stats, |row| {
                 packet.emit(BlockEvent::RejectedPartial(row)).map(drop)
             })? {
-                let assembled = chain.completed_header(&h);
+                let assembled = chain.completed_header(h);
                 self.blocks
                     .bunch(&assembled, chain.span(), position, channel, stats, packet)?;
                 self.fragments.recycle(chain);
@@ -210,7 +210,7 @@ impl Stream {
             if h.partial {
                 stats.partial_bunches += 1;
                 let row = RejectedPartialFragment::current(
-                    &h,
+                    h,
                     payload,
                     PartialPayloadReason::ChannelStateLimit,
                 );
@@ -219,13 +219,13 @@ impl Stream {
             stats.bunch_header_failures += 1;
             stats.skipped_bits += payload.bit_len();
             if let Some(existing) = self.channels.get_mut(h.channel_index) {
-                existing.abandon_open(&h, stats);
+                existing.abandon_open(h, stats);
             }
         }
         // Even a refused fragment can close the channel. An attempted
         // reopen is resolved first so it cannot close the wrong actor.
         if h.close {
-            self.close(&h, packet)?;
+            self.close(h, packet)?;
         }
         Ok(())
     }

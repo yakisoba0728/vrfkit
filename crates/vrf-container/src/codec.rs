@@ -1,18 +1,19 @@
 #![forbid(unsafe_code)]
 
 //! Complete block preflight for both archive kinds. Build a sequence of
-//! disjoint writes before entering the vendor decoder. Consecutive compressed
-//! blocks share a single decoder call and therefore share history.
+//! disjoint writes before entering either decoder. Consecutive compressed
+//! blocks share the same checked history.
 //!
 //! Mermaid's stored, equal-length and fill cases follow ValorantReplayParser
 //! PR #28. Other decoder tags keep the vendored format's own quantum rules.
 
-use crate::archive::grow_output;
+use crate::archive::{grow_output, trim_retained};
 use crate::{ContainerError as Error, ContainerReadError as ReadError, MermaidPolicy};
 use std::io::{BufReader, Read, Seek};
 use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
+mod direct;
 mod seek;
 
 const BLOCK: usize = 1 << 18;
@@ -115,6 +116,14 @@ struct Run {
     reset: bool,
 }
 
+#[derive(Debug, Default)]
+struct Plan {
+    runs: Vec<Run>,
+    // One per output block. Zero excludes a run from the direct decoder,
+    // including runs with stored or fill blocks folded in as history.
+    mermaid_sizes: Vec<usize>,
+}
+
 pub(super) fn decode(
     input: &[u8],
     output: usize,
@@ -173,11 +182,30 @@ fn execute(
     policy: MermaidPolicy,
     out: &mut Vec<u8>,
 ) -> Result<usize> {
-    debug_assert!(out.is_empty());
-    let runs = preflight(stream, output, policy, out)?;
+    trim_retained(out);
+    let plan = preflight(stream, output, policy, out)?;
     grow_output(out, output, output)?;
-    for run in runs {
-        let dst = &mut out[run.write];
+    let mut scratch = Vec::new();
+    for run in plan.runs {
+        let dst = &mut out[run.write.clone()];
+        if matches!(run.action, Action::Codec) {
+            let sizes = &plan.mermaid_sizes[run.write.start / BLOCK..run.write.end.div_ceil(BLOCK)];
+            if !sizes.contains(&0)
+                && direct_run(
+                    &mut stream.source,
+                    run.encoded.start,
+                    sizes,
+                    dst,
+                    &mut scratch,
+                )?
+            {
+                continue;
+            }
+            // Overlapping vendor matches can sample a word before writing
+            // all of it. Neither a previous archive nor a partial direct
+            // decode may supply any of those bytes.
+            dst.fill(0);
+        }
         let src = match &mut stream.source {
             Source::Slice(bytes) => &bytes[run.encoded],
             Source::Forward(_, bytes) => &bytes[run.encoded],
@@ -194,6 +222,46 @@ fn execute(
         }
     }
     Ok(stream.left)
+}
+
+// A plain Mermaid run borrows both byte streams from the current quantum.
+// Only a seekable input needs a buffer. Grow it to the largest encoded
+// quantum in this run, then reuse it for all following runs.
+fn direct_run(
+    source: &mut Source<'_>,
+    mut at: usize,
+    sizes: &[usize],
+    dst: &mut [u8],
+    scratch: &mut Vec<u8>,
+) -> Result<bool> {
+    if matches!(source, Source::Indexed(_)) {
+        let max = sizes.iter().copied().max().unwrap_or_default();
+        if max > scratch.len() {
+            scratch
+                .try_reserve_exact(max - scratch.len())
+                .map_err(|_| std::io::Error::from(std::io::ErrorKind::OutOfMemory))?;
+            scratch.resize(max, 0);
+        }
+    }
+    for (i, &size) in sizes.iter().enumerate() {
+        at += 5; // checked block and quantum headers
+        let bytes = match source {
+            Source::Slice(data) => &data[at..at + size],
+            Source::Forward(_, data) => &data[at..at + size],
+            Source::Indexed(index) => {
+                index.read_at(at, &mut scratch[..size])?;
+                &scratch[..size]
+            }
+        };
+        let end = dst.len().min((i + 1) * BLOCK);
+        if direct::quantum(bytes, &mut dst[..end], i * BLOCK).is_none() {
+            // An unsupported or invalid inner format belongs to the complete
+            // decoder, including its error diagnostics. Restart cleanly.
+            return Ok(false);
+        }
+        at += size;
+    }
+    Ok(true)
 }
 
 fn block_header(stream: &mut Input<'_>) -> Result<(u8, u8)> {
@@ -213,7 +281,7 @@ fn preflight(
     output: usize,
     policy: MermaidPolicy,
     out: &mut Vec<u8>,
-) -> Result<Vec<Run>> {
+) -> Result<Plan> {
     let blocks = output.div_ceil(BLOCK);
     if stream.left < blocks * 2 {
         return Err(invalid(format!(
@@ -233,10 +301,11 @@ fn preflight(
             }
             stream.left = original;
         }
-        return Ok(Vec::new());
+        return Ok(Plan::default());
     }
 
     let mut runs: Vec<Run> = Vec::new();
+    let mut mermaid_sizes = Vec::with_capacity(blocks);
     let mut has_mermaid = false;
     let mut reset_required = false;
     for start in (0..output).step_by(BLOCK) {
@@ -267,6 +336,11 @@ fn preflight(
             let coded = vendor_block(stream, method, stored, write.len())?;
             (Action::Codec, coded)
         };
+        mermaid_sizes.push(if decoder == MERMAID && coded {
+            stream.cursor - block_start - 5
+        } else {
+            0
+        });
         let mut run = Run {
             encoded: block_start..stream.cursor,
             write,
@@ -296,7 +370,10 @@ fn preflight(
     if has_mermaid && stream.left != 0 {
         return Err(invalid("unexpected trailing Oodle data").into());
     }
-    Ok(runs)
+    Ok(Plan {
+        runs,
+        mermaid_sizes,
+    })
 }
 
 /// A match may refer to an earlier checked block when there is no reset.
@@ -461,13 +538,15 @@ mod tests {
             cursor: 0,
         };
         let mut out = Vec::new();
-        let runs = preflight(
+        let plan = preflight(
             &mut input,
             4 * BLOCK + 2,
             MermaidPolicy::CheckedHistory,
             &mut out,
         )
         .unwrap();
+        let runs = plan.runs;
+        assert_eq!(plan.mermaid_sizes, [1, 1, 0, 1, 0]);
         assert_eq!(input.left, 0);
         assert!(out.is_empty());
         assert_eq!(runs.len(), 4);
@@ -500,7 +579,7 @@ mod tests {
             };
             preflight(&mut input, 3 * BLOCK + 4, policy, &mut Vec::new())
         };
-        let runs = plan(MermaidPolicy::CheckedHistory).unwrap();
+        let runs = plan(MermaidPolicy::CheckedHistory).unwrap().runs;
         assert_eq!(runs.len(), 2);
         assert_eq!(runs[0].write, 0..BLOCK);
         assert_eq!(runs[1].write, BLOCK..3 * BLOCK + 4);

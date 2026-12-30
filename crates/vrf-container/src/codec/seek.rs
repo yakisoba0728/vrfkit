@@ -37,7 +37,7 @@ impl<'a> Index<'a> {
         }
     }
 
-    fn read_at(&mut self, at: usize, dst: &mut [u8]) -> io::Result<()> {
+    pub(super) fn read_at(&mut self, at: usize, dst: &mut [u8]) -> io::Result<()> {
         if at != self.position {
             // The whole outer extent was checked before indexing.
             let position = self.base + at as u64;

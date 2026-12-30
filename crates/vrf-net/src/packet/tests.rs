@@ -42,11 +42,12 @@ fn fast_and_general_headers_match_at_each_alignment() {
                     .unwrap()
                     .cursor();
                 let mut slow = fast.clone();
-                let a = BunchHeader::read(&mut fast, 47).unwrap();
-                let mut b = BunchHeader {
+                let mut a = BunchHeader {
                     packet_id: 47,
                     ..Default::default()
                 };
+                let mut b = a;
+                a.read(&mut fast).unwrap();
                 b.general(&mut slow).unwrap();
                 b.payload_bit_offset = slow.bit_pos() as i64;
                 assert_eq!(a, b);

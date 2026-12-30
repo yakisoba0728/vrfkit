@@ -30,7 +30,16 @@ pub fn inflate_seek_with_policy(
     policy: MermaidPolicy,
     out: &mut Vec<u8>,
 ) -> Result<Inflated, ReadError> {
-    out.clear();
+    read_seek_body(reader, size, context, policy, out).inspect_err(|_| out.clear())
+}
+
+fn read_seek_body(
+    reader: &mut (impl Read + Seek),
+    size: usize,
+    context: InflateContext,
+    policy: MermaidPolicy,
+    out: &mut Vec<u8>,
+) -> Result<Inflated, ReadError> {
     check_body_size(size)?;
     let start = reader.stream_position()?;
     let end = start
@@ -61,12 +70,9 @@ pub fn inflate_seek_with_policy(
         Ok(frame.finish(size, unread, out.len())?)
     });
     if !matches!(result, Err(ReadError::Io(_))) {
-        if let Err(e) = seek_to(reader, end) {
-            out.clear();
-            return Err(e.into());
-        }
+        seek_to(reader, end)?;
     }
-    result.inspect_err(|_| out.clear())
+    result
 }
 
 fn seek_to(reader: &mut impl Seek, offset: u64) -> io::Result<()> {

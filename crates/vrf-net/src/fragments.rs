@@ -65,10 +65,14 @@ impl Assembly {
             self.bytes.try_reserve(extra)
         };
         reserve.map_err(|_| Reason::AllocationFailure)?;
-        self.bytes.resize(offset + extra, 0);
-        payload
-            .copy_to(&mut self.bytes[offset..])
-            .expect("reserved span size");
+        if let Some(bytes) = payload.as_bytes() {
+            self.bytes.extend_from_slice(bytes);
+        } else {
+            self.bytes.resize(offset + extra, 0);
+            payload
+                .copy_to(&mut self.bytes[offset..])
+                .expect("reserved span size");
+        }
         self.bits += bits;
         Ok(())
     }

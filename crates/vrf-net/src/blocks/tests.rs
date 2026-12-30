@@ -53,6 +53,25 @@ fn probe_reads_complete_actor_and_stable_headers_at_every_alignment() {
 }
 
 #[test]
+fn small_actor_probe_accepts_exact_windows_without_padding() {
+    for len in 0..=32 {
+        let mut bits = BitBuf::new();
+        bits.bit(true).bit(true).int_packed(len);
+        bits.resize(10 + len as usize, true);
+        let bytes = pack(&bits);
+        for cut in 0..=bits.len() {
+            let mut input = Cursor::with_bit_len(&bytes, cut as u64).unwrap();
+            let hit = short_frame(&mut input, NetGuid(3));
+            assert_eq!(
+                hit.map(|(_, size)| size),
+                (cut == bits.len()).then_some(len)
+            );
+            assert_eq!(input.bit_pos(), if hit.is_some() { 10 } else { 0 });
+        }
+    }
+}
+
+#[test]
 fn probe_misses_are_transactional_even_with_complete_flags() {
     let mut overrun = BitBuf::new();
     overrun.bit(true).bit(true).int_packed(64);

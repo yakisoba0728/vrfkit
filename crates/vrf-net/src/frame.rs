@@ -230,8 +230,11 @@ fn walk<const DETAIL: bool>(
     let mut previous = None;
     while !input.at_end() {
         meta.frame_index = next_index(&mut totals.frames, "frame count")?;
-        meta.current_level_index = input.read_i32()?;
-        meta.time_seconds = input.read_f32()?;
+        let simple = can_skip_sections && compact_header(&mut input, &mut meta);
+        if !simple {
+            meta.current_level_index = input.read_i32()?;
+            meta.time_seconds = input.read_f32()?;
+        }
         let time = totals.clock(meta.time_seconds)?;
         meta.time_ms = time.unwrap_or_default();
         if DETAIL {
@@ -242,7 +245,7 @@ fn walk<const DETAIL: bool>(
             meta.streaming_levels.clear();
         }
 
-        if !can_skip_sections || !empty_sections(&mut input) {
+        if !simple {
             registry.apply_with(&mut input, |command| {
                 observe(FrameExport {
                     frame_index: meta.frame_index,
@@ -259,8 +262,14 @@ fn walk<const DETAIL: bool>(
             skip_blobs(&mut input, flags, &mut totals.skipped)?;
         }
 
+        // All frame sections end on byte boundaries. Traverse consecutive
+        // packets as slices and resynchronize the bit cursor once per list.
+        let mut tail = input
+            .remaining_span()
+            .as_bytes()
+            .expect("byte-aligned frame");
         loop {
-            let (seen_level_index, size) = packet_header(&mut input, compact)?;
+            let (seen_level_index, size) = packet_header(&mut input, &mut tail, compact)?;
             match size {
                 0 => break,
                 ..0 => return Err(FrameError::NegativePacketSize { size }),
@@ -272,16 +281,16 @@ fn walk<const DETAIL: bool>(
                     });
                 }
             }
-            let byte_offset = (input.bit_pos() / 8) as usize;
+            let byte_offset = data.len() - tail.len();
             let size = size as usize;
-            let Some(data) = data.get(byte_offset..).and_then(|tail| tail.get(..size)) else {
+            let Some((data, next)) = tail.split_at_checked(size) else {
                 return Err(FrameError::Truncated {
                     context: "packet data",
                     needed: size,
-                    available: (input.remaining() / 8) as usize,
+                    available: tail.len(),
                 });
             };
-            input.skip_bits(size as u64 * 8)?;
+            tail = next;
             let packet_index = next_index(&mut totals.packets, "packet count")?;
             packet(
                 DetailedPacket {
@@ -297,19 +306,29 @@ fn walk<const DETAIL: bool>(
                 registry,
             );
         }
+        input.skip_bits(input.remaining() - tail.len() as u64 * 8)?;
     }
     Ok(totals)
 }
 
-// The common twelve bytes hold three empty lists, an arbitrary 64-bit
-// external offset and the zero blob terminator. On a short input fall back
-// to individual reads for the exact schema or archive error.
+// In compact frames the level and clock are usually followed by three
+// empty lists, an arbitrary 64-bit external offset and a zero terminator.
+// A short input falls back to individual reads for exact diagnostics.
 #[inline]
-fn empty_sections(input: &mut Cursor<'_>) -> bool {
-    let Some([0, 0, 0, _, _, _, _, _, _, _, _, 0, ..]) = input.remaining_span().as_bytes() else {
+fn compact_header(input: &mut Cursor<'_>, meta: &mut FrameMeta) -> bool {
+    let Some(bytes) = input
+        .remaining_span()
+        .as_bytes()
+        .and_then(|b| b.first_chunk::<20>())
+    else {
         return false;
     };
-    input.skip_bits(96).is_ok()
+    if bytes[8] | bytes[9] | bytes[10] | bytes[19] != 0 {
+        return false;
+    }
+    meta.current_level_index = i32::from_le_bytes(bytes[..4].try_into().unwrap());
+    meta.time_seconds = f32::from_le_bytes(bytes[4..8].try_into().unwrap());
+    input.skip_bits(160).is_ok()
 }
 
 fn levels(
@@ -358,18 +377,34 @@ fn skip_blobs(
 }
 
 #[inline]
-fn packet_header(input: &mut Cursor<'_>, compact: bool) -> Result<(Option<u32>, i32), FrameError> {
+fn packet_header<'a>(
+    input: &mut Cursor<'a>,
+    tail: &mut &'a [u8],
+    compact: bool,
+) -> Result<(Option<u32>, i32), FrameError> {
     if compact {
-        if let Some([level, a, b, c, d, ..]) = input.remaining_span().as_bytes() {
+        if let [level, a, b, c, d, rest @ ..] = *tail {
             if level & 1 == 0 {
-                let size = i32::from_le_bytes([*a, *b, *c, *d]);
-                input.skip_bits(40)?;
-                return Ok((Some(u32::from(level >> 1)), size));
+                *tail = rest;
+                return Ok((
+                    Some(u32::from(level >> 1)),
+                    i32::from_le_bytes([*a, *b, *c, *d]),
+                ));
             }
         }
+    } else if let Some((size, rest)) = tail.split_first_chunk() {
+        *tail = rest;
+        return Ok((None, i32::from_le_bytes(*size)));
     }
+    // Keep absolute error positions for long indices and truncated headers.
+    input.skip_bits(input.remaining() - tail.len() as u64 * 8)?;
     let level = compact.then(|| input.packed()).transpose()?;
-    Ok((level, input.read_i32()?))
+    let size = input.read_i32()?;
+    *tail = input
+        .remaining_span()
+        .as_bytes()
+        .expect("byte-aligned packet");
+    Ok((level, size))
 }
 
 #[cfg(test)]

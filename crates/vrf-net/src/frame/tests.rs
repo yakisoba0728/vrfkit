@@ -12,7 +12,12 @@ fn packet_header_probe_matches_individual_reads_at_every_cut() {
         for cut in 0..=bytes.len() {
             let mut fast = Cursor::new(&bytes[..cut]);
             let mut simple = fast.clone();
-            let a = packet_header(&mut fast, true).map_err(|e| e.to_string());
+            let mut tail = &bytes[..cut];
+            let a = packet_header(&mut fast, &mut tail, true).map_err(|e| e.to_string());
+            if a.is_ok() {
+                fast.skip_bits(fast.remaining() - tail.len() as u64 * 8)
+                    .unwrap();
+            }
             let b = simple
                 .packed()
                 .and_then(|x| simple.read_i32().map(|size| (Some(x), size)))
@@ -23,15 +28,62 @@ fn packet_header_probe_matches_individual_reads_at_every_cut() {
 }
 
 #[test]
+fn mixed_packet_lists_preserve_absolute_offsets_on_truncation() {
+    for compact in [false, true] {
+        let mut bytes = Vec::new();
+        for (i, level) in [0, 128, 5, u32::MAX].into_iter().enumerate() {
+            if compact {
+                add_int_packed(&mut bytes, level);
+            }
+            add_i32(&mut bytes, i as i32 + 1);
+            bytes.resize(bytes.len() + i + 1, 0x40);
+        }
+        for cut in 0..=bytes.len() {
+            let mut tail = &bytes[..cut];
+            let mut input = Cursor::new(tail);
+            let mut scalar = input.clone();
+            loop {
+                let fast = packet_header(&mut input, &mut tail, compact).map_err(|e| e.to_string());
+                let slow = compact
+                    .then(|| scalar.packed())
+                    .transpose()
+                    .and_then(|level| scalar.read_i32().map(|size| (level, size)))
+                    .map_err(|e| FrameError::from(e).to_string());
+                assert_eq!(fast, slow);
+                let Ok((_, size)) = fast else {
+                    assert_eq!(input.bit_pos(), scalar.bit_pos());
+                    break;
+                };
+                assert_eq!(tail, scalar.remaining_span().as_bytes().unwrap());
+                let Some(rest) = tail.get(size as usize..) else {
+                    break;
+                };
+                tail = rest;
+                scalar.skip_bits(size as u64 * 8).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
 fn fast_sections_commit_only_a_complete_match() {
-    for index in 0..12 {
-        let mut bytes = [0; 12];
+    for index in 0..20 {
+        let mut bytes = [0; 20];
         bytes[index] = 2;
         let mut input = Cursor::new(&bytes);
-        let ok = (3..11).contains(&index);
-        assert_eq!(empty_sections(&mut input), ok);
-        assert_eq!(input.bit_pos(), if ok { 96 } else { 0 });
-        assert!(!empty_sections(&mut Cursor::new(&bytes[..index])));
+        let ok = !(8..11).contains(&index) && index != 19;
+        let mut meta = FrameMeta::default();
+        assert_eq!(compact_header(&mut input, &mut meta), ok);
+        assert_eq!(input.bit_pos(), if ok { 160 } else { 0 });
+        if ok {
+            let mut reference = Cursor::new(&bytes);
+            assert_eq!(meta.current_level_index, reference.read_i32().unwrap());
+            assert_eq!(meta.time_seconds, reference.read_f32().unwrap());
+        }
+        assert!(!compact_header(
+            &mut Cursor::new(&bytes[..index]),
+            &mut meta
+        ));
     }
 }
 

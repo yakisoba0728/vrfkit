@@ -251,11 +251,15 @@ impl Frame {
     }
 }
 
-fn prepare(out: &mut Vec<u8>, size: usize) -> Result<(), Error> {
-    out.clear();
+pub(crate) fn trim_retained(out: &mut Vec<u8>) {
     if out.capacity() > MAX_RETAINED {
         *out = Vec::new();
     }
+}
+
+fn prepare(out: &mut Vec<u8>, size: usize) -> Result<(), Error> {
+    out.clear();
+    trim_retained(out);
     reserve_until(out, size)
 }
 
@@ -271,14 +275,12 @@ fn reserve_until(out: &mut Vec<u8>, size: usize) -> Result<(), Error> {
 /// writes require until the entire compressed stream has been validated.
 #[cfg(feature = "oodle")]
 pub(crate) fn grow_output(out: &mut Vec<u8>, end: usize, limit: usize) -> Result<(), Error> {
-    debug_assert!(out.len() <= end && end <= limit);
-    if out.is_empty() {
-        prepare(out, end)?;
-    } else if end > out.capacity() {
+    debug_assert!(end <= limit);
+    if end > out.capacity() {
         let next = out.capacity().saturating_mul(2).clamp(end, limit);
         reserve_until(out, next)?;
     }
-    // A previous archive must never become history for an overlapping match.
+    // The caller overwrites each planned range before using it as history.
     out.resize(end, 0);
     Ok(())
 }
@@ -296,7 +298,6 @@ pub fn inflate_with_policy(
     policy: MermaidPolicy,
     out: &mut Vec<u8>,
 ) -> Result<Inflated, Error> {
-    out.clear();
     let result = (|| {
         let frame = Frame::parse(body, body.len(), context)?;
         let input = &body[frame.input.clone()];
@@ -343,8 +344,7 @@ pub fn inflate_reader_with_policy(
     policy: MermaidPolicy,
     out: &mut Vec<u8>,
 ) -> Result<Inflated, ReadError> {
-    out.clear();
-    check_body_size(size)?;
+    check_body_size(size).inspect_err(|_| out.clear())?;
     let mut body = reader.take(size as u64);
     let result = read_body(&mut body, size, context, policy, out);
     if matches!(result, Err(ReadError::Io(_))) {
