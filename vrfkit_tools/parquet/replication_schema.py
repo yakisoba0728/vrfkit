@@ -100,13 +100,16 @@ def checkpoint_groups(export: Export, *, labels=None, allow_missing_checksum=Fal
         wanted = paths is None or row["group_path"] in paths
         registry[key] = (row, [] if wanted else None)
     rows = checkpoint_members(export, labels, allow_missing_checksum=allow_missing_checksum)
-    for scope, ordinal, index, handle, _, name, checksum in rows:
+    for scope, ordinal, index, handle, slot, name, checksum in rows:
         key = scope, ordinal
         if key not in registry:
             raise InputError("orphan checkpoint field")
         parent, members = registry[key]
         if parent.get("path_name_index") != index:
             raise InputError("conflicting checkpoint group path index")
+        limit = parent.get("declared_slots")
+        if not is_u32(limit) or slot >= limit:
+            raise InputError("conflicting checkpoint slot")
         if members is not None:
             members.append((handle, name, checksum))
     for (scope_id, _), (record, members) in registry.items():
@@ -216,8 +219,10 @@ def selected_declarations(source: Export, paths, *, optional_ordinal=False) -> I
     for scope, parent, index, handle, slot, name, checksum in checkpoint_members(
             source, labels, strict=True, compact=compact, selected=groups):
         _, path_index, limit, fields = groups[scope, parent]
-        if index != path_index or slot != handle or (limit is not None and handle >= limit):
+        if index != path_index or limit is None or slot >= limit:
             raise InputError("conflicting checkpoint slot")
         fields.append((handle, name, checksum))
     for (scope, _), (path, _, limit, fields) in groups.items():
+        if len({handle for handle, _, _ in fields}) != len(fields):
+            raise InputError("repeated member handle")
         yield scope, path, limit, fields

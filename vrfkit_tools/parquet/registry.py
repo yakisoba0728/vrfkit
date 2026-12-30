@@ -150,7 +150,9 @@ def checkpoint_members(source, labels, *, allow_missing_checksum=False, strict=F
         indices = None
         if "path_name_index" in names:
             indices = u32_column(batch, "path_name_index", source=table) if strict else batch["path_name_index"]
-        slots = u32_column(batch, "slot", source=table) if strict and "slot" in names else handles
+        slots = u32_column(batch, "slot", source=table) if "slot" in names else handles
+        if not handles.equals(slots):
+            raise InputError("conflicting checkpoint slot")
         checksums = u32_column(batch, "compatible_checksum", source=table) if "compatible_checksum" in names else None
         fields = column_values(batch["rendered_name"])
         if None in fields or (not strict and "" in fields):
