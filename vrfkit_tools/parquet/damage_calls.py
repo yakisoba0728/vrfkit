@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import struct
 from dataclasses import dataclass
+from functools import lru_cache
 
 from ..wire import ExactBits, WireError, check_typed_column, same_coordinates
 from . import damage_arrays as arrays
@@ -72,6 +73,16 @@ def layout(fn, version):
     slots.update(enumerate(_TAIL, assists + len(members) + 2))
     nested = {life: tuple(zip(arrays.LIFE_KEYS, _LIFE[fn][1:], strict=True)), assists: members}
     return slots, nested
+
+
+@lru_cache(maxsize=64)
+def _signature(fn, version):
+    # Only cache the built-in layout. The file's own declaration must still
+    # match the parent and every nested member at the point of use.
+    slots, nested = layout(fn, version)
+    members = {name: (h, checksum) for h, (name, checksum) in slots.items()}
+    required = frozenset(name for h, (name, _) in slots.items() if h not in nested)
+    return members, nested, required
 
 
 def read_value(row, key):
@@ -145,11 +156,8 @@ class Decoder:
         if not opened or not obj or actor % 2 != obj % 2 or outer != actor or kind not in ("Damageable", "DamageHandlerComponent"):
             raise WireError("damage_source")
         version = self.build.removeprefix(RELEASE_PREFIX)
-        slots, nested = layout(fn, version)
+        members, nested, required = _signature(fn, version)
         declared = self.declared.get(BASE + ":" + fn, {})
-        valid = {name: (h, checksum) for h, (name, checksum) in slots.items()
-                 if declared.get(h) == (name, checksum)
-                 and all(declared.get(h + j) == member for j, member in enumerate(nested.get(h, ()), 1))}
         args, children, last = {}, [], -1
         for offset, (ordinal, r) in enumerate(rows):
             if index + offset != ordinal or not same_coordinates(r, first):
@@ -160,11 +168,14 @@ class Decoder:
             if key.startswith(arrays.LIFE + "["):
                 children.append(r)
                 continue
-            slot, checksum = valid.get(key, (-1, None))
-            if slot <= last or r["compatible_checksum"] != checksum or (children and key != arrays.LIFE):
+            slot, checksum = members.get(key, (-1, None))
+            if (slot <= last or r["compatible_checksum"] != checksum or (children and key != arrays.LIFE)
+                    or declared.get(slot) != (key, checksum)):
                 raise WireError("damage_parameter")
             last = slot
-            if key in (arrays.LIFE, arrays.ASSISTS):
+            if slot in nested:
+                if any(declared.get(slot + j) != member for j, member in enumerate(nested[slot], 1)):
+                    raise WireError("damage_parameter")
                 check_typed_column(r, None, "damage_typed_column")
             if key == arrays.LIFE:
                 args[key] = arrays.life(r, fn, slot, arrays.LIFE_KEYS, children)
@@ -173,7 +184,7 @@ class Decoder:
                 args[key] = arrays.assists(r, fn, version, slot, self.declared, self.registry, self.actors)
             else:
                 args[key] = read_value(r, key)
-        if children or any(name not in args for h, (name, _) in slots.items() if h not in nested):
+        if children or not required <= args.keys():
             raise WireError("damage_missing")
         path = opened["class_path"]
         if fn == POINT:

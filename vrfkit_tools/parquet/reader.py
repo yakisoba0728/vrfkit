@@ -9,7 +9,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from ..core.columnar import batch_records, column_values, text_predicate
+from ..core.columnar import batch_records as _projected_records
+from ..core.columnar import column_values, text_predicate
 from ..wire import CP_FIELDS, FIELDS, InputError, is_u32, require_u32_keys
 from ._io import PathArg, check_cancel, check_path, exists, manifest, require_file
 
@@ -119,6 +120,26 @@ def _mask(batch, select: Selector):
     if not isinstance(result, (pa.Array, pa.ChunkedArray)) or result.type != pa.bool_() or len(result) != len(batch):
         raise InputError("invalid row selection")
     return result
+
+
+def batch_records(batch) -> Iterator[dict]:
+    """Build the common, full field projection without a Python loop per key."""
+    if tuple(batch.schema.names) != FIELDS:
+        yield from _projected_records(batch)
+        return
+    import pyarrow as pa
+
+    # Nulls in an integer array would promote to floats via NumPy, losing
+    # both their identity and precision for wide values. Keep those on Arrow.
+    columns = (col.to_numpy().tolist() if not col.null_count and pa.types.is_integer(col.type)
+               else column_values(col) for col in batch.columns)
+    for (time, packet, channel, actor, obj, group, handle, name, checksum, width,
+         raw, integer, number, flag, text) in zip(*columns, strict=True):
+        yield {"time_ms": time, "packet_id": packet, "channel_index": channel,
+               "actor_net_guid": actor, "object_net_guid": obj, "group_path": group,
+               "handle": handle, "field_name": name, "compatible_checksum": checksum,
+               "bit_count": width, "raw_bits": raw, "value_i64": integer,
+               "value_f64": number, "value_bool": flag, "value_str": text}
 
 
 def _numbered(base: int, indices, chosen) -> Iterator[Numbered]:

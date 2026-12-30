@@ -14,6 +14,7 @@ from .inventory_slots import row_reference
 TAGS = "NetworkGameplayTagNodeIndex"
 CACHE = "_ClassNetCache"
 Run = list[tuple[int, dict]]
+_SCALARS = {key: struct.Struct("<" + key) for key in "fdIiQq"}
 
 
 def split_calls(fields: Iterable[tuple[int, dict]], heads: set[str]) -> Iterator[Run]:
@@ -81,14 +82,14 @@ def fname(row, *, numbered=False):
 
 
 def scalar(row, layout, *, reason="effect_scalar_value", require_typed=False):
-    fmt = "<" + layout.lstrip("<")
-    column = "value_f64" if fmt[-1] in "fd" else "value_i64"
+    fmt = _SCALARS.get(layout) or struct.Struct("<" + layout.lstrip("<"))
+    column = "value_f64" if layout[-1:] in ("f", "d") else "value_i64"
     if require_typed and row.get(column) is None:
         raise WireError("report_columns")
     check_typed_column(row, column, "report_columns" if require_typed else reason)
-    if not valid_window(row["raw_bits"], row["bit_count"], 8 * struct.calcsize(fmt)):
+    if not valid_window(row["raw_bits"], row["bit_count"], 8 * fmt.size):
         raise WireError("effect_scalar_width")
-    value, = struct.unpack(fmt, row["raw_bits"])
+    value, = fmt.unpack(row["raw_bits"])
     if not math.isfinite(value) or (row.get(column) is not None and not same_number(row[column], value)):
         raise WireError(reason)
     return value
@@ -97,10 +98,16 @@ def scalar(row, layout, *, reason="effect_scalar_value", require_typed=False):
 def small(row, width, *, boolean=False):
     column = "value_bool" if boolean else "value_i64"
     check_typed_column(row, column, "effect_small_value")
-    bits = ExactBits(row["raw_bits"], row["bit_count"])
-    bits.check_padding("effect_padding")
-    value = bits.read(width)
-    bits.finish()
+    raw, count = row["raw_bits"], row["bit_count"]
+    if type(width) is int and 1 <= width <= 8 and valid_window(raw, count, width):
+        value = raw[0]
+        if value >> width:
+            raise WireError("effect_padding")
+    else:
+        bits = ExactBits(raw, count)
+        bits.check_padding("effect_padding")
+        value = bits.read(width)
+        bits.finish()
     if row.get(column) is not None and row[column] != value:
         raise WireError("effect_small_value")
     return bool(value) if boolean else value

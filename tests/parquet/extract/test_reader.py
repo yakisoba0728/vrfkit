@@ -13,10 +13,10 @@ from tests.support.evidence import export, field, write
 from vrfkit_tools.core.columnar import batch_records
 from vrfkit_tools.parquet import Export, discover_exports, match_labels, read_declarations, rows
 from vrfkit_tools.parquet._io import loads, staging
-from vrfkit_tools.parquet.reader import FieldScan, write_table
+from vrfkit_tools.parquet.reader import FieldScan, batch_records as field_records, write_table
 from vrfkit_tools.parquet.registry import scoped_guids
 from vrfkit_tools.parquet.replication_schema import checkpoint_groups, selected_declarations
-from vrfkit_tools.wire import InputError
+from vrfkit_tools.wire import FIELDS, InputError
 
 
 class ReaderTests(unittest.TestCase):
@@ -40,6 +40,24 @@ class ReaderTests(unittest.TestCase):
             list(rows(path, select=lambda b: pa.array([True])))
         with self.assertRaises(InputError):
             list(rows(path, ["time_ms", "time_ms"]))
+
+    def test_full_and_reordered_fields_keep_types_offsets_and_order(self):
+        values = [field(label, i, value=v) for i, (label, v) in enumerate(
+            (("skip", 0), ("A", 2**63 - 1), ("B", None), ("C", -0.0), ("D", False)))]
+        source = Export.open(export(self.root, fields=values))
+        batch = pq.read_table(source.table("fields"), columns=list(FIELDS)).to_batches()[0].slice(1)
+        for order in (FIELDS, FIELDS[::-1], FIELDS[::2]):
+            sample = batch.select(order)
+            actual = list(field_records(sample))
+            self.assertEqual([tuple(row.items()) for row in actual],
+                             [tuple(row.items()) for row in batch_records(sample)])
+            self.assertEqual(tuple(actual[0]), order)
+            if "value_i64" in order:
+                self.assertIs(type(actual[0]["value_i64"]), int)
+                self.assertEqual(actual[0]["value_i64"], 2**63 - 1)
+                self.assertIsNone(actual[1]["value_i64"])
+            if "value_f64" in order:
+                self.assertEqual(actual[2]["value_f64"].hex(), (-0.0).hex())
 
     def test_schema_checks_run_on_empty_tables(self):
         path = self.root / "fields.parquet"

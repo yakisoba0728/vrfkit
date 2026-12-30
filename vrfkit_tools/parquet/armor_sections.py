@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import math
 import struct
+from functools import lru_cache
 from typing import NamedTuple
 
 from ..wire import ExactBits, WireError, field_scope, same_coordinates
@@ -45,6 +46,18 @@ def grouped(rows):
         yield block
 
 
+@lru_cache(maxsize=64)
+def _signature(fn, version):
+    if fn == RESET:
+        return RESET_MEMBERS, 0, 12, 10
+    signature, nested = layout(fn, version)
+    parent = next(h for h, entry in signature.items() if entry[0] == LIFE)
+    index = next(h for h, entry in signature.items() if entry[0] == INDEX)
+    signature.update(enumerate(nested[parent], parent + 1))
+    count = (44 if fn == POINT else 36) + sum(version >= k for k in ("12.01", "12.08", "13.01", "13.10"))
+    return signature, parent, count, index
+
+
 def _scope(reader, fn, first):
     version = reader.version
     if (reader.checkpoint or not field_scope(first, None) or reader.schema.build not in SAMPLED_29
@@ -58,14 +71,7 @@ def _scope(reader, fn, first):
     reader.slots(CNC, 6 if version < "12.01" else 9)
     reader.schema.require(CNC, slot, fn, checksum)
     path = BASE + ":" + fn
-    if fn == RESET:
-        signature, parent, count, index = RESET_MEMBERS, 0, 12, 10
-    else:
-        signature, nested = layout(fn, version)
-        parent = next(h for h, entry in signature.items() if entry[0] == LIFE)
-        index = next(h for h, entry in signature.items() if entry[0] == INDEX)
-        signature.update(enumerate(nested[parent], parent + 1))
-        count = (44 if fn == POINT else 36) + sum(version >= k for k in ("12.01", "12.08", "13.01", "13.10"))
+    signature, parent, count, index = _signature(fn, version)
     reader.slots(path, count)
     reader.schema.require(path, index, *signature[index])
     return path, signature, parent, index
