@@ -145,6 +145,15 @@ class HookForecastTests(unittest.TestCase):
         nested[1] = nested[1][0], nested[2][1]
         self.assertEqual(self.read([self.call()]).refused[0].reason, "segment_declaration")
 
+    def test_each_segment_keeps_its_own_warning_position(self):
+        raw, bits = delta((0, [(17, ref(302))]), (1, [(17, ref(300))]))
+        links = dict(self.links, raw_bits=raw, bit_count=bits)
+        call = self.call(self.parts, self.parts)
+        forecast, = self.read([links, call, *self.init]).forecasts
+        self.assertEqual(len(forecast.segments), 2)
+        self.assertIsNone(forecast.warnings[0])
+        self.assertEqual(forecast.warnings[1].actor, 300)
+
 
 class Types(unittest.TestCase):
     def test_movement_widths_and_projection(self):

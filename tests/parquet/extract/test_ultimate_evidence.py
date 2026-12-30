@@ -85,6 +85,15 @@ class ObjectiveTests(unittest.TestCase):
                 history = build(self.source(fields, extra=extra), with_combat=False)
                 self.assertFalse(history.actions)
 
+    def test_collisions_are_local_to_the_objective_role(self):
+        fields = [*plant(), *rpc("Defused", 250, (8, ref(8))), points(201, 1, 260)]
+        events = [observed("spikePlanted", 200), observed("spikeDefused", 200)]
+        for extra, roles in (([], ["P", "F"]), ([observed("spikeDefused", 201)], ["P"])):
+            with self.subTest(roles=roles):
+                history = build(self.source(fields, events + extra), with_combat=False)
+                self.assertEqual([a.role for a in history.actions], roles)
+                self.assertEqual(history.steps[0].actions, history.actions)
+
 
 class ActivityTests(unittest.TestCase):
     def read(self, flags, timestamps):
