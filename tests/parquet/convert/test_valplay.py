@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 import pyarrow as pa
 
-from tests.support.evidence import actor, export, field, write
+from tests.support.evidence import actor, export, field, schema, write
 from tests.support.firing import firing_export, samples
 from tests.support.match import observed
 from tests.support.valplay import CACHE, damage, direct_shot, rpc, tied
@@ -137,6 +137,22 @@ class Bundle(unittest.TestCase):
             with self.subTest(kind=invalid.type), self.assertRaises(InputError):
                 valplay_movement.write_window(table.set_column(slot, "pitch", invalid), output)
             self.assertEqual(output.getvalue(), b"")
+
+    def test_grid_tokens_cross_chunk_tails_and_share_dictionaries_without_mixing_axes(self):
+        move = samples()[0]
+        rows = [dict(move, packet_id=i // 2, time_ms=i, vel_x=2.5, vel_y=-1.5, vel_z=0.,
+                     yaw=90., pitch=180.) for i in range(2062)]
+        table = pa.Table.from_pylist(rows, schema=schema("movement"))
+        chunked = pa.Table.from_batches(table.to_batches(max_chunksize=97))
+        control, output = io.BytesIO(), io.BytesIO()
+        # Small blocks render each axis independently without the shared grids.
+        with patch.object(valplay_movement, "TOKEN_ROWS", 128):
+            valplay_movement.write_window(table.take(pa.array(range(1, len(rows), 2))), control)
+        with patch.object(valplay_movement, "TOKEN_ROWS", 600), \
+                patch.object(valplay_movement, "plain", wraps=valplay_movement.plain) as convert:
+            self.assertEqual(valplay_movement.write_window(chunked, output), (1031, 0))
+        self.assertEqual([len(call.args[0]) for call in convert.call_args_list], [600] * 8 + [431] * 8)
+        self.assertEqual(output.getvalue(), control.getvalue())
 
     def test_movement_late_duplicates_cross_token_blocks(self):
         rows = samples()
