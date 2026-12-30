@@ -49,21 +49,25 @@ def require_field_keys(ordinal: int, row: Row, *, optional_clocks: bool = False)
 
 
 def same_coordinates(row: Row, first: Row, *, same_handle: bool = True) -> bool:
-    time, packet = row.get("time_ms"), row.get("packet_id")
-    actor, obj = row.get("actor_net_guid"), row.get("object_net_guid")
-    handle, channel = row.get("handle"), row.get("channel_index")
-    group, crc = row.get("group_path"), row.get("compatible_checksum")
-    if (not is_u32(time) or not is_u32(packet) or not is_u32(actor)
-            or obj is not None and (not is_u32(obj) or obj and obj == actor)
-            or not is_u32(handle) or not is_u32(channel) or not isinstance(group, str)
-            or crc is not None and not is_u32(crc)):
+    try:
+        time, packet = row["time_ms"], row["packet_id"]
+        actor, obj = row["actor_net_guid"], row.get("object_net_guid")
+        handle, channel = row["handle"], row["channel_index"]
+        group, crc = row["group_path"], row.get("compatible_checksum")
+        if row is not first and (
+            time != first["time_ms"] or packet != first["packet_id"]
+            or actor != first["actor_net_guid"] or obj != first.get("object_net_guid")
+            or channel != first["channel_index"] or group != first["group_path"]
+            or same_handle and handle != first["handle"]
+        ):
+            return False
+    except KeyError:
         return False
-    return row is first or (
-        time == first.get("time_ms") and packet == first.get("packet_id")
-        and actor == first.get("actor_net_guid") and obj == first.get("object_net_guid")
-        and channel == first.get("channel_index") and group == first.get("group_path")
-        and (not same_handle or handle == first.get("handle"))
-    )
+    return (type(time) is int and 0 <= time < 2**32 and type(packet) is int and 0 <= packet < 2**32
+            and type(actor) is int and 0 <= actor < 2**32
+            and (obj is None or is_u32(obj) and (not obj or obj != actor))
+            and type(handle) is int and 0 <= handle < 2**32 and type(channel) is int and 0 <= channel < 2**32
+            and isinstance(group, str) and (crc is None or is_u32(crc)))
 
 
 def field_scope(row: Row, scope: int | None) -> bool:

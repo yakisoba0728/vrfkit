@@ -61,7 +61,7 @@ class Bits:
         return self.end - self.pos
 
     def _reserve(self, width: int, *, scalar: bool = False) -> int:
-        if (type(width) is not int or width < 0 or width > self.remaining()
+        if (type(width) is not int or width < 0 or width > self.end - self.pos
                 or (scalar and width > 64)):
             raise WireError(self.TRUNCATED if scalar else self.OVERRUN)
         start = self.pos
@@ -69,9 +69,13 @@ class Bits:
         return start
 
     def _value(self, start: int, width: int) -> int:
-        first, skip = divmod(start, 8)
-        data = self.raw[first:(start + width + 7) // 8]
-        return (int.from_bytes(data, "little") >> skip) & ((1 << width) - 1)
+        if not width:
+            return 0
+        first, skip = start >> 3, start & 7
+        if skip + width <= 8:
+            return (self.raw[first] >> skip) & ((1 << width) - 1)
+        value = int.from_bytes(self.raw[first:(start + width + 7) >> 3], "little")
+        return (value >> skip) & ((1 << width) - 1)
 
     def read(self, width: int) -> int:
         return self._value(self._reserve(width, scalar=True), width)
@@ -124,25 +128,34 @@ class Bits:
     def packed(self, *, runaway_first: bool = False) -> int:
         # Each continuation uses the same bit offset. Check the subfield bound
         # before reading a byte, even when the parent has more bytes available.
-        index, skip = divmod(self.pos, 8)
-        raw = self.raw
-        result = 0
-        for shift in range(0, 32, 7):
-            if self.pos + 8 > self.end:
+        stop = self.pos + 8
+        if stop > self.end:
+            raise WireError(self.TRUNCATED)
+        index, skip, raw = self.pos >> 3, self.pos & 7, self.raw
+        byte = raw[index]
+        if skip:
+            byte = (byte >> skip) | ((raw[index + 1] << (8 - skip)) & 0xff)
+        self.pos = stop
+        result = byte >> 1
+        if not byte & 1:
+            return result
+        for shift in (7, 14, 21, 28):
+            stop += 8
+            if stop > self.end:
                 raise WireError(self.TRUNCATED)
-            byte = raw[index]
             index += 1
+            byte = raw[index]
             if skip:
-                byte = (byte >> skip) | ((raw[index] << (8 - skip)) & 0xff)
-            self.pos += 8
+                byte = (byte >> skip) | ((raw[index + 1] << (8 - skip)) & 0xff)
+            self.pos = stop
             if shift == 28:
                 if runaway_first and byte & 1:
                     raise WireError(self.PACKED_UNTERMINATED)
                 if byte >> 5:
                     raise WireError(self.PACKED_OVERFLOW)
             result |= (byte >> 1) << shift
-            if byte % 2 == 0:
-                if self.REQUIRE_MINIMAL and shift and not byte:
+            if not byte & 1:
+                if self.REQUIRE_MINIMAL and not byte:
                     raise WireError("nonminimal_packed")
                 return result
         raise WireError(self.PACKED_UNTERMINATED)
@@ -172,7 +185,16 @@ class ExactBits(Bits):
             raise WireError(reason)
 
     def member(self, handle: int, reason: str = "array_member") -> Self:
-        if not is_u32(handle) or handle == 0xffffffff or self.packed() != handle + 1:
+        if type(handle) is not int or not 0 <= handle < 0xffffffff:
+            raise WireError(reason)
+        # The low nine bits of two single-byte packed values contain the
+        # complete one-based member ID and both zero continuation flags.
+        if handle < 127 and self.pos + 16 <= self.end:
+            header = self._value(self.pos, 16)
+            if header & 0x1ff == (handle + 1) << 1:
+                self.pos += 16
+                return self.take(header >> 9)
+        if self.packed() != handle + 1:
             raise WireError(reason)
         return self.take(self.packed())
 

@@ -111,6 +111,32 @@ class WireTests(unittest.TestCase):
                     cursor.packed(runaway_first=first)
                 self.assertEqual(cursor.remaining(), 0)
 
+    def test_bounded_member_headers_at_every_bit_offset(self):
+        for offset in range(8):
+            for handle in (0, 126, 127, 500):
+                for width in (0, 1, 32, 127, 128):
+                    message = Window().put(0, offset).packed(handle + 1, width)
+                    raw, total = message.put(0, width).put(7, 3).done()
+                    cursor = wire.ExactBits(raw, total)
+                    cursor.take(offset)
+                    field = cursor.member(handle)
+                    self.assertEqual(field.remaining(), width)
+                    self.assertEqual(field.take_int(width), 0)
+                    field.finish()
+                    self.assertEqual(cursor.read(3), 7)
+                    if width:
+                        cursor = wire.ExactBits(raw, total)
+                        cursor.take(offset)
+                        part = cursor.take(total - offset - 4)
+                        with self.assertRaisesRegex(wire.WireError, "payload_overrun"):
+                            part.member(handle)
+                        self.assertEqual(part.remaining(), width - 1)
+            invalid = Window().put(0, offset).raw(b"\x03\0\x02").done()
+            cursor = wire.ExactBits(*invalid)
+            cursor.take(offset)
+            with self.assertRaisesRegex(wire.WireError, "nonminimal_packed"):
+                cursor.member(0)
+
     def test_coordinate_checks_also_apply_to_the_anchor_and_ignored_handle(self):
         row = dict(time_ms=1, packet_id=2, actor_net_guid=4, object_net_guid=6,
                    channel_index=7, handle=8, group_path="Test", compatible_checksum=9)

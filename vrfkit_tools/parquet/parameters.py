@@ -126,7 +126,10 @@ def ref(row):
 def witness(i, row, value):
     """Never attach private payload bytes to a diagnostic, even under a corrupt label."""
     group, name, h = row.get("group_path") or "", row.get("field_name"), row.get("handle")
-    result = {k: row.get(k) for k in FIELD_IDENTITY}
+    try:
+        result = {k: row[k] for k in FIELD_IDENTITY}
+    except KeyError:
+        result = {k: row.get(k) for k in FIELD_IDENTITY}
     result["physical_row_ordinal"] = i
     if (name in {"Subject", "UniqueId", "Rounds", "AbilityCastsThisRound"}
             or (group.endswith("PlayerState_C") and h in (20, 23))
