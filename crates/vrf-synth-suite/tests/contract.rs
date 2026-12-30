@@ -4,4 +4,5 @@ mod contract {
     mod layers;
     mod projections;
     mod replay;
+    mod scenarios;
 }

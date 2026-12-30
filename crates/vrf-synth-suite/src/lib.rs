@@ -12,7 +12,7 @@ mod scenarios;
 mod scene;
 
 use flate2::{Compression, bufread::GzDecoder, write::GzEncoder};
-use scene::{Scene, body, snapshot};
+use scene::{Lineup, Scene, body, snapshot};
 use std::io::{Read, Write};
 use vrf_testkit::{Build, Header, Info, Replay, event::EventKind};
 
@@ -91,7 +91,12 @@ pub fn generate(case: &str) -> Vec<u8> {
     let active = count - u32::from(case == "short-handed");
     let mut s = Scene::new(build);
     s.game(500, swift, case == "bad-phase");
-    s.roster(500, count, active, swift);
+    let lineup = match case {
+        "s2" => Lineup::ScoutOwner,
+        _ if swift => Lineup::Swift,
+        _ => Lineup::Standard,
+    };
+    s.roster(500, count, active, lineup);
     s.teams(500, count);
     s.rounds(case);
     if !swift && case != "overtime" {
@@ -179,7 +184,7 @@ pub fn generate(case: &str) -> Vec<u8> {
     if case == "s5" {
         let mut saved = Scene::new(build);
         saved.volume_schema();
-        saved.roster(3000, 2, 2, false);
+        saved.roster(3000, 2, 2, Lineup::Standard);
         saved.money(3000, 1, 1200);
         let frame = saved.frame(3000).encode();
         replay.checkpoint(0, 3000, &saved.schema.encode(&frame));

@@ -5,17 +5,13 @@
 mod projection;
 mod verify;
 
-use crate::scene::{GAME, OWNER, Scene, TEAM, body, movement_call, player, word};
+use crate::scene::{GAME, Lineup, OWNER, Scene, TEAM, body, movement_call, word};
 pub use projection::{check_gameplay, check_viewer};
 use serde::Serialize;
 pub use verify::witness;
 #[cfg(test)]
 use vrf_engine::{ReadOptions, ReplayReader, Verdict};
-use vrf_testkit::{
-    Build, Header, Info, Replay,
-    movement::{PLAYER_STATE, SLOTS},
-    replication::{guid, layout},
-};
+use vrf_testkit::{Build, Header, Info, Replay, movement::SLOTS, replication::layout};
 
 const PULSE: &str = "/Script/Synthetic.TickSource";
 const TICKS: u32 = 1000;
@@ -37,7 +33,7 @@ fn position(k: u32, p: u32) -> [f32; 3] {
 fn match_roster(t: u32) -> Scene {
     let mut scene = Scene::new(Build::V1311);
     scene.game(t, false, false);
-    scene.roster(t, 10, 10, false);
+    scene.roster(t, 10, 10, Lineup::Standard);
     // Both native classes belong to the same script package. Keep one
     // parent GUID in each namespace as in the fixed-work reference.
     let (package, leaf) = OWNER.rsplit_once('.').unwrap();
@@ -60,53 +56,6 @@ fn match_roster(t: u32) -> Scene {
     scene
 }
 
-fn score(s: &mut Scene, t: u32, p: u32, points: u32) {
-    s.component(
-        t,
-        player(p),
-        380 + 2 * p,
-        49,
-        true,
-        layout(&[(2, word(points))]),
-    );
-}
-
-// The score pointer, its initial value, and the three combat counters
-// precede the first reset. Later resets reuse those component identities.
-fn scoreboard(s: &mut Scene) {
-    let stats = "/Script/ShooterGame.BasicCombatStatsComponent";
-    let scores = "/Script/ShooterGame.PlayerScoreComponent";
-    s.extend_group(PLAYER_STATE, &[(37, "PlayerScoreComponent", 2775027286)]);
-    s.path(41, 0, stats);
-    s.path(49, 0, scores);
-    s.declare(
-        stats,
-        5,
-        &[
-            (2, "AggregateKills", 1809942570),
-            (3, "AggregateDeaths", 2265733878),
-            (4, "AggregateAssists", 4072814933),
-        ],
-    );
-    s.declare(scores, 3, &[(2, "Score", 2734335126)]);
-    for p in 0..10 {
-        let counters = 360 + 2 * p;
-        let points = 380 + 2 * p;
-        s.path(counters, player(p), "BasicCombatStatsComponent");
-        s.path(points, player(p), "PlayerScoreComponent");
-        s.props(1000, player(p), vec![(37, guid(points))]);
-        score(s, 1000, p, 0);
-        s.component(
-            1000,
-            player(p),
-            counters,
-            41,
-            true,
-            layout(&[(2, word(0)), (3, word(0)), (4, word(0))]),
-        );
-    }
-}
-
 pub fn generate(blocks: u32) -> Vec<u8> {
     encode(blocks, position)
 }
@@ -121,11 +70,7 @@ fn encode(blocks: u32, coordinates: impl Fn(u32, u32) -> [f32; 3]) -> Vec<u8> {
     let mut output = Replay::from_parts(&info, &Header::for_build(Build::V1311));
     let mut s = match_roster(1000);
     s.combat_schema(10);
-    s.archetype(
-        507,
-        "/Game/DamageTypesShared/DmgType_FallDamage.DmgType_FallDamage_C",
-    );
-    scoreboard(&mut s);
+    s.scoreboard(1000, 10);
     s.full_inventories(1000, 10);
     s.archetype(17, PULSE);
     s.cache(PULSE, 1, &[(0, "SyntheticTick", 1)]);
@@ -163,7 +108,7 @@ fn encode(blocks: u32, coordinates: impl Fn(u32, u32) -> [f32; 3]) -> Vec<u8> {
                     for p in 0..10 {
                         s.money(t, p, 800 + 100 * block + p);
                         s.loadout(t, p, true);
-                        score(&mut s, t, p, block * 10);
+                        s.score(t, p, block * 10);
                     }
                 }
                 if phase == 5 {
@@ -180,14 +125,7 @@ fn encode(blocks: u32, coordinates: impl Fn(u32, u32) -> [f32; 3]) -> Vec<u8> {
             96..=888 if within % 8 == 0 => {
                 let hit = (within - 96) / 8;
                 let target = hit % 10;
-                s.damage(
-                    t,
-                    (target + 5) % 10,
-                    target,
-                    1 + hit / 10,
-                    false,
-                    [120, 100, 70],
-                );
+                s.chip_damage(t, (target + 5) % 10, target, 1 + hit / 10);
                 remaining -= 1;
             }
             992 if block == 11 => {

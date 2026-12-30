@@ -8,9 +8,7 @@ use vrf_testkit::{
 };
 
 impl Scene {
-    fn inventory_schema(&mut self) {
-        let rifle = "/Game/Equippables/Guns/Rifles/AK/AssaultRifle_AK.AssaultRifle_AK_C";
-        let pistol = "/Game/Equippables/Guns/Sidearms/BasePistol/BasePistol.BasePistol_C";
+    fn slot_schema(&mut self) {
         let inventory = "/Script/ShooterGame.AresInventory";
         let slot = "/Script/ShooterGame.ItemSlot";
         self.path(31, 0, inventory);
@@ -26,6 +24,26 @@ impl Scene {
             ],
         );
         self.declare(slot, 1, &[(0, "Contents", 914122246)]);
+    }
+
+    pub fn select_objective(&mut self, ms: u32, slot: u32, item: u32) {
+        self.slot_schema();
+        let inventory = 620 + 2 * slot;
+        self.path(inventory, body(slot), "InventoryComponent");
+        self.component(
+            ms,
+            body(slot),
+            inventory,
+            31,
+            true,
+            layout(&[(22, guid(item))]),
+        );
+    }
+
+    fn inventory_schema(&mut self) {
+        self.slot_schema();
+        let rifle = "/Game/Equippables/Guns/Rifles/AK/AssaultRifle_AK.AssaultRifle_AK_C";
+        let pistol = "/Game/Equippables/Guns/Sidearms/BasePistol/BasePistol.BasePistol_C";
         for (class, path) in [(35, rifle), (37, pistol)] {
             self.archetype(class, path);
             self.declare(path, 20, &[(11, "Owner", 1022089157)]);
