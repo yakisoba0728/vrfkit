@@ -2,13 +2,16 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from tests.support.combat import combat_export
-from tests.support.evidence import export
+from tests.support.evidence import export, field, write
 from tests.support.isolated import invoke, read_stream, receipt
-from tests.support.lives import life, lives_export, reset, revive
+from tests.support.lives import RAISE, life, lives_export, reset, revive
 from vrfkit_tools.extract.lives import build
-from vrfkit_tools.parquet import Export
+from vrfkit_tools.parquet import Export, combat_reports, life_links, reader
+from vrfkit_tools.parquet.roster import Roster
+from vrfkit_tools.wire import InputError
 
 
 class LifeTests(unittest.TestCase):
@@ -57,6 +60,34 @@ class LifeTests(unittest.TestCase):
         self.assertTrue(hit["parameters"]["bDamageKilledTarget"])
         self.assertFalse(hit["temporary_rows"])
         self.assertEqual(item.counts["damage_rows"], len(hit["row_ordinals"]))
+
+    def test_resurrection_times_filter_before_conversion_and_retain_ordinals(self):
+        source = Export.open(lives_export(self.root))
+        roster = Roster.read(source)
+        rows = [field("Rounds", 100), field("Rounds", 400), field("Rounds", 500),
+                field("Rounds[0].Reports[1].ResurrectorPlayerState", 600),
+                field("DamagedName", 600, group=combat_reports.GROUP), field("Rounds", 700)]
+        write(self.root, "fields", rows, chunk=2)
+        convert = reader.batch_records
+        clocks = []
+
+        def capture(batch):
+            if "raw_bits" in batch.schema.names:
+                clocks.extend(batch["time_ms"].to_pylist())
+            return convert(batch)
+
+        calls = [{"function": RAISE, "time_ms": 400}]
+        with patch.object(reader, "batch_records", side_effect=capture):
+            reports = list(life_links.resurrections(source, roster, calls))
+        self.assertEqual(clocks, [400, 600, 600])
+        self.assertEqual([(r["first_row_ordinal"], r["last_row_ordinal"]) for r in reports], [(1, 1), (3, 4)])
+
+    def test_resurrection_time_cannot_coerce_a_boolean_or_wrap_an_integer(self):
+        source = Export.open(lives_export(self.root))
+        roster = Roster.read(source)
+        for stamp in (True, -1, 2**32):
+            with self.subTest(stamp=stamp), self.assertRaises(InputError):
+                list(life_links.resurrections(source, roster, [{"function": RAISE, "time_ms": stamp}]))
 
     def test_valid_empty_streams(self):
         out = invoke("lives", export(self.root, checkpoints=False))
