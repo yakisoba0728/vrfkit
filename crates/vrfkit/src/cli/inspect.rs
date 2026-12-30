@@ -130,9 +130,15 @@ fn text_header(out: &mut dyn Write, pre: &Preamble, size: u64, hide: bool) -> io
     writeln!(out, "\n=== Chunks ===")
 }
 
+fn guid(out: &mut String, [a, b, c, d]: [u32; 4]) {
+    write!(out, "[{a}, {b}, {c}, {d}]").unwrap();
+}
+
 fn versions(doc: &mut Document, data: &[([u32; 4], i32)]) {
-    doc.array("custom_versions", data, |s, (words, version)| {
-        write!(s, "{{ \"guid\": {words:?}, \"version\": {version} }}").unwrap();
+    doc.array("custom_versions", data, |s, &(words, version)| {
+        s.push_str("{ \"guid\": ");
+        guid(s, words);
+        write!(s, ", \"version\": {version} }}").unwrap();
     });
 }
 
@@ -140,12 +146,12 @@ fn info(doc: &mut Document, data: &ReplayInfo, hide: bool) {
     doc.add("length_in_ms", data.length_in_ms);
     doc.add("network_version", data.network_version);
     doc.add("changelist", data.changelist);
-    doc.add(
+    doc.optional(
         "friendly_name",
         Optional((!hide).then(|| ascii(&data.friendly_name))),
     );
     doc.add("is_live", data.is_live);
-    doc.add(
+    doc.optional(
         "timestamp_ticks",
         Optional((!hide).then_some(data.timestamp)),
     );
@@ -168,9 +174,9 @@ fn header(doc: &mut Document, data: &ReplayHeader, hide: bool) {
         data.game_network_protocol_version,
     );
     if hide {
-        doc.add("guid", "null");
+        doc.key("guid").push_str("null");
     } else {
-        doc.add("guid", format_args!("{:?}", data.guid));
+        guid(doc.key("guid"), data.guid);
     }
     doc.add(
         "replay_version",
@@ -191,19 +197,19 @@ fn header(doc: &mut Document, data: &ReplayHeader, hide: bool) {
     doc.add("build_config", data.build_config);
     doc.add("build_target_type", data.build_target_type);
     doc.add("trailing_bytes", data.trailing_bytes);
-    doc.add("min_record_hz", finite(data.min_record_hz));
-    doc.add("max_record_hz", finite(data.max_record_hz));
-    doc.add("frame_limit_in_ms", finite(data.frame_limit_in_ms));
-    doc.add(
+    doc.optional("min_record_hz", finite(data.min_record_hz));
+    doc.optional("max_record_hz", finite(data.max_record_hz));
+    doc.optional("frame_limit_in_ms", finite(data.frame_limit_in_ms));
+    doc.optional(
         "checkpoint_limit_in_ms",
         finite(data.checkpoint_limit_in_ms),
     );
     versions(doc, &data.custom_versions);
-    doc.add(
+    doc.optional(
         "valorant_header_extension",
         Optional(data.valorant_header_extension.as_deref().map(ascii)),
     );
-    doc.add(
+    doc.optional(
         "valorant_header_extension_hex",
         Optional(data.valorant_header_extension_raw.as_deref().map(Hex)),
     );

@@ -4,6 +4,7 @@
 //! accepted. Text values use vrf_base's ASCII JSON quoting policy.
 
 use std::fmt::{Display, Write};
+use vrf_base::json::Optional;
 
 pub(super) struct Document {
     text: String,
@@ -37,6 +38,13 @@ impl Document {
 
     pub fn add(&mut self, name: &'static str, value: impl Display) {
         write!(self.key(name), "{value}").unwrap();
+    }
+
+    pub fn optional(&mut self, name: &'static str, value: Optional<impl Display>) {
+        match value.0 {
+            Some(value) => self.add(name, value),
+            None => self.key(name).push_str("null"),
+        }
     }
 
     pub fn object(&mut self, name: &'static str, body: impl FnOnce(&mut Self)) {
