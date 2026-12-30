@@ -38,9 +38,7 @@ fn inspect_json(source: &Bound<'_, PyAny>, limit: u64, redact: bool) -> PyResult
 
 #[pyfunction]
 fn gameplay_json(source: &Bound<'_, PyAny>, limit: u64) -> PyResult<String> {
-    input::run(source.py(), source, limit, |data| {
-        data.buffered(game::gameplay)
-    })
+    input::run(source.py(), source, limit, game::gameplay)
 }
 
 #[pyfunction]
@@ -55,7 +53,7 @@ fn to_vrfview_bytes<'py>(
         .with_sample_hz(hz)
         .map_err(|_| error::input())?;
     let output = input::run(py, source, limit, |data| {
-        data.buffered(|bytes| projection::viewer(bytes, options, gzip))
+        projection::viewer(data, options, gzip)
     })?;
     PyBytes::new_with(py, output.len(), |buffer| {
         buffer.copy_from_slice(&output);

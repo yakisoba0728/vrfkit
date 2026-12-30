@@ -3,19 +3,13 @@
 
 use crate::{error, input::Source, stream::Event};
 use pyo3::prelude::*;
-use vrfkit::{
-    ReadError,
-    gameplay::{self, EventStream, GameplayEvent, GameplayKind},
-};
+use vrfkit::gameplay::{EventStream, GameplayEvent, GameplayKind, MatchBuilder};
 
 pub const AVAILABLE: bool = true;
 
-pub fn gameplay(bytes: &[u8]) -> PyResult<String> {
-    let decoded = gameplay::read(bytes).map_err(|e| match e {
-        ReadError::Consumer(_) => error::decode(),
-        ReadError::InputLimit { .. } => error::limit(),
-        ReadError::Replay(fault) => error::classify(fault),
-    })?;
+pub fn gameplay(source: Source<'_>) -> PyResult<String> {
+    let builder = MatchBuilder::default();
+    let decoded = source.project(builder.requirements(), builder, |_| error::decode())?;
     decoded
         .value
         .to_json(&decoded.summary)
