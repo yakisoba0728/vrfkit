@@ -97,6 +97,7 @@ impl ViewFile {
         drop(file);
         result.map_err(|_| Redacted("cannot write --out file"))?;
         self.validate()?;
+        staged.verify().map_err(|_| PUBLISH)?;
         if self.force {
             fs::rename(&staged.path, self.path).map_err(|_| PUBLISH)?;
             staged.live = false;
@@ -159,6 +160,29 @@ mod tests {
             assert_eq!(fs::read(&path).unwrap(), bytes);
             assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
             fs::remove_file(&path).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replacing_a_temporary_file_does_not_publish_or_remove_the_replacement() {
+        for force in [false, true] {
+            let dir = TestDir::temp();
+            let path = dir.join("destination");
+            let temp = dir.join(format!(".vrfkit-view-{}-0.tmp", std::process::id()));
+            let target = ViewFile {
+                path: path.clone(),
+                force,
+            };
+            let result = target.publish(|writer| {
+                writer.write_all(b"completed")?;
+                fs::rename(&temp, dir.join("moved"))?;
+                fs::write(&temp, b"unrelated")
+            });
+            assert!(result.is_err());
+            assert!(!path.exists());
+            assert_eq!(fs::read(temp).unwrap(), b"unrelated");
+            assert_eq!(fs::read(dir.join("moved")).unwrap(), b"completed");
         }
     }
 }

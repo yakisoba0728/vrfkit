@@ -3,6 +3,7 @@
 //! Bounded directory snapshots. A table-shaped name alone does not make a
 //! file safe to replace. Never recurse into a directory during cleanup.
 
+pub(super) use crate::command::Identity;
 use crate::command::{at, is_link};
 use std::collections::BTreeMap;
 #[cfg(any(windows, test))]
@@ -20,25 +21,8 @@ pub(super) fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(ErrorKind::InvalidInput, message.into())
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Identity {
-    #[cfg(unix)]
-    device_inode: (u64, u64),
-    created: Option<SystemTime>,
-}
-
 impl Identity {
-    fn new(metadata: &Metadata) -> Self {
-        #[cfg(unix)]
-        use std::os::unix::fs::MetadataExt;
-        Self {
-            #[cfg(unix)]
-            device_inode: (metadata.dev(), metadata.ino()),
-            created: metadata.created().ok(),
-        }
-    }
-
-    pub fn directory(path: &Path) -> io::Result<Self> {
+    pub(super) fn directory(path: &Path) -> io::Result<Self> {
         let meta = fs::symlink_metadata(path).map_err(|e| at(path, e))?;
         if !meta.is_dir() || is_link(&meta) {
             return Err(invalid(format!(
@@ -49,7 +33,7 @@ impl Identity {
         Ok(Self::new(&meta))
     }
 
-    pub fn verify(self, path: &Path) -> io::Result<()> {
+    pub(super) fn verify(self, path: &Path) -> io::Result<()> {
         if Self::directory(path)? != self {
             return Err(changed(path));
         }
