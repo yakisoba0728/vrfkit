@@ -172,19 +172,28 @@ impl RpcDecodeReport {
     }
 }
 
-/// Decode one bounded batch without allocating. Counts mode validates all
-/// vectors and flags but never calls the emitter.
+/// Validate a bounded batch, including all vectors and flags, without
+/// constructing movement rows or provenance.
+pub fn count(input: BitSpan<'_>) -> RpcDecodeReport {
+    Batch::<_, false, false>::run(&mut input.cursor(), |_, _| {})
+}
+
+/// Decode one bounded batch without allocating. Counts mode uses [count]
+/// and never calls the emitter.
 pub fn decode(
     input: BitSpan<'_>,
     mode: MovementMode,
     mut emit: impl FnMut(MovementMove, MovementContext, Option<MovementWire>),
 ) -> RpcDecodeReport {
-    let reader = &mut input.cursor();
     match mode {
-        MovementMode::Counts => Batch::<_, false, false>::run(reader, |_, _| {}),
-        MovementMode::Rows => RpcDecodeReport::decode(reader, |m, at| emit(m, at, None)),
+        MovementMode::Counts => count(input),
+        MovementMode::Rows => {
+            RpcDecodeReport::decode(&mut input.cursor(), |m, at| emit(m, at, None))
+        }
         MovementMode::RowsWithWire => {
-            RpcDecodeReport::decode_raw(reader, |raw, at| emit(raw.movement, at, Some(raw.wire)))
+            RpcDecodeReport::decode_raw(&mut input.cursor(), |raw, at| {
+                emit(raw.movement, at, Some(raw.wire))
+            })
         }
     }
 }

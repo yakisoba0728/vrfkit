@@ -488,6 +488,53 @@ fn table_movement_rows_and_raw_markers_match_the_record_visitor() {
 }
 
 #[test]
+fn counts_preserve_row_summaries_and_all_raw_markers_in_both_schedules() {
+    use vrf_engine::MovementMode;
+    let dir = TestDir::temp();
+    let path = dir.join("movement");
+    fs::write(&path, movement_stream()).unwrap();
+    let walk = |mode, serial| {
+        let mut markers = Vec::new();
+        let mut moves = 0;
+        let options = ReadOptions::default()
+            .with_movement(mode)
+            .with_serial(serial);
+        let summary = ReplayReader::new(options)
+            .read_path(&path, &mut |event: ReplayEvent<'_>| {
+                if let ReplayEvent::Records(rows) = event {
+                    if mode == MovementMode::Counts {
+                        assert!(rows.movement.is_empty() && rows.movement_provenance.is_empty());
+                        assert!(rows.movement_wire.is_none());
+                    } else {
+                        assert_eq!(rows.movement.len() as u64, rows.movement_count);
+                    }
+                    moves += rows.movement_count;
+                    markers.extend_from_slice(rows.fields);
+                }
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+        assert_eq!(moves, summary.movement_rows);
+        assert!(moves > 0 && summary.decode.movement_rpc_errors > 0);
+        (summary, markers)
+    };
+    let (rows, expected) = walk(MovementMode::Rows, true);
+    for serial in [false, true] {
+        let (counts, markers) = walk(MovementMode::Counts, serial);
+        assert_eq!(markers, expected);
+        assert_eq!(counts.decode, rows.decode);
+        assert_eq!(counts.decode_counters, rows.decode_counters);
+        assert_eq!(counts.decode_error_count, rows.decode_error_count);
+        assert_eq!(counts.first_movement_error, rows.first_movement_error);
+        assert_eq!(counts.movement_rows, rows.movement_rows);
+        assert_eq!(counts.partial_rows, rows.partial_rows);
+        assert_eq!(counts.field_rows, rows.field_rows);
+        assert_eq!(counts.network.counters(), rows.network.counters());
+        assert_eq!(counts.block_verdict(), rows.block_verdict());
+    }
+}
+
+#[test]
 fn batched_movement_counts_follow_declarations_and_keep_the_first_error() {
     let data = movement_stream();
     let serial = ReplayReader::new(ReadOptions::default().with_serial(true))

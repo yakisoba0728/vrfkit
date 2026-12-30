@@ -135,7 +135,7 @@ impl Decoder<'_> {
         let stamp = &self.stamp;
         let buffers = &mut self.buffers;
         let report = if buffers.movement_mode == MovementMode::Counts {
-            RpcDecodeReport::decode(&mut payload.cursor(), |_, _| {})
+            movement::count(payload)
         } else if self.mode == Mode::Tables {
             // Tables do not expose the per-move provenance or wire planes.
             RpcDecodeReport::decode(&mut payload.cursor(), |mv, _| {

@@ -68,6 +68,7 @@ fn movement_rows_and_counts_keep_the_same_prefix_at_every_alignment_and_cut() {
             let counts = movement::decode(span, MovementMode::Counts, |_, _, _| {
                 panic!("unexpected row")
             });
+            assert_eq!(movement::count(span), counts);
             let mut rows = vec![];
             let plain = movement::decode(span, MovementMode::Rows, |m, c, w| {
                 assert_eq!(w, None);
