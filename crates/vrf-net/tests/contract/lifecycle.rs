@@ -10,6 +10,29 @@ use vrf_testkit::schema::Guid;
 use vrf_testkit::{BitBuf, BitWrite};
 
 #[test]
+fn channel_retirement_follows_any_actor_close_and_survives_a_failed_reopen() {
+    let mut rig = Rig::default();
+    let a = actor(3);
+    rig.send(a.open(None, &[]));
+    rig.send(Bunch::close(a.channel, 1));
+    assert!(rig.trace.retired.is_empty());
+    rig.send(a.destroy());
+    assert_eq!(rig.trace.retired, [(a.channel, 1)]);
+
+    rig.send(a.open(None, &[]));
+    rig.send(a.destroy());
+    assert_eq!(rig.trace.retired[1], (a.channel, 2));
+
+    rig.send(a.open(None, &[]));
+    let mut failed = a.destroy();
+    failed.open = true;
+    rig.send(failed);
+    assert_eq!(rig.reader.stats().failed_reopens_while_open, 1);
+    assert_eq!(rig.reader.stats().actor_closes, 2);
+    assert_eq!(rig.trace.retired[2], (a.channel, 2));
+}
+
+#[test]
 fn static_and_dynamic_opens_have_distinct_spawn_defaults_and_wire_clocks() {
     let mut rig = Rig::default();
     let a = actor(333);

@@ -65,9 +65,6 @@ impl Decoder<'_> {
                 ..Default::default()
             });
         }
-        if !dormant {
-            self.resolver.retire(channel);
-        }
     }
 
     pub(super) fn actor_class(&mut self, registry: &Registry) -> Option<Arc<str>> {

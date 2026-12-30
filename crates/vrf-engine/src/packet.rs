@@ -370,6 +370,10 @@ pub(crate) struct Framing<'a, 's>(pub &'a mut Decoder<'s>);
 impl BlockSink for Framing<'_, '_> {
     type Error = Infallible;
 
+    fn retire_channel(&mut self, channel_index: u32) {
+        self.0.resolver.retire(channel_index);
+    }
+
     #[inline(always)]
     fn block(
         &mut self,
@@ -383,13 +387,6 @@ impl BlockSink for Framing<'_, '_> {
                 open.actor_net_guid.0,
                 open.archetype_net_guid,
             ),
-            BlockEvent::ActorClose {
-                channel_index,
-                dormant: false,
-                ..
-            } => {
-                d.resolver.retire(channel_index);
-            }
             BlockEvent::ContentBlock {
                 context,
                 header,
@@ -411,6 +408,10 @@ impl BlockSink for Framing<'_, '_> {
 
 impl BlockSink for Decoder<'_> {
     type Error = Limit;
+
+    fn retire_channel(&mut self, channel_index: u32) {
+        self.resolver.retire(channel_index);
+    }
 
     #[inline(always)]
     fn block(
