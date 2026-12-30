@@ -91,6 +91,9 @@ pub(crate) fn walk(bytes: &[u8], limit: usize) -> Result<Vec<(String, u32)>> {
     let mut seen_dirs = vec![false; nd];
     let mut seen_files = vec![false; nf];
     visit(&mut seen_dirs, 0, "directory")?;
+    if directories[0].sibling != END {
+        return Err("directory index: the root has a sibling".into());
+    }
     charge(mount.len())?;
     let mut pending = vec![(0, mount)];
     let mut paths = Vec::with_capacity(nf);
@@ -128,6 +131,9 @@ pub(crate) fn walk(bytes: &[u8], limit: usize) -> Result<Vec<(String, u32)>> {
             "directory index: walk reached {} of {nf} files",
             paths.len()
         ));
+    }
+    if let Some(i) = seen_dirs.iter().position(|seen| !seen) {
+        return Err(format!("directory index: directory {i} is unreachable"));
     }
     Ok(paths)
 }

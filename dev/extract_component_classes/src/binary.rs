@@ -72,7 +72,7 @@ impl<'a> Reader<'a> {
 
     pub fn count(&mut self, width: usize) -> Result<usize> {
         let n = self.i32()?;
-        if n < 0 || n as usize > self.left() / width {
+        if n < 0 || n as usize > self.left() / width.max(1) {
             return Err(format!(
                 "{}: invalid count {n} at offset {} for {width}-byte records",
                 self.label,
@@ -87,6 +87,9 @@ impl<'a> Reader<'a> {
         let n = self.i32()?;
         if n == 0 {
             return Ok(String::new());
+        }
+        if n == i32::MIN {
+            return Err(format!("{}: string length {n} at offset {at}", self.label));
         }
         let width = if n < 0 { 2 } else { 1 };
         let data = self.table(n.unsigned_abs() as usize, width)?;

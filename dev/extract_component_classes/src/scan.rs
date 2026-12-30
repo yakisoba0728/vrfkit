@@ -190,21 +190,29 @@ pub fn scan(
     let slots: Vec<_> = (0..jobs.len()).map(|_| OnceLock::new()).collect();
     std::thread::scope(|scope| {
         let drain = || {
-            let mut files: Vec<_> = (0..containers.len()).map(|_| None).collect();
+            // Jobs are grouped by container and claimed in increasing order.
+            // Release the previous handle before opening the next one.
+            let mut current = None;
+            let mut file = None;
             loop {
                 let i = next.fetch_add(1, Ordering::Relaxed);
                 let Some(job) = jobs.get(i) else {
                     break;
                 };
                 let c = job.container;
-                let result = scan_one(job, &containers[c], &mut files[c], scripts);
+                if current != Some(c) {
+                    file = None;
+                    current = Some(c);
+                }
+                let result = scan_one(job, &containers[c], &mut file, scripts);
                 assert!(slots[i].set(result).is_ok());
             }
         };
         for _ in 1..workers.min(jobs.len()) {
-            if std::thread::Builder::new()
-                .spawn_scoped(scope, drain)
-                .is_err()
+            if next.load(Ordering::Relaxed) >= jobs.len()
+                || std::thread::Builder::new()
+                    .spawn_scoped(scope, drain)
+                    .is_err()
             {
                 break;
             }
