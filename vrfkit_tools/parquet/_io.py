@@ -102,7 +102,8 @@ def loads(raw: str | bytes, *, preserve_negative_zero=False) -> Any:
             raise InputError("expected JSON text")
         if exceeds_json_depth(text, _NESTING_LIMIT):
             raise InputError("excessive JSON nesting")
-        return (_SIGNED_DECODER if preserve_negative_zero else _DECODER).decode(text)
+        decoder = _SIGNED_DECODER if preserve_negative_zero and "-0" in text else _DECODER
+        return decoder.decode(text)
     except InputError:
         raise
     except (RecursionError, ValueError):

@@ -39,6 +39,18 @@ class EffectsTests(unittest.TestCase):
             write_view(self.root, view="active_effects", out=self.effects, tracks=self.tracks)
             self.assertEqual(parse.call_count, 1)
 
+    def test_track_components_validate_unprojected_rotation_and_integer_precision(self):
+        def measurement(roll):
+            value = '{"location":{"x":-0,"y":1,"z":0},"rotation":{"pitch":2,"yaw":3,"roll":' + roll + '}}'
+            return active_effects._measurements(field("ReplicatedMovement", 5, 10, value))
+
+        measured = measurement("0")
+        self.assertEqual(measured, {"x": -0.0, "y": 1.0, "z": 0.0, "yaw": 3.0})
+        self.assertEqual(math.copysign(1, measured["x"]), -1)
+        for roll in ("true", "null", '"1"', "1e512", str(2**53 + 1)):
+            with self.subTest(roll=roll), self.assertRaises(InputError):
+                measurement(roll)
+
     def test_wrong_projection_keeps_sample_without_coordinates(self):
         path = self.root / "fields.parquet"
         table = pq.read_table(path)

@@ -10,6 +10,7 @@ from .hold_interactions import USER
 from .inventory_slots import BUILDS, row_reference
 from .parameters import parameters, scalar, small, split_calls, transform
 from .player_identity import GAME
+from .reader import match_labels
 
 BOMB = "/Game/GameModes/Bomb/TimedBomb.TimedBomb_C"
 EVENTS = "/Game/GameModes/Components/Comp_BombEvents.Comp_BombEvents_C"
@@ -53,7 +54,8 @@ def empty_parameters(row) -> bool:
 
 
 def bomb_destinations(source, counts: Counter, key: str, *, optional=False):
-    names, conflicts = source.names(predicate=lambda path: path.startswith("BombDestination_"), optional=optional)
+    select = match_labels("path", prefixes=("BombDestination_",))
+    names, conflicts = source.names(select=select, optional=optional)
     counts[key] += len(conflicts)
     return {guid: (match[1] if (match := re.match("BombDestination_([A-Z])", name)) else None, name)
             for guid, name in names.items()}

@@ -280,7 +280,7 @@ class Export:
         return result
 
     def names(self, *, actors=False, predicate: Callable[[str], bool] | None = None,
-              optional=False) -> tuple[dict[int, str], set[int]]:
+              optional=False, select: Selector | None = None) -> tuple[dict[int, str], set[int]]:
         table, key, name = (("actors", "actor_net_guid", "class_path") if actors
                             else ("net_guids", "net_guid", "path"))
         if optional and not self.has(table):
@@ -289,6 +289,10 @@ class Export:
         def pairs(source):
             for batch in source.iter_batches(columns=[key, name], use_threads=False):
                 check_cancel()
+                if select is not None:
+                    batch = batch.filter(_mask(batch, select))
+                    if not len(batch):
+                        continue
                 for guid, label in zip(column_values(batch[key]), column_values(batch[name]), strict=True):
                     if label and (predicate is None or predicate(label)):
                         yield guid, label

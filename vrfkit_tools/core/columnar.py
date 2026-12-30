@@ -50,6 +50,12 @@ def column_values(column: Any) -> list:
     size = len(column)
     if column.null_count == size:
         return [None] * size
+    if isinstance(column, pa.ChunkedArray):
+        # A table can retain different string dictionaries per row group.
+        result = []
+        for chunk in column.iterchunks():
+            result.extend(column_values(chunk))
+        return result
     kind = column.type
     if not column.null_count and sys.byteorder == "little" and pa.types.is_integer(kind):
         # Read only the visible range of the fixed-width buffer. Going via

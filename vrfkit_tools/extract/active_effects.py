@@ -1,6 +1,7 @@
 """Observed effect openings and their independently measured movement samples."""
 from __future__ import annotations
 
+import math
 import re
 import struct
 from collections import Counter, defaultdict
@@ -127,11 +128,14 @@ def _measurements(record):
                                ("rotation", ("pitch", "yaw", "roll"), "")):
         component = data.get(key)
         if component is not None:
-            if not isinstance(component, dict) or not finite_measurements([component.get(k) for k in names]):
+            if not isinstance(component, dict):
                 raise InputError("incomplete movement")
             for axis in names:
-                number = float(component[axis])
-                if number != component[axis]:
+                value = component.get(axis)
+                if type(value) not in (int, float) or not math.isfinite(value):
+                    raise InputError("incomplete movement")
+                number = float(value)
+                if number != value:
                     raise InputError("movement loses precision")
                 if axis not in {"pitch", "roll"}:
                     out[prefix + axis] = number

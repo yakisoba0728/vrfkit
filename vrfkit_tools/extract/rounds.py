@@ -5,7 +5,7 @@ from bisect import bisect_right
 from collections import Counter, defaultdict
 from itertools import groupby
 
-from ..parquet import Export
+from ..parquet import Export, match_labels
 from ..parquet import spike_calls as bomb
 from ..parquet.spike_evidence import spike_evidence as spike_evidence
 from ..wire import InputError, finite_vector_text, indexed_member, is_i64, is_u32, require_u32_keys
@@ -168,7 +168,8 @@ def _plant(row, evidence, counts):
 def build(source: Export) -> Table:
     counts = Counter(dict.fromkeys(COUNT_KEYS, 0))
     sites = bomb.bomb_destinations(source, counts, "BombDestination GUIDs named two sites", optional=True)
-    ceremonies, conflicts = source.names(actors=True, predicate=lambda x: x.endswith("Ceremony_C"), optional=True)
+    select = match_labels("class_path", suffixes=("Ceremony_C",))
+    ceremonies, conflicts = source.names(actors=True, select=select, optional=True)
     counts["ceremony GUIDs named two classes"] = len(conflicts)
     rounds, placed, activity = [], [], defaultdict(list)
     results, named = defaultdict(list), defaultdict(list)

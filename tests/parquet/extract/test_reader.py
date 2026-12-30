@@ -160,6 +160,26 @@ class ReaderTests(unittest.TestCase):
         self.assertEqual(list(batch_records(selected)), selected.to_pylist())
         self.assertEqual(list(batch_records(selected.slice(2, 19))), selected.slice(2, 19).to_pylist())
 
+    def test_chunked_table_projects_sliced_integers_and_independent_dictionaries(self):
+        codes = pa.array([0, 1, 2**64 - 1, 2**53 + 1, 0], type=pa.uint64())
+        table = pa.table({
+            "number": pa.chunked_array([codes.slice(1, 2), codes.slice(2, 2)]),
+            "label": pa.chunked_array([pa.array(["A", "B", "A"]).dictionary_encode(),
+                                      pa.array(["C"]).dictionary_encode()]),
+        })
+        self.assertEqual(list(batch_records(table)), table.to_pylist())
+
+    def test_registry_selection_preserves_duplicates_and_filters_before_validation(self):
+        source = Export.open(export(self.root))
+        names = pa.array(["discard", "site_A", "site_B", "site_A", None, "site_C"]).dictionary_encode()
+        table = pa.table({"net_guid": pa.array([-1, 1, 1, 1, None, 2]), "path": names})
+        pq.write_table(table, source.table("net_guids"), row_group_size=2)
+        selected = match_labels("path", prefixes=("site_",))
+        self.assertEqual(source.names(select=selected), ({2: "site_C"}, {1}))
+        self.assertEqual(source.names(select=selected), source.names(predicate=lambda s: s.startswith("site_")))
+        with self.assertRaises(InputError):
+            source.names()
+
     def test_discovery_skips_unpublished_folders(self):
         for folder in ("case", ".case.vrfkit-staging-3-2", ".case.vrfkit-previous-5-4"):
             export(self.root / folder, fields=[field("Test")])
