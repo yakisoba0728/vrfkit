@@ -157,6 +157,47 @@ raise SystemExit(bridge.bridge_main("match_observations", verify=bridge._verify,
                 write_view(self.root, view="ultimate_balance", out=self.target, _verify=change)
             self.assertFalse(self.target.exists())
 
+    def test_nested_receipts_share_the_final_input_snapshot(self):
+        report = Report({}, {}, nested={"effects": Report({"writes": [{}]}, {})})
+        with patch("vrfkit_tools.extract.ultimate_balance.build", return_value=report), \
+                patch.object(_publish, "hashes", wraps=_publish.hashes) as snapshots:
+            publication = write_view(self.root, view="ultimate_balance", out=self.target)
+        self.assertEqual(snapshots.call_count, 2)
+        parent = json.loads((self.target / "receipt.json").read_bytes())
+        child = json.loads((self.target / "effects" / "receipt.json").read_bytes())
+        self.assertEqual(parent["effect_receipt_sha256"], publication.output_sha256["effects/receipt.json"])
+        self.assertEqual(parent["input_sha256_before"], child["input_sha256_after"])
+        self.assertEqual(parent["input_sha256_before"], parent["input_sha256_after"])
+
+    def test_replaced_nested_directory_is_not_given_a_receipt(self):
+        report = Report({}, {}, nested={"effects": Report({}, {})})
+
+        def replace():
+            stage, = self.work.glob(".vrfkit-*/result")
+            child = stage / "effects"
+            child.rename(stage / "prior")
+            child.mkdir()
+
+        with patch("vrfkit_tools.extract.ultimate_balance.build", return_value=report), \
+                patch.object(_publish, "write_document", wraps=_publish.write_document) as writer, \
+                self.assertRaisesRegex(InputError, "directory changed"):
+            write_view(self.root, view="ultimate_balance", out=self.target, _verify=replace)
+        writer.assert_not_called()
+        self.assertFalse(self.target.exists())
+
+    def test_input_rewrite_while_sealing_receipts_refuses_publication(self):
+        write = _publish.write_document
+
+        def change(*args):
+            digest = write(*args)
+            with (self.root / "manifest.json").open("ab") as handle:
+                handle.write(b"\n")
+            return digest
+
+        with patch.object(_publish, "write_document", change), self.assertRaisesRegex(InputError, "evidence changed"):
+            write_view(self.root, view="ultimate_balance", out=self.target)
+        self.assertFalse(self.target.exists())
+
     def test_wrong_stream_count_does_not_publish(self):
         for records, count in (([{}], 2), ([{}], True), ([0], 1)):
             with patch("vrfkit_tools.extract.ultimate_balance.build",

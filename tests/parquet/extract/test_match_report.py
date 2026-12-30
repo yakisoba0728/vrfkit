@@ -23,7 +23,7 @@ class MatchReportTests(unittest.TestCase):
     def setUp(self):
         folder = TemporaryDirectory()
         self.addCleanup(folder.cleanup)
-        self.base = Path(folder.name)
+        self.base = Path(folder.name).resolve()
         self.root = tactical_export(self.base / "source")
         self.out = self.base / "result"
 
@@ -112,9 +112,14 @@ class MatchReportTests(unittest.TestCase):
         original = report._directory
 
         def mutate(path, *args, **kwargs):
-            seals = original(path, *args, **kwargs)
-            (path / "player_rounds.parquet").write_bytes(b"corrupt")
-            return seals
+            prepare = original(path, *args, **kwargs)
+
+            def seal(after):
+                files = prepare(after)
+                (path / "player_rounds.parquet").write_bytes(b"corrupt")
+                return files
+
+            return seal
 
         with patch.object(report, "_directory", mutate), self.assertRaises(InputError):
             match_report(self.root, out=self.out)
