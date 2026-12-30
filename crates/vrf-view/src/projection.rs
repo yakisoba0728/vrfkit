@@ -239,7 +239,13 @@ impl View {
         hz: u16,
         limits: Option<(usize, usize)>,
     ) -> Result<Sampling<'_>, ViewError> {
-        let boundaries = self.boundaries().collect();
+        // All distinct milliseconds survive both modes. Reset times still
+        // determine cuts and gaps independently of the sampling grid.
+        let boundaries = if matches!(hz, 0 | 1000) {
+            Vec::new()
+        } else {
+            self.boundaries().collect()
+        };
         let lives = std::mem::take(&mut self.lives);
         Sampling::new(
             &self.players,

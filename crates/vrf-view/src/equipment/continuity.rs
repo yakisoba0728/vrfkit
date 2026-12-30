@@ -7,18 +7,19 @@ use super::{Change, Edit, Players, Timeline, Write};
 use crate::model::Activity;
 use std::collections::{BTreeMap, BTreeSet};
 use vrf_game::{PhaseTransition, RoundPhase};
+use vrf_records::{FxHashMap, FxHashSet};
 
 #[derive(Default)]
 struct RoundLives {
-    dead: BTreeSet<u32>,
-    grants: BTreeMap<u32, (u32, i32)>,
+    dead: FxHashSet<u32>,
+    grants: FxHashMap<u32, (u32, i32)>,
     switched: bool,
     unknown: bool,
 }
 
 impl RoundLives {
     fn common_grant(&self) -> bool {
-        let mut seen = BTreeSet::new();
+        let mut seen = FxHashSet::default();
         self.grants
             .values()
             .any(|&grant| grant.1 > 0 && !seen.insert(grant))
@@ -111,21 +112,29 @@ pub(super) fn append(
             resets.extend(rounds[i].dead.iter().map(|&id| (b.start, id)));
         }
     }
-    let orders: BTreeMap<_, _> = phases
+    if resets.is_empty() {
+        return;
+    }
+    // Preserve ascending body order for equal-time edits. Walk only this
+    // player's bindings for each reset, including all their earlier bodies.
+    let mut bindings: Vec<_> = players.bodies.iter().map(|(&body, &p)| (p, body)).collect();
+    bindings.sort_unstable();
+    let orders: FxHashMap<_, _> = phases
         .iter()
         .filter(|v| v.phase == RoundPhase::Reset)
         .map(|v| (v.time_ms, v.field_row_ordinal))
         .collect();
     for (t, player) in resets {
         let order = orders.get(&t).copied().unwrap_or_default();
-        log.extend(players.bodies.iter().filter_map(|(&actor, &p)| {
-            (player == p).then_some(Write {
+        let start = bindings.partition_point(|&(p, _)| p < player);
+        for &(_, actor) in bindings[start..].iter().take_while(|&&(p, _)| p == player) {
+            log.push(Write {
                 t,
                 order,
                 actor,
                 edit: Edit::Reset,
                 value: None,
-            })
-        }));
+            });
+        }
     }
 }

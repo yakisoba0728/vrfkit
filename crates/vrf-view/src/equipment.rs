@@ -12,7 +12,7 @@ use crate::{
     vitals::Vitals,
 };
 use firearms::{Firearms, Property};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, num::NonZeroU32};
 use vrf_decode::wire::health::field_guid;
 use vrf_engine::ReplayRecords;
 use vrf_game::{
@@ -20,7 +20,7 @@ use vrf_game::{
     classes::{self, Asset, Category},
     spawned_character_observation,
 };
-use vrf_records::{FieldRecord, PacketSchema};
+use vrf_records::{FieldRecord, FxHashMap, PacketSchema};
 
 const INVENTORY: &str = "/Script/ShooterGame.AresInventory";
 const SLOT: &str = "/Script/ShooterGame.ItemSlot";
@@ -30,7 +30,7 @@ const SHIELD: usize = 11;
 enum Edit {
     Reset,
     Spawn,
-    Bind(usize),
+    Bind(u8),
     Contents(u32),
     Equip { modern: bool },
     Gun(Property),
@@ -92,7 +92,7 @@ fn inventory_field(schema: PacketSchema<'_>, row: &FieldRecord, order: u64) -> O
                 13 => 1_867_528_214,
                 _ => return None,
             };
-            (Edit::Bind((h - 2) as usize), "ItemSlots", checksum)
+            (Edit::Bind((h - 2) as u8), "ItemSlots", checksum)
         }
         _ => return None,
     };
@@ -212,21 +212,27 @@ impl Equipment {
 
 #[derive(Default)]
 struct Pack {
-    slots: [Option<u32>; SHIELD + 1],
+    // A zero binding means no slot, while a zero item in a known slot
+    // denotes confirmed empty contents. Only bindings can use the niche.
+    slots: [Option<NonZeroU32>; SHIELD + 1],
     had_binding: bool,
     modern: bool,
     touched: Option<u32>,
-    items: BTreeMap<u32, Option<u32>>,
+    items: FxHashMap<u32, Option<u32>>,
 }
 
 impl Pack {
+    fn slot(&self, index: usize) -> Option<u32> {
+        self.slots[index].map(NonZeroU32::get)
+    }
+
     fn item(&self, slot: usize) -> Option<u32> {
-        *self.items.get(&self.slots[slot]?)?
+        *self.items.get(&self.slot(slot)?)?
     }
 
     fn snapshot(&self, p: u32, live: u32, classes: &Classes) -> Option<Loadout> {
-        let (a, b, c) = (self.slots[0]?, self.slots[1]?, self.slots[SHIELD]?);
-        if a == b || a == c || b == c || [a, b, c].contains(&0) {
+        let (a, b, c) = (self.slot(0)?, self.slot(1)?, self.slot(SHIELD)?);
+        if a == b || a == c || b == c {
             return None;
         }
         let mut loadout = Loadout {
@@ -277,8 +283,9 @@ impl Pack {
         }
         match w.edit {
             Edit::Bind(i) => {
+                let i = usize::from(i);
                 self.had_binding = true;
-                let new = w.value.filter(|&id| id != 0);
+                let new = w.value.and_then(NonZeroU32::new);
                 if new.is_some() && self.slots[i] == new {
                     return;
                 }
@@ -292,7 +299,7 @@ impl Pack {
                     self.touched = Some(w.t);
                 }
                 self.items.insert(id, w.value);
-                if self.slots[SHIELD] != Some(id) {
+                if self.slot(SHIELD) != Some(id) {
                     return;
                 }
             }
@@ -321,9 +328,11 @@ impl Pack {
 
 #[derive(Default)]
 struct Stock {
-    packs: BTreeMap<u32, Pack>,
-    active: BTreeMap<u32, u32>,
-    shields: BTreeMap<u32, u32>,
+    // Pack iteration only contributes to the sorted per-player snapshot.
+    // A second candidate invalidates the slot regardless of order.
+    packs: FxHashMap<u32, Pack>,
+    active: FxHashMap<u32, u32>,
+    shields: FxHashMap<u32, u32>,
     guns: Firearms,
 }
 
@@ -382,8 +391,8 @@ impl Stock {
         if matches!(w.edit, Edit::Equip { modern: true }) {
             self.guns.equip(w, p, classes, out);
         }
-        if !matches!(w.edit, Edit::Bind(SHIELD))
-            && !matches!(w.edit, Edit::Contents(slot) if pack.slots[SHIELD] == Some(slot))
+        if !matches!(w.edit, Edit::Bind(i) if usize::from(i) == SHIELD)
+            && !matches!(w.edit, Edit::Contents(slot) if pack.slot(SHIELD) == Some(slot))
         {
             return;
         }
@@ -397,7 +406,7 @@ impl Stock {
                 .get_mut(&old)
                 .filter(|x| x.item(SHIELD) == Some(item))
             {
-                if let Some(slot) = pack.slots[SHIELD] {
+                if let Some(slot) = pack.slot(SHIELD) {
                     pack.items.remove(&slot);
                 }
             }

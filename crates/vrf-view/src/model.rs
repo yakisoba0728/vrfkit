@@ -5,6 +5,10 @@
 
 #[cfg(all(feature = "gzip", not(target_arch = "wasm32")))]
 mod gzip;
+#[cfg(not(target_arch = "wasm32"))]
+mod parallel;
+#[cfg(not(target_arch = "wasm32"))]
+mod pipeline;
 
 use crate::{Counters, motion::Track, provenance::Provenance};
 use serde::{Serialize, Serializer, ser::SerializeMap};
@@ -49,6 +53,20 @@ impl Bundle {
     /// Write compact JSON without a newline. The caller controls flushing
     /// and, for a plain file or CLI output, appends a single LF.
     pub fn write_json(&self, out: &mut (impl Write + ?Sized)) -> serde_json::Result<()> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.serial(out)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let parallel = self.sample_count() >= 65_536
+                && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1);
+            let mut writer = out;
+            self.native_json(&mut writer, parallel)
+        }
+    }
+
+    fn serial(&self, out: &mut (impl Write + ?Sized)) -> serde_json::Result<()> {
         let mut serializer =
             serde_json::Serializer::with_formatter(out, Numbers::new(self.sample_count()));
         self.serialize(&mut serializer)
@@ -72,15 +90,16 @@ struct Decimal {
 
 impl Numbers {
     fn new(samples: u64) -> Self {
-        // A short document has too few repeated coordinates to amortize
-        // allocating and initializing the decimal cache.
-        const SLOTS: usize = 4096;
+        // Short tracks still repeat many positions, but most of that reuse
+        // is local. Only large documents benefit from the full table.
+        let slots = match samples {
+            0..=255 => 0,
+            256..=4095 => 64,
+            4096..=16_383 => 256,
+            _ => 4096,
+        };
         Self {
-            entries: if samples < SLOTS as u64 {
-                Vec::new()
-            } else {
-                vec![Decimal::default(); SLOTS]
-            },
+            entries: vec![Decimal::default(); slots],
         }
     }
 }
@@ -89,7 +108,8 @@ impl serde_json::ser::Formatter for Numbers {
     #[inline]
     fn write_f64<W: Write + ?Sized>(&mut self, out: &mut W, n: f64) -> std::io::Result<()> {
         let bits = n.to_bits();
-        let index = ((bits >> 29).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 52) as usize;
+        let hash = ((bits >> 29).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 52) as usize;
+        let index = hash & self.entries.len().wrapping_sub(1);
         let Some(entry) = self.entries.get_mut(index) else {
             return serde_json::ser::CompactFormatter.write_f64(out, n);
         };

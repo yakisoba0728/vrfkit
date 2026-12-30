@@ -4,7 +4,7 @@
 //! class must also have been visible when an observation used it.
 
 use crate::{Counters, ViewError, add, model::Player};
-use std::{collections::BTreeMap, sync::Arc};
+use std::sync::Arc;
 use vrf_game::{
     BodyClaim, Roster, Team,
     classes::{self, Agent, Asset},
@@ -174,8 +174,8 @@ impl Classes {
 #[derive(Default)]
 pub(crate) struct Players {
     pub rows: Vec<Player>,
-    pub bodies: BTreeMap<u32, u32>,
-    states: BTreeMap<u32, u32>,
+    pub bodies: FxHashMap<u32, u32>,
+    states: FxHashMap<u32, u32>,
 }
 
 impl Players {
@@ -190,8 +190,8 @@ impl Players {
                     agent: None,
                 })
                 .into(),
-            bodies: BTreeMap::from([(2, 1), (4, 1), (6, 2)]),
-            states: BTreeMap::from([(10, 1), (12, 2)]),
+            bodies: [(2, 1), (4, 1), (6, 2)].into_iter().collect(),
+            states: [(10, 1), (12, 2)].into_iter().collect(),
         }
     }
 
