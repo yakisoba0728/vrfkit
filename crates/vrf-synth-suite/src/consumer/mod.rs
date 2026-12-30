@@ -3,6 +3,7 @@
 //! stdout, stderr and status. The temporary directory owns all replay data.
 mod benchmark;
 mod projections;
+mod receipt;
 mod tables;
 
 pub use benchmark::{Bench, benchmark};
@@ -223,22 +224,39 @@ impl Run<'_> {
             Route::Diag => {
                 let d: Value = serde_json::from_slice(bytes)?;
                 redacted(&serde_json::to_vec(&d)?, Some(e))?;
+                receipt::diagnostic(&d["net_main"], &d["sink_main"], &s.network, &s.decode)?;
+                receipt::diagnostic(
+                    &d["net_checkpoint"],
+                    &d["sink_checkpoint"],
+                    &e.saved_network,
+                    &e.saved_decode,
+                )?;
                 ensure(
                     d["schema_version"] == 4
                         && d["file"] == "[redacted]"
                         && d["branch"] == "[redacted]"
                         && d["file_size"] == self.size
                         && d["chunks"]["event"] == s.event_chunks
+                        && d["chunks"]["replay_data"] == s.replay_data_chunks
                         && d["chunks"]["replay_data_frames"] == s.frames
-                        && d["net_main"]["rpcs"] == s.network.rpcs
-                        && d["net_main"]["malformed_packets"] == s.network.malformed_packets
+                        && d["chunks"]["unknown"] == s.unknown_chunks
+                        && d["chunks"]["replay_data_trailing_bytes"]
+                            == s.replay_data_trailing_bytes
+                        && d["chunks"]["replay_data_non_finite_frame_times"]
+                            == s.non_finite_frame_times
                         && d["failures"]["main"]["preserved_unresolved"]
                             == s.network.unresolved_rpc_payloads_preserved
                         && d["failures"]["main"]["real_loss"] == 0
                         && d["sink_main"]["movement_component_complete"] == s.movement_rows
                         && d["checkpoint_meta"]["chunks"] == s.checkpoints.chunks
+                        && d["checkpoint_meta"]["frames"] == s.checkpoints.frames
+                        && d["checkpoint_meta"]["packets"] == s.checkpoints.packets
+                        && d["checkpoint_meta"]["trailing_bytes"] == s.checkpoints.trailing_bytes
                         && d["checkpoint_meta"]["field_rows_dropped"] == s.checkpoints.field_rows
+                        && d["checkpoint_meta"]["actor_rows_dropped"] == s.checkpoints.actor_rows
+                        && d["checkpoint_meta"]["guid_entries"] == e.declarations[0]
                         && d["checkpoint_meta"]["group_records"] == e.declarations[1]
+                        && d["checkpoint_meta"]["exported_fields"] == e.declarations[2]
                         && d["net_checkpoint"]["unfinished_partials"] == s.checkpoints.partial_rows
                         && d["net_main"]["unfinished_partials"] == s.partial_rows
                         && d["checkpoint_meta"]["movement_rows_dropped"]

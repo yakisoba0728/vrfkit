@@ -211,6 +211,47 @@ fn view_transport_requires_a_single_complete_member_and_exact_payload() {
 }
 
 #[test]
+fn all_empty_tables_retain_their_public_arrow_schema_and_one_ipc_message() {
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    use std::fs::File;
+    use vrf_export::{Table, TableWriter, tables::*};
+    use vrf_synth_suite::evidence::check_ipc;
+    use vrf_testkit::TestDir;
+
+    fn check<T: Table>(root: &TestDir) {
+        let schema = T::schema();
+        let empty = T::build_batch(&[]).unwrap();
+        assert_eq!(empty.schema(), schema);
+        assert_eq!(empty.num_rows(), 0);
+        let path = root.join(T::FILE_NAME);
+        let sink = File::create_new(&path).unwrap();
+        let stats = TableWriter::<T, _>::new(sink).unwrap().finish().unwrap();
+        assert_eq!((stats.rows, stats.row_groups), (0, 0));
+        assert_eq!(stats.bytes, path.metadata().unwrap().len());
+        let reader = ParquetRecordBatchReaderBuilder::try_new(File::open(path).unwrap()).unwrap();
+        assert_eq!(reader.schema(), &schema, "{}", T::FILE_NAME);
+        check_ipc(&reader).unwrap();
+        assert_eq!(reader.metadata().num_row_groups(), 0);
+        assert!(reader.build().unwrap().next().is_none());
+    }
+
+    let dir = TestDir::temp();
+    check::<FieldsTable>(&dir);
+    check::<MovementTable>(&dir);
+    check::<ActorsTable>(&dir);
+    check::<NetGuidsTable>(&dir);
+    check::<EventsTable>(&dir);
+    check::<PartialsTable>(&dir);
+    check::<CheckpointFieldsTable>(&dir);
+    check::<CheckpointActorsTable>(&dir);
+    check::<CheckpointNetGuidsTable>(&dir);
+    check::<CheckpointBlocksTable>(&dir);
+    check::<CheckpointGuidEntriesTable>(&dir);
+    check::<CheckpointExportGroupsTable>(&dir);
+    check::<CheckpointExportFieldsTable>(&dir);
+}
+
+#[test]
 fn small_groups_preserve_order_across_producer_and_reader_boundaries() {
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
     use std::fs::File;

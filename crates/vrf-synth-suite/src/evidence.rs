@@ -1,12 +1,44 @@
 #![forbid(unsafe_code)]
 //! A small independent inventory plus the exact rows expected at the CLI
 //! boundary. Keep the dense movement projection, public event clocks and row counts.
+use parquet::arrow::{
+    ARROW_SCHEMA_META_KEY, arrow_reader::ParquetRecordBatchReaderBuilder, encode_arrow_schema,
+};
+use std::fs::File;
 use vrf_container::{EventValidation, validate_known_event};
 use vrf_engine::{
-    CheckpointEvent, CheckpointMode, MovementMode, ReadOptions, RecordOrder, ReplayEvent,
-    ReplayReader, ReplaySummary, Route, Routes, Verdict,
+    CheckpointEvent, CheckpointMode, DecodeStats, MovementMode, ReadOptions, RecordOrder,
+    ReplayEvent, ReplayReader, ReplaySummary, Route, Routes, Verdict,
 };
+use vrf_net::NetStats;
 use vrf_records::MovementRecord;
+
+/// Parquet readers can reconstruct a schema from physical column types even
+/// when the embedded IPC message went missing. Require exactly one message.
+pub fn check_ipc(reader: &ParquetRecordBatchReaderBuilder<File>) -> Result<(), &'static str> {
+    let mut entries = reader
+        .metadata()
+        .file_metadata()
+        .key_value_metadata()
+        .into_iter()
+        .flatten()
+        .filter(|entry| entry.key == ARROW_SCHEMA_META_KEY);
+    let message = entries
+        .next()
+        .and_then(|entry| entry.value.as_deref())
+        .filter(|message| !message.is_empty())
+        .ok_or("missing Arrow schema")?;
+    if entries.next().is_some() {
+        return Err("duplicate Arrow schema");
+    }
+    // FlatBuffers cannot reliably generate the reference bytes for multiple
+    // dictionary IDs on 4-byte-aligned hosts. There the caller still compares
+    // the decoded schema with the table's public layout.
+    if align_of::<i64>() >= 8 && message != encode_arrow_schema(reader.schema()) {
+        return Err("IPC schema differs from the decoded Arrow layout");
+    }
+    Ok(())
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Facts {
@@ -82,6 +114,8 @@ pub struct Evidence {
     pub deaths: Vec<u32>,
     pub saved_guids: u64,
     pub declarations: [u64; 3],
+    pub saved_network: NetStats,
+    pub saved_decode: DecodeStats,
 }
 
 pub fn reader() -> ReplayReader {
@@ -102,6 +136,8 @@ impl Evidence {
         let mut starts = Vec::new();
         let mut deaths = Vec::new();
         let mut saved_guids = 0;
+        let mut saved_network = NetStats::default();
+        let mut saved_decode = DecodeStats::default();
         let mut declarations = [0; 3];
         let mut order = RecordOrder::default();
         let summary = reader()
@@ -139,7 +175,9 @@ impl Evidence {
                         CheckpointEvent::ExportGroup(_) => declarations[1] += 1,
                         CheckpointEvent::ExportField(_) => declarations[2] += 1,
                         CheckpointEvent::Summary(saved) => {
-                            saved_guids += saved.net_guids.len() as u64
+                            saved_guids += saved.net_guids.len() as u64;
+                            saved_network.absorb(&mut saved.network.clone());
+                            saved_decode.merge_from(&saved.decode);
                         }
                         _ => (),
                     },
@@ -163,6 +201,8 @@ impl Evidence {
             deaths,
             saved_guids,
             declarations,
+            saved_network,
+            saved_decode,
         })
     }
     pub fn check(&self, id: &str) -> Result<(), &'static str> {
