@@ -91,6 +91,30 @@ fn field_header_group_boundaries_preserve_the_width_and_cursor() {
 }
 
 #[test]
+fn three_group_headers_split_the_middle_and_last_payloads() {
+    for middle in 0u8..128 {
+        for last in 0u8..128 {
+            let value = u32::from(middle) | (u32::from(last) << 7);
+            for (a, b, expected) in [
+                (2, (middle << 1) | 1, Some((0, value))),
+                (
+                    3,
+                    middle << 1,
+                    Some((128 * u32::from(middle), u32::from(last))),
+                ),
+            ] {
+                // The high byte belongs to the next command.
+                let data = [a, b, last << 1, 0xff];
+                let mut cursor = Cursor::new(&data);
+                assert_eq!(cursor.read_packed_field_header(), Ok(expected));
+                assert_eq!(cursor.bit_pos(), 24);
+                assert_eq!(cursor.read_u8(), Ok(0xff));
+            }
+        }
+    }
+}
+
+#[test]
 fn serialize_int_matches_the_incremental_ue_rule() {
     for max in (1u32..=259).chain([16384, 0x80000001, u32::MAX]) {
         for raw in (0u32..512).chain([u32::MAX, 0x80000000, u32::MAX - 1]) {

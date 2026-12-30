@@ -38,6 +38,46 @@ fn browser_skips_snapshots_and_reports_absolute_progress() {
     assert_eq!(events, 6);
 }
 
+#[test]
+fn browser_metadata_does_not_read_skipped_checkpoint_bytes() {
+    struct SkippedBody {
+        input: Cursor<Vec<u8>>,
+        start: u64,
+    }
+
+    impl Read for SkippedBody {
+        fn read(&mut self, dst: &mut [u8]) -> std::io::Result<usize> {
+            let left = self.start.saturating_sub(self.input.position()) as usize;
+            if left == 0 && !dst.is_empty() {
+                return Err(std::io::Error::other("read inside skipped body"));
+            }
+            let n = left.min(dst.len());
+            self.input.read(&mut dst[..n])
+        }
+    }
+
+    impl Seek for SkippedBody {
+        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+            self.input.seek(pos)
+        }
+    }
+
+    let mut replay = Replay::new(BUILD);
+    let body = [0; 4096];
+    replay.push_chunk(2, &body);
+    let bytes = replay.finish();
+    let len = bytes.len() as u32;
+    let mut source = SkippedBody {
+        start: (bytes.len() - body.len()) as u64,
+        input: Cursor::new(bytes),
+    };
+    let summary = reader()
+        .read_browser(&mut source, len, &mut accept, |_| Ok(()))
+        .unwrap();
+    assert_eq!(summary.skipped_checkpoint_chunks, 1);
+    assert_eq!(source.input.position(), u64::from(len));
+}
+
 struct Window(Cursor<Vec<u8>>);
 
 impl Read for Window {
@@ -94,13 +134,23 @@ fn browser_checks_encryption_and_header_budgets_before_metadata_and_progress() {
     oversized.extend_from_slice(&0u32.to_le_bytes());
     oversized.extend_from_slice(&1_048_577u32.to_le_bytes());
     oversized.resize(oversized.len() + 1_048_577, 0);
-    for data in [replay, oversized] {
+    for (data, over_budget) in [(replay, false), (oversized, true)] {
         let mut visitor = |_: ReplayEvent<'_>| -> Result<(), ()> { panic!("premature event") };
-        let result =
-            reader().read_browser(Cursor::new(&data), data.len() as u32, &mut visitor, |_| {
-                panic!("premature progress")
-            });
-        assert!(matches!(result, Err(ReadError::Replay(_))));
+        let mut input = Cursor::new(&data);
+        let result = reader().read_browser(&mut input, data.len() as u32, &mut visitor, |_| {
+            panic!("premature progress")
+        });
+        if over_budget {
+            assert!(
+                matches!(result, Err(ReadError::Replay(vrf_engine::Fault::Io(e))) if e.kind() == std::io::ErrorKind::OutOfMemory)
+            );
+            assert_eq!(input.position() as usize, data.len() - 1_048_577);
+        } else {
+            assert!(matches!(
+                result,
+                Err(ReadError::Replay(vrf_engine::Fault::Container(_)))
+            ));
+        }
     }
     let preamble = Replay::new(BUILD).finish();
     let mut progress = Vec::new();

@@ -423,8 +423,25 @@ pub fn decode_effect_blob_json(
     raw: &[u8],
     bit_count: u32,
 ) -> Result<String> {
-    let mut text = String::from("[");
-    project(kind, reader(raw, bit_count)?, Some(&mut text))?;
+    decode_effect_blob_json_with_buffer(kind, raw, bit_count, String::with_capacity)
+}
+
+/// Format an effect array into a reusable string. The callback receives
+/// a size hint independent of the wire count. Existing content is discarded.
+pub fn decode_effect_blob_json_with_buffer(
+    kind: EffectArrayKind,
+    raw: &[u8],
+    bit_count: u32,
+    take: impl FnOnce(usize) -> String,
+) -> Result<String> {
+    let input = reader(raw, bit_count)?;
+    let mut text = take(match kind {
+        EffectArrayKind::Vector => 96,
+        EffectArrayKind::Float | EffectArrayKind::Object => 48,
+    });
+    text.clear();
+    text.push('[');
+    project(kind, input, Some(&mut text))?;
     text.push(']');
     Ok(text)
 }

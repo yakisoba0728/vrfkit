@@ -555,18 +555,19 @@ fn vendor_block(stream: &mut Input<'_>, method: u8, stored: bool, size: usize) -
                 coded = true;
                 let word = u16::from_be_bytes(stream.number("incomplete whole-match distance")?);
                 if word < 0x8000 {
-                    // Each continuation represents at least 128 times the
-                    // current scale. Reject a digit that cannot fit usize.
-                    let mut shift = 15;
+                    // Track the remaining range in units of the current
+                    // digit. A final digit can fit at its shift but overflow
+                    // when added to the distance already encoded.
+                    let mut room = (usize::MAX - 0x8001 - usize::from(word)) >> 15;
                     loop {
                         let [digit] = stream.number("incomplete whole-match distance")?;
+                        room = room
+                            .checked_sub(usize::from(digit ^ 0x80))
+                            .ok_or_else(|| invalid("whole match distance overflow"))?;
                         if digit >= 128 {
                             break;
                         }
-                        shift += 7;
-                        if shift >= usize::BITS {
-                            return Err(invalid("whole match distance overflow").into());
-                        }
+                        room >>= 7;
                     }
                 }
             }

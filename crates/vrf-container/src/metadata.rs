@@ -5,6 +5,7 @@
 
 use crate::ContainerError as Error;
 use crate::wire::{Fields, Prefix};
+use std::borrow::Cow;
 use std::io::Read;
 
 pub const FILE_MAGIC: u32 = 0x43f4_efdd;
@@ -237,7 +238,11 @@ fn version(f: &mut Fields<'_>) -> Result<ReplayVersion, Error> {
 /// extension is text only if it contains one complete NUL-terminated UTF-8
 /// string. Never retry a malformed modern extension as a legacy header.
 pub fn parse_replay_header(bytes: &[u8]) -> Result<ReplayHeader, Error> {
-    let mut f = Fields::new(bytes);
+    parse_header(Cow::Borrowed(bytes))
+}
+
+pub(crate) fn parse_header(payload: Cow<'_, [u8]>) -> Result<ReplayHeader, Error> {
+    let mut f = Fields::new(&payload);
     let magic = f.word("network magic")?;
     if magic != NETWORK_MAGIC {
         return Err(Error::NetworkMagicMismatch { actual: magic });
@@ -284,10 +289,27 @@ pub fn parse_replay_header(bytes: &[u8]) -> Result<ReplayHeader, Error> {
     }
     let flags = f.word("flags")?;
     let count = f.count("game specific data count", "game specific data", 128)?;
-    let game_specific_data = (0..count)
-        .map(|_| f.text("game specific data entry"))
-        .collect::<Result<_, _>>()?;
-    Ok(ReplayHeader {
+    // A single UTF-8 entry can occupy nearly the entire header. Validate
+    // it in place, then keep the I/O buffer instead of allocating a second
+    // copy. At most one entry qualifies and we retain under 4 KiB of slack.
+    const SPARE: usize = 4096;
+    let threshold = match &payload {
+        Cow::Owned(bytes) if bytes.capacity() >= SPARE * 2 => bytes.capacity() - SPARE,
+        _ => usize::MAX,
+    };
+    let mut reuse = None;
+    let mut game_specific_data = Vec::with_capacity(count);
+    for index in 0..count {
+        let start = f.used() + 4; // Past the FString length word.
+        let text = f.text_cow("game specific data entry")?;
+        if matches!(text, Cow::Borrowed(_)) && text.len() > threshold {
+            reuse = Some((index, start, text.len()));
+            game_specific_data.push(String::new());
+        } else {
+            game_specific_data.push(text.into_owned());
+        }
+    }
+    let mut header = ReplayHeader {
         network_version,
         custom_versions,
         network_checksum,
@@ -312,5 +334,36 @@ pub fn parse_replay_header(bytes: &[u8]) -> Result<ReplayHeader, Error> {
         build_target_type: f.byte()?,
         consumed_bytes: f.used(),
         trailing_bytes: f.left(),
-    })
+    };
+    if let (Some((index, start, len)), Cow::Owned(mut bytes)) = (reuse, payload) {
+        bytes.copy_within(start..start + len, 0);
+        bytes.truncate(len);
+        header.game_specific_data[index] = String::from_utf8(bytes).expect("validated UTF-8 field");
+    }
+    Ok(header)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn buffered_header_keeps_only_a_dominant_string() {
+        let value = "a\0\u{2603}".repeat(5000);
+        let mut bytes = vrf_testkit::Header {
+            game_data: vec!["one", &value, "three"],
+            ..Default::default()
+        }
+        .payload();
+        for reuse in [true, false] {
+            let buf = bytes.clone();
+            let ptr = buf.as_ptr();
+            let header = parse_header(Cow::Owned(buf)).unwrap();
+            assert_eq!(header, parse_replay_header(&bytes).unwrap());
+            let text = &header.game_specific_data[1];
+            assert_eq!(text, &value);
+            assert_eq!(text.as_ptr() == ptr, reuse);
+            bytes.extend([0; 4096]);
+        }
+    }
 }

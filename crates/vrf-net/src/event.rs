@@ -19,6 +19,12 @@ pub trait BlockSink {
         event: BlockEvent<'_>,
         registry: &Registry,
     ) -> Result<BlockDecision, Self::Error>;
+
+    /// Drop state owned by a destroyed channel, after any actor close.
+    /// A dormant or failed open can leave a channel without a live actor,
+    /// in which case there is no `ActorClose` event. Dormancy by itself
+    /// does not retire the channel.
+    fn retire_channel(&mut self, _channel_index: u32) {}
 }
 
 impl<E, F> BlockSink for F

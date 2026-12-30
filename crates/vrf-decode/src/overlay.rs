@@ -3,9 +3,7 @@
 //! Evaluate a cached declaration decision and account for each attempted
 //! field once. Name and checksum precedence belongs to the static catalog.
 
-use crate::{
-    DecodeError, FTextTreeError, FieldType, decode_field, decode_span, validate_field_reader,
-};
+use crate::{DecodeError, FTextTreeError, FieldType, decode_field, validate_field_reader};
 use std::{cmp::Reverse, collections::HashMap, fmt};
 use vrf_base::{BitSpan, Cursor, Fault};
 pub use vrf_data::overlay::{
@@ -297,12 +295,25 @@ impl OverlayStats {
         name: Option<&str>,
         span: BitSpan<'_>,
     ) -> Option<FieldValue> {
+        self.apply_with_buffer(decision, group, name, span, String::with_capacity)
+    }
+
+    /// As [Self::apply], with a reusable string for geometry projections.
+    /// The callback receives a capacity hint. Existing content is discarded.
+    pub fn apply_with_buffer(
+        &mut self,
+        decision: OverlayResolution,
+        group: &str,
+        name: Option<&str>,
+        span: BitSpan<'_>,
+        take: impl FnOnce(usize) -> String,
+    ) -> Option<FieldValue> {
         self.attempt(
             decision,
             group,
             name,
             span.bit_len().try_into().unwrap_or(u32::MAX),
-            |ty| Some(decode_span(ty, span).map(Into::into)),
+            |ty| Some(crate::scalar::read::<true>(ty, span.cursor(), take).map(Into::into)),
         )
     }
 }

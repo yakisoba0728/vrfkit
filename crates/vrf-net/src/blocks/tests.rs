@@ -72,6 +72,38 @@ fn small_actor_probe_accepts_exact_windows_without_padding() {
 }
 
 #[test]
+fn adjacent_bits_cannot_finish_a_short_header_or_supply_its_payload() {
+    for object in [None, Some(18), Some(0x4000)] {
+        for size in [0, 1, 127, 128] {
+            let mut body = BitBuf::new();
+            body.bit(true).bit(object.is_none());
+            if let Some(id) = object {
+                body.int_packed(id).bit(true);
+            }
+            body.int_packed(size);
+            let header = body.len();
+            body.resize(header + size as usize, false);
+            for align in 0..8 {
+                let mut bits = vec![false; align];
+                bits.extend_from_slice(&body);
+                bits.extend([true; 64]);
+                let data = pack(&bits);
+                for end in 0..=body.len() {
+                    let span = BitSpan::new(&data, align as u64, end as u64).unwrap();
+                    let mut cursor = span.cursor();
+                    let hit = short_frame(&mut cursor, NetGuid(3));
+                    assert_eq!(hit.map(|(_, n)| n), (end == body.len()).then_some(size));
+                    assert_eq!(
+                        cursor.bit_pos(),
+                        if hit.is_some() { header as u64 } else { 0 }
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn probe_misses_are_transactional_even_with_complete_flags() {
     let mut overrun = BitBuf::new();
     overrun.bit(true).bit(true).int_packed(64);

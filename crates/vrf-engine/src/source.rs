@@ -4,6 +4,7 @@
 //! declared extent. Each body must then be read, inflated or skipped once.
 
 use crate::{CheckpointMetadata, Fault};
+use std::collections::TryReserveError;
 use std::io::{self, Read, Seek, SeekFrom};
 use vrf_container::{
     ChunkType, ContainerError, InflateContext, MAX_ENCODED_CHUNK_SIZE, Preamble, inflate,
@@ -65,10 +66,26 @@ pub(crate) fn seek_to<R: Seek + ?Sized>(input: &mut R, pos: u64) -> io::Result<(
     Ok(())
 }
 
-pub(crate) fn reserve(buf: &mut Vec<u8>, size: usize) -> io::Result<()> {
+// Keep the allocator error as the source, but identify what the reader
+// requested without formatting a new string under memory pressure.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum AllocationError {
+    #[error("cannot reserve {0} bytes for a chunk")]
+    Chunk(usize, #[source] TryReserveError),
+    #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+    #[error("cannot reserve checkpoint index entry")]
+    Index(#[source] TryReserveError),
+}
+
+impl AllocationError {
+    pub(crate) fn into_io(self) -> io::Error {
+        io::Error::new(io::ErrorKind::OutOfMemory, self)
+    }
+}
+
+fn reserve(buf: &mut Vec<u8>, size: usize) -> Result<(), TryReserveError> {
     if buf.len() < size {
-        buf.try_reserve_exact(size - buf.len())
-            .map_err(|err| io::Error::new(io::ErrorKind::OutOfMemory, err))?;
+        buf.try_reserve_exact(size - buf.len())?;
         buf.resize(size, 0);
     }
     Ok(())
@@ -169,7 +186,13 @@ impl<'a> Source<'a> {
             Input::File(file) => file,
         };
         size_limit(size)?;
-        reserve(buf, size)?;
+        reserve(buf, size).map_err(|err| {
+            #[cfg(feature = "browser")]
+            if self.budget.is_some() {
+                return io::ErrorKind::OutOfMemory.into();
+            }
+            AllocationError::Chunk(size, err).into_io()
+        })?;
         input.read_exact(&mut buf[..size])?;
         Ok(&buf[..size])
     }
@@ -185,7 +208,7 @@ impl<'a> Source<'a> {
         };
         size_limit(size)?;
         let window = size.min(8192);
-        reserve(scratch, window)?;
+        reserve(scratch, window).map_err(|err| AllocationError::Chunk(window, err).into_io())?;
         let mut left = size;
         while left > 0 {
             let n = left.min(window);
@@ -291,5 +314,38 @@ impl<R: Seek> Seek for Checked<R> {
             return Err(io::ErrorKind::InvalidData.into());
         }
         Ok(pos)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_reservations_name_the_request_and_preserve_the_cause() {
+        // Force a capacity overflow without actually exhausting the allocator.
+        let mut buf = vec![1, 2, 3];
+        let err = reserve(&mut buf, usize::MAX).unwrap_err();
+        assert_eq!(buf, [1, 2, 3]);
+        let check = |err: io::Error, expected: &str| {
+            assert_eq!(err.kind(), io::ErrorKind::OutOfMemory);
+            assert_eq!(err.to_string(), expected);
+            assert!(
+                err.get_ref()
+                    .unwrap()
+                    .source()
+                    .unwrap()
+                    .is::<TryReserveError>()
+            );
+        };
+        check(
+            AllocationError::Chunk(usize::MAX, err).into_io(),
+            &format!("cannot reserve {} bytes for a chunk", usize::MAX),
+        );
+        #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+        check(
+            AllocationError::Index(buf.try_reserve(usize::MAX).unwrap_err()).into_io(),
+            "cannot reserve checkpoint index entry",
+        );
     }
 }

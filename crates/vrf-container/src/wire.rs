@@ -4,6 +4,7 @@
 //! Named fixed-width fields report bytes. FString errors keep bit positions.
 
 use crate::ContainerError as Error;
+use std::borrow::Cow;
 use std::io::{self, Read};
 use vrf_base::{Cursor, MAX_ARCHIVE_FSTRING_BYTES};
 
@@ -70,6 +71,12 @@ impl<'a> Fields<'a> {
 
     pub fn text(&mut self, context: &'static str) -> Result<String, Error> {
         self.limited_text(context, MAX_ARCHIVE_FSTRING_BYTES)
+    }
+
+    pub fn text_cow(&mut self, context: &'static str) -> Result<Cow<'a, str>, Error> {
+        self.0
+            .read_fstring_cow(MAX_ARCHIVE_FSTRING_BYTES)
+            .map_err(|source| Error::FString { context, source })
     }
 
     pub fn limited_text(&mut self, context: &'static str, limit: i64) -> Result<String, Error> {

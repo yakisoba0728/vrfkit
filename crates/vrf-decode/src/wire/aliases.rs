@@ -46,15 +46,15 @@ pub enum Value {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
-    #[error("component outside the measured build or stream")]
+    #[error("unmeasured component version or stream")]
     Scope,
-    #[error("invalid component ownership or reference")]
+    #[error("wrong registered component, outer or reference")]
     Component,
-    #[error("missing or contradictory instance declaration")]
+    #[error("missing or conflicting local declaration")]
     Declaration,
-    #[error("invalid component value encoding")]
+    #[error("invalid component value window")]
     Value,
-    #[error("component value outside the measured range")]
+    #[error("component value outside the measured set")]
     Unobserved,
 }
 

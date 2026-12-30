@@ -5,6 +5,54 @@ use vrf_engine::MovementMode;
 use vrf_testkit::movement;
 
 #[test]
+fn destruction_retires_the_archetype_even_when_no_actor_is_open() {
+    use vrf_testkit::{actor::Spawn, packet::Bunch};
+
+    for channel in [3, u32::MAX] {
+        for destroy in [false, true] {
+            let actor = Actor::new(BUILD, channel, 4);
+            let spawn = Spawn {
+                archetype: 5,
+                ..Spawn::default()
+            };
+            let mut frame = Frame::new(1.);
+            frame
+                .schema(&declarations(MAIN, "MainValue"))
+                .bunch(actor.open(Some(spawn), &[]))
+                .bunch(Bunch::close(channel, 1));
+            if destroy {
+                frame.bunch(actor.destroy());
+            }
+            let block = actor.properties(&[(1, vec![true])]);
+            frame
+                .bunch(actor.open(Some(Spawn::default()), &block))
+                .bunch(actor.destroy());
+            let mut events = Vec::new();
+            let mut fields = Vec::new();
+            let mut visitor = |event: ReplayEvent<'_>| {
+                if let ReplayEvent::Records(rows) = event {
+                    for row in rows.actors {
+                        events.push((row.event, row.archetype_path.clone()));
+                    }
+                    fields.extend(rows.fields.iter().map(|row| row.field_name.clone()));
+                }
+                Ok::<_, ()>(())
+            };
+            reader()
+                .read(&data_replay(&frame.encode()), &mut visitor)
+                .unwrap();
+            assert_eq!(events.len(), 4);
+            assert_eq!(events[1].0, "dormant");
+            assert_eq!(events[1].1.as_deref(), Some(MAIN));
+            assert_eq!(events[3].0, "close");
+            assert_eq!(events[3].1.as_deref(), (!destroy).then_some(MAIN));
+            assert_eq!(fields.len(), 1);
+            assert_eq!(fields[0].as_deref(), (!destroy).then_some("MainValue"));
+        }
+    }
+}
+
+#[test]
 fn movement_counts_rows_wire_and_identity_share_one_batch() {
     let data = movement::viewer_replay(BUILD);
     for mode in [

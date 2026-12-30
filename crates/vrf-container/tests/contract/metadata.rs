@@ -6,7 +6,7 @@ use vrf_base::Fault;
 use vrf_container::{
     ChunkType, ContainerError as Error, ContainerReadError, FILE_MAGIC, MAX_HEADER_CHUNK_BYTES,
     NETWORK_MAGIC, Preamble, parse_replay_header, parse_replay_info, preamble, read_preamble,
-    read_preamble_seek,
+    read_preamble_seek, read_preamble_seek_with_limit,
 };
 
 const LOCAL: [u32; 5] = [0x95a4f03e, 0x7e0b49e4, 0xba43d356, 0x94ff87d9, 7];
@@ -122,6 +122,48 @@ fn all_declared_values_and_consumption_are_retained() {
 }
 
 #[test]
+fn large_game_string_is_checked_before_later_fields() {
+    let body = "a\0\u{2603}".repeat(5000);
+    let mut header = vrf_testkit::Header {
+        game_data: vec!["first", &body, "last"],
+        ..Default::default()
+    }
+    .payload();
+    let start = header
+        .windows(5)
+        .position(|s| s == &body.as_bytes()[..5])
+        .unwrap();
+    let check = |payload: &[u8]| {
+        let data = [info(), chunk(0, payload)].concat();
+        let parsed = preamble(&data);
+        assert_eq!(
+            read_preamble_seek(&mut Cursor::new(&data)).map_err(structure),
+            parsed
+        );
+        assert_eq!(
+            read_preamble(&mut Short(&data, 101)).map_err(structure),
+            parsed
+        );
+        parsed
+    };
+    assert_eq!(check(&header).unwrap().header.game_specific_data[1], body);
+    header[start + body.len()] = b'!';
+    assert_eq!(
+        check(&header).unwrap().header.game_specific_data[1],
+        body + "!"
+    );
+    header.pop();
+    header[start] = 0xff;
+    assert!(matches!(
+        check(&header),
+        Err(Error::FString {
+            context: "game specific data entry",
+            source: Fault::InvalidString { .. }
+        })
+    ));
+}
+
+#[test]
 fn every_preamble_prefix_has_the_same_structural_diagnostic() {
     let bytes = front();
     for end in 0..bytes.len() {
@@ -136,6 +178,32 @@ fn every_preamble_prefix_has_the_same_structural_diagnostic() {
             structure(read_preamble_seek(&mut Cursor::new(prefix)).unwrap_err()),
             expected,
             "{end}"
+        );
+    }
+}
+
+#[test]
+fn caller_header_limit_follows_extent_and_kind_and_precedes_payload() {
+    let bytes = front();
+    let start = info().len() + 8;
+    let size = bytes.len() - start;
+    let mut reader = Cursor::new(&bytes);
+    assert_eq!(
+        read_preamble_seek_with_limit(&mut reader, size).unwrap(),
+        preamble(&bytes).unwrap()
+    );
+    assert!(matches!(
+        read_preamble_seek_with_limit(&mut reader, size - 1),
+        Err(ContainerReadError::Io(e)) if e.kind() == io::ErrorKind::OutOfMemory
+    ));
+    assert_eq!(reader.position() as usize, start);
+    for bytes in [
+        bytes[..bytes.len() - 1].to_vec(),
+        [info(), chunk(1, &[0])].concat(),
+    ] {
+        assert_eq!(
+            structure(read_preamble_seek_with_limit(&mut Cursor::new(&bytes), 0).unwrap_err()),
+            preamble(&bytes).unwrap_err()
         );
     }
 }

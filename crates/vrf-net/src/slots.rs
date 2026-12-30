@@ -64,13 +64,14 @@ impl<T: Default> Slots<T> {
         }
     }
 
-    pub(crate) fn remove(&mut self, channel: u32) {
+    pub(crate) fn remove(&mut self, channel: u32) -> bool {
         let removed = if channel as usize >= DIRECT {
             self.sparse.remove(&channel)
         } else {
             self.direct.get_mut(channel as usize).and_then(Option::take)
         };
         self.live -= usize::from(removed.is_some());
+        removed.is_some()
     }
 }
 

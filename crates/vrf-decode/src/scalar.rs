@@ -40,7 +40,7 @@ impl From<DecodedValue> for FieldValue {
 
 impl From<FVector> for DecodedValue {
     fn from(v: FVector) -> Self {
-        Self::Str(render::<true>(v, v.capacity()))
+        Self::Str(render::<true>(v, v.capacity(), String::with_capacity))
     }
 }
 
@@ -81,7 +81,7 @@ pub fn decode_field(
 /// The span can start at any bit in the backing storage.
 #[inline]
 pub fn decode_span(field_type: FieldType, span: BitSpan<'_>) -> Result<DecodedValue, DecodeError> {
-    read::<true>(field_type, span.cursor())
+    read::<true>(field_type, span.cursor(), String::with_capacity)
 }
 
 #[inline]
@@ -104,12 +104,22 @@ pub fn validate_field_reader(field_type: FieldType, reader: Cursor<'_>) -> Resul
     ) {
         return Ok(());
     }
-    read::<false>(field_type, reader.remaining_span().cursor()).map(drop)
+    read::<false>(
+        field_type,
+        reader.remaining_span().cursor(),
+        String::with_capacity,
+    )
+    .map(drop)
 }
 
-fn render<const KEEP: bool>(value: impl Display, capacity: usize) -> String {
+fn render<const KEEP: bool>(
+    value: impl Display,
+    capacity: usize,
+    take: impl FnOnce(usize) -> String,
+) -> String {
     if KEEP {
-        let mut s = String::with_capacity(capacity);
+        let mut s = take(capacity);
+        s.clear();
         write!(s, "{value}").expect("string output");
         s
     } else {
@@ -197,7 +207,11 @@ fn bytes<const KEEP: bool>(input: &mut Cursor<'_>, max: u32) -> Result<String, D
     Ok(output)
 }
 
-fn read<const KEEP: bool>(ty: FieldType, mut r: Cursor<'_>) -> Result<DecodedValue, DecodeError> {
+pub(crate) fn read<const KEEP: bool>(
+    ty: FieldType,
+    mut r: Cursor<'_>,
+    take: impl FnOnce(usize) -> String,
+) -> Result<DecodedValue, DecodeError> {
     use DecodedValue as V;
     use FieldType::*;
     let value = match ty {
@@ -259,20 +273,22 @@ fn read<const KEEP: bool>(ty: FieldType, mut r: Cursor<'_>) -> Result<DecodedVal
                 VectorNetQuantize { scale } => FVector::packed(&mut r, scale)?,
                 _ => FVector::normal(&mut r)?,
             };
-            V::Str(render::<KEEP>(v, v.capacity()))
+            V::Str(render::<KEEP>(v, v.capacity(), take))
         }
         RotationShort | RotationByte => {
             let rot = r.read_rotator(if ty == RotationShort { 16 } else { 8 })?;
-            V::Str(render::<KEEP>(FRotator::from(rot), 20))
+            V::Str(render::<KEEP>(FRotator::from(rot), 20, take))
         }
-        Transform => V::Str(render::<KEEP>(FTransform::read(&mut r)?, 72)),
+        Transform => V::Str(render::<KEEP>(FTransform::read(&mut r)?, 72, take)),
         RepMovement { rotation, location } => V::Str(render::<KEEP>(
             FRepMovement::read(&mut r, location, Some(rotation))?,
             280,
+            take,
         )),
         StationaryRepMovement { location } => V::Str(render::<KEEP>(
             FRepMovement::read(&mut r, location, None)?,
             280,
+            take,
         )),
         Raw | Skip => return Err(DecodeError::RawOrSkip),
     };

@@ -26,7 +26,7 @@ use std::convert::Infallible;
 use std::sync::Arc;
 use vrf_base::BitSpan;
 use vrf_data::{BuildId, Catalog, Scope};
-use vrf_decode::{Capture, apply_overlay_resolved, validate_overlay_resolved};
+use vrf_decode::{Capture, validate_overlay_resolved};
 use vrf_net::{BlockDecision, BlockEvent, BlockSink, ContentBlockContext, FrameError};
 use vrf_records::{
     ActorRecord, CheckpointBlockRecord, FieldRecord, FieldValue, FxHashMap, MovementProvenance,
@@ -282,15 +282,17 @@ impl<'a> Decoder<'a> {
         {
             self.expand(registry, expansion, handle, parent, bytes, bits);
         }
-        let value = apply_overlay_resolved(
-            plan.overlay,
-            &self.binding.path,
-            plan.name.as_deref(),
-            raw.as_deref(),
-            bits,
-            &mut self.stats.overlay,
-        )
-        .unwrap_or_default();
+        let value = self
+            .stats
+            .overlay
+            .apply_with_buffer(
+                plan.overlay,
+                &self.binding.path,
+                plan.name.as_deref(),
+                payload,
+                |n| self.buffers.pool.text(n),
+            )
+            .unwrap_or_default();
         if self.checkpoint.is_none() {
             if let Some(player) = plan.player {
                 self.identity(player, &value);
@@ -370,6 +372,10 @@ pub(crate) struct Framing<'a, 's>(pub &'a mut Decoder<'s>);
 impl BlockSink for Framing<'_, '_> {
     type Error = Infallible;
 
+    fn retire_channel(&mut self, channel_index: u32) {
+        self.0.resolver.retire(channel_index);
+    }
+
     #[inline(always)]
     fn block(
         &mut self,
@@ -383,13 +389,6 @@ impl BlockSink for Framing<'_, '_> {
                 open.actor_net_guid.0,
                 open.archetype_net_guid,
             ),
-            BlockEvent::ActorClose {
-                channel_index,
-                dormant: false,
-                ..
-            } => {
-                d.resolver.retire(channel_index);
-            }
             BlockEvent::ContentBlock {
                 context,
                 header,
@@ -411,6 +410,10 @@ impl BlockSink for Framing<'_, '_> {
 
 impl BlockSink for Decoder<'_> {
     type Error = Limit;
+
+    fn retire_channel(&mut self, channel_index: u32) {
+        self.resolver.retire(channel_index);
+    }
 
     #[inline(always)]
     fn block(

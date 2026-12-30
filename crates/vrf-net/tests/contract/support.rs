@@ -42,6 +42,7 @@ pub struct Trace {
     pub names: Vec<&'static str>,
     pub opens: Vec<ActorChannelState>,
     pub closes: Vec<(u32, NetGuid, bool)>,
+    pub retired: Vec<(u32, usize)>,
     pub blocks: Vec<(ContentBlockContext, ContentBlockHeader, u32)>,
     pub fields: Vec<Value>,
     pub calls: Vec<Value>,
@@ -54,6 +55,10 @@ pub struct Trace {
 
 impl BlockSink for Trace {
     type Error = std::convert::Infallible;
+
+    fn retire_channel(&mut self, channel_index: u32) {
+        self.retired.push((channel_index, self.closes.len()));
+    }
 
     fn block(&mut self, event: BlockEvent<'_>, _: &Registry) -> Result<BlockDecision, Self::Error> {
         let mut feedback = BlockDecision::Continue;

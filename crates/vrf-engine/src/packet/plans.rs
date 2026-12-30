@@ -10,11 +10,8 @@ use super::rpc_arrays::Children;
 use std::borrow::Cow;
 use std::rc::Rc;
 use std::sync::Arc;
-use vrf_data::Catalog;
-use vrf_decode::{
-    EffectArrayKind, FieldType, GroupHashState, OVERLAY_TABLE, OverlayResolution, canonical_group,
-    group_hash_state, movement, resolve_field_type_with_checksum_hashed,
-};
+use vrf_data::{Catalog, overlay};
+use vrf_decode::{EffectArrayKind, FieldType, OverlayResolution, canonical_group, movement};
 use vrf_records::{FxHashMap, NetFieldExport, Registry};
 
 const PLAYER: &str = "/Game/GameModes/Bomb/BombPlayerState.BombPlayerState_C";
@@ -68,7 +65,7 @@ pub(super) struct Function {
 struct Group {
     // Retain the path allocation as long as its address is an index key.
     path: Arc<str>,
-    hash: GroupHashState,
+    overlay: overlay::Group,
     properties: Vec<u32>,
     arguments: Vec<u32>,
     functions: Vec<Option<Rc<Function>>>,
@@ -154,7 +151,7 @@ impl Plans {
                 self.paths.insert(key, index);
                 self.groups.push(Group {
                     path: path.clone(),
-                    hash: group_hash_state(path),
+                    overlay: overlay::Group::new(path),
                     properties: Vec::new(),
                     arguments: Vec::new(),
                     functions: Vec::new(),
@@ -203,7 +200,7 @@ impl Plans {
                 let crc = declared.map(|d| d.compatible_checksum);
                 let name = declared
                     .map(|d| d.name.as_str())
-                    .or_else(|| OVERLAY_TABLE.lookup_handle(path, handle));
+                    .or_else(|| plan.overlay.lookup_handle(handle));
                 let player = match name {
                     Some("Subject") if canonical_group(path) == PLAYER => {
                         Some(PlayerField::Subject)
@@ -217,7 +214,7 @@ impl Plans {
                     generation,
                     name: name.map(|s| names.get(s)),
                     crc,
-                    overlay: OVERLAY_TABLE.resolve_hashed(path, plan.hash, name, Some(handle), crc),
+                    overlay: plan.overlay.resolve(name, Some(handle), crc),
                     player,
                     children: name
                         .and_then(|name| Expansion::select(catalog, path, handle, name, crc)),
@@ -238,16 +235,7 @@ impl Plans {
     ) -> Option<FieldType> {
         let pos = self.group(path);
         let plan = &mut self.groups[pos];
-        let resolve = || {
-            resolve_field_type_with_checksum_hashed(
-                &OVERLAY_TABLE,
-                path,
-                plan.hash,
-                name,
-                Some(handle),
-                None,
-            )
-        };
+        let resolve = || plan.overlay.resolve(name, Some(handle), None).field_type();
         if handle >= MAX_HANDLE {
             return resolve();
         }
@@ -272,7 +260,8 @@ impl Plans {
     ) -> Rc<Function> {
         let generation = registry.declaration_generation();
         let pos = self.group(&block.path);
-        let slots = &mut self.groups[pos].functions;
+        let plan = &mut self.groups[pos];
+        let slots = &mut plan.functions;
         let slot = handle as usize;
         let declaration = || {
             block
@@ -297,7 +286,7 @@ impl Plans {
         let declared = declaration();
         let name = declared
             .map(|d| d.name.as_str())
-            .or_else(|| OVERLAY_TABLE.lookup_handle(&block.path, handle));
+            .or_else(|| plan.overlay.lookup_handle(handle));
         let params = name.and_then(|name| {
             registry.rpc_parameter_group(&block.path, name, |path, _| {
                 (names.get(path), registry.group_index_by_path(path))
@@ -371,7 +360,7 @@ impl Plans {
                     qualified,
                     crc,
                     grouped,
-                    overlay: OVERLAY_TABLE.resolve_hashed(path, plan.hash, name, Some(handle), crc),
+                    overlay: plan.overlay.resolve(name, Some(handle), crc),
                     effect: name.and_then(EffectArrayKind::from_param_name),
                     children: declared.and_then(|d| Children::select(catalog, path, function, d)),
                 };

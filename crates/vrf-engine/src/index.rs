@@ -3,7 +3,7 @@
 //! A compact directory of independent snapshot envelopes. Only an explicit
 //! read inflates a body. No schema, channel or row survives into a retry.
 
-use crate::source::{Source, at_checkpoint, seek_to};
+use crate::source::{AllocationError, Source, at_checkpoint, seek_to};
 use crate::walk::{Snapshot, Target};
 use crate::{
     CheckpointEvent, CheckpointSummary, Fault, Preamble, ReadError, ReadOptions, ReplayFile,
@@ -71,7 +71,7 @@ impl CheckpointReader {
                     .map_err(|(id, err)| at_checkpoint(index, id.as_deref(), err))?;
                 entries
                     .try_reserve(1)
-                    .map_err(|err| io::Error::new(io::ErrorKind::OutOfMemory, err))?;
+                    .map_err(|err| AllocationError::Index(err).into_io())?;
                 entries.push(CheckpointLocation {
                     checkpoint_index: index,
                     chunk_offset: offset,

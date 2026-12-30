@@ -4,7 +4,7 @@
 //! Per-projection budgets (players, samples and output) belong to the viewer.
 //! No read request to the caller exceeds [MAX_WINDOW_BYTES].
 
-use crate::source::{Checked, ReadSeek, Source, reserve, seek_to};
+use crate::source::{Checked, ReadSeek, Source};
 use crate::walk::{Job, Target};
 use crate::{
     CheckpointMode, Fault, ReadError, ReadOptions, ReplayEvent, ReplayReader, ReplaySummary,
@@ -13,7 +13,7 @@ use crate::{
 use std::io::{self, Read, Seek, SeekFrom};
 use vrf_container::{
     ChunkType, ContainerError, InflateContext, Preamble, inflate_reader, parse_replay_data_meta,
-    parse_replay_info, preamble, read_chunk_header,
+    read_preamble_seek_with_limit,
 };
 
 const MIB: usize = 1 << 20;
@@ -99,31 +99,7 @@ impl<R: Seek> Seek for Window<R> {
 
 impl<R: Read + Seek> Window<R> {
     fn metadata(&mut self) -> Result<Preamble, Fault> {
-        self.seek(SeekFrom::End(0))?;
-        self.rewind()?;
-        // Largest accepted ReplayInfo, including all versions, name and key.
-        const INFO: u64 = 12 + 1024 * 20 + 16 + 65536 + 24 + 4096;
-        let mut bytes = Vec::new();
-        let read_len = INFO.min(self.total);
-        self.by_ref().take(read_len).read_to_end(&mut bytes)?;
-        let (_, offset) = parse_replay_info(&bytes)?;
-        seek_to(self, offset as u64)?;
-        let (kind, size) = read_chunk_header(self, self.total - offset as u64)?
-            .ok_or(ContainerError::MissingHeaderChunk)?;
-        match kind {
-            ChunkType::Header => {}
-            ChunkType::ReplayData => return Err(ContainerError::DataBeforeHeader.into()),
-            chunk_type => return Err(ContainerError::ChunkBeforeHeader { chunk_type }.into()),
-        }
-        if size > MAX_HEADER {
-            return Err(exhausted().into());
-        }
-        bytes.truncate(offset);
-        bytes.extend_from_slice(&kind.to_raw().to_le_bytes());
-        bytes.extend_from_slice(&(size as u32).to_le_bytes());
-        reserve(&mut bytes, offset + 8 + size)?;
-        self.read_exact(&mut bytes[offset + 8..])?;
-        let metadata = preamble(&bytes)?;
+        let metadata = read_preamble_seek_with_limit(self, MAX_HEADER)?;
         if metadata.info.encrypted {
             return Err(ContainerError::EncryptedNotSupported.into());
         }

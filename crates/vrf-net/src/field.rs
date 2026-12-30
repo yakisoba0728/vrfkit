@@ -5,6 +5,7 @@
 //! never retracts earlier deliveries.
 
 use crate::blocks::Decoded;
+use crate::packet::header_word;
 use crate::replication::Packet;
 use crate::{
     BlockDecision, BlockEvent, BlockSink, NetStats, StreamFailure, StreamFailureCause as Cause,
@@ -177,10 +178,7 @@ fn short_rpc(input: &mut Cursor<'_>, functions: u32) -> Option<(u32, u32)> {
     if functions < 2 {
         return None;
     }
-    let span = input.remaining_span();
-    let offset = (span.start_bit() >> 3) as usize;
-    let bytes = span.data().get(offset..offset + 8)?;
-    let word = u64::from_le_bytes(bytes.try_into().unwrap()) >> (span.start_bit() & 7);
+    let word = header_word(input)?;
     let width = functions.ilog2();
     let high = 1 << width;
     let low = word as u32 & (high - 1);

@@ -90,10 +90,38 @@ pub(super) fn emit(strings: &mut super::Strings) -> String {
     components::register(&mut data);
     scoped::register(&mut data);
     checksums::register(&mut data);
-    let mut out = format!(
-        "static ENTRIES_DATA: [PackedEntry;{}] = [\n",
+    // Both tables are ordered by group. Include scoped-only groups too,
+    // so a prepared lookup can retain the exact group for CRC matching.
+    let mut groups = BTreeMap::<&str, (usize, usize)>::new();
+    for (group, _) in data.entries.keys() {
+        groups.entry(group).or_default().0 += 1;
+    }
+    for (group, _) in data.handles.keys() {
+        groups.entry(group).or_default().1 += 1;
+    }
+    for (_, group, _) in data.scoped.keys() {
+        groups.entry(group).or_default();
+    }
+    let mut out = format!("static GROUPS: [PackedGroup;{}] = [\n", groups.len());
+    let (mut i, mut j) = (0, 0);
+    for (group, (names, handles)) in groups {
+        writeln!(
+            out,
+            "PackedGroup {{path:{}, names:SliceRef({i},{}), handles:SliceRef({j},{})}},",
+            strings.intern(group),
+            i + names,
+            j + handles
+        )
+        .unwrap();
+        i += names;
+        j += handles;
+    }
+    writeln!(
+        out,
+        "];\nstatic ENTRIES_DATA: [PackedEntry;{}] = [",
         data.entries.len()
-    );
+    )
+    .unwrap();
     for ((group, name), ty) in &data.entries {
         writeln!(
             out,

@@ -252,6 +252,29 @@ fn native_envelope_distinguishes_unused_bits_from_trailing_bodies() {
 }
 
 #[test]
+fn tag_bytes_do_not_replace_the_trailer_or_cross_the_unused_bit_cutoff() {
+    let mut members = vec![(2, uint(4, 32))];
+    // An empty envelope ends with its unused-bit count, even if that
+    // byte happens to equal the payload tag.
+    members.push((3, uint(0x52 << 32, 40)));
+    members.push((3, uint(0, 40)));
+    for unused in 0..=8 {
+        // A one-byte body can hold the tag, but never a full footer.
+        members.push((3, uint(1 | (0x52 << 32) | (unused << 40), 48)));
+    }
+    let (report, rows) = walk(&layout(&[(1, array(1, &[(0, members)]))]));
+    assert!(rows.is_empty());
+    let counts = report.counts;
+    assert_eq!(counts.component_envelopes, 9);
+    assert_eq!(counts.component_payload_bytes, 8);
+    assert_eq!(counts.component_unused_bits, 28);
+    assert_eq!(counts.component_empty, 1);
+    assert_eq!(counts.component_complete, 1);
+    assert_eq!(counts.component_errors, 10);
+    assert_eq!(counts.error_count, 10);
+}
+
+#[test]
 fn sentinel_marker_or_projection_failure_retains_prior_moves_and_later_edits() {
     let one = Move::new(2, [1.; 3], 42);
     let mut invalid = one;

@@ -17,6 +17,8 @@ mod arrays;
 #[cfg(feature = "browser")]
 #[path = "contract/browser.rs"]
 mod browser;
+#[path = "contract/comparison.rs"]
+mod comparison;
 #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
 #[path = "contract/native.rs"]
 mod native;

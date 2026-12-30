@@ -12,6 +12,17 @@ use vrf_base::{
 };
 use vrf_records::FxHashMap;
 
+// A physical word has at least 57 usable bits at any alignment. It may
+// extend beyond the logical window. Callers must check the full header
+// extent before advancing or publishing anything derived from it.
+#[inline]
+pub(crate) fn header_word(input: &Cursor<'_>) -> Option<u64> {
+    let span = input.remaining_span();
+    let offset = (span.start_bit() >> 3) as usize;
+    let bytes = span.data().get(offset..offset + 8)?;
+    Some(u64::from_le_bytes(bytes.try_into().unwrap()) >> (span.start_bit() & 7))
+}
+
 /// The raw close code is retained, including codes treated as destruction.
 /// Only code 1 makes the channel dormant.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -53,7 +64,7 @@ impl BunchHeader {
     #[inline]
     fn simple(&mut self, input: &mut Cursor<'_>) -> bool {
         const _: () = assert!(MAX_PACKET_SIZE_BITS == 1 << 14);
-        let Ok(word) = input.clone().read_bits(46) else {
+        let Some(word) = header_word(input) else {
             return false;
         };
         let packed = (word >> 3) as u32;

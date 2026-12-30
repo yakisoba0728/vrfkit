@@ -54,7 +54,10 @@ pub use metadata::{
     FILE_MAGIC, NETWORK_MAGIC, ReplayHeader, ReplayInfo, ReplayVersion, parse_replay_header,
     parse_replay_info,
 };
-pub use preamble::{MAX_HEADER_CHUNK_BYTES, Preamble, preamble, read_preamble, read_preamble_seek};
+pub use preamble::{
+    MAX_HEADER_CHUNK_BYTES, Preamble, preamble, read_preamble, read_preamble_seek,
+    read_preamble_seek_with_limit,
+};
 
 pub use chunk::ChunkIter as ChunkIterator;
 pub use error::ContainerReadError as PreambleReadError;

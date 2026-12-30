@@ -4,6 +4,7 @@
 //! readers and the allocation-free validators.
 
 use crate::{BitSpan, Cursor, Fault};
+use std::borrow::Cow;
 
 struct Text<'a> {
     body: BitSpan<'a>,
@@ -15,13 +16,19 @@ impl<'a> Cursor<'a> {
     /// Positive lengths count UTF-8 bytes, negative lengths UTF-16LE units.
     /// Remove one optional final NUL. Embedded NULs remain part of the string.
     pub fn read_fstring(&mut self, max_bytes: i64) -> Result<String, Fault> {
+        self.read_fstring_cow(max_bytes).map(Cow::into_owned)
+    }
+
+    /// As [Self::read_fstring], borrowing byte-aligned UTF-8 from the input.
+    /// Wide strings and unaligned bytes require owned storage.
+    pub fn read_fstring_cow(&mut self, max_bytes: i64) -> Result<Cow<'a, str>, Fault> {
         self.text(max_bytes, false)?.decode()
     }
 
     /// Like [Self::read_fstring], requiring the last unit of any nonempty
     /// body to be NUL. An empty declaration is always a valid empty string.
     pub fn read_terminated_fstring(&mut self, max_bytes: i64) -> Result<String, Fault> {
-        self.text(max_bytes, true)?.decode()
+        self.text(max_bytes, true)?.decode().map(Cow::into_owned)
     }
 
     pub fn validate_fstring(&mut self, max_bytes: i64) -> Result<(), Fault> {
@@ -66,25 +73,27 @@ impl<'a> Cursor<'a> {
     }
 }
 
-impl Text<'_> {
+impl<'a> Text<'a> {
     fn invalid(&self) -> Fault {
         Fault::InvalidString {
             position: self.position,
         }
     }
 
-    fn decode(self) -> Result<String, Fault> {
+    fn decode(self) -> Result<Cow<'a, str>, Fault> {
         if self.wide {
             let mut s = String::with_capacity(self.body.byte_len() / 2);
             self.visit_wide(|ch| s.push(ch))?;
-            return Ok(s);
+            return Ok(Cow::Owned(s));
         }
         if let Some(bytes) = self.body.as_bytes() {
             std::str::from_utf8(bytes)
-                .map(str::to_owned)
+                .map(Cow::Borrowed)
                 .map_err(|_| self.invalid())
         } else {
-            String::from_utf8(self.body.to_vec()).map_err(|_| self.invalid())
+            String::from_utf8(self.body.to_vec())
+                .map(Cow::Owned)
+                .map_err(|_| self.invalid())
         }
     }
 

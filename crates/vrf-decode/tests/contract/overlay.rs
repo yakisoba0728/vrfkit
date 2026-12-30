@@ -70,6 +70,41 @@ fn indexed_and_direct_lookups_agree_on_every_measured_descriptor() {
 }
 
 #[test]
+fn reusable_geometry_output_is_cleared_and_scalar_fields_do_not_request_it() {
+    use vrf_base::BitSpan;
+    use vrf_decode::{OverlayResolution, OverlayResult, OverlayStats};
+    let typed = |ty| OverlayResolution {
+        entry: Some((ty, Origin::Name)),
+        ..Default::default()
+    };
+    let mut scratch = String::with_capacity(64);
+    scratch.push_str("old value");
+    let address = scratch.as_ptr();
+    let mut stats = OverlayStats::default();
+    let value = stats.apply_with_buffer(
+        typed(FieldType::RotationByte),
+        "G",
+        Some("Rotation"),
+        BitSpan::new(&[0b1100_0011], 3, 3).unwrap(),
+        |_| scratch,
+    );
+    let Some(OverlayResult::Str(text)) = value else {
+        panic!("expected rotation text");
+    };
+    assert_eq!(text.as_ptr(), address);
+    assert_eq!(text, "rot(0,0,0)");
+    let value = stats.apply_with_buffer(
+        typed(FieldType::Bool),
+        "G",
+        Some("Flag"),
+        BitSpan::new(&[8], 3, 1).unwrap(),
+        |_| unreachable!(),
+    );
+    assert_eq!(value, Some(OverlayResult::Bool(true)));
+    assert_eq!((stats.decoded_ok, stats.decoded_err), (2, 0));
+}
+
+#[test]
 fn repeated_descriptors_keep_precedence_and_never_rely_on_a_hash_alone() {
     let table = OverlayTable::with_handles(
         &[

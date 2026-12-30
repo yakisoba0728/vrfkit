@@ -3,7 +3,7 @@
 
 use crate::{
     FIELD_TYPES, FieldType,
-    pool::{StrRef, expanded, packed},
+    pool::{SliceRef, StrRef, expanded, packed},
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -45,6 +45,12 @@ packed!(PackedScoped => ScopedType {
     field_type: FieldType,
 });
 
+struct PackedGroup {
+    path: StrRef,
+    names: SliceRef,
+    handles: SliceRef,
+}
+
 include!(concat!(env!("OUT_DIR"), "/overlay.rs"));
 
 pub static ENTRIES: &[OverlayEntry] = &expanded!(ENTRIES_DATA);
@@ -72,31 +78,43 @@ pub fn canonical_group(group: &str) -> &str {
 }
 
 pub fn lookup(group: &str, name: &str) -> Option<FieldType> {
-    let i = ENTRIES_DATA
-        .binary_search_by(|e| e.group_path.cmp(group).then_with(|| e.field_name.cmp(name)))
-        .ok()?;
-    Some(ENTRIES_DATA[i].field_type)
+    PackedGroup::get(group)?.lookup(name)
 }
 
-fn lookup_prefixed(group: &str, name: &str) -> Option<FieldType> {
-    let i = ENTRIES_DATA
-        .binary_search_by(|e| {
-            e.group_path.cmp(group).then_with(|| {
+pub fn lookup_handle(group: &str, handle: u32) -> Option<&'static str> {
+    PackedGroup::get(group)?.handle(handle)
+}
+
+impl PackedGroup {
+    fn get(group: &str) -> Option<&'static Self> {
+        let i = GROUPS.binary_search_by(|g| g.path.cmp(group)).ok()?;
+        Some(&GROUPS[i])
+    }
+
+    fn lookup(&self, name: &str) -> Option<FieldType> {
+        let entries = self.names.get(&ENTRIES_DATA);
+        let i = entries.binary_search_by(|e| e.field_name.cmp(name)).ok()?;
+        Some(entries[i].field_type)
+    }
+
+    fn lookup_prefixed(&self, name: &str) -> Option<FieldType> {
+        let entries = self.names.get(&ENTRIES_DATA);
+        let i = entries
+            .binary_search_by(|e| {
                 let bytes = e.field_name.bytes();
                 bytes[0]
                     .cmp(&b'b')
                     .then_with(|| bytes[1..].cmp(name.as_bytes()))
             })
-        })
-        .ok()?;
-    Some(ENTRIES_DATA[i].field_type)
-}
+            .ok()?;
+        Some(entries[i].field_type)
+    }
 
-pub fn lookup_handle(group: &str, handle: u32) -> Option<&'static str> {
-    let i = HANDLES_DATA
-        .binary_search_by(|e| e.group_path.cmp(group).then_with(|| e.handle.cmp(&handle)))
-        .ok()?;
-    Some(HANDLES_DATA[i].field_name.get())
+    fn handle(&self, handle: u32) -> Option<&'static str> {
+        let entries = self.handles.get(&HANDLES_DATA);
+        let i = entries.binary_search_by_key(&handle, |e| e.handle).ok()?;
+        Some(entries[i].field_name.get())
+    }
 }
 
 pub fn lookup_scoped(group: &str, name: &str, crc: u32) -> Option<FieldType> {
@@ -146,29 +164,85 @@ impl Resolution {
     }
 }
 
-fn direct(
-    group: &str,
-    name: Option<&str>,
-    handle: Option<u32>,
-    conflict: &mut bool,
-) -> Option<(FieldType, Origin)> {
-    if let Some(name) = name {
-        if let Some(ty) = lookup(group, name) {
-            return Some((ty, Origin::Name));
+impl PackedGroup {
+    fn direct(
+        &self,
+        name: Option<&str>,
+        handle: Option<u32>,
+        conflict: &mut bool,
+    ) -> Option<(FieldType, Origin)> {
+        if let Some(name) = name {
+            if let Some(ty) = self.lookup(name) {
+                return Some((ty, Origin::Name));
+            }
+            if let Some(ty) = self.lookup_prefixed(name) {
+                return Some((ty, Origin::BooleanPrefix));
+            }
         }
-        if let Some(ty) = lookup_prefixed(group, name) {
-            return Some((ty, Origin::BooleanPrefix));
+        let descriptor = self.handle(handle?)?;
+        if let Some(name) = name {
+            let unresolved = !name.is_empty() && name.bytes().all(|b| b.is_ascii_digit());
+            if name != descriptor && !unresolved {
+                *conflict = true;
+                return None;
+            }
+        }
+        Some((self.lookup(descriptor)?, Origin::Handle(descriptor)))
+    }
+}
+
+/// Prepared overlay ranges for repeated lookups on the same group.
+/// The ranges refer to the catalog and borrow no replay data.
+#[derive(Clone, Copy)]
+pub struct Group {
+    exact: Option<&'static PackedGroup>,
+    alias: Option<&'static PackedGroup>,
+}
+
+impl Group {
+    pub fn new(group: &str) -> Self {
+        let canonical = canonical_group(group);
+        Self {
+            exact: PackedGroup::get(group),
+            alias: if canonical == group {
+                None
+            } else {
+                PackedGroup::get(canonical)
+            },
         }
     }
-    let descriptor = lookup_handle(group, handle?)?;
-    if let Some(name) = name {
-        let unresolved = !name.is_empty() && name.bytes().all(|b| b.is_ascii_digit());
-        if name != descriptor && !unresolved {
-            *conflict = true;
-            return None;
-        }
+
+    /// Only the exact group can supply a missing live field name.
+    pub fn lookup_handle(self, handle: u32) -> Option<&'static str> {
+        self.exact?.handle(handle)
     }
-    Some((lookup(group, descriptor)?, Origin::Handle(descriptor)))
+
+    pub fn resolve(self, name: Option<&str>, handle: Option<u32>, crc: Option<u32>) -> Resolution {
+        let mut result = Resolution::default();
+        if let Some(group) = self.exact {
+            result.entry = group.direct(name, handle, &mut result.handle_conflict);
+        }
+        if result.entry.is_none() {
+            if let Some(group) = self.alias {
+                result.entry = group.direct(name, handle, &mut result.handle_conflict);
+                result.aliased = result.entry.is_some();
+            }
+        }
+        if result.entry.is_none() {
+            if let Some(name) = name {
+                let scoped = crc.and_then(|c| lookup_scoped(self.exact?.path.get(), name, c));
+                result.entry = if let Some(ty) = scoped {
+                    Some((ty, Origin::Scoped))
+                } else if ENGINE_OBJECT_REFS.contains(&name) {
+                    Some((FieldType::ObjectNetGuid, Origin::EngineReference))
+                } else {
+                    crc.and_then(lookup_checksum)
+                        .map(|ty| (ty, Origin::Checksum))
+                };
+            }
+        }
+        result
+    }
 }
 
 /// Probe the exact group before any alias. Only a named field may use a
@@ -179,26 +253,5 @@ pub fn resolve(
     handle: Option<u32>,
     crc: Option<u32>,
 ) -> Resolution {
-    let mut result = Resolution::default();
-    result.entry = direct(group, name, handle, &mut result.handle_conflict);
-    if result.entry.is_none() {
-        let alias = canonical_group(group);
-        if alias != group {
-            result.entry = direct(alias, name, handle, &mut result.handle_conflict);
-            result.aliased = result.entry.is_some();
-        }
-    }
-    if result.entry.is_none() {
-        if let Some(name) = name {
-            result.entry = if let Some(ty) = crc.and_then(|c| lookup_scoped(group, name, c)) {
-                Some((ty, Origin::Scoped))
-            } else if ENGINE_OBJECT_REFS.contains(&name) {
-                Some((FieldType::ObjectNetGuid, Origin::EngineReference))
-            } else {
-                crc.and_then(lookup_checksum)
-                    .map(|ty| (ty, Origin::Checksum))
-            };
-        }
-    }
-    result
+    Group::new(group).resolve(name, handle, crc)
 }

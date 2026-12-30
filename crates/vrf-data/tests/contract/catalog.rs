@@ -115,6 +115,38 @@ fn all_overlay_facts_resolve_in_frozen_order() {
 }
 
 #[test]
+fn prepared_groups_keep_handle_ranges_and_scoped_only_paths_distinct() {
+    let mut path = String::new();
+    for e in HANDLES {
+        path.clear();
+        path.push_str(e.group_path);
+        let group = Group::new(&path);
+        path.clear();
+        assert_eq!(group.lookup_handle(e.handle), Some(e.field_name));
+        assert_eq!(group.lookup_handle(u32::MAX), None);
+        assert_eq!(
+            group.resolve(None, Some(e.handle), None).entry,
+            Some((
+                lookup(e.group_path, e.field_name).unwrap(),
+                Origin::Handle(e.field_name)
+            ))
+        );
+    }
+    let mut scoped_only = 0;
+    for e in SCOPED {
+        if ENTRIES.iter().any(|d| d.group_path == e.group_path) {
+            continue;
+        }
+        let group = Group::new(e.group_path);
+        let hit = group.resolve(Some(e.field_name), None, Some(e.compatible_checksum));
+        assert_eq!(hit.entry, Some((e.field_type, Origin::Scoped)));
+        assert_eq!(group.lookup_handle(0), None);
+        scoped_only += 1;
+    }
+    assert_ne!(scoped_only, 0);
+}
+
+#[test]
 fn overlay_precedence_conflicts_and_exact_alias_boundaries() {
     use FieldType::*;
     use Origin::*;

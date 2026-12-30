@@ -250,7 +250,9 @@ impl Stream {
             })?;
         }
         if !h.dormant {
-            self.channels.remove(channel_index);
+            if self.channels.remove(channel_index) {
+                packet.sink.retire_channel(channel_index);
+            }
             if let Some(chain) = self.fragments.take(channel_index) {
                 self.stats.partial_channel_close += 1;
                 self.stats.partial_errors += 1;
