@@ -29,6 +29,7 @@ class Wheel(unittest.TestCase):
         info = sdk.abi_info()
         self.assertEqual((info["binding_api"], info["python_abi"]), (1, "cp311-abi3"))
         self.assertEqual(info["max_input_bytes"], 256 << 20)
+        self.assertEqual(info["pending"], ())
         self.assertIn(BRANCH, info["supported_builds"])
         self.assertGreaterEqual(len(info["supported_builds"]), 29)
         info.clear()
@@ -65,12 +66,9 @@ class Wheel(unittest.TestCase):
 class Reports(unittest.TestCase):
     def test_gameplay_contract(self):
         raw = preamble() + data()
-        if "gameplay" in sdk.abi_info()["pending"]:
-            with self.assertRaisesRegex(sdk.VrfDecodeError, "projection unavailable"):
-                sdk.gameplay(raw)
-            return
         text = sdk.gameplay_json(raw)
-        self.assertTrue(text.endswith("\n"))
+        self.assertTrue(text.endswith("}\n"))
+        self.assertNotIn(PRIVATE, text)
         self.assertEqual(text, sdk.gameplay_json(raw, redact_identifiers=False))
         self.assertEqual(json.loads(text), sdk.gameplay(raw))
         self.assertEqual(json.loads(text)["coverage"]["block_verdict"], "passed")

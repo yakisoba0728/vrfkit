@@ -1,10 +1,15 @@
 #![forbid(unsafe_code)]
-//! Shared v1 formatter integration points. Never substitute a partial match.
+//! Bound the serialized bytes, including the LF or the complete gzip member.
 
 use crate::error;
 use pyo3::prelude::*;
 use std::io::{self, Write};
-use vrfkit::{ReplayEvent, ReplayReader};
+use vrfkit::{
+    ReadError,
+    vrfview::{Options, ViewError},
+};
+
+pub const AVAILABLE: bool = true;
 
 const MAX_OUTPUT: usize = 512 << 20;
 
@@ -30,32 +35,23 @@ impl<const LIMIT: usize> Write for Output<LIMIT> {
     }
 }
 
-pub fn viewer(bytes: &[u8], hz: u16, gzip: bool) -> PyResult<Vec<u8>> {
-    let mut output = Output::default();
-    write_view(bytes, hz, gzip, &mut output)?;
-    if !gzip {
+pub fn viewer(bytes: &[u8], options: Options, gzip: bool) -> PyResult<Vec<u8>> {
+    let bundle = options
+        .read(bytes)
+        .map_err(|err| match err {
+            ReadError::Replay(fault) => error::classify(fault),
+            ReadError::InputLimit { .. } | ReadError::Consumer(ViewError::Capacity) => {
+                error::limit()
+            }
+            ReadError::Consumer(_) => error::decode(),
+        })?
+        .value;
+    let mut output = Output::<MAX_OUTPUT>::default();
+    if gzip {
+        bundle.write_gzip(&mut output).map_err(|_| error::limit())?;
+    } else {
+        bundle.write_json(&mut output).map_err(|_| error::limit())?;
         output.write_all(b"\n").map_err(|_| error::limit())?;
     }
     Ok(output.bytes)
-}
-
-// Wave 3C hook: replace the functions below with the shared viewer
-// Options::read + Bundle::write_json / write_gzip. The gzip
-// writer supplies its own LF. Keep structural errors on the same boundary.
-pub const AVAILABLE: bool = false;
-
-fn write_view(bytes: &[u8], _hz: u16, _gzip: bool, _output: &mut Output) -> PyResult<()> {
-    unavailable(bytes)
-}
-
-pub fn unavailable<T>(bytes: &[u8]) -> PyResult<T> {
-    ReplayReader::default()
-        .read_seek(
-            std::io::Cursor::new(bytes),
-            &mut |_: ReplayEvent<'_>| Ok(()),
-        )
-        .map_err(error::stream)?;
-    Err(error::VrfDecodeError::new_err(
-        "projection unavailable in this build",
-    ))
 }

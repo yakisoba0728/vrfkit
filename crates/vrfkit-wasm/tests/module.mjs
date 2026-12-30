@@ -59,15 +59,10 @@ const required = [
     .map(s => '__wbg___wbindgen_' + s),
   ...'buffer buffer byteLength byteOffset call call instanceof_ArrayBuffer instanceof_Uint8Array length prototypesetcall resizable'
     .split(' ').map(s => '__wbg_' + s),
+  '__wbg_new_with_length', '__wbg_set', '__wbg_subarray',
   '__wbindgen_init_externref_table', '__wbindgen_cast'
 ]
-// Binaryen removes unreachable output imports before the projection lands.
-const writer = ['__wbg_new_with_length', '__wbg_set', '__wbg_subarray']
-if (process.argv.includes('--boundary') && !names.includes(writer[0])) {
-  assert.deepEqual(names.sort(), required.sort())
-} else {
-  assert.deepEqual(names.sort(), required.concat(writer).sort())
-}
+assert.deepEqual(names.sort(), required.sort())
 for (const name of ['name', 'producers']) assert.equal(WebAssembly.Module.customSections(compiled, name).length, 0)
 const memories = WebAssembly.Module.exports(compiled).filter(x => x.kind === 'memory')
 assert.deepEqual(memories.map(x => x.name), ['memory'])

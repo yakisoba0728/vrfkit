@@ -12,7 +12,7 @@ use vrf_testkit::{
     frame::{Frame, frame},
     movement::viewer_replay,
     packet::{unfinished_partial_packet, unresolved_packet},
-    replication::{float, layout},
+    replication::{float, layout, uint},
     schema::{Group, Guid, Snapshot},
 };
 
@@ -174,7 +174,7 @@ fn inspection_checks_checkpoint_headers_while_validation_skips_them() {
 }
 
 #[test]
-fn input_and_rate_errors_precede_unavailable_readers() {
+fn invalid_rates_precede_open_and_well_formed_options_preserve_input_errors() {
     let dir = TestDir::temp();
     let path = dir.join("synthetic.vrf");
     let path = path.to_str().unwrap();
@@ -192,10 +192,102 @@ fn input_and_rate_errors_precede_unavailable_readers() {
     assert_eq!(replay::inspect(path, false), Err(VRFKIT_STATUS_IO));
     assert_eq!(replay::validate(path), Err(VRFKIT_STATUS_IO));
     assert_eq!(replay::gameplay(path), Err(VRFKIT_STATUS_IO));
+    fs::write(path, [0; 8]).unwrap();
+    assert_eq!(replay::gameplay(path), Err(VRFKIT_STATUS_REPLAY));
+    assert_eq!(replay::viewer(path, 12, true), Err(VRFKIT_STATUS_REPLAY));
     fs::write(path, Replay::default().finish()).unwrap();
-    assert_eq!(replay::gameplay(path), Err(VRFKIT_STATUS_INTERNAL_PANIC));
+    assert_eq!(replay::viewer(path, 12, false), Err(VRFKIT_STATUS_REPLAY));
+}
+
+#[test]
+fn compact_gameplay_keeps_only_abi_one_fields() {
+    let dir = TestDir::temp();
+    let path = dir.join("synthetic.vrf");
+    fs::write(&path, viewer_replay(Build::V1311)).unwrap();
     assert_eq!(
-        replay::viewer(path, 12, true),
-        Err(VRFKIT_STATUS_INTERNAL_PANIC)
+        document(replay::gameplay(path.to_str().unwrap())),
+        json!({
+            "schema_version": 1,
+            "block_verdict": "passed",
+            "awarded_rounds": 0,
+            "unknown_events": 0,
+            "players": [{"player_state": 12, "team": null}],
+            "rounds": [],
+            "deaths": [],
+        })
     );
+}
+
+#[test]
+fn compact_round_and_death_do_not_expose_raw_actor_references() {
+    let dir = TestDir::temp();
+    let path = dir.join("synthetic.vrf");
+    let state = "/Game/GameModes/Bomb/BombGameState.BombGameState_C";
+    let phase = "/Script/ShooterGame.ShooterGameState:MulticastSetPhase";
+    let actor = Actor::new(Build::V1311, 2, 3);
+    let schema = Snapshot {
+        guids: vec![Guid::new(actor.guid, 0, state)],
+        groups: vec![
+            Group::cache(1, state, 32)
+                .field(1, "ClientRoundStart", 2)
+                .field(25, "MulticastSetPhase", 1_520_891_497),
+            Group::new(2, phase, 1).field(0, "NewPhase", 3_954_716_686),
+        ],
+    };
+    let calls = actor.calls(32, &[(25, layout(&[(0, uint(3, 8))])), (1, vec![])]);
+    let frame = Frame::new(1.)
+        .schema(&schema)
+        .bunch(actor.open(None, &calls))
+        .encode();
+    let death = EventKind::CharacterDeath {
+        instigator: 0,
+        victim: 54,
+    };
+    let mut replay = Replay::new(actor.build);
+    replay
+        .data(1000, 1000, &frame)
+        .event(&EventKind::RoundStarted(0).at(1000))
+        .event(&EventKind::SpikePlanted.at(1100))
+        .event(&death.at(1200))
+        .event(&EventKind::Bookmark.at(1300));
+    fs::write(&path, replay.finish()).unwrap();
+    let expected = json!({
+        "schema_version": 1,
+        "block_verdict": "passed",
+        "players": [],
+        "rounds": [{
+            "round_number": 0, "open_ms": 1000, "winning_team": null,
+            "result": null, "plant_ms": 1100, "defuse_ms": null, "explode_ms": null,
+        }],
+        "deaths": [{"time_ms": 1200, "killer": null, "victim": null}],
+        "awarded_rounds": 0,
+        "unknown_events": 1,
+    });
+    let actual = replay::gameplay(path.to_str().unwrap()).unwrap();
+    assert_eq!(std::str::from_utf8(&actual).unwrap(), expected.to_string());
+}
+
+#[test]
+fn viewer_matches_the_native_writers_without_an_extra_terminator() {
+    let dir = TestDir::temp();
+    let path = dir.join("synthetic.vrf");
+    let input = viewer_replay(Build::V1210);
+    fs::write(&path, &input).unwrap();
+    let path = path.to_str().unwrap();
+    for hz in [0, 1, 12, 1000] {
+        let native = vrfkit::vrfview::Options::default()
+            .with_sample_hz(hz)
+            .unwrap()
+            .read(&input)
+            .unwrap()
+            .value;
+        let mut expected = Vec::new();
+        native.write_json(&mut expected).unwrap();
+        let plain = replay::viewer(path, hz, false);
+        assert_eq!(plain.as_ref().unwrap(), &expected);
+        assert_eq!(document(plain)["provenance"]["sampleHz"], hz);
+        expected.clear();
+        native.write_gzip(&mut expected).unwrap();
+        assert_eq!(replay::viewer(path, hz, true).unwrap(), expected);
+    }
 }

@@ -3,14 +3,14 @@
 //! ABI-specific projections. Errors cross the boundary only as status codes.
 
 use super::{
-    Output, VRFKIT_STATUS_INTERNAL_PANIC, VRFKIT_STATUS_INVALID_RATE, VRFKIT_STATUS_IO,
-    VRFKIT_STATUS_REPLAY, VRFKIT_STATUS_SERIALIZATION, VrfkitStatus,
+    Output, VRFKIT_STATUS_INVALID_RATE, VRFKIT_STATUS_IO, VRFKIT_STATUS_REPLAY,
+    VRFKIT_STATUS_SERIALIZATION, VrfkitStatus,
 };
 use serde_json::{Value, json};
 use std::convert::Infallible;
 use vrfkit::{
-    CheckpointReader, Fault, MovementMode, ReadError, ReadOptions, ReplayEvent, ReplayFile,
-    ReplayReader, ValidationVerdict,
+    CheckpointReader, Fault, MovementMode, ReadError, ReadOptions, ReplayEvent, ReplayReader,
+    ValidationVerdict, vrfview,
 };
 
 fn fault_status(error: Fault) -> VrfkitStatus {
@@ -90,21 +90,75 @@ pub(super) fn validate(path: &str) -> Output {
     }))
 }
 
-// Preserve input errors while the two downstream readers are unavailable.
-fn unavailable(path: &str) -> Output {
-    ReplayFile::open(path).map_err(fault_status)?;
-    Err(VRFKIT_STATUS_INTERNAL_PANIC)
-}
-
 pub(super) fn gameplay(path: &str) -> Output {
-    // Wave 3C hook: project vrfkit::gameplay::read_path into the ABI 1 report.
-    unavailable(path)
+    let decoded = vrfkit::gameplay::read_path(path).map_err(read_status)?;
+    let game = decoded.value;
+    // ABI 1 exposes only local references and the resolved round/death data.
+    // The full match formatter also includes coverage and evidence details.
+    let mut report = json!({
+        "schema_version": 1,
+        "block_verdict": verdict(decoded.summary.block_verdict()),
+        "awarded_rounds": game.rounds.awarded.len(),
+        "unknown_events": game.unknown_events,
+    });
+    report["players"] = game
+        .roster
+        .players()
+        .map(|player| {
+            json!({
+                "player_state": player.player_state_net_guid,
+                "team": player.team().map(|team| team.as_str()),
+            })
+        })
+        .collect();
+    report["rounds"] = game
+        .rounds
+        .played
+        .iter()
+        .map(|round| {
+            let outcome = round.win.as_ref();
+            json!({
+                "round_number": round.round_number(),
+                "open_ms": round.open_ms,
+                "winning_team": outcome.map(|win| win.winning_team.as_str()),
+                "result": outcome.map(|win| win.result.as_str()),
+                "plant_ms": round.spike.plant_ms,
+                "defuse_ms": round.spike.defuse_ms,
+                "explode_ms": round.spike.explode_ms,
+            })
+        })
+        .collect();
+    report["deaths"] = game
+        .ledger
+        .deaths
+        .iter()
+        .map(|death| {
+            json!({
+                "killer": death.killer.player_state_net_guid,
+                "victim": death.victim.player_state_net_guid,
+                "time_ms": death.time_ms,
+            })
+        })
+        .collect();
+    encode(report)
 }
 
-pub(super) fn viewer(path: &str, sample_hz: u16, _gzip: bool) -> Output {
-    // Wave 3C hook: use vrfkit::vrfview::SampleRate and the bundle writers.
-    if sample_hz > 1000 {
-        return Err(VRFKIT_STATUS_INVALID_RATE);
+pub(super) fn viewer(path: &str, sample_hz: u16, gzip: bool) -> Output {
+    let rate = vrfview::SampleRate::try_from(sample_hz).map_err(|_| VRFKIT_STATUS_INVALID_RATE)?;
+    let bundle = vrfview::Options::default()
+        .with_sample_rate(rate)
+        .read_path(path)
+        .map_err(read_status)?
+        .value;
+    let mut bytes = Vec::new();
+    if gzip {
+        bundle
+            .write_gzip(&mut bytes)
+            .map_err(|_| VRFKIT_STATUS_SERIALIZATION)?;
+    } else {
+        bundle
+            .write_json(&mut bytes)
+            .map_err(|_| VRFKIT_STATUS_SERIALIZATION)?;
     }
-    unavailable(path)
+    Ok(bytes)
 }

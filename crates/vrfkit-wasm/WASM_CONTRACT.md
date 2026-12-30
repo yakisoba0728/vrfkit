@@ -1,10 +1,5 @@
 # @vrfkit/browser ABI 1
 
-**Integration status.** This revision validates the input through the bounded
-reader twice. Until Wave 3C connects the viewer, a valid replay reaches
-assembly and throws code 6. No JSON is returned. Use the temporary boundary
-check below. Distribution requires successful conversion and native parity.
-
 ## Worker protocol
 
 Use one fresh dedicated worker per immutable, local Blob. Reject remote
@@ -82,8 +77,8 @@ JS buffer identities for the two passes. These can keep up to 512 windows
 | Packets, fields, actors, raw moves | 2,000,000, 8,000,000, 1,000,000, 4,194,304 |
 | Borrowed fields, other rows including variable storage per batch | 8 MiB, 4 MiB |
 
-The viewer must index future minima every 256 raw moves, check them and the
-pass summaries on reread, and allow at most 8,192 pending mapped moves.
+The viewer indexes future minima every 256 raw moves, checks them and the
+pass summaries on reread, and allows at most 8,192 pending mapped moves.
 Evidence allows 64 players, 16,384 bindings, 256 rounds and 65,536 boundary
 inputs. Projection allows 384,000 samples, 4,096 mapped resets, 128,000
 states, 65,536 events and 16,384 loadouts. Count JSON before allocating
@@ -126,14 +121,13 @@ linker maximum, remaps paths and optimizes the web module. Run from the root.
 python3 -B -S crates/vrfkit-wasm/build.py --boundary-only
 ```
 
-This mode uses a temporary directory, verifies package members and digests,
-checks memory and imports, runs the ABI in a real worker and verifies two
-identical archives. It deletes the staging directory on exit. Output imports
-can be eliminated while the projection is unreachable. Full verification
-requires those imports, successful redacted output and native byte equality.
+This mode verifies package members and digests, checks memory and imports,
+and runs the ABI in a real worker. It compares successful conversions with
+native CLI bytes, verifies two identical archives and removes the staging
+directory on exit.
 
-After integration, choose a new directory outside a clean checkout and leave
-both adjacent artifact names unused.
+To retain the package, choose a new directory outside a clean checkout
+and leave both adjacent artifact names unused.
 
 ```sh
 python3 -B -S crates/vrfkit-wasm/build.py --out-dir "$OUT/pkg"

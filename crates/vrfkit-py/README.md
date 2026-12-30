@@ -4,13 +4,6 @@ Read VALORANT replays in-process with standard, GIL-enabled CPython 3.11 to
 3.14. The `vrfkit` import comes from a `vrfkit-py` wheel. It has no Python
 runtime dependencies and does not invoke the CLI.
 
-**Integration status.** This checkout supports inspection, validation and a
-preview stream backed by the engine's measured observations. The shared
-gameplay report and viewer still need their Rust crates. For this development
-build, check `abi_info()["pending"]` before requesting a projection. Pending
-calls check the input and raise `VrfDecodeError` for otherwise readable data.
-Do not redistribute a preview wheel as a complete SDK.
-
 ```python
 from pathlib import Path
 import vrfkit
@@ -83,7 +76,8 @@ The listener owns any event history it chooses to keep.
   timestamps. The serialized output limit is 512 MiB.
 - `version()` returns the Python distribution version. `supported_routes()`
   returns names in counter order. `abi_info()` describes ABI 1, schema versions,
-  API capabilities, pending projections, input limit and measured builds.
+  API capabilities, input limit and measured builds. All projections are
+  enabled, so `abi_info()["pending"]` is empty.
 
 ## Input and failure handling
 
@@ -115,7 +109,7 @@ The following POSIX commands start at the repository root.
 set -eu
 root="$PWD"
 work="$(mktemp -d)"
-export CARGO_TARGET_DIR="$root/target/rw-q-py-sdk" CARGO_BUILD_JOBS=6
+export CARGO_TARGET_DIR="$root/target/vrfkit-py"
 python3 -m venv "$work/env"
 . "$work/env/bin/activate"
 python -m pip install -r dev/ci/sdk.txt

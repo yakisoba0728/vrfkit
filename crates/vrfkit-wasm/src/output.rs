@@ -1,12 +1,10 @@
 #![forbid(unsafe_code)]
 
-//! A document is replayable without allocating its encoded representation.
+//! Copy the measured document directly to JS, enforcing the promised length.
 
 use crate::Failure;
 use std::io::{self, BufWriter, Write};
-
-pub type Document<'a> = dyn Fn(&mut dyn Write) -> io::Result<()> + 'a;
-pub const MAX_OUTPUT: u32 = 32 << 20;
+use vrfkit::vrfview::browser::MAX_OUTPUT_BYTES;
 
 struct Destination<F> {
     offset: u32,
@@ -33,31 +31,12 @@ impl<F: FnMut(u32, &[u8])> Write for Destination<F> {
     }
 }
 
-/// Refuse over-budget documents before asking JS for an allocation.
-pub fn count(document: &Document<'_>) -> Result<u32, Failure> {
-    let mut counter = Destination {
-        offset: 0,
-        end: MAX_OUTPUT,
-        overflow: false,
-        emit: |_: u32, _: &[u8]| {},
-    };
-    let result = document(&mut counter);
-    if counter.overflow {
-        return Err(Failure::OutputLimit);
-    }
-    result.map_err(|_| Failure::Serialize)?;
-    match counter.offset {
-        0 => Err(Failure::Serialize),
-        size => Ok(size),
-    }
-}
-
 pub fn write(
-    document: &Document<'_>,
+    document: impl FnOnce(&mut dyn Write) -> io::Result<()>,
     expected: u32,
     emit: impl FnMut(u32, &[u8]),
 ) -> Result<(), Failure> {
-    if expected > MAX_OUTPUT {
+    if expected > MAX_OUTPUT_BYTES {
         return Err(Failure::OutputLimit);
     }
     let mut dest = Destination {

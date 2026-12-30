@@ -93,7 +93,7 @@ fn run(size: JsValue, read: &Function, notify: &Function) -> Result<Uint8Array, 
     let size = size.as_f64().ok_or(Failure::InputSize)?;
     budget()?;
     let source = Window::new(size, ranges(read))?;
-    let document = convert_bounded_stream(source, |phase, done, total| {
+    let (bundle, size) = convert_bounded_stream(source, |phase, done, total| {
         budget()?;
         if !notify.is_function() {
             return Err(Failure::Callback);
@@ -112,14 +112,16 @@ fn run(size: JsValue, read: &Function, notify: &Function) -> Result<Uint8Array, 
         budget()
     })?;
     budget()?;
-    let size = output::count(&document)?;
-    budget()?;
     let result = Uint8Array::new_with_length(size);
-    output::write(&document, size, |offset, data| {
-        result
-            .subarray(offset, offset + data.len() as u32)
-            .copy_from(data);
-    })?;
+    output::write(
+        |sink| bundle.write_json(sink).map_err(io::Error::other),
+        size,
+        |offset, data| {
+            result
+                .subarray(offset, offset + data.len() as u32)
+                .copy_from(data);
+        },
+    )?;
     budget()?;
     Ok(result)
 }
