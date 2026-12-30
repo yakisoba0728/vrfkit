@@ -91,7 +91,7 @@ impl Scene {
         }
     }
 
-    fn mixed_credit(&mut self) {
+    fn scout(&mut self, controller: u32) {
         let scout = "/Game/Characters/Guide/S0/Ability_Q/Pawn_Guide_Q_PossessableScout.Pawn_Guide_Q_PossessableScout_C";
         self.archetype(55, scout);
         self.declare(
@@ -107,8 +107,16 @@ impl Scene {
         self.props(
             7300,
             60,
-            vec![(11, guid(4)), (13, guid(body(0))), (14, guid(player(0)))],
+            vec![
+                (11, guid(controller)),
+                (13, guid(body(0))),
+                (14, guid(player(0))),
+            ],
         );
+    }
+
+    fn mixed_credit(&mut self) {
+        self.scout(4);
         let proxy = Point {
             origin: Origin::Scout,
             assist: Some(Assist::Heal(1)),
@@ -163,5 +171,33 @@ impl Scene {
             self.damage(time, duplicate, true);
             self.kill(time.max(10000), index, duplicate);
         }
+    }
+}
+
+#[test]
+fn control_requires_the_scout_and_instigator_to_share_a_controller() {
+    use crate::scene::Lineup;
+    use vrf_testkit::{Build, Replay};
+    use vrfkit::gameplay::review;
+
+    for controller in [4, 6] {
+        let mut scene = Scene::new(Build::V1311);
+        scene.game(500, false, false);
+        scene.roster(500, 6, 6, Lineup::ScoutOwner);
+        scene.teams(500, 6);
+        scene.ledgers();
+        scene.scout(controller);
+        let mut replay = Replay::new(Build::V1311);
+        scene.write_main(&mut replay);
+        let selection = review::Selection {
+            lineage: true,
+            ..Default::default()
+        };
+        let review = vrf_engine::ReplayReader::new(selection.options())
+            .project(&replay.finish(), review::Builder::new(selection))
+            .unwrap();
+        let lineage = review.value.lineage.unwrap();
+        let scout = lineage.for_actor(60).unwrap();
+        assert_eq!(scout.first_control().is_some(), controller == 4);
     }
 }

@@ -189,9 +189,6 @@ impl Scene {
             self.open(700, item, 17);
             self.props(750, item, vec![(11, guid(body(slot)))]);
         }
-        for (ms, pool) in [(1400, 50f64), (3750, 47.)] {
-            self.props(ms, 704, vec![(15, uint(pool.to_bits(), 64))]);
-        }
         self.path(900, 704, "AttachedDamageSection");
         if rival {
             self.path(902, 704, "AttachedDamageSection");
@@ -219,6 +216,10 @@ impl Scene {
                 _ => subcall(2, 3, vec![(0, float(hp)), (1, vec![true])]),
             };
             self.component(ms, 704, 900, 19, false, payload);
+        }
+        // Within a frame the pool update follows the section's life write.
+        for (ms, pool) in [(1400, 50f64), (3750, 47.)] {
+            self.props(ms, 704, vec![(15, uint(pool.to_bits(), 64))]);
         }
     }
     pub fn shots(&mut self, sparse: bool) {

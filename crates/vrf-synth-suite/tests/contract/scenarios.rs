@@ -2,7 +2,7 @@
 
 //! Pin the evidence behind projections as well as the final JSON.
 use vrf_synth_suite::generate;
-use vrfkit::gameplay::{self, KillMatch, abilities, blinds, economy, health};
+use vrfkit::gameplay::{self, KillMatch, abilities, blinds, economy, health, review};
 
 #[test]
 fn death_evidence_requires_one_candidate_in_both_directions() {
@@ -63,6 +63,73 @@ fn death_evidence_requires_one_candidate_in_both_directions() {
     assert_eq!(health.coverage.rejected_calls, 0);
     assert_eq!(health.coverage.compared_amounts, 12);
     assert_eq!(health.coverage.different_amounts, 0);
+}
+
+#[test]
+fn control_evidence_and_projectile_chronology_remain_visible_in_review() {
+    let read = |case| {
+        let selection = review::Selection {
+            lineage: true,
+            contacts: true,
+            ..Default::default()
+        };
+        vrf_engine::ReplayReader::new(selection.options())
+            .project(&generate(case), review::Builder::new(selection))
+            .unwrap()
+            .value
+    };
+    let lineage = read("s2").lineage.unwrap();
+    let scout = lineage.for_actor(60).unwrap();
+    assert_eq!(scout.player(), Some(20));
+    let source = scout.observations[0].primary.body;
+    assert_eq!(
+        (source.character_net_guid, source.player_state_net_guid),
+        (40, 20)
+    );
+    let proof = &scout.first_control().unwrap().proof;
+    assert_eq!(proof.pawn_net_guid, 60);
+    assert_eq!(proof.shared_owner.controller_net_guid, 4);
+
+    let review = read("s5");
+    let lineage = review.lineage.unwrap();
+    for (actor, start, end) in [(88, 8000, 9400), (90, 9300, 10750), (92, 8500, 10000)] {
+        let life = &lineage.for_actor(actor).unwrap().lifetime;
+        assert_eq!((life.start_ms, life.end_ms), (start, Some(end)));
+    }
+    let contacts = review.contacts.unwrap();
+    let flight = |actor| {
+        contacts
+            .movement
+            .iter()
+            .filter(|row| row.at.source.actor_net_guid == actor)
+            .map(|row| (row.at.source.time_ms, row.location[0], row.velocity[0]))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        flight(88),
+        [
+            (8000, 0., 1000.),
+            (8100, 100., 1000.),
+            (8200, 200., 1000.),
+            (8300, 300., 1000.)
+        ]
+    );
+    assert!(
+        contacts
+            .stops
+            .iter()
+            .any(|row| (row.at.source.actor_net_guid, row.at.source.time_ms) == (88, 8300))
+    );
+    assert_eq!(
+        flight(92),
+        [
+            (8500, 0., 800.),
+            (8750, 200., 800.),
+            (9000, 400., -800.),
+            (9250, 200., -800.),
+            (9500, 0., 0.)
+        ]
+    );
 }
 
 #[test]
