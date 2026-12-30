@@ -18,7 +18,7 @@ from vrfkit_tools.ops import compare_patch
 
 class Checkpoints(unittest.TestCase):
     def setUp(self):
-        self.root = Path(self.enterContext(TemporaryDirectory()))
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
         self.catalog = catalog()
         self.before, self.after = self.root / "baseline", self.root / "candidate"
         for directory in (self.before, self.after):
@@ -76,6 +76,15 @@ class Checkpoints(unittest.TestCase):
         self.tables(self.after, [groups()], lambda _, f: f[0].update(checkpoint_index=8))
         with self.assertRaises(InvalidInput):
             self.report()
+
+    def test_absent_slot_differs_from_a_null_or_conflicting_repeat(self):
+        path = self.after / "checkpoint_export_fields.parquet"
+        table = pq.read_table(path)
+        pq.write_table(table.drop(["slot"]), path)
+        self.assertNotIn("invalid_slot", self.report()["target"]["issues"])
+        for slot in (None, 7):
+            self.tables(self.after, [groups(), groups()], lambda _, rows: rows[-1].update(slot=slot))
+            self.assertIn("invalid_slot", self.report()["target"]["issues"])
 
     def test_missing_companion_or_duplicate_member(self):
         (self.after / "checkpoint_export_groups.parquet").unlink()

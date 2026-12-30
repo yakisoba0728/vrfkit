@@ -471,7 +471,7 @@ class Evidence:
             restricted = {key[3] for key in domains}
             known = pa.array(sorted(catalog.enums.keys() | restricted), type=pa.int64())
             for batch in source.iter_batches(
-                columns=list(_FIELD_COLUMNS), batch_size=16384, use_threads=False
+                columns=list(_FIELD_COLUMNS), batch_size=65536, use_threads=False
             ):
                 labels = batch["field_name"]
                 if len(known):

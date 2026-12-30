@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
+from itertools import repeat
 from pathlib import Path
 from typing import Any
 
@@ -80,6 +81,16 @@ def text_predicate(column: Any, predicate: Callable, *args: Any) -> Any:
     if pa.types.is_null(column.type):
         column = column.cast(pa.string())
     return predicate(column, *args)
+
+
+def value_rows(file: Any, names: Sequence[str], *, optional: Sequence[str] = ()) -> Iterator[tuple]:
+    """Project tuples from an open table, padding only absent optional columns."""
+    available = set(file.schema_arrow.names)
+    require(set(names) <= available | set(optional), "missing columns")
+    columns = [key for key in names if key in available]
+    for batch in file.iter_batches(columns=columns, use_threads=False):
+        values = (column_values(batch[key]) if key in available else repeat(None, len(batch)) for key in names)
+        yield from zip(*values, strict=True)
 
 
 def records(
