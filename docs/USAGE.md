@@ -247,9 +247,14 @@ The six CLI-only views are `ability_stats`, `combat`, `economy`,
 Use an export built with `--checkpoints` for checkpoint evidence.
 `--with-checkpoints` opts in for `ability_resources`, `blinds`, `lives`,
 `match_observations`, `round_participants` and `ultimate_balance`.
+
 `kill_ledger` always needs checkpoint tables. It distinguishes checkpoint
-witnesses from main observations. Strict spike custody requires the build,
-actor, owner and inventory declarations to agree with the observed writes.
+witnesses from main observations and requires measured KillData declarations.
+Of the 29 sampled builds, 12.10, 12.11 and 13.00 fall outside the 26-build
+KillData set. The command returns 1 and publishes no ledger for those builds.
+
+Strict spike custody requires the build, actor, owner and inventory
+declarations to agree with the observed writes.
 
 The corresponding Python entry points are `vrfkit_tools.extract.write_view`,
 `extract.match_report`, `convert.export_jsonl`, `convert.valplay_bundle`
