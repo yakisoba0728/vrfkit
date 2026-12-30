@@ -33,6 +33,31 @@ class GroupEvidence(unittest.TestCase):
         self.assertEqual(len(groups), 2)
         self.assertEqual(groups.rows_of(0), [0, 1])
 
+    def test_ordinary_and_structured_call_losses_agree(self):
+        plain = [rpc("Maybe"), rpc("A", 0), rpc("B", False), rpc("A", 2, crc=99),
+                 rpc("Raw", bits=(b"\x01", 1))]
+        for tail in ([], [rpc("Other", 3, value_bool=True)], [rpc("Nested[0].Item", 2)],
+                     [dict(rpc("NoName"), field_name=None)]):
+            data = fields(plain + tail)
+            indices = list(range(data.n_rows))
+            reference, observed = Tally(), Tally()
+            self.assertEqual(payloads.rpc_events(data, indices, None, observed),
+                             payloads._structured_rpc(data, indices, None, reference))
+            self.assertEqual(reference, observed)
+            self.assertEqual(observed["empty_rpc_parameters"], 1)
+            self.assertEqual(observed["rpc_param_collisions"], 1)
+
+    def test_null_dictionary_word_still_uses_the_raw_blob(self):
+        batch = pa.RecordBatch.from_pylist([rpc("Raw", bits=(b"\x01", 1))], schema=schema("fields"))
+        text = pa.DictionaryArray.from_arrays(pa.array([0]), pa.array([None], pa.string()))
+        column = batch.schema.get_field_index("value_str")
+        arrays = list(batch.columns)
+        arrays[column] = text
+        batch = pa.RecordBatch.from_arrays(arrays, names=batch.schema.names)
+        data = packets.load_fields([batch], {})
+        self.assertEqual(payloads.rpc_events(data, [0], None, Tally()),
+                         (None, "Notify", {"Raw": {"BitCount": 1, "Data": "AQ=="}}))
+
     def test_projection_priority_and_collisions(self):
         rows = [field("bFlag", 10, 4, 17, value_bool=False), field("Flag", 10, 4, 20),
                 field("Slot[2].Thing", 10, 4, True), field("Slot[2].Index", 10, 4, 12),

@@ -251,9 +251,40 @@ def _damage(key, value, raw, tally):
 
 
 def rpc_events(cols, row_indices, shot_ctx: ShotContext, tally):
+    """Use the local field dictionary for ordinary calls without nested values."""
+    payload = {}
+    empty = collisions = 0
+    function = None
+    for i in row_indices:
+        key = cols.ordinary_calls.get(cols.field_name[i])
+        if key is None or cols.multiple[i]:
+            # A later array child may affect an earlier parent. Only commit
+            # counters after every member has qualified for this path.
+            return _structured_rpc(cols, row_indices, shot_ctx, tally)
+        if function is None:
+            function = key[0]
+        value = cols.typed[i]
+        if value is None:
+            data = cols.raw_bits[i]
+            if data is None:
+                empty += key[2]
+                continue
+            value = raw_blob(data, cols.bit_count[i])
+        collisions += key[1] in payload
+        payload[key[1]] = value
+    if function is None:
+        bump(tally, "unnamed_rpc_invocations")
+    if empty:
+        bump(tally, "empty_rpc_parameters", empty)
+    if collisions:
+        bump(tally, "rpc_param_collisions", collisions)
+    return None, function, payload or None
+
+
+def _structured_rpc(cols, row_indices, shot_ctx, tally):
     required = set()
     for i in row_indices:
-        if cols.field_name[i]:
+        if cols.field_name[i] and "[" in cols.field_name[i]:
             suffix = cols.field_name[i].partition(".")[2]
             if "[" in suffix:
                 required.add(suffix.partition("[")[0])

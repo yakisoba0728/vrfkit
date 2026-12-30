@@ -128,6 +128,7 @@ class FieldColumns:
     unresolved: bytearray
     named: bytearray
     flat_number: bytearray
+    ordinary_calls: dict[str, tuple[str, str, bool]]
 
 
 def _dictionary(data):
@@ -146,11 +147,8 @@ def _typed(batch):
 
     records = np.full(len(batch), None, dtype=object)
     counts = np.zeros(len(batch), dtype=np.uint8)
-    missing = np.ones(len(batch), dtype=bool)
     for key in ("value_str", "value_bool", "value_f64", "value_i64"):
         data = batch[key]
-        absent = data.is_null().to_numpy(zero_copy_only=False)
-        missing &= absent
         flat = plain(data)
         valid = flat.is_valid().to_numpy(zero_copy_only=False)
         if key == "value_bool":
@@ -163,7 +161,7 @@ def _typed(batch):
             dense = flat.drop_null()
             records[valid] = dense.to_pylist() if key == "value_str" else dense.to_numpy(zero_copy_only=False).tolist()
             counts += valid
-    return records.tolist(), counts > 1, boolean, numeric & (counts == 1), missing
+    return records.tolist(), counts > 1, boolean, numeric & (counts == 1), counts == 0
 
 
 def load_fields(batches, group_index):
@@ -177,14 +175,17 @@ def load_fields(batches, group_index):
     obj, groups, crc = array("q"), array("I"), array("q")
     names, sizes, raw, values = [], [], [], []
     multiple, has_bool, rpc, unresolved, present, flat = (bytearray() for _ in range(6))
-    words = {}
+    words, calls = {}, {}
 
     def classify(label):
         if not label:
             return False, False, False, False
-        function, _, param = label.partition(".")
-        wire = label in RAW_BLOB_PREFERRED or param in RAW_SOURCED_RPC_PARAMS.get(function, ())
-        bare = not wire and not any(c in label for c in ".[]")
+        function, dot, param = label.partition(".")
+        sourced = RAW_SOURCED_RPC_PARAMS.get(function)
+        if sourced is None and "[" not in param:
+            calls[label] = function, param if dot else function, bool(dot)
+        wire = label in RAW_BLOB_PREFERRED or (sourced is not None and param in sourced)
+        bare = not wire and not dot and "[" not in label and "]" not in label
         return label == UNRESOLVED_CLASS_NET_CACHE_PAYLOAD_FIELD_NAME, True, wire, bare
 
     for batch in batches:
@@ -228,7 +229,7 @@ def load_fields(batches, group_index):
             raw.extend([None] * len(batch))
     return FieldColumns(len(names), ids["time_ms"], ids["packet_id"], ids["actor_net_guid"], obj,
                         ids["channel_index"], groups, list(group_index), ids["handle"], names, crc,
-                        sizes, raw, values, has_bool, multiple, rpc, unresolved, present, flat)
+                        sizes, raw, values, has_bool, multiple, rpc, unresolved, present, flat, calls)
 
 
 def _call_breaks(fields, indices, start, stop, first):
@@ -271,8 +272,9 @@ class RowGroups:
         if rpc is not None and len(starts):
             ends = np.r_[starts[1:], len(rows)]
             lookup = memoryview(self.rows)
-            for i in np.flatnonzero(ends - starts > 1):
-                for split in _call_breaks(rpc, lookup, starts[i], ends[i], first_parameters):
+            multi = ends - starts > 1
+            for start, stop in zip(starts[multi].tolist(), ends[multi].tolist(), strict=True):
+                for split in _call_breaks(rpc, lookup, start, stop, first_parameters):
                     boundaries[split] = True
             starts = np.flatnonzero(boundaries)
         self.starts = starts
@@ -280,12 +282,13 @@ class RowGroups:
         self.begin = starts[self.order]
         self.end = np.r_[starts[1:], len(rows)][self.order]
         self.view = memoryview(self.rows)
+        self._begin, self._end = memoryview(self.begin), memoryview(self.end)
 
     def __len__(self):
         return len(self.starts)
 
     def rows_of(self, slot):
-        return self.view[self.begin[slot]:self.end[slot]].tolist()
+        return self.view[self._begin[slot]:self._end[slot]].tolist()
 
     def first_rows(self):
         return self.rows[self.begin]

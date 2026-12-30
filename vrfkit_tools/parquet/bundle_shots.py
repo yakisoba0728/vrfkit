@@ -8,9 +8,10 @@ import sys
 from dataclasses import dataclass, field
 from typing import NamedTuple
 
-from ..wire import Bits, InputError, WireError, finite_vector_text, require_u32_keys, valid_window
+from ..wire import Bits, InputError, WireError, finite_vector_text, valid_window
 from .equippable_table import EQUIPPABLE_BY_PATH
 from .reader import Export
+from .registry import guid_batches
 
 ALTERNATE_FIRE_MARKERS = ("altfire", "zoomedfire", "zoomedfiring", "firingstateburst", "burstfiringstate", "burstmode")
 ALLIANCE_MAP = {i: "alliance_" + word for i, word in enumerate(("ally", "enemy", "neutral", "any", "count", "max"))}
@@ -119,19 +120,19 @@ def load_net_guids(source):
     if not isinstance(source, Export):
         source = Export.open(source, optional=True)
     outer, paths, count = {}, {}, 0
-    for i, row in source.records("net_guids", ("net_guid", "path", "outer_net_guid"), text=("path",)):
-        require_u32_keys(i, row, "net_guids", "net_guid")
-        key = row["net_guid"]
-        if row["outer_net_guid"] is not None:
-            require_u32_keys(i, row, "net_guids", "outer_net_guid")
-            outer[key] = row["outer_net_guid"]
-        else:
-            outer.pop(key, None)
-        if row["path"]:
-            paths[key] = row["path"]
-        else:
-            paths.pop(key, None)
-        count += 1
+    # Valplay keeps the final write, including a clearing null. It does not
+    # require the unique registry used by evidence joins.
+    for _, keys, values in guid_batches(source):
+        count += len(keys)
+        for key, (path, parent) in zip(keys, values, strict=True):
+            if parent is None:
+                outer.pop(key, None)
+            else:
+                outer[key] = parent
+            if path:
+                paths[key] = path
+            else:
+                paths.pop(key, None)
     return outer, paths, count
 
 
