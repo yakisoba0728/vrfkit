@@ -32,18 +32,26 @@ fn independent_cursors_keep_the_original_input_across_a_directory_change() {
         );
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .arg("--exact")
-            .arg("native::independent_cursors_keep_the_original_input_across_a_directory_change")
+            .arg(std::thread::current().name().unwrap())
             .current_dir(root.join("first"))
             .env(CHILD, "1")
             .status()
             .unwrap();
         assert!(status.success());
+        assert!(root.join("second/verified").is_file());
         return;
     }
 
     let input = ReplayFile::open("input").unwrap();
     let serial = ReplayFile::open("input").unwrap();
     let mut index = CheckpointReader::open("input").unwrap();
+    // Even the absolute path from the first open now resolves to the
+    // equal-length replacement. The original handle must remain authoritative.
+    #[cfg(unix)]
+    {
+        fs::rename("input", "original").unwrap();
+        std::os::unix::fs::symlink("../second/input", "input").unwrap();
+    }
     std::env::set_current_dir("../second").unwrap();
     let reopened = input.reopen().unwrap();
     for (file, serial) in [(serial, true), (input, false)] {
@@ -78,6 +86,7 @@ fn independent_cursors_keep_the_original_input_across_a_directory_change() {
     assert_eq!(times, [1000]);
     let first = index.read(0, options, |_| Ok::<_, ()>(())).unwrap();
     assert_eq!(first.metadata.time1, 1000);
+    fs::write("verified", []).unwrap();
 }
 
 #[test]

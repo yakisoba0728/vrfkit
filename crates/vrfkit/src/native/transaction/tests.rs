@@ -186,7 +186,13 @@ fn only_a_post_close_directory_entry_can_complete_a_staged_writer() {
     writers
         .verify(&Inventory::read(&root).unwrap(), &root)
         .unwrap();
+}
 
+#[cfg(unix)]
+#[test]
+fn missing_entry_at_close_cannot_be_restored_afterwards() {
+    let root = TestDir::temp();
+    let mut writers = Writers::default();
     // Even restoring the very same file cannot supply a missing close stamp.
     let path = root.join(MAIN_TABLES[0]);
     let moved = root.join("moved");
