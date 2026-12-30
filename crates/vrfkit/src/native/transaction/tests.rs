@@ -263,15 +263,32 @@ fn cancellation_after_move_aside_rolls_back_and_cleans_staging() {
 
 #[test]
 fn replacement_of_a_writer_file_or_destination_is_detected() {
-    for target in [
-        "dir",
-        "file",
-        "unknown",
-        "manifest",
-        "extra",
-        "missing",
-        "truncated",
-    ] {
+    // Same-tick rename-and-recreate with identical length relies on Unix
+    // (dev, ino) identity; Windows NTFS tunneling preserves CreationTime for
+    // 15 seconds and safe Rust 1.86 std::fs::Metadata does not expose
+    // file_index().
+    let targets: &[&str] = if cfg!(unix) {
+        &[
+            "dir",
+            "file",
+            "unknown",
+            "manifest",
+            "extra",
+            "missing",
+            "truncated",
+        ]
+    } else {
+        &[
+            "dir_extra",
+            "file_grown",
+            "unknown",
+            "manifest",
+            "extra",
+            "missing",
+            "truncated",
+        ]
+    };
+    for &target in targets {
         let root = TestDir::temp();
         let (src, dest, tx) = setup(&root);
         let stage = tx.path().to_owned();
@@ -282,9 +299,15 @@ fn replacement_of_a_writer_file_or_destination_is_detected() {
                 fs::create_dir(&dest).unwrap();
                 fs::write(dest.join(MANIFEST), OLD).unwrap();
             }
+            "dir_extra" => {
+                fs::write(dest.join("foreign"), b"keep").unwrap();
+            }
             "file" => {
                 fs::rename(&file, root.join("original")).unwrap();
                 fs::write(&file, b"staged").unwrap();
+            }
+            "file_grown" => {
+                fs::write(&file, b"staged-longer").unwrap();
             }
             "unknown" => fs::write(stage.join("note"), b"keep").unwrap(),
             "manifest" => fs::write(dest.join(MANIFEST), b"unrelated").unwrap(),

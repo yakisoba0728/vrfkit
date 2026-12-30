@@ -177,7 +177,7 @@ class CatalogTests(unittest.TestCase):
 
 class TemporaryTest(unittest.TestCase):
     def setUp(self):
-        self.root = Path(self.enterContext(TemporaryDirectory()))
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
 
 
 class AtomicTests(TemporaryTest):

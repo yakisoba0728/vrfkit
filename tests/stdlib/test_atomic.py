@@ -16,7 +16,7 @@ from vrfkit_tools.core.json_io import JsonRows, json_pieces
 
 class PublicationTests(unittest.TestCase):
     def setUp(self):
-        self.root = Path(self.enterContext(TemporaryDirectory()))
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
         self.left = self.root / "a"
         self.right = self.root / "b"
         self.old = {self.left: b"old 1", self.right: b"old 2"}

@@ -29,7 +29,7 @@ class _Path:
 
 class PublicAPI(unittest.TestCase):
     def setUp(self):
-        self.root = Path(self.enterContext(TemporaryDirectory()))
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
         self.source = put(self.root / "evidence", game((1, 6, 400)))
 
     def test_all_exported_functions_have_named_result_types(self):

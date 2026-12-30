@@ -141,7 +141,7 @@ class RouteTests(unittest.TestCase):
 
 class MatrixTests(unittest.TestCase):
     def setUp(self):
-        self.root = Path(self.enterContext(TemporaryDirectory()))
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
         self.files = [self.write(str(i), document(key)) for i, key in enumerate(BRANCHES)]
         self.catalog = catalog()
 

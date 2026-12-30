@@ -71,9 +71,10 @@ def ffi() -> None:
         binary = lib / (language + "_" + linkage + (".exe" if msvc else ""))
         linked = dll if linkage == "shared" else [archive, *libraries]
         if msvc:
-            standard = ["/std:c11", "/TC"] if language == "c" else ["/std:c++17", "/EHsc", "/TP"]
+            flag = "/Tc" if language == "c" else "/Tp"
+            standard = ["/std:c11"] if language == "c" else ["/std:c++17", "/EHsc"]
             cmd = ["cl.exe", "/nologo", "/W4", "/WX", "/MD", *standard, "/I", crate / "include",
-                   source, *linked, "/Fe:" + str(binary)]
+                   f"{flag}{source}", *linked, "/Fe:" + str(binary)]
         else:
             standard = ["cc", "-std=c11"] if language == "c" else ["c++", "-std=c++17", "-x", "c++"]
             cmd = [*standard, "-Wall", "-Wextra", "-Werror", "-I", crate / "include", source, "-x", "none",

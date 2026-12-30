@@ -20,7 +20,7 @@ class ReaderTests(unittest.TestCase):
     def setUp(self):
         folder = TemporaryDirectory()
         self.addCleanup(folder.cleanup)
-        self.work = Path(folder.name)
+        self.work = Path(folder.name).resolve()
         self.root = self.work / "export"
         self.root.mkdir()
 

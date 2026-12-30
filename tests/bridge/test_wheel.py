@@ -63,7 +63,11 @@ class InstalledWheelTests(unittest.TestCase):
 
         venv.create(env, with_pip=True)
         python = env / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
-        isolated(base, "-m", "pip", "install", "--no-index", "--no-deps", wheel, python=python)
+        install = subprocess.run(
+            [python, "-I", "-B", "-m", "pip", "install", "--no-index", "--no-deps", wheel],
+            cwd=base, env=bridge_env(), capture_output=True, timeout=120,
+        )
+        self.assertEqual(install.returncode, 0, install.stderr.decode(errors="replace"))
         digest = hashlib.sha256((package / "contracts" / "routes.v1.json").read_bytes()).hexdigest()
         isolated(base, "-c", CHECK_INSTALL, digest, python=python)
         help_text = isolated(base, "-m", "vrfkit_tools", "--help", python=python)
