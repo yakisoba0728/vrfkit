@@ -4,7 +4,7 @@ from __future__ import annotations
 from ..parquet import arrow_json
 from ..parquet._io import check_cancel
 from ..parquet.bundle_packets import packed_key, packet_order, packet_windows, required_column
-from ..parquet.reader import projected_file
+from ..parquet.reader import plain, projected_file
 from ..wire import InputError
 from .valplay_events import ENCODE, f32_shortest
 
@@ -63,6 +63,30 @@ def _write_tokens(output, stamps, coordinates):
         output.write(arrow_json.string_bytes(data))
 
 
+def _coordinate_blocks(table, keep):
+    """Gather sorted survivors locally so Arrow never joins a whole coordinate window."""
+    import pyarrow as pa
+
+    coordinates = table.select(COLUMNS[3:])
+    for name in coordinates.column_names:
+        # Nulls and wrong types are errors even in a discarded submove.
+        if required_column(coordinates, name, "movement").type not in (pa.float32(), pa.float64()):
+            raise InputError("movement values must be float32 or float64")
+    base = cursor = 0
+    for batch in coordinates.to_batches():
+        end = base + len(batch)
+        stop = int(keep.searchsorted(end))
+        for start in range(cursor, stop, TOKEN_ROWS):
+            check_cancel()
+            selected = keep[start:min(start + TOKEN_ROWS, stop)]
+            if selected[-1] - selected[0] + 1 == len(selected):
+                hits = batch.slice(int(selected[0]) - base, len(selected))
+            else:
+                hits = batch.take(pa.array(selected - base))
+            yield selected, hits
+        base, cursor = end, stop
+
+
 def write_window(table, output):
     import numpy as np
 
@@ -71,20 +95,18 @@ def write_window(table, output):
 
     body = values("character_net_guid")
     keys = packed_key(values("packet_id"), body)
-    _, backward = np.unique(keys[::-1], return_index=True)
+    backward = np.unique(keys[::-1], return_index=True)[1]
     keep = np.sort(len(keys) - 1 - backward)
     del keys, backward
     # Finish packet deduplication before bounding the rendering workspace. A
     # shuffled input or a single packet can span many Parquet batches.
     times = values("time_ms")
-    columns = [(name, values(name)) for name in COLUMNS[3:]]
     non_finite = 0
-    for start in range(0, len(keep), TOKEN_ROWS):
-        selected = keep[start:start + TOKEN_ROWS]
+    for selected, hits in _coordinate_blocks(table, keep):
         invalid = np.zeros(len(selected), bool)
         arrays = []
-        for name, data in columns:
-            column = data[selected]
+        for name, data in zip(COLUMNS[3:], hits.columns, strict=True):
+            column = plain(data).to_numpy()
             invalid |= ~np.isfinite(column)
             arrays.append(scalar_tokens(column, shorten=name not in ("yaw", "pitch"),
                                         grid=arrow_json.MOVEMENT_GRIDS.get(name)))

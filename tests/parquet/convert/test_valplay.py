@@ -1,6 +1,7 @@
 """Bundle v2 field shapes, upstream counts, event ordering, and safe replacement."""
 from __future__ import annotations
 
+import io
 import json
 import math
 import os
@@ -8,6 +9,8 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+
+import pyarrow as pa
 
 from tests.support.evidence import actor, export, field, write
 from tests.support.firing import firing_export, samples
@@ -83,6 +86,57 @@ class Bundle(unittest.TestCase):
         self.assertEqual(last["position"]["x"], 2382.2)
         self.assertEqual(last["yaw"], 0.10000000149011612)
         self.assertEqual(self.manifest()["adapter"]["movement_rows_read"], 3)
+
+    def test_both_streams_use_exact_lf_bytes_on_every_platform(self):
+        export(self.root, fields=[field("Speed", 100, 4, 2)], movement=samples()[:2])
+        valplay_bundle(self.root, out=self.out)
+        self.assertEqual(
+            (self.out / "movement.ndjson").read_bytes(),
+            b'{"time_ms":495,"shooter_character_net_guid":8,"position":{"x":0,"y":0,"z":-50},'
+            b'"velocity":{"x":0,"y":0,"z":0},"yaw":0.0,"pitch":0.0}\n'
+            b'{"time_ms":495,"shooter_character_net_guid":14,"position":{"x":250,"y":0,"z":-50},'
+            b'"velocity":{"x":0,"y":0,"z":0},"yaw":0.0,"pitch":0.0}\n',
+        )
+        self.assertEqual(
+            (self.out / "events.ndjson").read_bytes(),
+            b'{"type":"export_group_received","time_ms":100,"export_group_path":"/Test",'
+            b'"actor_net_guid":4,"object_net_guid":4,"payload":{"Speed":2}}\n',
+        )
+
+    def test_movement_gathers_only_final_rows_before_numpy_conversion(self):
+        move = samples()[0]
+        for shuffled in (False, True):
+            rows = [dict(move, packet_id=i // 12, character_net_guid=i % 7 + 1, pos_x=i + 0.25)
+                    for i in range(24)]
+            rows[0]["pos_z"] = math.inf
+            rows[12]["yaw"] = math.nan
+            rows[-1]["vel_y"] = -math.inf
+            if shuffled:
+                rows = [item for pair in zip(rows[:12], rows[12:], strict=True) for item in pair]
+            last = {(row["packet_id"], row["character_net_guid"]): i for i, row in enumerate(rows)}
+            survivors = [rows[i] for i in sorted(last.values())]
+            self.read(movement=survivors)
+            expected = (self.out / "movement.ndjson").read_bytes()
+            with self.subTest(shuffled=shuffled), patch.object(valplay_movement, "BATCH_ROWS", 6), \
+                    patch.object(valplay_movement, "TOKEN_ROWS", 3), \
+                    patch.object(valplay_movement, "plain", wraps=valplay_movement.plain) as convert:
+                result = self.read(movement=rows)
+                self.assertEqual((self.out / "movement.ndjson").read_bytes(), expected)
+                self.assertEqual(result["movement_written"], 14)
+                self.assertEqual(result["tally"]["non_finite_movement_rows"], 1)
+                lengths = [len(call.args[0]) for call in convert.call_args_list]
+                self.assertEqual(sum(lengths), 8 * len(survivors))
+                self.assertLessEqual(max(lengths), 3)
+
+    def test_movement_checks_discarded_rows_and_source_types_before_writing(self):
+        move = samples()[0]
+        table = pa.Table.from_pylist([move, move])
+        slot = table.schema.get_field_index("pitch")
+        for invalid in (pa.array([None, 0.0]), pa.array([0, 1]), pa.array(["bad", "data"])):
+            output = io.BytesIO()
+            with self.subTest(kind=invalid.type), self.assertRaises(InputError):
+                valplay_movement.write_window(table.set_column(slot, "pitch", invalid), output)
+            self.assertEqual(output.getvalue(), b"")
 
     def test_movement_late_duplicates_cross_token_blocks(self):
         rows = samples()

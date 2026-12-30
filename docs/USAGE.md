@@ -237,6 +237,10 @@ vrfkit-tools export-replays --exe target/release/vrfkit --corpus inputs --out ba
 | `valplay` | Create a Valplay v2 bundle with `manifest.json`, `events.ndjson` and `movement.ndjson`. Pass `--verbose` (`-v`) for progress. The default folder under `out/valplay_bundle` beside the package can reveal a source filename. Only an existing bundle for the same source may be replaced. |
 | `export-replays` | Supply `--exe`, a top-level `--corpus` directory and separate `--out` root. `--checkpoints` and `--low-resource` forward native options. The batch verifies receipts before reusing unchanged results. `--watch SECONDS` rescans at intervals of at least five seconds. Interrupt to cancel. |
 
+Valplay writes both NDJSON streams with LF line endings on every platform,
+including Windows. Earlier Windows exports used CRLF for `movement.ndjson`.
+Normalize those movement line endings before comparing bytes or hashes.
+
 The `extract` command offers 24 views. The viewer runs 18 of them and
 imports six additional [typed adapters](REVIEW_V1.md#bridge-adapters).
 The six CLI-only views are `ability_stats`, `combat`, `economy`,
