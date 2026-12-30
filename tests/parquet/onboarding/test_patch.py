@@ -90,7 +90,7 @@ class Checkpoints(unittest.TestCase):
         pq.write_table(table.drop(["slot"]), path)
         self.assertNotIn("invalid_slot", self.report()["target"]["issues"])
         for slot in (None, 7):
-            self.tables(self.after, [groups(), groups()], lambda _, rows: rows[-1].update(slot=slot))
+            self.tables(self.after, [groups(), groups()], lambda _, rows, slot=slot: rows[-1].update(slot=slot))
             self.assertIn("invalid_slot", self.report()["target"]["issues"])
 
     def test_missing_companion_or_duplicate_member(self):

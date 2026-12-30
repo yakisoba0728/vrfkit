@@ -150,9 +150,9 @@ raise SystemExit(bridge.bridge_main("match_observations", verify=bridge._verify,
 
     def test_malformed_receipt_or_extra_stream_prevents_rename(self):
         for name in ("receipt.json", "additional.ndjson", "writes.ndjson"):
-            def change():
+            def change(filename=name):
                 stage, = self.work.glob(".vrfkit-*/result")
-                (stage / name).write_bytes(b'{"x":5,"x":6}')
+                (stage / filename).write_bytes(b'{"x":5,"x":6}')
             with self.assertRaises(InputError):
                 write_view(self.root, view="ultimate_balance", out=self.target, _verify=change)
             self.assertFalse(self.target.exists())

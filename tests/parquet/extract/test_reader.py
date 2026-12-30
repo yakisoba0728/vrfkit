@@ -100,7 +100,7 @@ class ReaderTests(unittest.TestCase):
         self.assertEqual(list(hits), [(0, {}), (2, {}), (4, {})])
         for mask in ([True] * 5, pa.array([1] * 5), pa.array([True])):
             with self.subTest(kind=type(mask)), self.assertRaises(InputError):
-                list(rows(path, window=("time_ms", 1, 3), select=lambda _: mask))
+                list(rows(path, window=("time_ms", 1, 3), select=lambda _, mask=mask: mask))
 
     def test_shared_fields_keep_batch_local_dictionaries_and_independent_copies(self):
         source = Export.open(export(self.root))
@@ -420,9 +420,9 @@ class ReaderTests(unittest.TestCase):
             for path in (first, second):
                 path.write_bytes(b"previous")
 
-            def interrupt(stage, target):
+            def interrupt(stage, target, stop=interrupt_after):
                 replace(stage, target)
-                if stage.name == "result" and target == interrupt_after:
+                if stage.name == "result" and target == stop:
                     raise KeyboardInterrupt
 
             with self.subTest(after=interrupt_after.name), patch.object(os, "replace", interrupt):
