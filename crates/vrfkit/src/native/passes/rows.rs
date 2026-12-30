@@ -9,14 +9,15 @@ use super::{
     CommandError, MainStats, MainWriters, ReadError, ReadOptions, ReplayFile, Sink, TableEvent,
     from_read, unexpected,
 };
-use crate::{ActorRecord, FieldRecord, MovementRecord, PartialRecord};
+use crate::{ActorRecord, FieldRecord, FieldValue, MovementRecord, PartialRecord};
 use std::io;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::thread;
 use vrf_engine::TableBatch;
 use vrf_export::ExportError;
 
-const ROWS: usize = 4096;
+// Leave room for the compact list of payload allocations in each batch.
+const ROWS: usize = 3072;
 const PAYLOAD: usize = 1 << 20;
 type Job<'a> = (&'a mut MainWriters<Sink>, Batch);
 
@@ -26,13 +27,26 @@ struct Batch {
     movement: Vec<MovementRecord>,
     actors: Vec<ActorRecord>,
     partials: Vec<PartialRecord>,
+    allocations: Vec<Vec<u8>>,
     count: usize,
     bytes: usize,
 }
 
 impl Batch {
-    fn clear(&mut self) {
-        self.fields.clear();
+    fn recycle(&mut self) {
+        // Drop shared paths here. Return only the backing allocations to
+        // their original thread to avoid contention with packet allocation.
+        // Both conversions transfer ownership without copying the bytes.
+        for row in self.fields.drain(..) {
+            if let FieldValue::Str(text) = row.value {
+                self.allocations.push(text.into_bytes());
+            }
+            if let Some(raw) = row.raw_bits {
+                if raw.spilled() {
+                    self.allocations.push(raw.into_vec());
+                }
+            }
+        }
         self.movement.clear();
         self.actors.clear();
         self.partials.clear();
@@ -42,8 +56,9 @@ impl Batch {
 }
 
 fn convert<'a>(jobs: Receiver<Job<'a>>, ready: SyncSender<Job<'a>>) -> Result<(), ExportError> {
-    for (tables, rows) in jobs {
+    for (tables, mut rows) in jobs {
         tables.records(&rows.fields, &rows.movement, &rows.actors, &rows.partials)?;
+        rows.recycle();
         if ready.send((tables, rows)).is_err() {
             break;
         }
@@ -79,12 +94,11 @@ impl<'a> Queue<'a> {
 
     fn submit(&mut self) -> Result<(), CommandError> {
         if self.pending.count != 0 {
-            let (writer, mut spare) = self.take_writer()?;
-            // Release shared path references and heap buffers on the decoder
-            // thread so their allocation and reference-count traffic stay local.
-            spare.clear();
+            let (writer, spare) = self.take_writer()?;
             let batch = std::mem::replace(&mut self.pending, spare);
             self.send.send((writer, batch)).map_err(|_| stopped())?;
+            // Free the previous payloads while the worker converts this batch.
+            self.pending.allocations.clear();
         }
         Ok(())
     }
@@ -111,10 +125,21 @@ impl<'a> Queue<'a> {
                 .records(rows.fields, rows.movement, rows.actors, rows.partials)?;
         } else {
             let batch = &mut self.pending;
-            batch.fields.append(rows.fields);
-            batch.movement.append(rows.movement);
-            batch.actors.append(rows.actors);
-            batch.partials.append(rows.partials);
+            // Inline the single-field move and skip empty table copies.
+            if rows.fields.len() == 1 {
+                batch.fields.push(rows.fields.pop().expect("one field"));
+            } else {
+                batch.fields.append(rows.fields);
+            }
+            if !rows.movement.is_empty() {
+                batch.movement.append(rows.movement);
+            }
+            if !rows.actors.is_empty() {
+                batch.actors.append(rows.actors);
+            }
+            if !rows.partials.is_empty() {
+                batch.partials.append(rows.partials);
+            }
             batch.count += count;
             batch.bytes += bytes;
         }
