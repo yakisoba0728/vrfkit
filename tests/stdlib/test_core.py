@@ -460,6 +460,14 @@ assert not {"pyarrow", "numpy"}.intersection(sys.modules)
         subprocess.run([sys.executable, "-B", "-S", "-W", "error", "-c", script],
                        cwd=Path(__file__).resolve().parents[2], check=True)
 
+    def test_table_help_skips_analytics_and_review_registration(self):
+        with patch("vrfkit_tools.cli.analytics.register") as analytics, \
+                patch("vrfkit_tools.cli.review.register") as review, redirect_stdout(io.StringIO()):
+            for command in ("jsonl", "valplay", "extract", "match-report"):
+                self.assertEqual(cli.main([command, "--help"]), 0)
+            analytics.assert_not_called()
+            review.assert_not_called()
+
     def test_help_and_optional_hook(self):
         module = ModuleType("vrfkit_tools.cli.bridge")
 

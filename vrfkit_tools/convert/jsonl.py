@@ -6,6 +6,7 @@ import math
 import sys
 from binascii import hexlify
 from collections.abc import Sequence
+from json.encoder import encode_basestring
 from pathlib import Path
 from typing import TypedDict
 
@@ -121,6 +122,17 @@ def column_fragments(column, encoding, text_type=None):
     import pyarrow as pa
 
     text = text_type or pa.large_string()
+    if encoding == "json_string":
+        # Escape only referenced words. Re-encoding their strings as a second
+        # dictionary is redundant, including when different keys alias a word.
+        if pa.types.is_dictionary(column.type):
+            active = column.indices.dictionary_encode()
+            words = column.dictionary.take(active.dictionary)
+        else:
+            active = column.dictionary_encode()
+            words = active.dictionary
+        escaped = [None if v is None else encode_basestring(v) for v in words.to_pylist()]
+        return pa.array(escaped, type=text).take(active.indices)
     if pa.types.is_dictionary(column.type):
         # Filter unused words before escaping, so an unused NaN cannot fail the block.
         active = column.indices.dictionary_encode()
@@ -130,10 +142,6 @@ def column_fragments(column, encoding, text_type=None):
         return pa.nulls(len(column), text)
     if encoding == "hex":
         return _binary(column).cast(text)
-    if encoding == "json_string":
-        words = column.dictionary_encode()
-        escaped = pa.array([_ENCODER.encode(v) for v in words.dictionary.to_pylist()], type=text)
-        return escaped.take(words.indices)
     if encoding == "json_number_finite":
         if column.type == pa.float16():
             return pa.array([None if v is None else _ENCODER.encode(v) for v in column.to_pylist()], type=text)

@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import re
 import stat
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from ..wire import InputError, is_u32
@@ -132,6 +131,8 @@ def scan_field_exports(scan, jobs, exports, *extra):
     work = zip(exports, *extra, strict=True)
     if jobs == 1:
         return list(map(one, work))
+    from concurrent.futures import ThreadPoolExecutor
+
     pool = ThreadPoolExecutor(max_workers=jobs)
     try:
         return list(pool.map(one, work))

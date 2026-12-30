@@ -43,19 +43,20 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _parser_for(command: str | None) -> argparse.ArgumentParser:
-    from . import analytics, operations, review
-
     parser = _Parser(
         prog="vrfkit-tools", description="Analyze replay evidence and publish anonymous reports."
     )
     routes = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
-    for module in (analytics, operations, review):
-        module.register(routes)
     # Top-level help and unknown commands still discover all installed hooks.
     # A known command needs only its owners, in registration order.
-    if command in routes.choices:
-        return parser
     selected = [name for name, commands in _OPTIONAL.items() if command in commands]
+    if not selected:
+        from . import analytics, operations, review
+
+        for module in (analytics, operations, review):
+            module.register(routes)
+        if command in routes.choices:
+            return parser
     for name in selected or _OPTIONAL:
         full_name = "vrfkit_tools." + name
         try:
