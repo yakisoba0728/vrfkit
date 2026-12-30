@@ -24,7 +24,7 @@ class ProvenanceTests(unittest.TestCase):
     def setUp(self):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.work = Path(tmp.name)
+        self.work = Path(tmp.name).resolve()
         self.root = balance_export(self.work / "export")
         self.target = self.work / "result"
         self.copy = self.work / "isolated"

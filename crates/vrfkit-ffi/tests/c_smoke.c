@@ -78,7 +78,7 @@ static void check_paths(const char *path, VrfkitStatus expected) {
 }
 
 static void check_rates(void) {
-    const char bad[] = {(char)0xff, 0};
+    const char bad[] = "\xff";
     VrfkitBuffer out = dirty;
     check_paths(NULL, VRFKIT_STATUS_NULL_POINTER);
     check_paths(bad, VRFKIT_STATUS_INVALID_UTF8);
