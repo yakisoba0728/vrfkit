@@ -7,6 +7,7 @@ from ..parquet.ability_stream import Stream
 from ..parquet.events import event_candidate, event_rows, round_starts
 from ..parquet.inventory_slots import BUILDS
 from ..parquet.phase_samples import ELAPSED, WORLD
+from ..parquet.reader import FieldScan
 from ..parquet.resource_forms import Limits
 from ..parquet.resource_links import LAG, WINDOW, Context
 from ..parquet.respawns import BodySignals
@@ -92,14 +93,17 @@ def build(source: Export, *, with_checkpoints=False, _sinks=None):
     for i, event in enumerate(events):
         if event_candidate(event, "characterDeath"):
             ledger.emit("deaths", context.death(i, event))
-    timeline = stream.publish(source, starts, ledger)
+    scan = FieldScan(source)
+    selected = fields.resources(scan, context, ledger)
+    signals = BodySignals(roster, smoke=True)
+    counters = signals.select(scan)
+    timeline = stream.publish(scan, starts, ledger)
     game = stream.phase_rows[0]["actor_net_guid"] if timeline else None
     _casts(ledger, context, timeline, game)
-    history = resources.History(fields.resources(source, context, ledger), roster.actors)
+    history = resources.History(selected, roster.actors)
     for row in history.rows:
         ledger.emit("resources", row)
-    signals = BodySignals(roster, smoke=True)
-    for name, entry in signals.records(source, events):
+    for name, entry in signals.records(counters, events):
         ledger.emit(name, entry)
     limits = Limits(context, history, signals)
     for item in limits.changes:

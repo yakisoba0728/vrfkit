@@ -16,7 +16,7 @@ SOURCES = {HAWK: GUIDE, **CAUSERS}
 CLASSES = SOURCES.keys() | ITEMS.keys()
 
 
-def _records(source, roster):
+def select(scan, roster):
     import pyarrow as pa
     import pyarrow.compute as pc
 
@@ -24,7 +24,8 @@ def _records(source, roster):
     if scoped:
         actors = pa.array(scoped, type=pa.uint32())
         probe = union(match_labels("field_name", REFERENCES), group_slots(CLASSES, [h for h, _ in REFERENCES.values()]))
-        yield from source.fields(mask=lambda b: pc.and_kleene(pc.is_in(b["actor_net_guid"], value_set=actors), probe(b)))
+        return scan.defer(mask=lambda b: pc.and_kleene(pc.is_in(b["actor_net_guid"], value_set=actors), probe(b)))
+    return ()
 
 
 def _observe(i, row, roster):
@@ -99,12 +100,12 @@ def _hawks(tracks):
 
 
 class Sources:
-    def __init__(self, source, stream):
+    def __init__(self, selected, stream):
         self.roster, self.slots = stream.roster, stream.slots
         roster = self.roster
         self.references, self.fields = [], defaultdict(list)
         self.items, self.tracks = defaultdict(list), {}
-        for i, row in _records(source, roster):
+        for i, row in selected:
             record = _observe(i, row, roster)
             self.references.append(record)
             for name, (h, _) in REFERENCES.items():

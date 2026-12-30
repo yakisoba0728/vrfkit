@@ -11,6 +11,7 @@ from ..parquet.blind_effects import Effects
 from ..parquet.events import event_rows, round_starts
 from ..parquet.inventory_slots import BUILDS
 from ..parquet.movement_evidence import Position
+from ..parquet.reader import FieldScan
 from ..parquet.respawns import BodySignals
 from ..parquet.roster import Roster
 from ..wire import InputError, Vector
@@ -112,14 +113,15 @@ def evidence(source, *, roster=None) -> Evidence:
     return Evidence(len(positions), tuple(intervals), tuple(failures))
 
 
-def _context(source, stream, ledger):
+def _context(source, stream, ledger, scan):
     events = event_rows(source)
     starts = round_starts(events)
     for start in starts:
         ledger.emit("rounds", start)
-    timeline = stream.publish(source, starts, ledger)
     signals = BodySignals(stream.roster)
-    for name, item in signals.records(source, events):
+    counters = signals.select(scan)
+    timeline = stream.publish(scan, starts, ledger)
+    for name, item in signals.records(counters, events):
         ledger.emit(name, item)
     casts = Casts(stream)
     for run in stream.updates():
@@ -175,11 +177,14 @@ def build(source: Export, *, with_checkpoints=False, _sinks=None):
     if roster.build not in BUILDS:
         raise InputError("unvalidated build")
     ledger, stream = Ledger(STREAMS, METRICS, sinks=_sinks), Stream(roster, teams=True)
-    timeline, signals, stats = _context(source, stream, ledger)
-    population = blind_manager.population(source, roster)
+    scan = FieldScan(source)
+    manager = scan.defer([blind_manager.LONGEST], prefixes=[blind_manager.ARRAY], groups=[blind_manager.GROUP])
+    references = blind_sources.select(scan, roster)
+    timeline, signals, stats = _context(source, stream, ledger, scan)
+    population = blind_manager.population(source, roster, rows=manager)
     entries = population.entries
     _emit(ledger, "writes", population.writes, "manager_rows")
-    sources = blind_sources.Sources(source, stream)
+    sources = blind_sources.Sources(references, stream)
     _emit(ledger, "source_references", sources.references)
     _emit(ledger, "tracks", sources.tracks.values())
     effects, cues = Effects(source, roster, entries), blind_cues.Cues(source, roster)

@@ -21,14 +21,20 @@ INNER[temp.POINT].update((name, crc) for (name, _), crc in zip(damage._POINT, te
 INITIAL = re.compile(r"Rounds\[[0-9]+\]\.Reports\[0\]\.ResurrectorPlayerState")
 
 
-def resurrections(source, roster, calls):
+def resurrection_probe(roster):
+    return union(group_slots([reports.GROUP], [100 if roster.build in reports.LATE else 98]),
+                 match_labels("field_name", suffixes=[".ResurrectorPlayerState"]))
+
+
+def resurrections(source, roster, calls, *, candidates=None):
     import pyarrow as pa
     import pyarrow.compute as pc
 
     stamps = {TIME(call) for call in calls if call["function"] == RAISE}
-    probe = union(group_slots([reports.GROUP], [100 if roster.build in reports.LATE else 98]),
-                  match_labels("field_name", suffixes=[".ResurrectorPlayerState"]))
-    for _, r in source.fields(mask=probe, columns=("time_ms", "group_path", "handle", "field_name", "value_i64")):
+    if candidates is None:
+        candidates = source.fields(mask=resurrection_probe(roster),
+                                   columns=("time_ms", "group_path", "handle", "field_name", "value_i64"))
+    for _, r in candidates:
         if r["value_i64"] != 0 or not INITIAL.fullmatch(r["field_name"] or ""):
             stamps.add(TIME(r))
     if not stamps:
@@ -172,12 +178,12 @@ def _compare(call, hit, rows):
     return "full"
 
 
-def damage_rows(source, roster, index, temporary):
+def damage_rows(selected, roster, index, temporary):
     by_ms = defaultdict(list)
     for call in temporary.values():
         by_ms[TIME(call)].append(call)
     decoder = combat.decoder(roster)
-    for rows in damage.grouped(source.fields(mask=combat.damage_mask())):
+    for rows in damage.grouped(selected):
         _, head = rows[0]
         guid = head["actor_net_guid"]
         opening = roster.actors.at(guid, head)

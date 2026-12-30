@@ -38,7 +38,7 @@ def table(source: PathArg, *, required: Sequence[str] = ()) -> Iterator[Any]:
         raise InvalidInput("unreadable columnar data") from None
 
 
-def _column_values(column: Any) -> list:
+def column_values(column: Any) -> list:
     """Reuse immutable strings when the same dictionary entry occurs in many rows."""
     import pyarrow as pa
 
@@ -63,7 +63,7 @@ def _column_values(column: Any) -> list:
 
 def batch_records(batch: Any) -> Iterator[dict]:
     """Yield projected rows in physical order, including empty projections."""
-    columns = tuple(zip(batch.schema.names, map(_column_values, batch.columns), strict=True))
+    columns = tuple(zip(batch.schema.names, map(column_values, batch.columns), strict=True))
     for index in range(len(batch)):
         yield {name: values[index] for name, values in columns}
 

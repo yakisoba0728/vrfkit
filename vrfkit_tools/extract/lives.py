@@ -1,10 +1,11 @@
 """Body resets, revivals, temporary deaths and corroborating evidence."""
 from __future__ import annotations
 
-from ..parquet import Export, life_history as life, life_links as links
+from ..parquet import Export, combat_stream, life_history as life, life_links as links
 from ..parquet.events import event_rows
 from ..parquet.inventory_slots import BUILDS
 from ..parquet.life_stream import RAISE, RESET, Stream
+from ..parquet.reader import FieldScan
 from ..parquet.respawns import BodySignals
 from ..parquet.roster import Roster
 from ..wire import InputError
@@ -53,13 +54,16 @@ def build(source: Export, *, with_checkpoints=False):
     events = life.Events(event_rows(source))
     for item in events.records:
         ledger.emit("events", item)
-    stream = Stream(roster)
-    for entry in stream.references(source):
+    stream, signals = Stream(roster), BodySignals(roster)
+    scan = FieldScan(source)
+    counters = signals.select(scan)
+    reports = scan.defer(mask=links.resurrection_probe(roster))
+    damage = scan.defer(mask=combat_stream.damage_mask())
+    for entry in stream.references(scan):
         ledger.emit("references", entry)
     calls = list(stream.calls())
     resets = [r for r in calls if r["function"] == RESET]
-    signals = BodySignals(roster)
-    writes = [signals.observe(i, r) for i, r in source.fields(mask=signals.mask())] if signals.bodies else []
+    writes = [signals.observe(i, r) for i, r in counters]
     index = life.Index(resets, writes, stream.invalid_from)
     for row in writes:
         if row["status"] == "decoded":
@@ -67,10 +71,10 @@ def build(source: Export, *, with_checkpoints=False):
             row.update({k: prior[k] for k in ("reset_count", "preceding_reset", "reset_agrees")})
             counts["inventory_reset_matches"] += row["reset_agrees"] is True
         ledger.emit("inventory", row)
-    for item in links.resurrections(source, roster, calls):
+    for item in links.resurrections(source, roster, calls, candidates=reports):
         ledger.emit("reports", item)
     temporary = links.associate(calls, writes, ledger.streams["reports"], index, events)
-    for hit in links.damage_rows(source, roster, index, temporary):
+    for hit in links.damage_rows(damage, roster, index, temporary):
         counts["damage_rows"] += len(hit["row_ordinals"])
         if hit["status"] == "decoded":
             context = events.at(hit["time_ms"])

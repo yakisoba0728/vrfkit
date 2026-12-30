@@ -148,15 +148,22 @@ def _probe(objects, owners=None):
     return select
 
 
-def resources(source, context, ledger):
+def resources(scan, context, ledger):
+    """Plan the independent field selection before the cast timeline is read."""
     from .reader import group_slots, union
 
     roster = context.stream.roster
     objects = _objects(roster.registry)
     items = set(filter(None, objects.values()))
-    decoder = Decoder(roster)
     select = union(_probe(objects, items), group_slots([SCORES], [STATS[KILLS][0]]))
-    for i, row in source.fields([KILLS], groups=COMPONENTS, mask=select):
+    rows = scan.defer([KILLS], groups=COMPONENTS, mask=select)
+    return _resources(rows, objects, items, context, ledger)
+
+
+def _resources(rows, objects, items, context, ledger):
+    roster = context.stream.roster
+    decoder = Decoder(roster)
+    for i, row in rows:
         actor, path = row["actor_net_guid"], row["group_path"]
         if path in COMPONENTS or row["object_net_guid"] in objects:
             yield decoder.observe(i, row)

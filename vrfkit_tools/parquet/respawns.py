@@ -87,7 +87,10 @@ class BodySignals:
         self.last[actor] = record if n is not None else None
         return record
 
-    def records(self, source, events):
+    def select(self, scan):
+        return scan.defer(mask=self.mask()) if self.bodies else ()
+
+    def records(self, selected, events):
         if self.bodies:
             for i, event in enumerate(events):
                 actor = event["word0"]
@@ -99,7 +102,7 @@ class BodySignals:
                     if not error:
                         self.ults[actor].append(result)
                     yield "ultimates", result
-            for i, row in source.fields(mask=self.mask()):
+            for i, row in selected:
                 yield "respawns", self.observe(i, row)
 
     def at(self, actor, ms):
