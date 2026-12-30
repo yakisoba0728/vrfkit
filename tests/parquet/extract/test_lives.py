@@ -1,4 +1,5 @@
 """Check game-state life calls, comparison windows and irreversible evidence gaps."""
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -8,6 +9,7 @@ from tests.support.combat import combat_export
 from tests.support.evidence import export, field, write
 from tests.support.isolated import invoke, read_stream, receipt
 from tests.support.lives import RAISE, life, lives_export, reset, revive
+from vrfkit_tools.extract import lives, write_view
 from vrfkit_tools.extract.lives import build
 from vrfkit_tools.parquet import Export, combat_reports, life_links, reader
 from vrfkit_tools.parquet.roster import Roster
@@ -18,7 +20,7 @@ class LifeTests(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
-        self.root = Path(folder.name) / "source"
+        self.root = Path(folder.name).resolve() / "source"
 
     def test_same_millisecond_packet_order(self):
         target = invoke("lives", lives_export(self.root), "--with-checkpoints")
@@ -60,6 +62,24 @@ class LifeTests(unittest.TestCase):
         self.assertTrue(hit["parameters"]["bDamageKilledTarget"])
         self.assertFalse(hit["temporary_rows"])
         self.assertEqual(item.counts["damage_rows"], len(hit["row_ordinals"]))
+
+    def test_published_damage_is_final_before_movement_and_rolls_back_on_interruption(self):
+        source = Export.open(combat_export(self.root))
+        expected = build(source)
+        self.assertTrue(expected.streams["damage"])
+        target = self.root.parent / "published"
+        before = set(target.parent.iterdir())
+        with patch.object(lives.life, "compare_motion", side_effect=KeyboardInterrupt), \
+                self.assertRaises(KeyboardInterrupt):
+            write_view(self.root, view="lives", out=target)
+        self.assertEqual(set(target.parent.iterdir()), before)
+        with patch.object(lives, "build", wraps=build) as publish:
+            write_view(self.root, view="lives", out=target)
+            self.assertEqual(set(publish.call_args.kwargs["_sinks"]), {"damage"})
+        self.assertEqual(receipt(target)["counts"], expected.counts)
+        for name, rows in expected.streams.items():
+            data = "".join(json.dumps(row, separators=(",", ":"), allow_nan=False) + "\n" for row in rows)
+            self.assertEqual((target / (name + ".ndjson")).read_bytes(), data.encode(), name)
 
     def test_resurrection_times_filter_before_conversion_and_retain_ordinals(self):
         source = Export.open(lives_export(self.root))

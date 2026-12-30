@@ -97,6 +97,37 @@ def match_labels(column: str, names: Iterable[str] = (), prefixes: Iterable[str]
     return lambda batch: text_mask(batch, column, choose)
 
 
+def label_masks(column: str, *tests: Selector):
+    """Evaluate independent label tests with a single dictionary gather."""
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
+    zero = pa.scalar(0, pa.uint8())
+    bits = [pa.scalar(1 << i, pa.uint8()) for i in range(min(len(tests), 8))]
+
+    def evaluate(batch):
+        labels = batch[column]
+        if not isinstance(labels, pa.DictionaryArray) or not 2 <= len(tests) <= 8:
+            return tuple(test(batch) for test in tests)
+        import numpy as np
+
+        words = pa.record_batch([labels.dictionary], names=[column])
+        masks = [test(words) for test in tests]
+        # A null word may give a different validity bit for each test.
+        # Null indices, in contrast, invalidate every bit in the gathered byte.
+        if any(mask.null_count for mask in masks):
+            return tuple(pc.take(mask, labels.indices) for mask in masks)
+        flags = np.packbits([mask.to_numpy(zero_copy_only=False) for mask in masks],
+                            axis=0, bitorder="little")[0]
+        # The packed bytes have no validity bitmap. Passing their buffer
+        # directly also avoids importing NumPy's masked-array machinery.
+        packed = pa.Array.from_buffers(pa.uint8(), len(flags), [None, pa.py_buffer(flags)])
+        gathered = pc.take(packed, labels.indices)
+        return tuple(pc.not_equal(pc.bit_wise_and(gathered, bit), zero) for bit in bits)
+
+    return evaluate
+
+
 def group_slots(groups, slots, *, suffixes=()) -> Selector:
     import pyarrow as pa
     import pyarrow.compute as pc
@@ -194,6 +225,7 @@ def _rows(path, columns, *, required, select, text, batch_size, window=None, res
         base = 0
         for batch in source.iter_batches(columns=projection, use_threads=False, batch_size=batch_size):
             check_cancel()
+            size = len(batch)
             indices = None
             if window:
                 key, low, high = window
@@ -213,8 +245,12 @@ def _rows(path, columns, *, required, select, text, batch_size, window=None, res
             elif len(indices):
                 if result_columns is not None:
                     batch = batch.select(result_columns)
-                yield from _numbered(base, indices, batch.take(indices))
-            base += len(batch)
+                # Release the full batch before Python rows and the next
+                # Parquet batch can overlap it.
+                batch = batch.take(indices)
+                yield from _numbered(base, indices, batch)
+            base += size
+            del batch
 
 
 def unique_names(pairs: Iterable[tuple[int, str | None]]) -> tuple[dict[int, str], set[int]]:
@@ -329,6 +365,27 @@ def _compact(batch):
     return pa.record_batch(columns, names=batch.schema.names)
 
 
+def _over_budget(batch, indices, remaining):
+    """Reject a projection that cannot fit before copying any large payloads."""
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
+    if batch.get_total_buffer_size() <= remaining:
+        return False
+    # Count only guaranteed data bytes. The compacted result is charged
+    # separately, including offsets, validity buffers and local dictionaries.
+    for column in batch.columns:
+        kind = column.type
+        if pa.types.is_integer(kind) or pa.types.is_floating(kind):
+            remaining -= len(indices) * (kind.bit_width // 8)
+        elif kind in (pa.binary(), pa.large_binary(), pa.string(), pa.large_string()):
+            lengths = pc.binary_length(column).take(indices)
+            remaining -= pc.sum(lengths).as_py() or 0
+        if remaining < 0:
+            return True
+    return False
+
+
 class _DeferredFields:
     """A single-use projection whose final predicate can depend on earlier rows."""
 
@@ -352,6 +409,10 @@ class _DeferredFields:
             return
         if self.columns is not None:
             batch = batch.select(self.columns)
+        if _over_budget(batch, indices, self.remaining):
+            self.remaining = -1
+            self.buffered.clear()
+            return
         hits = _compact(batch.take(indices))
         self.remaining -= hits.get_total_buffer_size()
         if self.remaining < 0:

@@ -259,6 +259,36 @@ class ReaderTests(unittest.TestCase):
         with self.assertRaisesRegex(InputError, "raw_bits"):
             list(later)
 
+    def test_over_budget_payload_is_not_copied_into_deferred_storage(self):
+        large = bytes(65536)
+        source = Export.open(export(self.root, fields=[field("A", 0), field("A", 1, bits=(large, len(large) * 8))]))
+        for columns, budget in ((["raw_bits"], 4096), (["time_ms"], 17)):
+            with self.subTest(columns=columns), patch.object(FieldScan, "BUFFER_BYTES", budget), \
+                    patch.object(reader, "_compact", wraps=reader._compact) as compact:
+                scan = FieldScan(source)
+                later = scan.defer(["A"], columns=columns)
+                self.assertEqual(list(scan.fields(["absent"])), [])
+                self.assertFalse(later.buffered)
+                compact.assert_not_called()
+                result = list(later)
+                self.assertEqual([i for i, _ in result], [0, 1])
+                self.assertEqual(result[1][1][columns[0]], large if columns[0] == "raw_bits" else 1)
+
+    def test_packed_labels_match_each_independent_nullable_predicate(self):
+        names = [f"word{i}" for i in range(8)]
+        tests = [match_labels("field_name", [key]) for key in names]
+        tests[1] = match_labels("field_name", prefixes=["word1"])
+        tests.append(match_labels("field_name", suffixes=["7"]))
+        for size in (1, 2, 8, 9):
+            evaluate = reader.label_masks("field_name", *tests[:size])
+            for words in (names, names[::-1], [None, *names[1:]]):
+                indices = pa.array([2, 0, None, 1, 7, 2], pa.int16())
+                labels = pa.DictionaryArray.from_arrays(indices, pa.array(words, pa.large_string()))
+                batch = pa.record_batch([labels.slice(1)], names=["field_name"])
+                with self.subTest(tests=size, first=words[0]):
+                    self.assertEqual([mask.to_pylist() for mask in evaluate(batch)],
+                                     [test(batch).to_pylist() for test in tests[:size]])
+
     def test_dictionary_selection_preserves_nulls_offsets_and_integer_precision(self):
         words = pa.array(["unused", "b", None, "a", "b"])
         indices = pa.array([3, 1, None, 2, 4] * 40, type=pa.int8())
@@ -378,6 +408,42 @@ class ReaderTests(unittest.TestCase):
         pq.write_table(pa.table(members | dict(group_ordinal=[0], compatible_checksum=[None])), member_path)
         with self.assertRaises(InputError):
             list(checkpoint_groups(source, allow_missing_checksum=True))
+
+    def test_selected_declarations_still_validate_unselected_groups_and_members(self):
+        source = Export.open(export(self.root))
+        key = dict(checkpoint_index=0, checkpoint_id="one", path_name_index=5)
+        group = dict(key, ordinal=0, group_path="/Other", declared_slots=1)
+        member = dict(key, group_ordinal=0, handle=0, slot=0, rendered_name="field", compatible_checksum=1)
+        write(self.root, "checkpoint_export_groups", [group, group])
+        write(self.root, "checkpoint_export_fields", [member])
+        with self.assertRaisesRegex(InputError, "ambiguous checkpoint group"):
+            list(selected_declarations(source, {"/Test"}))
+        write(self.root, "checkpoint_export_groups", [group])
+        self.assertEqual(list(selected_declarations(source, {"/Test"})), [])
+        write(self.root, "checkpoint_export_fields", [dict(member, rendered_name=None)])
+        with self.assertRaisesRegex(InputError, "missing checkpoint member name"):
+            list(selected_declarations(source, {"/Test"}))
+
+    def test_selected_declarations_validate_every_label_run_before_filtering(self):
+        source = Export.open(export(self.root))
+        group = dict(checkpoint_index=0, checkpoint_id="one", path_name_index=5,
+                     ordinal=0, group_path="/Test", declared_slots=2)
+        write(self.root, "checkpoint_export_groups",
+              [group, dict(group, checkpoint_index=1, group_path="/Other")])
+        fields = dict(checkpoint_index=[0, 1, 1, 0], path_name_index=[5] * 4, group_ordinal=[0] * 4,
+                      handle=[0, 0, 1, 1], rendered_name=["A", "B", "C", "D"], compatible_checksum=[1] * 4)
+        for encoded in (True, False):
+            for label in ("one", "two", "", None):
+                with self.subTest(encoded=encoded, label=label):
+                    ids = pa.array(["one", "one", label, "one"])
+                    data = fields | {"checkpoint_id": ids.dictionary_encode() if encoded else ids}
+                    pq.write_table(pa.table(data), source.table("checkpoint_export_fields"))
+                    selected = selected_declarations(source, {"/Test"})
+                    if label == "one":
+                        self.assertEqual(list(selected), [(0, "/Test", 2, [(0, "A", 1), (1, "D", 1)])])
+                    else:
+                        with self.assertRaisesRegex(InputError, "checkpoint_id"):
+                            list(selected)
 
     def test_same_checkpoint_label_never_merges_indices(self):
         export(self.root)

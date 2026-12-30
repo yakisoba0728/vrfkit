@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 
-from ..parquet import Export
+from ..parquet import Export, match_labels
 from ..parquet.export_scan import SAMPLED_26, release_builds
 from ..parquet.ground_cells import COMPONENT, FIELDS, STATUS, Schema, decode
 from ..wire import (OBJECT_COORDINATES, RAW_FIELDS, VALUE_COLUMNS, WireError, raw_hex,
@@ -80,19 +80,28 @@ def _annotate(item, declarations, objects, owners, counts, build):
 
 
 def build(source: Export, *, prefixes=None) -> Report:
+    import pyarrow.compute as pc
+
     schema = Schema.read(source)
     owners = defaultdict(set)
-    for i, row in source.records("actors", ("actor_net_guid", "event", "class_path"), text=("event", "class_path")):
-        if row["event"] == "open":
-            require_u32_keys(i, row, "actors", "actor_net_guid")
-            owners[row["actor_net_guid"]].add(row["class_path"] or None)
+    for i, row in source.records("actors", ("actor_net_guid", "event", "class_path"), text=("event", "class_path"),
+                                 select=match_labels("event", ("open",))):
+        require_u32_keys(i, row, "actors", "actor_net_guid")
+        owners[row["actor_net_guid"]].add(row["class_path"] or None)
     objects = source.registry()
     wanted = frozenset(schema.members.values()).intersection(FIELDS)
     counts, errors = Counter(dict.fromkeys(METRICS, 0)), Counter()
     windows, items = [], []
+    route = match_labels("group_path", ROUTES)
+    kind = match_labels("field_name", KINDS)
+
+    def window_rows(batch):
+        return pc.and_kleene(route(batch), kind(batch))
+
     for checkpoint, population in enumerate(("fields", "checkpoint_fields")):
         keys = (*RAW_FIELDS, "checkpoint_index", "checkpoint_id") if checkpoint else RAW_FIELDS
-        rows = source.fields(groups=ROUTES, checkpoint=bool(checkpoint), required=keys)
+        rows = source.fields(mask=window_rows if prefixes is None else route,
+                             checkpoint=bool(checkpoint), required=keys)
         for ordinal, row in rows:
             if row["field_name"] not in KINDS:
                 if prefixes is not None:

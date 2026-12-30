@@ -8,7 +8,7 @@ from pathlib import Path
 
 from ..wire import PROPERTY_SUFFIX, InputError, is_u32, require_u32_keys
 from .reader import Export
-from .registry import checkpoint_members, scoped_guids
+from .registry import checkpoint_members, scoped_guids, selected_headers
 
 MemberMap = dict[int, tuple[str, int]]
 Signature = dict[str, MemberMap]
@@ -211,33 +211,13 @@ def selected_declarations(source: Export, paths, *, optional_ordinal=False) -> I
     compact = optional_ordinal and all(absent)
     if any(absent) and not compact:
         raise InputError("missing checkpoint declaration ordinal")
-    labels, groups = {}, {}
-
-    def identity(i, table, row, ordinal):
-        key = _scope(i, row, table, labels)
-        require_u32_keys(i, row, table, "path_name_index", ordinal)
-        return key, row[ordinal]
-
-    g = "path_name_index" if compact else "ordinal"
-    for i, row in source.records(tables[0], _GROUP_COLUMNS, required=(), text=("checkpoint_id", "group_path")):
-        key = identity(i, tables[0], row, g)
-        if key in groups or row.get("group_path") is None:
-            raise InputError("ambiguous checkpoint group")
-        if "declared_slots" not in row or (row["declared_slots"] is not None and not is_u32(row["declared_slots"])):
-            raise InputError("invalid checkpoint slot count")
-        groups[key] = row, []
+    labels = {}
+    groups = selected_headers(source, labels, paths, compact=compact)
     for scope, parent, index, handle, slot, name, checksum in checkpoint_members(
-            source, labels, strict=True, compact=compact):
-        key = scope, parent
-        if key not in groups:
-            continue
-        header, fields = groups[key]
-        if header["group_path"] not in paths:
-            continue
-        limit = header["declared_slots"]
-        if (index != header["path_name_index"] or slot != handle or (limit is not None and handle >= limit)):
+            source, labels, strict=True, compact=compact, selected=groups):
+        _, path_index, limit, fields = groups[scope, parent]
+        if index != path_index or slot != handle or (limit is not None and handle >= limit):
             raise InputError("conflicting checkpoint slot")
         fields.append((handle, name, checksum))
-    for (scope, _), (header, fields) in groups.items():
-        if header["group_path"] in paths:
-            yield scope, header["group_path"], header["declared_slots"], fields
+    for (scope, _), (path, _, limit, fields) in groups.items():
+        yield scope, path, limit, fields

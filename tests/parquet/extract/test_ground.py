@@ -18,10 +18,25 @@ class GroundTests(unittest.TestCase):
     def setUp(self):
         d = TemporaryDirectory()
         self.addCleanup(d.cleanup)
-        self.root = Path(d.name) / "source"
+        self.root = Path(d.name).resolve() / "source"
 
     def decode(self, **options):
         return ground_volumes.build(Export.open(ground_export(self.root, **options)))
+
+    def test_kind_and_route_filter_retains_gaps_and_optional_prefixes_in_both_populations(self):
+        fields = [window(group_path="unrelated"), window(field_name=None),
+                  window(field_name="prefix"), window(tail=True)]
+        actors = [actor(20, FIRE), actor(20, "unrelated", 2, "close")]
+        source = Export.open(ground_export(self.root, fields=fields, saved=fields, actors=actors))
+        narrow = ground_volumes.build(source)
+        prefixes = []
+        full = ground_volumes.build(source, prefixes=prefixes)
+        self.assertEqual(narrow, full)
+        self.assertEqual([(p, i, r["field_name"]) for p, i, r in prefixes],
+                         [(p, i, name) for p in ("fields", "checkpoint_fields")
+                          for i, name in ((1, None), (2, "prefix"))])
+        self.assertEqual([r["physical_row_ordinal"] for r in narrow.streams["windows"]], [3, 3])
+        self.assertEqual(narrow.streams["items"][0]["owner_class_path"], FIRE)
 
     def test_both_routes_hull_and_contract(self):
         root = ground_export(self.root, fields=[window(tail=True), window(box=True)])

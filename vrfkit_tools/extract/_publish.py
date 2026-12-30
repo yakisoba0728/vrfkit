@@ -166,9 +166,14 @@ def write_view(root: PathArg, *, view: str, out: PathArg, tracks: PathArg | None
     with staging(base, *destinations, directory=directory, verify=guard,
                  refresh_derived=refresh, allow_hardlink=refresh, manifest_reader=manifest_reader) as stage:
         written = None
-        if view in {"firing", "blinds", "ability_resources"}:
+        if view in {"firing", "blinds", "ability_resources", "lives"}:
             # Only finalized witnesses may leave memory before the joins finish.
-            names = module.STREAMS if view == "firing" else ("clocks",)
+            if view == "firing":
+                names = module.STREAMS
+            elif view == "lives":
+                names = ("damage",)
+            else:
+                names = ("clocks",)
             with stream_writers(stage[0], names) as (sinks, sizes, outputs):
                 data = module.build(source, _sinks=sinks, **options)
             if data.streams.keys() != set(module.STREAMS) - sizes.keys():

@@ -41,8 +41,9 @@ def _selected(source, include_teams):
 
 
 class Combat:
-    def __init__(self, roster, *, check_round=False):
+    def __init__(self, roster, *, check_round=False, window_names=None):
         self.roster = roster
+        self.window_names = window_names
         self.log = Ledger(OUTPUTS, (*METRICS, *combat_links.COUNTERS))
         self.counts, self.streams = self.log.counts, self.log.streams
         self.report_decoder = combat_reports.Decoder(roster.build, roster.declared, roster.actors, roster.resolve)
@@ -105,7 +106,10 @@ class Combat:
         self.counts["damage_rows"] += len(run)
         hit = combat_stream.hit(run, self.damage_decoder, self.roster)
         if self._reject is None:
-            hit["windows"] = combat_stream.windows(run, hit)
+            # Validate the full run before retaining the requested witnesses.
+            windows = combat_stream.windows(run, hit)
+            hit["windows"] = (windows if self.window_names is None else
+                              [item for item in windows if item.get("name") in self.window_names])
         self._emit("damage", hit)
         if hit["parameters"]:
             self.hits.append(hit)
