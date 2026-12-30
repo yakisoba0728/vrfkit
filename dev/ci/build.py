@@ -70,7 +70,10 @@ def vendor() -> None:
     with tempfile.TemporaryDirectory() as temp:
         folder = Path(temp) / "oozextract"
         shutil.copytree(ROOT / "vendor/oozextract", folder, ignore=shutil.ignore_patterns("target", "Cargo.lock"))
-        shutil.copyfile(ROOT / "dev/ci/oozextract.lock", folder / "Cargo.lock")
+        # TMPDIR can sit below the checkout. Give the untouched copy its own
+        # workspace so Cargo never tries to join the enclosing project.
+        (folder.parent / "Cargo.toml").write_bytes(b'[workspace]\nmembers = ["oozextract"]\nresolver = "3"\n')
+        shutil.copyfile(ROOT / "dev/ci/oozextract.lock", folder.parent / "Cargo.lock")
         env = dict(os.environ, CARGO_TARGET_DIR=os.environ.get("CARGO_TARGET_DIR", str(ROOT / "target/vendor-test")))
         subprocess.run([*CARGO, "test", "--locked", "--lib"], cwd=folder, check=True, env=env)
 
@@ -82,6 +85,13 @@ def browser() -> None:
     tree("vrfkit-wasm", "--target", WASM, forbidden=BROWSER_FORBIDDEN)
 
 
+def remap_flags() -> list[str]:
+    """Keep absolute builder paths out of generated bindings."""
+    paths = [(Path.home(), "home"), (Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo")), "cargo"),
+             (Path(tempfile.gettempdir()), "temp"), (ROOT, "vrfkit")]
+    return [f"--remap-path-prefix={path}={label}" for path, label in paths]
+
+
 def browser_env() -> None:
     # Environment rustflags replace target flags. Preserve the reviewed memory
     # limit when removing absolute builder paths from the browser output.
@@ -89,9 +99,7 @@ def browser_env() -> None:
         flags = tomllib.load(source)["target"][WASM]["rustflags"]
     if flags != ["-C", "link-arg=--max-memory=268435456"]:
         raise ValueError("unexpected browser linker configuration")
-    paths = [(Path.home(), "home"), (Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo")), "cargo"),
-             (Path(tempfile.gettempdir()), "temp"), (ROOT, "vrfkit")]
-    flags.extend(f"--remap-path-prefix={path}={label}" for path, label in paths)
+    flags.extend(remap_flags())
     with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8", newline="\n") as env:
         print("CARGO_ENCODED_RUSTFLAGS=" + "\x1f".join(flags), file=env)
 

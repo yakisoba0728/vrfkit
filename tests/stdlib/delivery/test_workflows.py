@@ -14,7 +14,7 @@ from itertools import product
 from pathlib import Path
 from unittest.mock import patch
 
-from dev.ci import build, gate
+from dev.ci import bindings, bridge, build, gate
 
 ROOT = Path(__file__).resolve().parents[3]
 
@@ -237,6 +237,62 @@ class WorkflowPolicy(unittest.TestCase):
             proc = subprocess.run([sys.executable, "-B", "-S", ROOT / "dev/ci/suite.py"],
                                   capture_output=True, check=False, input=f"Ran {total} tests in 0s\n".encode())
             self.assertEqual(proc.returncode == 0, total > 0)
+
+    def test_install_tools_keeps_setuptools_metadata_out_of_adapter_tree(self):
+        for job in ("bridge", "public-linux"):
+            script = commands(self.jobs[job])
+            self.assertIn("dev/ci/bridge.py --install-tools", script)
+            self.assertNotIn("pip install --no-build-isolation --no-deps .", script)
+
+        def install(args, *, cwd, check):
+            self.assertTrue(check)
+            self.assertEqual(args[-1], cwd)
+            self.assertIn("--no-index", args)
+            self.assertNotEqual(cwd, ROOT)
+            for name in ("pyproject.toml", "LICENSE", "NOTICE.md", "vrfkit_tools/contracts/routes.v1.json"):
+                self.assertEqual((cwd / name).read_bytes(), (ROOT / name).read_bytes())
+            (cwd / "vrfkit_tools.egg-info").mkdir()
+
+        with patch.object(bridge.subprocess, "run", side_effect=install) as pip:
+            bridge.install_tools()
+            pip.assert_called_once()
+            self.assertFalse(pip.call_args.kwargs["cwd"].exists())
+
+    def test_sdk_audits_the_new_wheel_before_replacing_any_installed_copy(self):
+        with patch.object(build, "tree"), patch("vrfkit_tools.ops.smoke.public_fixture"), \
+                patch.object(bindings.subprocess, "run") as run:
+            def build_wheel(args, **kwargs):
+                if "maturin" in args:
+                    self.assertIn("--locked", args)
+                    self.assertIn("--remap-path-prefix=", kwargs["env"]["CARGO_ENCODED_RUSTFLAGS"])
+                    (args[-1] / "sdk.whl").touch()
+                if "install" in args:
+                    raise subprocess.CalledProcessError(1, args)
+
+            run.side_effect = build_wheel
+            with self.assertRaises(subprocess.CalledProcessError):
+                bindings.sdk()
+            _, audit, install = run.call_args_list
+            self.assertEqual(audit.args[0][-2], ROOT / "crates/vrfkit-py/tests/audit_wheel.py")
+            self.assertTrue(audit.kwargs["check"])
+            self.assertEqual(audit.args[0][-1], install.args[0][-1])
+            self.assertIn("--force-reinstall", install.args[0])
+            self.assertIn("--no-index", install.args[0])
+
+    def test_vendor_copy_has_its_own_workspace_and_reviewed_lock(self):
+        def test_copy(args, *, cwd, check, env):
+            self.assertTrue(check)
+            self.assertIn("--locked", args)
+            self.assertNotEqual(cwd, ROOT / "vendor/oozextract")
+            self.assertEqual((cwd / "Cargo.toml").read_bytes(), (ROOT / "vendor/oozextract/Cargo.toml").read_bytes())
+            self.assertIn(b'[workspace]', (cwd.parent / "Cargo.toml").read_bytes())
+            self.assertEqual((cwd.parent / "Cargo.lock").read_bytes(), (ROOT / "dev/ci/oozextract.lock").read_bytes())
+            self.assertTrue(env["CARGO_TARGET_DIR"])
+
+        with patch.object(build.subprocess, "run", side_effect=test_copy) as cargo:
+            build.vendor()
+            cargo.assert_called_once()
+            self.assertFalse(cargo.call_args.kwargs["cwd"].exists())
 
     def test_isolated_rust_lanes_and_portable_build_controls(self):
         for job in ("rust", "rust-core"):

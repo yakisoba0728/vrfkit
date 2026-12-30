@@ -558,6 +558,10 @@ def audit_licenses(root: os.PathLike[str] | str = ROOT) -> None:
     }:
         raise ValueError("expected exactly five Cargo locks")
     locked = _check_resolutions(checkout)
+    # The native trees below omit SDK-only packages and build dependencies.
+    from . import notices
+
+    notices.check(checkout)
     notice = (checkout / "NOTICE.md").read_text(encoding="utf-8")
     vendor = (checkout / "vendor/oozextract/LICENSE").read_text(encoding="utf-8")
     if not all(item in notice for item in (vendor.strip(), "Michel Giehl", "ValorantReplayParser",

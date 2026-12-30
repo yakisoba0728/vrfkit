@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import os
 import re
 import subprocess
 import sys
@@ -61,7 +60,6 @@ class Review:
     vendor: str
     texts: dict[str, tuple[str, str]]
     packages: dict[Package, tuple[str, str, str, tuple[str, ...]]]
-    sdk: set[str]
 
 
 def _review(root: Path) -> Review:
@@ -102,7 +100,7 @@ def _review(root: Path) -> Review:
                  and name and version and declared and selected and set(ids) <= texts.keys()
                  and (ids or selected == "Apache-2.0"), "invalid or incomplete package review")
         packages[name, version] = digest, declared, selected, ids
-    return Review(sources, vendor, texts, packages, set(pins["sdk_only"]))
+    return Review(sources, vendor, texts, packages)
 
 
 @dataclass(frozen=True)
@@ -154,12 +152,10 @@ def _resolution(root: Path, review: Review) -> Resolution:
     versions["oozextract"] = vendor["version"]
     paths = {"root": "Cargo.lock", "vendor-test": "dev/ci/oozextract.lock"}
     for name in STANDALONE:
-        directory = root / "crates" / name
-        if os.path.lexists(directory):
-            pkg = load(f"crates/{name}/Cargo.toml")["package"]
-            _require(pkg["name"] == name, "mismatched standalone manifest")
-            versions[name] = pkg["version"]
-            paths[name] = f"crates/{name}/Cargo.lock"
+        pkg = load(f"crates/{name}/Cargo.toml")["package"]
+        _require(pkg["name"] == name, "mismatched standalone manifest")
+        versions[name] = pkg["version"]
+        paths[name] = f"crates/{name}/Cargo.lock"
     _require(all(p.relative_to(root).as_posix() in paths.values()
                  for p in (root / "crates").glob("*/Cargo.lock")), "unexpected crate lock")
 
@@ -187,9 +183,7 @@ def _resolution(root: Path, review: Review) -> Resolution:
         _require(expected <= {n for n, _ in packages}, "incomplete lock")
         locked[key] = packages
     _require(locked["vendor-test"] <= locked["root"], "vendor test lock diverged")
-    unused = review.packages.keys() - used
-    _require(not unused or ("vrfkit-py" not in paths and all(n in review.sdk for n, _ in unused)),
-             "stale reviewed package")
+    _require(used == review.packages.keys(), "stale reviewed package")
     graphs = {
         "win": Graph("root", "vrfkit", WINDOWS),
         "linux": Graph("root", "vrfkit", LINUX),
@@ -200,9 +194,8 @@ def _resolution(root: Path, review: Review) -> Resolution:
         "browser": Graph("root", "vrfkit-wasm", WASM),
     }
     for name, short in (("vrfkit-ffi", "ffi"), ("vrfkit-py", "py")):
-        if name in paths:
-            for tag, target in (("win", WINDOWS), ("linux", LINUX)):
-                graphs[f"{short}-{tag}"] = Graph(name, name, target)
+        for tag, target in (("win", WINDOWS), ("linux", LINUX)):
+            graphs[f"{short}-{tag}"] = Graph(name, name, target)
     return Resolution(fingerprint.hexdigest(), locked, graphs)
 
 
@@ -332,18 +325,23 @@ def generate(root: Path = ROOT) -> None:
     atomic_io.write_pair(root / TARGETS, root / "NOTICE.md", text=snapshot, other_text=notice)
 
 
-def _artifact_files(path: Path) -> dict[str, bytes]:
-    """Read only the two small license documents. Never extract an archive."""
+def _artifact_files(path: Path, root: Path) -> dict[str, bytes]:
+    """Read only small license documents. Never extract an archive."""
     documents = {}
     seen = set()
 
-    def record(name, size, read):
+    def record(name, size, read, *, browser=False):
         key = PurePosixPath(name)
         _require(not key.is_absolute() and ".." not in key.parts and "\\" not in name
                  and key.as_posix() == name and name not in seen and len(seen) < 1024,
                  "duplicate or invalid package entry")
         seen.add(name)
-        if key.name in ("LICENSE", "NOTICE.md"):
+        if browser and name == "package/vendor/oozextract/LICENSE":
+            _require(0 < size <= _MAX_SOURCE and read() == _read(root / "vendor/oozextract/LICENSE"),
+                     "stale browser vendor license")
+        elif browser and name == "package/THIRD-PARTY-NOTICES.md":
+            _require(0 < size <= _MAX_SOURCE, "invalid browser dependency notices")
+        elif key.name in ("LICENSE", "NOTICE.md"):
             _require(key.name not in documents and 0 < size <= _MAX_SOURCE, "invalid package notices")
             documents[key.name] = read()
 
@@ -377,8 +375,9 @@ def _artifact_files(path: Path) -> dict[str, bytes]:
                 _require(total <= 256 << 20 and (entry.isfile() or entry.isdir()),
                          "invalid browser package")
                 if entry.isfile():
-                    record(entry.name, entry.size, lambda: archive.extractfile(entry).read())
+                    record(entry.name, entry.size, lambda: archive.extractfile(entry).read(), browser=True)
         _require({"package/LICENSE", "package/NOTICE.md", "package/package.json",
+                  "package/vendor/oozextract/LICENSE", "package/THIRD-PARTY-NOTICES.md",
                   "package/vrfkit_wasm.js", "package/vrfkit_wasm_bg.wasm"} <= seen,
                  "incomplete browser package")
     return documents
@@ -388,7 +387,7 @@ def verify_artifact(path: Path, root: Path = ROOT) -> None:
     """Compare an unpacked pair, Windows ZIP, SDK wheel or browser tarball."""
     root = root.resolve()
     expected = {name: _read(root / name) for name in ("LICENSE", "NOTICE.md")}
-    _require(_artifact_files(path) == expected, "missing or stale artifact notices")
+    _require(_artifact_files(path, root) == expected, "missing or stale artifact notices")
 
 
 def _dispatch(args: argparse.Namespace) -> int:

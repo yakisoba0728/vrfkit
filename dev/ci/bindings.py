@@ -10,7 +10,6 @@ import shlex
 import subprocess
 import sys
 import tempfile
-import zipfile
 from collections import Counter
 from itertools import pairwise
 from pathlib import Path
@@ -120,27 +119,22 @@ def installed_sdk(path: Path) -> None:
 
 
 def sdk() -> None:
-    from dev.ci.build import tree
+    from dev.ci.build import remap_flags, tree
     from vrfkit_tools.ops.smoke import public_fixture
 
     crate = ROOT / "crates/vrfkit-py"
     tree("vrfkit-py", cwd=crate)
     with tempfile.TemporaryDirectory() as temp, public_fixture("12.10") as replay:
         folder = Path(temp)
+        # The SDK wheel audit rejects absolute build paths and stale legal documents.
+        env = dict(os.environ, CARGO_ENCODED_RUSTFLAGS="\x1f".join(remap_flags()))
         subprocess.run([sys.executable, "-m", "maturin", "build", "--locked", "--release",
-                        "--interpreter", sys.executable, "--out", folder], cwd=crate, check=True)
+                        "--interpreter", sys.executable, "--out", folder], cwd=crate, env=env, check=True)
         wheel, = folder.glob("*.whl")
-        if "-cp311-abi3-" not in wheel.name:
-            raise ValueError("incorrect ABI3 wheel tag")
-        with zipfile.ZipFile(wheel) as bundle:
-            names = bundle.namelist()
-            expected = ("vrfkit/__init__.py", "vrfkit/__init__.pyi", "vrfkit/py.typed",
-                        "/licenses/LICENSE", "/licenses/NOTICE.md", "/RECORD")
-            if (len(names) != len(set(names)) or any(sum(p.endswith(s) for p in names) != 1 for s in expected)
-                    or sum(p.startswith("vrfkit/_native.") and p.endswith((".pyd", ".so")) for p in names) != 1):
-                raise ValueError("incorrect SDK wheel contents")
         python = [sys.executable, "-I", "-B", "-W", "error"]
-        subprocess.run([sys.executable, "-m", "pip", "install", "--no-deps", wheel], cwd=folder, check=True)
+        subprocess.run([*python, crate / "tests/audit_wheel.py", wheel], cwd=folder, check=True)
+        subprocess.run([sys.executable, "-m", "pip", "install", "--no-index", "--no-deps",
+                        "--force-reinstall", wheel], cwd=folder, check=True)
         subprocess.run([sys.executable, "-m", "pip", "check"], cwd=folder, check=True)
         subprocess.run([*python, Path(__file__).resolve(), "installed", replay], cwd=folder, check=True)
         tests = subprocess.run([*python, "-m", "unittest", "discover", "-s", crate / "tests"],

@@ -7,13 +7,6 @@ project = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
 vendor = "55610df9a06c4c335282dc567adea3620aa883a71ee1fa1addf2c27575364066"
 vendor_readme = "6ab51a73718a4de2db918391ae1c41b1fc561f3e37d57dea1876da6068e812fc"
 
-# These packages are specific to the standalone Python SDK. Their .crate
-# archives were checked against the crates.io index ahead of SDK integration.
-sdk_only = [
-    "heck", "portable-atomic", "pyo3", "pyo3-build-config", "pyo3-ffi",
-    "pyo3-macros", "pyo3-macros-backend", "target-lexicon",
-]
-
 # Additional sources outside the Cargo resolution. See README.md.
 [origins]
 rust_1_86_library_html = "51bd8b70710bb391f64a92a9ba55a2f4425950eeea4793a9c2877a76fce3fa3f"

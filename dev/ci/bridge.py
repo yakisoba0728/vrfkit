@@ -2,12 +2,28 @@
 
 from __future__ import annotations
 
+import argparse
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def install_tools() -> None:
+    # Building in place creates vrfkit_tools.egg-info next to the package,
+    # which the generated adapters correctly reject as a package shadow.
+    with tempfile.TemporaryDirectory() as temp:
+        source = Path(temp)
+        for name in ("pyproject.toml", "README.md", "LICENSE", "NOTICE.md"):
+            shutil.copyfile(ROOT / name, source / name)
+        shutil.copytree(ROOT / "vrfkit_tools", source / "vrfkit_tools",
+                        ignore=shutil.ignore_patterns("__pycache__"))
+        subprocess.run([sys.executable, "-m", "pip", "install", "--no-build-isolation",
+                        "--no-index", "--no-deps", source], cwd=source, check=True)
 
 
 def verify() -> None:
@@ -31,4 +47,9 @@ def verify() -> None:
 
 
 if __name__ == "__main__":
-    verify()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--install-tools", action="store_true")
+    if parser.parse_args().install_tools:
+        install_tools()
+    else:
+        verify()

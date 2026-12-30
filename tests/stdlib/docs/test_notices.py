@@ -113,33 +113,7 @@ class Mismatch(Checkout):
 
     def test_standalone_packages_join_their_own_locked_graphs(self):
         review = notices._review(self.root)
-        starting = notices._resolution(self.root, review)
-        _, samples = notices._targets(self.root, starting, live=False)
         trees = self.graph_reader()
-        for role in notices.STANDALONE:
-            if role in starting.locked:
-                continue
-            # Exercise the handoff on a partial checkout with synthetic lock rows
-            # drawn exclusively from the reviewed gzip and Python package sets.
-            directory = self.root / "crates" / role
-            directory.mkdir()
-            package = (role, "0.1.0")
-            (directory / "Cargo.toml").write_bytes(
-                f'[workspace]\n[package]\nname = "{role}"\nversion = "0.1.0"\n'.encode()
-            )
-            pairs = samples["gzip"] | {package}
-            if role == "vrfkit-py":
-                pairs.update(pair for pair in review.packages if pair[0] in review.sdk)
-            rows = ["version = 4"]
-            for name, version in sorted(pairs):
-                rows.extend(("[[package]]", f'name = "{name}"', f'version = "{version}"'))
-                if (name, version) in review.packages:
-                    digest = review.packages[name, version][0]
-                    rows.extend((f'source = "{notices.REGISTRY}"', f'checksum = "{digest}"'))
-            (directory / "Cargo.lock").write_bytes(("\n".join(rows) + "\n").encode())
-            for target in (notices.WINDOWS, notices.LINUX):
-                trees[notices.Graph(role, role, target)] = set(pairs)
-
         manifest = self.root / "crates/vrfkit-ffi/Cargo.toml"
         manifest.write_bytes(manifest.read_bytes() + b"\n")
         self.assertEqual(run("notices", "check")[0], 1)
@@ -167,6 +141,23 @@ class Mismatch(Checkout):
             with self.subTest(role=role), self.assertRaises(notices.NoticeError):
                 notices.check(self.root)
             lock.write_bytes(snapshot)
+
+    def test_generation_requires_every_standalone_workspace(self):
+        for role in notices.STANDALONE:
+            directory = self.root / "crates" / role
+            hidden = directory.rename(self.root / role)
+            try:
+                with self.subTest(role=role), patch.object(notices, "_cargo_tree") as cargo:
+                    self.assertEqual(run("notices", "generate")[0], 1)
+                    cargo.assert_not_called()
+            finally:
+                hidden.rename(directory)
+
+    def test_unused_registry_review_is_rejected(self):
+        review = notices._review(self.root)
+        review.packages["pyo3", "0.0.0"] = next(iter(review.packages.values()))
+        with self.assertRaisesRegex(notices.NoticeError, "stale"):
+            notices._resolution(self.root, review)
 
     def test_ledger_and_text_drift_never_self_approve(self):
         for name in (
@@ -288,11 +279,18 @@ class Distribution(Checkout):
     def test_browser_tar_needs_glue_wasm_and_notices(self):
         members = {f"package/{name}": value for name, value in self.pair.items()}
         members.update({f"package/{name}": b"synthetic" for name in (
-            "vrfkit_wasm.js", "vrfkit_wasm_bg.wasm", "package.json"
+            "vrfkit_wasm.js", "vrfkit_wasm_bg.wasm", "package.json", "THIRD-PARTY-NOTICES.md"
         )})
-        path = self.tar(members)
-        notices.verify_artifact(path, self.root)
-        del members["package/vrfkit_wasm.js"]
-        with self.assertRaises(notices.NoticeError):
-            notices.verify_artifact(self.tar(members), self.root)
+        vendor = "package/vendor/oozextract/LICENSE"
+        members[vendor] = (self.root / "vendor/oozextract/LICENSE").read_bytes()
+        notices.verify_artifact(self.tar(members), self.root)
+        for key in members:
+            incomplete = members.copy()
+            del incomplete[key]
+            with self.subTest(missing=key), self.assertRaises(notices.NoticeError):
+                notices.verify_artifact(self.tar(incomplete), self.root)
+        for changes in ({vendor: b"stale"}, {"package/other/LICENSE": b"duplicate"},
+                        {"package/THIRD-PARTY-NOTICES.md": b""}):
+            with self.subTest(changes=changes), self.assertRaises(notices.NoticeError):
+                notices.verify_artifact(self.tar(members | changes), self.root)
         self.assertFalse((self.root / "package").exists())

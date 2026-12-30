@@ -36,10 +36,11 @@ nested native sources and other copyright files. Retain combined terms
 and exceptions. Use Apache-2.0 where individually selected, including
 legacy dual-license expressions. Preserve the MIT component of Arrow
 array, the shared Arrow notice, each applicable Unicode license and the
-Zstandard wrappers, bindings, native and legacy texts. The Python-only
-packages listed in `review.toml` were checked against crates.io index
-checksums ahead of the separate SDK lock. They enter the inventory only
-when resolved. A matching name alone cannot approve an update.
+Zstandard wrappers, bindings, native and legacy texts. The SDK lock includes
+PyO3 and its build dependencies.
+Keep all five workspace locks present during review and generation.
+Every registry entry must occur in a lock, including target-specific
+dependencies. A matching name alone cannot approve an update.
 
 The Rust 1.86.0 distribution supplies `share/doc/rust/COPYRIGHT-library.html`.
 The rendered `compiler_builtins`, Rand, Unicode identifier and width
@@ -64,7 +65,7 @@ packaging tool.
 1. Finish the locked Cargo resolutions. The root lock covers `vrfkit-wasm`.
    Each of `vrfkit-ffi`, `vrfkit-py`, `vrf-synth-suite` and
    `vrf-resilience-tests` owns a separate lock in its crate directory.
-   A present package must have its manifest **and** lock. The isolated
+   Each package must have its manifest **and** lock. The isolated
    vendor test graph uses `dev/ci/oozextract.lock`. Resolve a moved or new
    dependency explicitly before proceeding.
 2. For every added or changed package review the exact archive as above,
@@ -75,8 +76,9 @@ packaging tool.
    approves new source identities.
 3. From the checkout root run the commands below with Cargo 1.86.0.
    Generation calls `cargo tree --locked` for each target and writes the
-   graph table and root notice as a pair. Review both diffs. The offline
-   check binds every recorded graph to the manifests and lockfiles.
+   graph table and root notice as a pair. Review both diffs. Copy the final
+   root notice to `crates/vrfkit-py/NOTICE.md` before building the wheel.
+   The offline check binds every graph to the manifests and lockfiles.
    `--trees` independently asks Cargo for the current trees.
 
 ```sh
@@ -95,8 +97,10 @@ the complete five-workspace checkout and compares both x64 release graphs.
 
 Use `notices generate --bundle DIR` to stage the already verified pair
 in a new directory. Keep it at the top level of the Windows ZIP, C
-distribution and browser package. Put it under `.dist-info/licenses/`
-in the SDK wheel. Keep the same bytes in every distribution.
+distribution and browser package. The browser archive also carries
+`vendor/oozextract/LICENSE` and `THIRD-PARTY-NOTICES.md`. Put the pair
+under `.dist-info/licenses/` in the SDK wheel. Keep the same bytes in
+every distribution.
 
 ```sh
 python3 -B -S -m vrfkit_tools notices generate --bundle build/legal

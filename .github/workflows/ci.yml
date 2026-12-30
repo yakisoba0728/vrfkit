@@ -474,9 +474,12 @@ jobs:
       - &bridge-deps
         run: python -m pip install --only-binary=":all:" -r dev/ci/python-3.12.txt -r dev/ci/bridge.txt
       - &bridge-install
-        name: Install the tools wheel and the pinned public vrfview consumer
+        name: Build and install the tools wheel outside the adapter directory
+        run: python -B -S dev/ci/bridge.py --install-tools
+      - &bridge-consumer
+        name: Install the pinned public vrfview consumer
         run: >-
-          python -m pip install --no-build-isolation --no-deps .
+          python -m pip install --no-build-isolation --no-deps
           "git+https://github.com/yakisoba0728/vrfview.git@e1359b63d851858e70c50cac4d01bf58a23dbc8b"
       - run: python -m pip check
       - run: python -B -S dev/ci/bridge.py
@@ -498,6 +501,7 @@ jobs:
       - *rust-cache
       - *bridge-deps
       - *bridge-install
+      - *bridge-consumer
       - run: python -m pip check
       - run: python -B -S dev/ci/bridge.py
       - run: cargo +1.86.0 build --locked --release -p vrfkit --bin vrfkit
