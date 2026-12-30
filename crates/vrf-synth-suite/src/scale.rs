@@ -5,7 +5,7 @@
 mod projection;
 mod verify;
 
-use crate::scene::{GAME, MONEY, OWNER, Scene, TEAM, body, movement_call, player, word};
+use crate::scene::{GAME, OWNER, Scene, TEAM, body, movement_call, player, word};
 pub use projection::{check_gameplay, check_viewer};
 use serde::Serialize;
 pub use verify::witness;
@@ -46,13 +46,7 @@ fn match_roster(t: u32) -> Scene {
     scene.path(43, team.outer, leaf);
     scene.team_report(t, 10, 43);
     scene.extend_group(TEAM, &[(20, "Wins", 1645329855), (21, "Points", 438473869)]);
-    scene.extend_group(
-        MONEY,
-        &[
-            (3, "StartOfRoundMoney", 920301311),
-            (4, "TotalMoneyGranted", 3974878511),
-        ],
-    );
+    scene.declare_money_totals();
     scene.extend_group(
         GAME,
         &[

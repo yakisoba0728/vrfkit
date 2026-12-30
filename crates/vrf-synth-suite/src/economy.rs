@@ -65,7 +65,7 @@ impl Scene {
         self.inventory_schema();
         for p in 0..players {
             self.spawn_items(p, 700, 750, 2);
-            self.loadout(1300, p, shield && p == 0);
+            self.loadout(1300, p, shield);
         }
     }
 
@@ -115,6 +115,40 @@ impl Scene {
         }
         self.close(3100, 700);
     }
+
+    pub fn round_balances(&mut self) {
+        self.declare_money_totals();
+        for (time, slot, balance) in [
+            (1150, 0, 800),
+            (1150, 1, 900),
+            (5000, 0, 3800),
+            (6000, 0, 800),
+            (6000, 1, 800),
+        ] {
+            self.money(time, slot, balance);
+        }
+        // A grant and the next buy's starting balance arrive separately.
+        self.component(
+            10500,
+            20,
+            600,
+            11,
+            true,
+            layout(&[(3, word(0)), (4, word(5000))]),
+        );
+        self.component(11150, 20, 600, 11, true, layout(&[(3, word(5000))]));
+        self.money(11150, 0, 5000);
+    }
+
+    pub fn declare_money_totals(&mut self) {
+        self.extend_group(
+            MONEY,
+            &[
+                (3, "StartOfRoundMoney", 920301311),
+                (4, "TotalMoneyGranted", 3974878511),
+            ],
+        );
+    }
     pub fn rewards(&mut self) {
         let info = crate::scene::OWNER;
         self.declare(
@@ -149,13 +183,6 @@ impl Scene {
                 (202, "TotalAcquiredUltimatePoints", 256783480),
             ],
         );
-        self.extend_group(
-            MONEY,
-            &[
-                (3, "StartOfRoundMoney", 920301311),
-                (4, "TotalMoneyGranted", 3974878511),
-            ],
-        );
         for actor in [8, 20] {
             self.props(800, actor, vec![(11, guid(4))]);
         }
@@ -174,14 +201,5 @@ impl Scene {
         for (ms, held, acquired) in [(1200, 2, 2), (4000, 3, 3), (6000, 0, 3), (8000, 1, 4)] {
             self.props(ms, 20, vec![(201, word(held)), (202, word(acquired))]);
         }
-        self.component(
-            10500,
-            20,
-            600,
-            11,
-            true,
-            layout(&[(3, word(0)), (4, word(5000))]),
-        );
-        self.component(11150, 20, 600, 11, true, layout(&[(3, word(5000))]));
     }
 }

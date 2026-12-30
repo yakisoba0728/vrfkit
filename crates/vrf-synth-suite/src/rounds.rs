@@ -249,10 +249,11 @@ impl Scene {
             }
             let reason = match case {
                 "award" => 5,
+                "s4" if i == 0 => 0,
                 _ if spike && i == 0 => 1,
                 _ => 3,
             };
-            self.result(post, index, attack, !attack, reason);
+            self.result(post, index, attack, case == "s4" || !attack, reason);
             if matches!(case, "s8" | "conflict") {
                 self.result(post + 1, index, attack, case == "conflict", reason);
             }

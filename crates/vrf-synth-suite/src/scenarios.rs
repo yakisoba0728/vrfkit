@@ -139,20 +139,12 @@ impl Scene {
         ]);
     }
     pub fn armor(&mut self, rival: bool) {
-        self.weapons(if rival { 1 } else { 2 }, true);
+        let equipped = if rival { 1 } else { 2 };
+        self.weapons(equipped, true);
         if !rival {
             self.transfer();
             self.rewards();
-        }
-        for (ms, slot, balance) in [
-            (1150, 0, 800),
-            (1150, 1, 900),
-            (5000, 0, 3800),
-            (6000, 0, 800),
-            (6000, 1, 800),
-            (11150, 0, 5000),
-        ] {
-            self.money(ms, slot, balance);
+            self.round_balances();
         }
         let armor = "/Game/Gear/PlasmaArmor/PlasmaArmorItem.PlasmaArmorItem_C";
         let section =
@@ -187,8 +179,11 @@ impl Scene {
             2,
             &[(0, "NewLife", 483411744), (1, "bNewAlive", 3653658445)],
         );
-        self.open(700, 704, 17);
-        self.props(750, 704, vec![(11, guid(40))]);
+        for slot in 0..equipped {
+            let item = 704 + 6 * slot;
+            self.open(700, item, 17);
+            self.props(750, item, vec![(11, guid(body(slot)))]);
+        }
         for (ms, pool) in [(1400, 50f64), (3750, 47.)] {
             self.props(ms, 704, vec![(15, uint(pool.to_bits(), 64))]);
         }

@@ -87,8 +87,9 @@ def participants(case, report, rows):
             offense = team == attack
             body = 40 + 2 * slot if slot < active else None
             played = case != "award"
+            won = offense if case == "s4" and i == 0 else not offense
             expected.append((i, 20 + 2 * slot, team, "attacker" if offense else "defender",
-                             body, not offense, played, not offense if played else None))
+                             body, won, played, won if played else None))
     actual = [tuple(row[k] for k in keys) for row in table.to_pylist()]
     require(actual == expected, "player-round role or membership")
 
