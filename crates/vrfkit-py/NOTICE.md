@@ -156,103 +156,115 @@ The root tree includes the Wasm member. The vendor-test lock is for the isolated
 | gzip | vrfkit | x86_64-unknown-linux-gnu | vrfview-gzip |
 | portable | vrfkit | wasm32-unknown-unknown | core |
 | browser | vrfkit-wasm | wasm32-unknown-unknown | vrfview-browser |
+| ffi-win | vrfkit-ffi | x86_64-pc-windows-msvc | vrfview-gzip |
+| ffi-linux | vrfkit-ffi | x86_64-unknown-linux-gnu | vrfview-gzip |
+| py-win | vrfkit-py | x86_64-pc-windows-msvc | vrfview-gzip |
+| py-linux | vrfkit-py | x86_64-unknown-linux-gnu | vrfview-gzip |
 
 | Package | Version | Declared | Selected | Locks | Targets | Texts |
 | --- | --- | --- | --- | --- | --- | --- |
-| adler2 | 2.0.1 | 0BSD OR MIT OR Apache-2.0 | Apache-2.0 | root | win, linux, gzip | - |
-| ahash | 0.8.17 | MIT OR Apache-2.0 | Apache-2.0 | root | win, linux | - |
-| android_system_properties | 0.1.7 | MIT OR Apache-2.0 | Apache-2.0 | root | - | - |
-| arrow-array | 59.1.0 | Apache-2.0 AND MIT | Apache-2.0 AND MIT | root | win, linux | arrow-notice, arrow-chronoutil |
-| arrow-buffer | 59.1.0 | Apache-2.0 | Apache-2.0 | root | win, linux | arrow-notice |
-| arrow-data | 59.1.0 | Apache-2.0 | Apache-2.0 | root | win, linux | arrow-notice |
-| arrow-ipc | 59.1.0 | Apache-2.0 | Apache-2.0 | root | win, linux | arrow-notice |
-| arrow-schema | 59.1.0 | Apache-2.0 | Apache-2.0 | root | win, linux | arrow-notice |
-| arrow-select | 59.1.0 | Apache-2.0 | Apache-2.0 | root | win, linux | arrow-notice |
-| autocfg | 1.5.2 | Apache-2.0 OR MIT | Apache-2.0 | root | win, linux | - |
-| base64 | 0.22.1 | MIT OR Apache-2.0 | Apache-2.0 | root | win, linux | - |
-| bitflags | 2.13.3 | MIT OR Apache-2.0 | Apache-2.0 | root | win, linux | - |
-| bumpalo | 3.20.4 | MIT OR Apache-2.0 | Apache-2.0 | root | browser | - |
-| bytemuck | 1.25.2 | Zlib OR Apache-2.0 OR MIT | Apache-2.0 | root, vendor-test | win, linux, core, view, gzip, portable, browser | - |
-| bytes | 1.12.2 | MIT | MIT | root | win, linux | bytes |
-| cc | 1.16.0 | MIT OR Apache-2.0 | Apache-2.0 | root | win, linux | - |
-| cfg-if | 1.0.5 | MIT OR Apache-2.0 | Apache-2.0 | root | win, linux, gzip, browser | - |
-| chrono | 0.4.46 | MIT OR Apache-2.0 | Apache-2.0 | root | win, linux | - |
+| adler2 | 2.0.1 | 0BSD OR MIT OR Apache-2.0 | Apache-2.0 | root, vrfkit-ffi, vrfkit-py, vrf-synth-suite, vrf-resilience-tests | win, linux, gzip, ffi-win, ffi-linux, py-win, py-linux | - |
+| ahash | 0.8.17 | MIT OR Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | win, linux | - |
+| android_system_properties | 0.1.7 | MIT OR Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | - | - |
+| arrow-array | 59.1.0 | Apache-2.0 AND MIT | Apache-2.0 AND MIT | root, vrf-synth-suite, vrf-resilience-tests | win, linux | arrow-notice, arrow-chronoutil |
+| arrow-buffer | 59.1.0 | Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | win, linux | arrow-notice |
+| arrow-data | 59.1.0 | Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | win, linux | arrow-notice |
+| arrow-ipc | 59.1.0 | Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | win, linux | arrow-notice |
+| arrow-schema | 59.1.0 | Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | win, linux | arrow-notice |
+| arrow-select | 59.1.0 | Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | win, linux | arrow-notice |
+| autocfg | 1.5.2 | Apache-2.0 OR MIT | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | win, linux | - |
+| base64 | 0.22.1 | MIT OR Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | win, linux | - |
+| bitflags | 2.13.3 | MIT OR Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | win, linux | - |
+| bumpalo | 3.20.4 | MIT OR Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | browser | - |
+| bytemuck | 1.25.2 | Zlib OR Apache-2.0 OR MIT | Apache-2.0 | root, vendor-test, vrfkit-ffi, vrfkit-py, vrf-synth-suite, vrf-resilience-tests | win, linux, core, view, gzip, portable, browser, ffi-win, ffi-linux, py-win, py-linux | - |
+| bytes | 1.12.2 | MIT | MIT | root, vrf-synth-suite, vrf-resilience-tests | win, linux | bytes |
+| cc | 1.16.0 | MIT OR Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | win, linux | - |
+| cfg-if | 1.0.5 | MIT OR Apache-2.0 | Apache-2.0 | root, vrfkit-ffi, vrfkit-py, vrf-synth-suite, vrf-resilience-tests | win, linux, gzip, browser, ffi-win, ffi-linux, py-win, py-linux | - |
+| chrono | 0.4.46 | MIT OR Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | win, linux | - |
 | cityhasher | 0.1.0 | MIT OR Apache-2.0 | Apache-2.0 | root | - | - |
-| const-random | 0.1.20 | MIT OR Apache-2.0 | Apache-2.0 | root | - | - |
-| const-random-macro | 0.1.18 | MIT OR Apache-2.0 | Apache-2.0 | root | - | - |
-| core-foundation-sys | 0.8.7 | MIT OR Apache-2.0 | Apache-2.0 | root | - | - |
-| crc32fast | 1.5.6 | MIT OR Apache-2.0 | Apache-2.0 | root | win, linux, gzip | - |
-| crunchy | 0.2.4 | MIT | MIT | root | - | crunchy |
-| find-msvc-tools | 0.1.18 | MIT OR Apache-2.0 | Apache-2.0 | root | win, linux | - |
-| flatbuffers | 25.12.19 | Apache-2.0 | Apache-2.0 | root | win, linux | - |
-| flate2 | 1.2.0 | MIT OR Apache-2.0 | Apache-2.0 | root | win, linux, gzip | - |
-| futures-core | 0.3.34 | MIT OR Apache-2.0 | Apache-2.0 | root | - | - |
-| futures-task | 0.3.34 | MIT OR Apache-2.0 | Apache-2.0 | root | - | - |
-| futures-util | 0.3.34 | MIT OR Apache-2.0 | Apache-2.0 | root | - | - |
-| getrandom | 0.4.4 | MIT OR Apache-2.0 | Apache-2.0 | root | win, linux | - |
-| half | 2.7.1 | MIT OR Apache-2.0 | Apache-2.0 | root | win, linux | - |
-| hashbrown | 0.17.2 | MIT OR Apache-2.0 | Apache-2.0 | root | win, linux | - |
-| iana-time-zone | 0.1.65 | MIT OR Apache-2.0 | Apache-2.0 | root | linux | - |
-| iana-time-zone-haiku | 0.1.2 | MIT OR Apache-2.0 | Apache-2.0 | root | - | - |
-| itoa | 1.0.19 | MIT OR Apache-2.0 | Apache-2.0 | root | win, linux, view, gzip, browser | - |
-| jobserver | 0.1.36 | MIT OR Apache-2.0 | Apache-2.0 | root | win, linux | - |
-| js-sys | 0.3.103 | MIT OR Apache-2.0 | Apache-2.0 | root | browser | - |
-| libc | 0.2.192 | MIT OR Apache-2.0 | Apache-2.0 | root | win, linux | - |
-| libm | 0.2.16 | MIT | MIT | root | win, linux | libm |
-| log | 0.4.35 | MIT OR Apache-2.0 | Apache-2.0 | root, vendor-test | win, linux, core, view, gzip, portable, browser | - |
-| memchr | 2.8.4 | Unlicense OR MIT | MIT | root | win, linux, view, gzip, browser | memchr |
-| miniz_oxide | 0.9.1 | MIT OR Zlib OR Apache-2.0 | MIT | root | win, linux, gzip | miniz |
-| num-bigint | 0.4.8 | MIT OR Apache-2.0 | Apache-2.0 | root | win, linux | - |
-| num-complex | 0.4.6 | MIT OR Apache-2.0 | Apache-2.0 | root | win, linux | - |
-| num-integer | 0.1.47 | MIT OR Apache-2.0 | Apache-2.0 | root | win, linux | - |
-| num-traits | 0.2.19 | MIT OR Apache-2.0 | Apache-2.0 | root | win, linux | - |
-| once_cell | 1.21.4 | MIT OR Apache-2.0 | Apache-2.0 | root | win, linux, browser | - |
-| parquet | 59.1.0 | Apache-2.0 | Apache-2.0 | root | win, linux | arrow-notice |
-| paste | 1.0.15 | MIT OR Apache-2.0 | Apache-2.0 | root | win, linux | - |
-| pin-project-lite | 0.2.19 | Apache-2.0 OR MIT | Apache-2.0 | root | - | - |
-| pkg-config | 0.3.34 | MIT OR Apache-2.0 | Apache-2.0 | root | win, linux | - |
-| proc-macro2 | 1.0.113 | MIT OR Apache-2.0 | Apache-2.0 | root | win, linux, core, view, gzip, portable, browser | - |
-| quote | 1.0.47 | MIT OR Apache-2.0 | Apache-2.0 | root | win, linux, core, view, gzip, portable, browser | - |
-| r-efi | 7.2.0 | MIT OR Apache-2.0 OR LGPL-2.1-or-later | Apache-2.0 | root | - | - |
-| rustc_version | 0.4.1 | MIT OR Apache-2.0 | Apache-2.0 | root | win, linux | - |
-| rustversion | 1.0.23 | MIT OR Apache-2.0 | Apache-2.0 | root | browser | - |
-| safe_arch | 0.7.4 | Zlib OR Apache-2.0 OR MIT | Apache-2.0 | root, vendor-test | win, linux, core, view, gzip, portable, browser | - |
-| semver | 1.0.28 | MIT OR Apache-2.0 | Apache-2.0 | root | win, linux | - |
-| seq-macro | 0.3.6 | MIT OR Apache-2.0 | Apache-2.0 | root | win, linux | - |
-| serde | 1.0.230 | MIT OR Apache-2.0 | Apache-2.0 | root | win, linux, view, gzip, browser | - |
-| serde_core | 1.0.230 | MIT OR Apache-2.0 | Apache-2.0 | root | win, linux, view, gzip, browser | - |
-| serde_derive | 1.0.230 | MIT OR Apache-2.0 | Apache-2.0 | root | win, linux, view, gzip, browser | - |
-| serde_json | 1.0.157 | MIT OR Apache-2.0 | Apache-2.0 | root | win, linux, view, gzip, browser | - |
-| shlex | 2.0.1 | MIT OR Apache-2.0 | Apache-2.0 | root | win, linux | - |
-| simd-adler32 | 0.3.10 | MIT | MIT | root | win, linux, gzip | simd-adler32 |
-| slab | 0.4.12 | MIT | MIT | root | - | slab |
-| smallvec | 1.16.7 | MIT OR Apache-2.0 | Apache-2.0 | root | win, linux, core, view, gzip, portable, browser | - |
+| const-random | 0.1.20 | MIT OR Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | - | - |
+| const-random-macro | 0.1.18 | MIT OR Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | - | - |
+| core-foundation-sys | 0.8.7 | MIT OR Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | - | - |
+| crc32fast | 1.5.6 | MIT OR Apache-2.0 | Apache-2.0 | root, vrfkit-ffi, vrfkit-py, vrf-synth-suite, vrf-resilience-tests | win, linux, gzip, ffi-win, ffi-linux, py-win, py-linux | - |
+| crunchy | 0.2.4 | MIT | MIT | root, vrf-synth-suite, vrf-resilience-tests | - | crunchy |
+| find-msvc-tools | 0.1.18 | MIT OR Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | win, linux | - |
+| flatbuffers | 25.12.19 | Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | win, linux | - |
+| flate2 | 1.2.0 | MIT OR Apache-2.0 | Apache-2.0 | root, vrfkit-ffi, vrfkit-py, vrf-synth-suite, vrf-resilience-tests | win, linux, gzip, ffi-win, ffi-linux, py-win, py-linux | - |
+| futures-core | 0.3.34 | MIT OR Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | - | - |
+| futures-task | 0.3.34 | MIT OR Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | - | - |
+| futures-util | 0.3.34 | MIT OR Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | - | - |
+| getrandom | 0.4.4 | MIT OR Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | win, linux | - |
+| half | 2.7.1 | MIT OR Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | win, linux | - |
+| hashbrown | 0.17.2 | MIT OR Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | win, linux | - |
+| heck | 0.5.0 | MIT OR Apache-2.0 | Apache-2.0 | vrfkit-py | py-win, py-linux | - |
+| iana-time-zone | 0.1.65 | MIT OR Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | linux | - |
+| iana-time-zone-haiku | 0.1.2 | MIT OR Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | - | - |
+| itoa | 1.0.19 | MIT OR Apache-2.0 | Apache-2.0 | root, vrfkit-ffi, vrfkit-py, vrf-synth-suite, vrf-resilience-tests | win, linux, view, gzip, browser, ffi-win, ffi-linux, py-win, py-linux | - |
+| jobserver | 0.1.36 | MIT OR Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | win, linux | - |
+| js-sys | 0.3.103 | MIT OR Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | browser | - |
+| libc | 0.2.192 | MIT OR Apache-2.0 | Apache-2.0 | root, vrfkit-py, vrf-synth-suite, vrf-resilience-tests | win, linux, py-win, py-linux | - |
+| libm | 0.2.16 | MIT | MIT | root, vrf-synth-suite, vrf-resilience-tests | win, linux | libm |
+| log | 0.4.35 | MIT OR Apache-2.0 | Apache-2.0 | root, vendor-test, vrfkit-ffi, vrfkit-py, vrf-synth-suite, vrf-resilience-tests | win, linux, core, view, gzip, portable, browser, ffi-win, ffi-linux, py-win, py-linux | - |
+| memchr | 2.8.4 | Unlicense OR MIT | MIT | root, vrfkit-ffi, vrfkit-py, vrf-synth-suite, vrf-resilience-tests | win, linux, view, gzip, browser, ffi-win, ffi-linux, py-win, py-linux | memchr |
+| miniz_oxide | 0.9.1 | MIT OR Zlib OR Apache-2.0 | MIT | root, vrfkit-ffi, vrfkit-py, vrf-synth-suite, vrf-resilience-tests | win, linux, gzip, ffi-win, ffi-linux, py-win, py-linux | miniz |
+| num-bigint | 0.4.8 | MIT OR Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | win, linux | - |
+| num-complex | 0.4.6 | MIT OR Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | win, linux | - |
+| num-integer | 0.1.47 | MIT OR Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | win, linux | - |
+| num-traits | 0.2.19 | MIT OR Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | win, linux | - |
+| once_cell | 1.21.4 | MIT OR Apache-2.0 | Apache-2.0 | root, vrfkit-py, vrf-synth-suite, vrf-resilience-tests | win, linux, browser, py-win, py-linux | - |
+| parquet | 59.1.0 | Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | win, linux | arrow-notice |
+| paste | 1.0.15 | MIT OR Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | win, linux | - |
+| pin-project-lite | 0.2.19 | Apache-2.0 OR MIT | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | - | - |
+| pkg-config | 0.3.34 | MIT OR Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | win, linux | - |
+| portable-atomic | 1.15.0 | Apache-2.0 OR MIT | Apache-2.0 | vrfkit-py | - | - |
+| proc-macro2 | 1.0.113 | MIT OR Apache-2.0 | Apache-2.0 | root, vrfkit-ffi, vrfkit-py, vrf-synth-suite, vrf-resilience-tests | win, linux, core, view, gzip, portable, browser, ffi-win, ffi-linux, py-win, py-linux | - |
+| pyo3 | 0.29.3 | MIT OR Apache-2.0 | Apache-2.0 | vrfkit-py | py-win, py-linux | - |
+| pyo3-build-config | 0.29.3 | MIT OR Apache-2.0 | Apache-2.0 | vrfkit-py | py-win, py-linux | - |
+| pyo3-ffi | 0.29.3 | MIT OR Apache-2.0 | Apache-2.0 | vrfkit-py | py-win, py-linux | - |
+| pyo3-macros | 0.29.3 | MIT OR Apache-2.0 | Apache-2.0 | vrfkit-py | py-win, py-linux | - |
+| pyo3-macros-backend | 0.29.3 | MIT OR Apache-2.0 | Apache-2.0 | vrfkit-py | py-win, py-linux | - |
+| quote | 1.0.47 | MIT OR Apache-2.0 | Apache-2.0 | root, vrfkit-ffi, vrfkit-py, vrf-synth-suite, vrf-resilience-tests | win, linux, core, view, gzip, portable, browser, ffi-win, ffi-linux, py-win, py-linux | - |
+| r-efi | 7.2.0 | MIT OR Apache-2.0 OR LGPL-2.1-or-later | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | - | - |
+| rustc_version | 0.4.1 | MIT OR Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | win, linux | - |
+| rustversion | 1.0.23 | MIT OR Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | browser | - |
+| safe_arch | 0.7.4 | Zlib OR Apache-2.0 OR MIT | Apache-2.0 | root, vendor-test, vrfkit-ffi, vrfkit-py, vrf-synth-suite, vrf-resilience-tests | win, linux, core, view, gzip, portable, browser, ffi-win, ffi-linux, py-win, py-linux | - |
+| semver | 1.0.28 | MIT OR Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | win, linux | - |
+| seq-macro | 0.3.6 | MIT OR Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | win, linux | - |
+| serde | 1.0.230 | MIT OR Apache-2.0 | Apache-2.0 | root, vrfkit-ffi, vrfkit-py, vrf-synth-suite, vrf-resilience-tests | win, linux, view, gzip, browser, ffi-win, ffi-linux, py-win, py-linux | - |
+| serde_core | 1.0.230 | MIT OR Apache-2.0 | Apache-2.0 | root, vrfkit-ffi, vrfkit-py, vrf-synth-suite, vrf-resilience-tests | win, linux, view, gzip, browser, ffi-win, ffi-linux, py-win, py-linux | - |
+| serde_derive | 1.0.230 | MIT OR Apache-2.0 | Apache-2.0 | root, vrfkit-ffi, vrfkit-py, vrf-synth-suite, vrf-resilience-tests | win, linux, view, gzip, browser, ffi-win, ffi-linux, py-win, py-linux | - |
+| serde_json | 1.0.157 | MIT OR Apache-2.0 | Apache-2.0 | root, vrfkit-ffi, vrfkit-py, vrf-synth-suite, vrf-resilience-tests | win, linux, view, gzip, browser, ffi-win, ffi-linux, py-win, py-linux | - |
+| shlex | 2.0.1 | MIT OR Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | win, linux | - |
+| simd-adler32 | 0.3.10 | MIT | MIT | root, vrfkit-ffi, vrfkit-py, vrf-synth-suite, vrf-resilience-tests | win, linux, gzip, ffi-win, ffi-linux, py-win, py-linux | simd-adler32 |
+| slab | 0.4.12 | MIT | MIT | root, vrf-synth-suite, vrf-resilience-tests | - | slab |
+| smallvec | 1.16.7 | MIT OR Apache-2.0 | Apache-2.0 | root, vrfkit-ffi, vrfkit-py, vrf-synth-suite, vrf-resilience-tests | win, linux, core, view, gzip, portable, browser, ffi-win, ffi-linux, py-win, py-linux | - |
 | snap | 1.1.2 | BSD-3-Clause | BSD-3-Clause | root | - | snap |
-| syn | 2.0.119 | MIT OR Apache-2.0 | Apache-2.0 | root | win, linux, browser | - |
-| syn | 3.0.12 | MIT OR Apache-2.0 | Apache-2.0 | root | win, linux, core, view, gzip, portable, browser | - |
-| thiserror | 2.0.27 | MIT OR Apache-2.0 | Apache-2.0 | root | win, linux, core, view, gzip, portable, browser | - |
-| thiserror-impl | 2.0.27 | MIT OR Apache-2.0 | Apache-2.0 | root | win, linux, core, view, gzip, portable, browser | - |
-| tiny-keccak | 2.0.2 | CC0-1.0 | CC0-1.0 | root | - | tiny-keccak |
-| twox-hash | 2.1.5 | MIT | MIT | root | win, linux | twox-hash |
-| unicode-ident | 1.0.27 | (MIT OR Apache-2.0) AND Unicode-3.0 | Apache-2.0 AND Unicode-3.0 | root | win, linux, core, view, gzip, portable, browser | unicode-ident |
-| version_check | 0.9.5 | MIT/Apache-2.0 | Apache-2.0 | root | win, linux | - |
-| wasm-bindgen | 0.2.126 | MIT OR Apache-2.0 | Apache-2.0 | root | browser | - |
-| wasm-bindgen-macro | 0.2.126 | MIT OR Apache-2.0 | Apache-2.0 | root | browser | - |
-| wasm-bindgen-macro-support | 0.2.126 | MIT OR Apache-2.0 | Apache-2.0 | root | browser | - |
-| wasm-bindgen-shared | 0.2.126 | MIT OR Apache-2.0 | Apache-2.0 | root | browser | - |
-| wide | 0.7.33 | Zlib OR Apache-2.0 OR MIT | Zlib | root, vendor-test | win, linux, core, view, gzip, portable, browser | wide |
-| windows-core | 0.62.2 | MIT OR Apache-2.0 | Apache-2.0 | root | - | - |
-| windows-implement | 0.60.2 | MIT OR Apache-2.0 | Apache-2.0 | root | - | - |
-| windows-interface | 0.59.3 | MIT OR Apache-2.0 | Apache-2.0 | root | - | - |
-| windows-link | 0.2.1 | MIT OR Apache-2.0 | Apache-2.0 | root | win | - |
-| windows-result | 0.4.1 | MIT OR Apache-2.0 | Apache-2.0 | root | - | - |
-| windows-strings | 0.5.1 | MIT OR Apache-2.0 | Apache-2.0 | root | - | - |
-| zerocopy | 0.8.66 | BSD-2-Clause OR Apache-2.0 OR MIT | Apache-2.0 | root | win, linux | - |
-| zerocopy-derive | 0.8.66 | BSD-2-Clause OR Apache-2.0 OR MIT | Apache-2.0 | root | win, linux | - |
-| zmij | 1.0.23 | MIT | MIT | root | win, linux, view, gzip, browser | zmij |
-| zstd | 0.13.6 | BSD-3-Clause | BSD-3-Clause | root | win, linux | zstd-rs |
-| zstd-safe | 7.4.2 | BSD-3-Clause | BSD-3-Clause | root | win, linux | zstd-rs |
-| zstd-sys | 2.2.1+zstd.1.6.0 | BSD-3-Clause AND BSD-2-Clause | BSD-3-Clause AND BSD-2-Clause | root | win, linux | zstd-rs, zstd-legacy, zstd-bindings, zstd-native |
+| syn | 2.0.119 | MIT OR Apache-2.0 | Apache-2.0 | root, vrfkit-py, vrf-synth-suite, vrf-resilience-tests | win, linux, browser, py-win, py-linux | - |
+| syn | 3.0.12 | MIT OR Apache-2.0 | Apache-2.0 | root, vrfkit-ffi, vrfkit-py, vrf-synth-suite, vrf-resilience-tests | win, linux, core, view, gzip, portable, browser, ffi-win, ffi-linux, py-win, py-linux | - |
+| target-lexicon | 0.13.6 | Apache-2.0 WITH LLVM-exception | Apache-2.0 WITH LLVM-exception | vrfkit-py | py-win, py-linux | llvm-exception |
+| thiserror | 2.0.27 | MIT OR Apache-2.0 | Apache-2.0 | root, vrfkit-ffi, vrfkit-py, vrf-synth-suite, vrf-resilience-tests | win, linux, core, view, gzip, portable, browser, ffi-win, ffi-linux, py-win, py-linux | - |
+| thiserror-impl | 2.0.27 | MIT OR Apache-2.0 | Apache-2.0 | root, vrfkit-ffi, vrfkit-py, vrf-synth-suite, vrf-resilience-tests | win, linux, core, view, gzip, portable, browser, ffi-win, ffi-linux, py-win, py-linux | - |
+| tiny-keccak | 2.0.2 | CC0-1.0 | CC0-1.0 | root, vrf-synth-suite, vrf-resilience-tests | - | tiny-keccak |
+| twox-hash | 2.1.5 | MIT | MIT | root, vrf-synth-suite, vrf-resilience-tests | win, linux | twox-hash |
+| unicode-ident | 1.0.27 | (MIT OR Apache-2.0) AND Unicode-3.0 | Apache-2.0 AND Unicode-3.0 | root, vrfkit-ffi, vrfkit-py, vrf-synth-suite, vrf-resilience-tests | win, linux, core, view, gzip, portable, browser, ffi-win, ffi-linux, py-win, py-linux | unicode-ident |
+| version_check | 0.9.5 | MIT/Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | win, linux | - |
+| wasm-bindgen | 0.2.126 | MIT OR Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | browser | - |
+| wasm-bindgen-macro | 0.2.126 | MIT OR Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | browser | - |
+| wasm-bindgen-macro-support | 0.2.126 | MIT OR Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | browser | - |
+| wasm-bindgen-shared | 0.2.126 | MIT OR Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | browser | - |
+| wide | 0.7.33 | Zlib OR Apache-2.0 OR MIT | Zlib | root, vendor-test, vrfkit-ffi, vrfkit-py, vrf-synth-suite, vrf-resilience-tests | win, linux, core, view, gzip, portable, browser, ffi-win, ffi-linux, py-win, py-linux | wide |
+| windows-core | 0.62.2 | MIT OR Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | - | - |
+| windows-implement | 0.60.2 | MIT OR Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | - | - |
+| windows-interface | 0.59.3 | MIT OR Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | - | - |
+| windows-link | 0.2.1 | MIT OR Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | win | - |
+| windows-result | 0.4.1 | MIT OR Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | - | - |
+| windows-strings | 0.5.1 | MIT OR Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | - | - |
+| zerocopy | 0.8.66 | BSD-2-Clause OR Apache-2.0 OR MIT | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | win, linux | - |
+| zerocopy-derive | 0.8.66 | BSD-2-Clause OR Apache-2.0 OR MIT | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | win, linux | - |
+| zmij | 1.0.23 | MIT | MIT | root, vrfkit-ffi, vrfkit-py, vrf-synth-suite, vrf-resilience-tests | win, linux, view, gzip, browser, ffi-win, ffi-linux, py-win, py-linux | zmij |
+| zstd | 0.13.6 | BSD-3-Clause | BSD-3-Clause | root, vrf-synth-suite, vrf-resilience-tests | win, linux | zstd-rs |
+| zstd-safe | 7.4.2 | BSD-3-Clause | BSD-3-Clause | root, vrf-synth-suite, vrf-resilience-tests | win, linux | zstd-rs |
+| zstd-sys | 2.2.1+zstd.1.6.0 | BSD-3-Clause AND BSD-2-Clause | BSD-3-Clause AND BSD-2-Clause | root, vrf-synth-suite, vrf-resilience-tests | win, linux | zstd-rs, zstd-legacy, zstd-bindings, zstd-native |
 
 ## Additional license texts and acknowledgments
 
@@ -647,6 +659,26 @@ have been licensed under extremely permissive terms.
 ------------------------------------------------------------------------------
 
 Copyright notices are retained in src/* files where relevant.
+```
+
+### llvm-exception / Rust 1.86.0 / licenses/LLVM-exception.txt for target-lexicon
+
+```text
+---- LLVM Exceptions to the Apache 2.0 License ----
+
+   As an exception, if, as a result of your compiling your source code, portions
+   of this Software are embedded into an Object form of such source code, you
+   may redistribute such embedded portions in such Object form without complying
+   with the conditions of Sections 4(a), 4(b) and 4(d) of the License.
+
+   In addition, if you combine or link compiled forms of this Software with
+   software that is licensed under the GPLv2 ("Combined Software") and if a
+   court of competent jurisdiction determines that the patent provision (Section
+   3), the indemnity provision (Section 9) or other Section of the License
+   conflicts with the conditions of the GPLv2, you may retroactively and
+   prospectively choose to deem waived or otherwise exclude such Section(s) of
+   the License, but only in their entirety and only with respect to the Combined
+   Software.
 ```
 
 ### memchr / memchr 2.8.4 / LICENSE-MIT
