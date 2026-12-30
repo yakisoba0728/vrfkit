@@ -27,6 +27,7 @@
 
 #[cfg(feature = "browser")]
 pub mod browser;
+mod comparison;
 mod counters;
 mod diagnostics;
 mod event;
@@ -41,6 +42,10 @@ mod stream;
 mod summary;
 mod walk;
 
+pub use comparison::{
+    ActorListComparator, ActorListComparison, ActorListHistory, ActorListState,
+    CheckpointComparator, CheckpointComparison, ComparisonError,
+};
 pub use counters::{DecodeStats, PlayerIdentity, SchemaStats};
 pub use diagnostics::{
     FailureAggregate, FailureCell, FailureKey, FailureSample, MAX_FAILURE_CELLS,
