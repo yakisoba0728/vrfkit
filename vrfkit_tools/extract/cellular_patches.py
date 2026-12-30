@@ -9,6 +9,7 @@ from ..parquet.inventory_slots import BUILDS
 from ..parquet.movement_evidence import Actors
 from ..parquet.parameters import witness
 from ..parquet.patch_components import ACTOR_COLUMNS
+from ..parquet.reader import FieldScan
 from ..parquet.replication_schema import main_declarations
 from ..wire import COORDINATE_COLUMNS, WireError
 from . import _gameplay_effects
@@ -82,13 +83,17 @@ def build(source: Export) -> Report:
     registry, declared = source.registry(), main_declarations(source.info)
     actors = Actors(row for _, row in source.records("actors", ACTOR_COLUMNS, text=("event", "class_path")))
     reports = {key: [] for key in ("grids", "pulses", "footsteps")}
+    scan = FieldScan(source)
+    effects = None
+    if any(row["class_path"] in cellular_grid.SLOTS for row in actors.opens.values()):
+        effects = scan.defer({name for _, name in _gameplay_effects.LABELS})
     for saved in (False, True):
-        for kind, run in cellular_stream.groups(source, registry, saved):
+        for kind, run in cellular_stream.groups(source, registry, saved, scan=scan):
             reports[kind].append(_record(kind, run, saved, source.build, declared, actors, registry))
     activity = Activity(reports)
     nested, causes, effect_errors = {}, [], {}
     if activity.patches:
-        report = nested["effects"] = _gameplay_effects.build(source)
+        report = nested["effects"] = _gameplay_effects.build(source, main_fields=effects, main_registry=registry)
         effect_errors = report.metadata["rejection_reasons"]
         causes = list(activity.causers(report.streams["windows"], actors))
     activity.compare(source)

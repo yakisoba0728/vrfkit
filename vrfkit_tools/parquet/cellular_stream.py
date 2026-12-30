@@ -104,24 +104,35 @@ def _heads(ids):
 
     def choose(batch):
         inferred = pc.and_kleene(cache(batch), pc.equal(batch["compatible_checksum"], ARGS[0][1]))
-        asset = pc.or_kleene(pc.is_in(batch["value_i64"], value_set=typed), pc.is_in(batch["raw_bits"], value_set=data))
-        return pc.and_kleene(pc.or_kleene(labels(batch), inferred), asset)
+        possible = pc.or_kleene(labels(batch), inferred)
+        # Raw values include unrelated variable-length payloads. Probe those
+        # bytes only on possible heads, still accepting either kind of witness.
+        indices = pc.indices_nonzero(possible)
+        projected = pc.is_in(batch["value_i64"].take(indices), value_set=typed)
+        raw = pc.is_in(batch["raw_bits"].take(indices), value_set=data)
+        return pc.replace_with_mask(possible, possible, pc.or_kleene(projected, raw))
 
     return choose
 
 
-def _shots(source, heads, checkpoint):
+def _shots(source, heads, checkpoint, candidates):
     import pyarrow as pa
     import pyarrow.compute as pc
 
     if not all(map(is_u32, heads.values())):
         raise WireError("cellular_footstep_boundary")
     packets = pa.array(sorted(set(heads.values())), pa.uint32())
-    called = union(match_labels("field_name", prefixes=[PLAY + "."]), group_slots([fx.CNC], [1]))
+    def in_packet(batch):
+        return pc.is_in(batch["packet_id"], value_set=packets)
+
+    if candidates is not None:
+        rows = candidates.where(in_packet)
+    else:
+        called = _shot_mask()
+        rows = source.fields(checkpoint=checkpoint, mask=lambda b: pc.and_kleene(in_packet(b), called(b)))
     seen = set()
     current = []
-    mask = lambda batch: pc.and_kleene(pc.is_in(batch["packet_id"], value_set=packets), called(batch))
-    for i, row in source.fields(checkpoint=checkpoint, mask=mask):
+    for i, row in rows:
         if checkpoint:
             require_u32_keys(i, row, "checkpoint_fields", "checkpoint_index")
         if current and (i in heads or row["field_name"] == HEAD or current[-1][0] + 1 != i
@@ -152,15 +163,27 @@ def _kind(row):
     return None
 
 
-def groups(source, registry, checkpoint):
+def _shot_mask():
+    return union(match_labels("field_name", prefixes=[PLAY + "."]), group_slots([fx.CNC], [1]))
+
+
+def groups(source, registry, checkpoint, *, scan=None):
     ids = _targets(source) if checkpoint else {None: {k for k, (label, _) in registry.items() if label == LABEL}}
     targets = set().union(*ids.values())
     encoded = {scope: {packed_guid(g) for g in guids} for scope, guids in ids.items()}
     probes = [group_slots([SLOW + CACHE], [0, SLOTS[SLOW]]), group_slots([PIT + CACHE], [SLOTS[PIT]])]
+    candidates = None
     if targets:
         probes.append(_heads(targets))
+        if scan is not None and not checkpoint:
+            candidates = scan.defer(mask=_shot_mask())
+    mask = union(*probes)
+    if scan is None or checkpoint:
+        rows = source.fields(prefixes=(PULSE, GRID), checkpoint=checkpoint, mask=mask)
+    else:
+        rows = scan.fields(prefixes=(PULSE, GRID), mask=mask)
     pending, heads = [], {}
-    for i, row in source.fields(prefixes=(PULSE, GRID), checkpoint=checkpoint, mask=union(*probes)):
+    for i, row in rows:
         if checkpoint:
             require_u32_keys(i, row, "checkpoint_fields", "checkpoint_index")
         kind, scope = _kind(row), row.get("checkpoint_index")
@@ -180,4 +203,4 @@ def groups(source, registry, checkpoint):
     if pending:
         yield "grids", pending
     if heads:
-        yield from _shots(source, heads, checkpoint)
+        yield from _shots(source, heads, checkpoint, candidates)

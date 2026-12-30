@@ -114,7 +114,7 @@ def _measure(item, scope, names, counts):
             counts[role + "_unresolved"] += not (context[role + "_class"] or context.get(role + "_path"))
 
 
-def build(source):
+def build(source, *, main_fields=None, main_registry=None):
     labels, windows, names = {}, [], defaultdict(set)
     schemas, attributes = _schemas(source, labels)
     counters = [role + "_" + which for role in ROLES for which in ("references", "unresolved")]
@@ -124,11 +124,14 @@ def build(source):
     errors = Counter()
     for stream in streams:
         saved = stream != "fields"
-        guids, classes = registries(source, saved, labels=labels)
+        guids, classes = registries(source, saved, labels=labels, main_registry=main_registry)
         if not saved:
             history = gas.History(guids[None], report=True)
         keys = (*RAW_FIELDS, "checkpoint_index", "checkpoint_id") if saved else RAW_FIELDS
-        for ordinal, row in source.fields({name for _, name in LABELS}, checkpoint=saved, required=keys):
+        rows = main_fields
+        if saved or rows is None:
+            rows = source.fields({name for _, name in LABELS}, checkpoint=saved, required=keys)
+        for ordinal, row in rows:
             if (row["group_path"], row["field_name"]) not in LABELS:
                 continue
             scope = snapshot_index(row, labels) if saved else None

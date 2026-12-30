@@ -167,14 +167,14 @@ def resolved_members(export, manifest, path, *, names=None, fallback=None):
     return labels, main
 
 
-def registries(source, checkpoint=False, *, labels=None):
+def registries(source, checkpoint=False, *, labels=None, main_registry=None):
     """Index unique open classes and final GUID labels for each independent population."""
     if not isinstance(source, Export):
         source = Export.open(source, optional=True)
     labels = {} if labels is None else labels
     guids = scoped_guids(source, labels) if checkpoint else defaultdict(dict)
     if not checkpoint:
-        entries = source.registry()
+        entries = source.registry() if main_registry is None else main_registry
         if entries:
             guids[None] = entries
     classes, ambiguous = defaultdict(dict), set()
