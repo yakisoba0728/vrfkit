@@ -199,8 +199,9 @@ class Stream:
             yield dict(record, windows=windows)
 
 
-def deferred(scan, roster):
-    """Select life barriers now and resolve them once the caller has populated the roster."""
+def observed(source, roster, *, scan=None):
+    """Resolve life barriers when the caller has populated the roster."""
     stream = Stream(roster)
-    selected = scan.defer(prefixes=ROUTES, mask=group_slots(CACHES, stream.handles))
+    select = source.fields if scan is None else scan.defer
+    selected = select(prefixes=ROUTES, mask=group_slots(CACHES, stream.handles))
     return stream.calls(selected)

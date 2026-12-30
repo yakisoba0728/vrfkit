@@ -57,7 +57,8 @@ def build(source: Export, *, with_checkpoints=False):
     stream, signals = Stream(roster), BodySignals(roster)
     scan = FieldScan(source)
     counters = signals.select(scan)
-    reports = scan.defer(mask=links.resurrection_probe(roster))
+    reports = scan.defer(mask=links.resurrection_probe(roster), columns=("time_ms", "value_i64", "field_name"))
+    blocks = scan.defer(mask=links.report_probe())
     damage = scan.defer(mask=combat_stream.damage_mask())
     for entry in stream.references(scan):
         ledger.emit("references", entry)
@@ -71,7 +72,7 @@ def build(source: Export, *, with_checkpoints=False):
             row.update({k: prior[k] for k in ("reset_count", "preceding_reset", "reset_agrees")})
             counts["inventory_reset_matches"] += row["reset_agrees"] is True
         ledger.emit("inventory", row)
-    for item in links.resurrections(source, roster, calls, candidates=reports):
+    for item in links.resurrections(source, roster, calls, candidates=reports, blocks=blocks):
         ledger.emit("reports", item)
     temporary = links.associate(calls, writes, ledger.streams["reports"], index, events)
     for hit in links.damage_rows(damage, roster, index, temporary):

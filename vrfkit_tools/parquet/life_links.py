@@ -26,7 +26,11 @@ def resurrection_probe(roster):
                  match_labels("field_name", suffixes=[".ResurrectorPlayerState"]))
 
 
-def resurrections(source, roster, calls, *, candidates=None):
+def report_probe():
+    return union(match_labels("field_name", prefixes=["Rounds"]), match_labels("group_path", [reports.GROUP]))
+
+
+def resurrections(source, roster, calls, *, candidates=None, blocks=None):
     import pyarrow as pa
     import pyarrow.compute as pc
 
@@ -44,14 +48,17 @@ def resurrections(source, roster, calls, *, candidates=None):
     if not all(map(is_u32, stamps)):
         raise InputError("invalid report time_ms")
     times = pa.array(sorted(stamps), type=pa.uint32())
-    report = union(match_labels("field_name", prefixes=["Rounds"]), match_labels("group_path", [reports.GROUP]))
-
     def at_report_time(batch):
-        # Keep the complete candidate blocks, including conflicting labels, at each observed time.
-        return pc.and_kleene(pc.is_in(batch["time_ms"], value_set=times), report(batch))
+        return pc.is_in(batch["time_ms"], value_set=times)
 
+    # Keep whole candidate blocks, including conflicting labels, at the observed times.
+    if blocks is None:
+        probe = report_probe()
+        selected = source.fields(mask=lambda b: pc.and_kleene(at_report_time(b), probe(b)))
+    else:
+        selected = blocks.where(at_report_time)
     decoder = reports.Decoder(roster.build, roster.declared, roster.actors, lambda *args: None)
-    for rows in reports.grouped(source.fields(mask=at_report_time)):
+    for rows in reports.grouped(selected):
         for j, r in rows:
             require_u32_keys(j, r, "fields", "time_ms", "packet_id")
         i, parent = rows[-1]

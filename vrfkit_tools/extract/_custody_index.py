@@ -57,7 +57,7 @@ class Index:
         scan = FieldScan(source)
         groups = [fields.PASSIVE, team_state.TEAM, gun_requests.CACHE]
         selected = scan.defer(fields.PROBES, groups=groups, prefixes=[fields.PICKUP])
-        life = life_stream.deferred(scan, roster)
+        life = life_stream.observed(source, roster, scan=scan)
         controls = scan.defer(INPUT_NAMES) if with_inputs and roster.build in INPUT_BUILDS else None
         phases, _ = read_main(source, roster, scan=scan)
         self.timeline = Timeline(phases, round_starts(event_rows(source)))

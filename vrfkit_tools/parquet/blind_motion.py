@@ -8,7 +8,7 @@ from . import blind_geometry, movement_controls as controls
 from .blind_assets import GUIDE
 from .blind_cues import BURST
 from .movement_evidence import Movement
-from .reader import match_labels, pair_selector
+from .reader import match_labels, pair_selector, union
 
 POSE = ("pos_x", "pos_y", "pos_z", "yaw", "pitch")
 SHIFT, WINDOW = 16, 210
@@ -35,22 +35,18 @@ def _model(entry, track, cue, build):
     return blind_geometry.profile(entry["config_path"], build, age_ms=age, heading=heading)
 
 
-def _hold_mask(ids):
-    import pyarrow as pa
+def hold_probe():
     import pyarrow.compute as pc
 
-    actors = pa.array(sorted(ids), pa.uint32())
-    name = match_labels("field_name", [controls.HELD])
-
-    def selected(batch):
-        label = pc.or_kleene(name(batch), pc.equal(batch["compatible_checksum"], controls.CHECKSUM[controls.HELD]))
-        return pc.and_kleene(pc.is_in(batch["actor_net_guid"], value_set=actors), label)
-
-    return selected
+    checksum = controls.CHECKSUM[controls.HELD]
+    return union(match_labels("field_name", [controls.HELD]), lambda b: pc.equal(b["compatible_checksum"], checksum))
 
 
 class Motion:
-    def __init__(self, source, roster, entries):
+    def __init__(self, source, roster, entries, selected=None):
+        import pyarrow as pa
+        import pyarrow.compute as pc
+
         self.roster, self.holds = roster, []
         self.by_actor, self.samples = defaultdict(list), defaultdict(list)
         pairs = set()
@@ -59,7 +55,16 @@ class Motion:
             pairs.update((entry["actor_net_guid"], tick) for tick in (n - 1, n, n + SHIFT - 1, n + SHIFT) if is_u32(tick))
         if not pairs:
             return
-        for i, row in source.fields(mask=_hold_mask({a for a, _ in pairs})):
+        actors = pa.array(sorted({a for a, _ in pairs}), pa.uint32())
+        def eligible(batch):
+            return pc.is_in(batch["actor_net_guid"], value_set=actors)
+
+        if selected is None:
+            probe = hold_probe()
+            rows = source.fields(mask=lambda b: pc.and_kleene(eligible(b), probe(b)))
+        else:
+            rows = selected.where(eligible)
+        for i, row in rows:
             record = controls.hold(i, row, roster)
             self.holds.append(record)
             self.by_actor[row["actor_net_guid"]].append(record)

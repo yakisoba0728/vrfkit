@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from ..parquet import Export, blind_casts, blind_cues, blind_manager, blind_motion, blind_sources
+from ..parquet import Export, blind_casts, blind_cues, blind_effects, blind_manager, blind_motion, blind_sources
 from ..parquet.ability_history import Casts
 from ..parquet.ability_stream import Stream
 from ..parquet.blind_assets import CONFIGS
@@ -180,6 +180,8 @@ def build(source: Export, *, with_checkpoints=False, _sinks=None):
     scan = FieldScan(source)
     manager = scan.defer([blind_manager.LONGEST], prefixes=[blind_manager.ARRAY], groups=[blind_manager.GROUP])
     references = blind_sources.select(scan, roster)
+    effect_marks, cue_marks = blind_effects.select(scan), blind_cues.select(scan)
+    holds = scan.defer(mask=blind_motion.hold_probe())
     timeline, signals, stats = _context(source, stream, ledger, scan)
     population = blind_manager.population(source, roster, rows=manager)
     entries = population.entries
@@ -187,11 +189,12 @@ def build(source: Export, *, with_checkpoints=False, _sinks=None):
     sources = blind_sources.Sources(references, stream)
     _emit(ledger, "source_references", sources.references)
     _emit(ledger, "tracks", sources.tracks.values())
-    effects, cues = Effects(source, roster, entries), blind_cues.Cues(source, roster)
+    effects = Effects(source, roster, entries, selected=effect_marks)
+    cues = blind_cues.Cues(source, roster, cue_marks)
     _emit(ledger, "effects", effects.calls, "effect_rows")
     _emit(ledger, "cues", cues.calls, "cue_rows")
     _recipients(stream, entries, sources, timeline, effects, signals)
-    motion = blind_motion.Motion(source, roster, entries)
+    motion = blind_motion.Motion(source, roster, entries, holds)
     _emit(ledger, "holds", motion.holds)
     valid = not ledger.reasons and all(row["status"] == "decoded" for row in entries)
     for entry, stat in zip(entries, blind_casts.associate(entries, stats, valid), strict=True):

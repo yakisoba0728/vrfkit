@@ -159,13 +159,25 @@ def value_probe(names, crc, numbers, encode):
     return probe
 
 
-def marked_calls(source, probe, heads, *, reason):
+_MARKERS = ("packet_id", "field_name", "compatible_checksum", "value_i64", "raw_bits")
+
+
+def markers(scan, names, checksums):
+    """Keep conflicting names and checksums until both sets of wire values are known."""
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
+    codes = pa.array(checksums, pa.uint32())
+    return scan.defer(names, mask=lambda b: pc.is_in(b["compatible_checksum"], value_set=codes), columns=_MARKERS)
+
+
+def marked_calls(source, probe, heads, *, reason, selected=None):
     """Reconstruct contiguous runs without materializing unrelated packets."""
     import pyarrow as pa
     import pyarrow.compute as pc
 
-    keys = ("packet_id", "field_name", "compatible_checksum", "value_i64", "raw_bits")
-    hits = {i: r["packet_id"] for i, r in source.fields(columns=keys, mask=probe)}
+    candidates = source.fields(columns=_MARKERS, mask=probe) if selected is None else selected.where(probe)
+    hits = {i: r["packet_id"] for i, r in candidates}
     if not hits:
         return
     packets = pa.array(sorted(set(hits.values())), type=pa.uint32())

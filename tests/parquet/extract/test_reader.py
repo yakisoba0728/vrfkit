@@ -77,6 +77,30 @@ class ReaderTests(unittest.TestCase):
                 self.assertEqual(list(later), expected)
                 self.assertEqual(list(empty), [])
 
+    def test_late_filters_only_see_selected_columns_and_keep_original_offsets(self):
+        source = Export.open(export(self.root, fields=[field(k, i) for i, k in
+                                                       enumerate(("A", "B", None, "A", "A", "B"))]))
+
+        def refine(batch):
+            self.assertEqual(batch.schema.names, ["time_ms"])
+            self.assertEqual(batch["time_ms"].to_pylist(), [0, 3, 4])
+            return pa.array([False, True, None])
+
+        for budget in (0, FieldScan.BUFFER_BYTES):
+            with self.subTest(budget=budget), patch.object(FieldScan, "BUFFER_BYTES", budget):
+                scan = FieldScan(source)
+                for names in ([], ["unknown"], ["time_ms", "time_ms"]):
+                    with self.assertRaises(InputError):
+                        scan.defer(["A"], columns=names)
+                later = scan.defer(["A"], columns=["time_ms"])
+                invalid = scan.defer(["A"])
+                self.assertEqual([i for i, _ in scan.fields(["B"])], [1, 5])
+                self.assertEqual(list(later.where(refine)), [(3, {"time_ms": 3})])
+                with self.assertRaisesRegex(InputError, "consumed"):
+                    list(later)
+                with self.assertRaisesRegex(InputError, "selection"):
+                    list(invalid.where(lambda b: pa.array([False])))
+
     def test_shared_fields_cannot_publish_partial_results(self):
         source = Export.open(export(self.root, fields=[field("A"), field("B")]))
         scan = FieldScan(source)

@@ -302,6 +302,72 @@ def _compact(batch):
     return pa.record_batch(columns, names=batch.schema.names)
 
 
+class _DeferredFields:
+    """A single-use projection whose final predicate can depend on earlier rows."""
+
+    def __init__(self, scan, select, columns):
+        self.scan, self.select, self.columns = scan, select, columns
+        self.buffered = deque()
+        self.remaining = scan.BUFFER_BYTES
+        self.consumed = False
+
+    def capture(self, base, batch):
+        import pyarrow.compute as pc
+
+        if self.remaining < 0:
+            return
+        indices = pc.indices_nonzero(_mask(batch, self.select))
+        if not len(indices):
+            return
+        if self.columns is not None:
+            batch = batch.select(self.columns)
+        hits = _compact(batch.take(indices))
+        self.remaining -= indices.nbytes + hits.get_total_buffer_size()
+        if self.remaining < 0:
+            self.buffered.clear()
+        else:
+            self.buffered.append((base, indices, hits))
+
+    def __iter__(self):
+        return self.where()
+
+    def where(self, refine=None) -> Iterator[Numbered]:
+        import pyarrow.compute as pc
+
+        if not self.scan._complete or self.consumed:
+            raise InputError("incomplete or consumed field scan")
+        self.consumed = True
+        if self.remaining < 0:
+            def both(batch):
+                selected = _mask(batch, self.select)
+                if refine is None:
+                    return selected
+                # Apply the delayed predicate to the same projected candidates
+                # in both paths, even when an unrelated row is malformed.
+                hits = batch.filter(selected)
+                if not len(hits):
+                    return selected
+                if self.columns is not None:
+                    hits = hits.select(self.columns)
+                return pc.replace_with_mask(selected, selected, _mask(hits, refine))
+
+            rows = self.scan.source.fields(mask=both)
+            if self.columns is None:
+                yield from rows
+            else:
+                for i, row in rows:
+                    yield i, {key: row[key] for key in self.columns}
+        while self.buffered:
+            check_cancel()
+            base, indices, hits = self.buffered.popleft()
+            if refine is not None:
+                keep = pc.indices_nonzero(_mask(hits, refine))
+                if not len(keep):
+                    continue
+                indices, hits = indices.take(keep), hits.take(keep)
+            yield from _numbered(base, indices, hits)
+
+
 class FieldScan:
     """Read main fields once for dependent joins with independent selectors.
 
@@ -317,40 +383,17 @@ class FieldScan:
         self._pending = []
         self._started = self._complete = False
 
-    def defer(self, names=(), *, prefixes=(), groups=(), mask=None) -> Iterator[Numbered]:
-        import pyarrow.compute as pc
-
+    def defer(self, names=(), *, prefixes=(), groups=(), mask=None, columns=None) -> _DeferredFields:
         select = _field_mask(names, prefixes, groups, mask)
         if self._started or select is None:
             raise InputError("expected a field selection before the scan")
-        buffered = deque()
-        remaining = self.BUFFER_BYTES
-
-        def capture(base, batch):
-            nonlocal remaining
-            if remaining < 0:
-                return
-            indices = pc.indices_nonzero(_mask(batch, select))
-            if not len(indices):
-                return
-            hits = _compact(batch.take(indices))
-            remaining -= indices.nbytes + hits.get_total_buffer_size()
-            if remaining < 0:
-                buffered.clear()
-            else:
-                buffered.append((base, indices, hits))
-
-        def drain():
-            if not self._complete:
-                raise InputError("incomplete field scan")
-            if remaining < 0:
-                yield from self.source.fields(mask=select)
-            while buffered:
-                check_cancel()
-                yield from _numbered(*buffered.popleft())
-
-        self._pending.append(capture)
-        return drain()
+        if columns is not None:
+            columns = tuple(columns)
+            if not columns or len(set(columns)) != len(columns) or not set(columns) <= set(FIELDS):
+                raise InputError("invalid deferred projection")
+        selected = _DeferredFields(self, select, columns)
+        self._pending.append(selected)
+        return selected
 
     def fields(self, names=(), *, prefixes=(), groups=(), mask=None) -> Iterator[Numbered]:
         if self._started:
@@ -364,14 +407,16 @@ class FieldScan:
         def choose(batch):
             nonlocal base
             selected = select(batch)
-            for capture in self._pending:
-                capture(base, batch)
+            for projection in self._pending:
+                projection.capture(base, batch)
             base += len(batch)
             return selected
 
-        yield from self.source.fields(mask=choose)
-        self._complete = True
-        self._pending.clear()
+        try:
+            yield from self.source.fields(mask=choose)
+            self._complete = True
+        finally:
+            self._pending.clear()
 
 
 def schema(layout: str):
