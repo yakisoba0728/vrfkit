@@ -206,6 +206,17 @@ fn execute(
         }
     }
     grow_output(out, output, output)?;
+    // Keep most of the allocation for the next large archive. When a
+    // seekable stream alternates with much smaller bodies, give back one
+    // block before decoding them, at most an eighth of the capacity.
+    let capacity = out.capacity();
+    if matches!(stream.source, Source::Indexed(_))
+        && output != 0
+        && capacity >= 8 * BLOCK
+        && output <= capacity / 2
+    {
+        out.shrink_to(capacity - BLOCK);
+    }
     let mut scratch = Vec::new();
     for run in plan.runs {
         let dst = &mut out[run.write.clone()];
