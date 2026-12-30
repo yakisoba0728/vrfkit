@@ -10,6 +10,8 @@ from ..wire import (ACTOR_COORDINATES, VALUE_COLUMNS, InputError, exact_ref, is_
                     require_u32_keys)
 from .events import event_candidate, event_issue
 
+MAPPING_COLUMNS = (*ACTOR_COORDINATES, "object_net_guid", "group_path", "field_name", *VALUE_COLUMNS,
+                   "bit_count", "raw_bits")
 LAG = 50
 _CLOCK = itemgetter("time_ms", "packet_id")
 STATUSES = (
@@ -93,9 +95,7 @@ class ActorIdentityIndex:
         required = ("time_ms", "packet_id", "actor_net_guid", "event", "class_path")
         actors = export.records("actors", (*required, "channel_index"), required=required)
         if mappings is None:
-            fields = (*ACTOR_COORDINATES, "object_net_guid", "group_path", "field_name", *VALUE_COLUMNS,
-                      "bit_count", "raw_bits")
-            mappings = export.fields(["PlayerState"], columns=fields)
+            mappings = export.fields(["PlayerState"], columns=MAPPING_COLUMNS)
         return cls((row for _, row in actors), mappings)
 
     def _candidates(self, actor, opened, end):

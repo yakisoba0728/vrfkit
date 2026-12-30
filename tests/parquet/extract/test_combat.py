@@ -11,6 +11,7 @@ from tests.support.evidence import actor, delta, export, field, packed, ref
 from tests.support.isolated import typed
 from tests.support.match import STATE, basic_export, declarations, observed
 from vrfkit_tools.extract import write_view
+from vrfkit_tools.extract.combat import Combat
 from vrfkit_tools.extract.combat_evidence import build
 from vrfkit_tools.parquet import Export
 from vrfkit_tools.parquet.combat_reports import GROUP, History, Patch, Write, apply
@@ -21,7 +22,7 @@ class CombatTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        self.folder = Path(directory.name)
+        self.folder = Path(directory.name).resolve()
         self.root = self.folder / "input"
 
     def test_real_call_and_review_contract(self):
@@ -55,6 +56,18 @@ assert not list(history.conflicts())
         self.assertEqual(death["opposition_evidence"], "opposed")
         self.assertEqual(death["death_events"][0]["lag_ms"], 5)
         self.assertTrue(death["kill_data"][0]["amount_agrees"])
+
+    def test_only_the_typed_join_projects_damage_witnesses(self):
+        source = Export.open(combat_export(self.root))
+        full = Combat(Roster.read(source), check_round=True).read(source)
+        projected = Combat(Roster.read(source), check_round=True, window_names={"Character"}).read(source)
+        self.assertEqual(projected.counts, full.counts)
+        hit, = full.hits
+        other, = projected.hits
+        self.assertGreater(len(hit["windows"]), 1)
+        expected = [r for r in hit["windows"] if r["name"] == "Character"]
+        self.assertEqual(len(expected), 1)
+        self.assertEqual(other, dict(hit, windows=expected))
 
     def test_unmatched_duplicate_missing_and_late(self):
         for calls, sightings in ((alarm() * 2 + damage(), 2), (alarm(502) + damage(), 1),

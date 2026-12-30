@@ -3,6 +3,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
+import pyarrow as pa
 import pyarrow.parquet as pq
 
 from tests.support.combat import combat_export, damage
@@ -18,6 +19,35 @@ class DamageTests(unittest.TestCase):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve() / "export"
+
+    def test_optional_path_stream_validates_across_batches_without_outer_guid(self):
+        self.root.mkdir()
+        source = Export(self.root, {})
+        self.assertEqual(damage_events._net_paths(source), {})
+        target = source.table("net_guids")
+        size = 65536
+        words = pa.array(["item"] * size + [None]).dictionary_encode()
+
+        def paths(last):
+            keys = pa.array([*range(size), last], type=pa.int64())
+            pq.write_table(pa.table({"net_guid": keys, "path": words}), target)
+            return damage_events._net_paths(source)
+
+        paths_by_guid = paths(2**32 - 1)
+        self.assertEqual(paths_by_guid[0], "item")
+        self.assertIsNone(paths_by_guid[2**32 - 1])
+        with self.assertRaisesRegex(InputError, "duplicate NetGUID"):
+            paths(0)
+        for invalid in (None, -1, 2**32):
+            with self.subTest(value=invalid), self.assertRaisesRegex(InputError, "net_guids row 65536 has invalid net_guid"):
+                paths(invalid)
+        pq.write_table(pa.table({"net_guid": [1], "path": [b"item"]}), target)
+        with self.assertRaisesRegex(InputError, "expected text column path"):
+            damage_events._net_paths(source)
+        duplicate = pa.Table.from_arrays([[1], ["item"], [1], [1]], names=["net_guid", "path", "extra", "extra"])
+        pq.write_table(duplicate, target)
+        with self.assertRaisesRegex(InputError, "duplicate projection"):
+            damage_events._net_paths(source)
 
     def test_reused_signature_still_checks_nested_declarations(self):
         roster = Roster.read(Export.open(combat_export(self.root)))

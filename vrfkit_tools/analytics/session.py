@@ -103,13 +103,18 @@ def _totals(matches: Sequence[Mapping[str, Any]]) -> dict:
         return value
 
     def pooled(items):
-        observed = eligible = 0
-        for item in items:
-            count = count_value(item["eligible"])
-            value = item["observed"]
-            require(type(value) in (float, int) and value >= 0)
-            observed += value
-            eligible += count
+        eligible = 0
+
+        def observations():
+            nonlocal eligible
+            for item in items:
+                eligible += count_value(item["eligible"])
+                value = item["observed"]
+                require(type(value) in (float, int) and value >= 0)
+                yield value
+
+        # Preserve sum's floating-point rounding for fractional prior ADR.
+        observed = sum(observations())
         return observed, eligible
 
     result: dict[str, float | None] = {"matches": len(matches)}
@@ -145,7 +150,7 @@ def _prior(source: PathArg) -> Sequence[Mapping[str, Any]]:
         items = rows(document["matches"])
         require(items and len(items) == number(header["matches"]))
         return items
-    return [tactical.tactical_metrics(source)]
+    return [tactical.tactical_metrics(load_match(source))]
 
 
 def _comparison(matches: list[TacticalMatch], baseline: list[PathArg]) -> dict:

@@ -138,8 +138,10 @@ class Actors:
         point = dict(row, physical_row_ordinal=ordinal)
         current = self.opens.get(actor)
         history = self._channels[actor]
-        if history and any(point[k] < history[-1][k] for k in ("time_ms", "packet_id")):
-            self.conflicts.add(actor)
+        if history:
+            previous = history[-1]
+            if point["time_ms"] < previous["time_ms"] or point["packet_id"] < previous["packet_id"]:
+                self.conflicts.add(actor)
         if current and point.get("class_path") is not None and point["class_path"] != current["class_path"]:
             self.conflicts.add(actor)
         if kind == "open":
@@ -252,11 +254,16 @@ def _nearby(actors, times, points):
     import numpy as np
 
     keep = np.zeros(len(times), dtype=bool)
+    if not len(times):
+        return np.flatnonzero(keep)
     order = np.argsort(actors, kind="stable")
-    keys, starts = np.unique(actors[order], return_index=True)
+    grouped = actors[order]
+    # Adjacent runs already delimit the actors. np.unique(return_index=True)
+    # would sort the same keys a second time.
+    starts = [0, *(np.flatnonzero(grouped[1:] != grouped[:-1]) + 1).tolist()]
     ends = [*starts[1:], len(order)]
-    for actor, start, end in zip(keys, starts, ends, strict=True):
-        targets = points.get(int(actor))
+    for start, end in zip(starts, ends, strict=True):
+        targets = points.get(int(grouped[start]))
         if targets is None:
             continue
         positions = order[start:end]

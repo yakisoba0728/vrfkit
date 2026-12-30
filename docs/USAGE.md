@@ -205,8 +205,13 @@ metrics. Check the denominator and withheld count before comparing rates.
 For example, two witnessed successful retakes out of three eligible attempts
 yield 2/3. A fourth round with an unresolved plant must be reported as
 unresolved. It cannot turn that rate into 2/4. With no eligible attempts,
-withhold the rate. Use `aggregate` within its bounds of 4,096 inputs, 64 MiB
-per document, 16 MiB per record and 8 GiB total input.
+withhold the rate. `aggregate` accepts up to 4,096 inputs, 64 MiB per document
+and 16 MiB per record. Each supplied input has its own 8 GiB limit. For a
+report directory, all its required files count toward that limit together.
+
+`tactical` verifies the report receipt, match summary, rounds, contacts and
+trades. It ignores separate economy and plant files. Sessions and table
+exports read those optional files and reject competing economy sources.
 
 ### Extraction, conversion and batch work
 
@@ -231,6 +236,10 @@ vrfkit-tools export-replays --exe target/release/vrfkit --corpus inputs --out ba
 | `jsonl` | Convert a flat `--table` (default `fields`, optional `.parquet` suffix) to reversible JSON Lines. Supply exact `--columns` in output order and a positive `--batch-size` (default 4096 rows). The first object gives the `vrfkit.parquet-jsonl` version 1 descriptor. Subsequent objects contain row `values` with binary data in hex. |
 | `valplay` | Create a Valplay v2 bundle with `manifest.json`, `events.ndjson` and `movement.ndjson`. Pass `--verbose` (`-v`) for progress. The default folder under `out/valplay_bundle` beside the package can reveal a source filename. Only an existing bundle for the same source may be replaced. |
 | `export-replays` | Supply `--exe`, a top-level `--corpus` directory and separate `--out` root. `--checkpoints` and `--low-resource` forward native options. The batch verifies receipts before reusing unchanged results. `--watch SECONDS` rescans at intervals of at least five seconds. Interrupt to cancel. |
+
+Valplay writes both NDJSON streams with LF line endings on every platform,
+including Windows. Earlier Windows exports used CRLF for `movement.ndjson`.
+Normalize those movement line endings before comparing bytes or hashes.
 
 The `extract` command offers 24 views. The viewer runs 18 of them and
 imports six additional [typed adapters](REVIEW_V1.md#bridge-adapters).

@@ -45,11 +45,11 @@ def _calls(ledger, calls):
         ledger.emit("calls", call)
 
 
-def build(source: Export, *, with_checkpoints=False):
+def build(source: Export, *, with_checkpoints=False, _sinks=None):
     roster = Roster.read(source)
     if roster.build not in BUILDS:
         raise InputError("unvalidated build")
-    ledger = Ledger(STREAMS, COUNTS)
+    ledger = Ledger(STREAMS, COUNTS, sinks=_sinks)
     counts = ledger.counts
     events = life.Events(event_rows(source))
     for item in events.records:
@@ -66,6 +66,8 @@ def build(source: Export, *, with_checkpoints=False):
     resets = [r for r in calls if r["function"] == RESET]
     writes = [signals.observe(i, r) for i, r in counters]
     index = life.Index(resets, writes, stream.invalid_from)
+    # The index and calls own the decoded values needed by the remaining joins.
+    del stream, counters, signals
     for row in writes:
         if row["status"] == "decoded":
             prior = index.compare(row["actor_net_guid"], row, row["value"], field=True)

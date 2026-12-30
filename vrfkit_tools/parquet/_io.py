@@ -9,7 +9,6 @@ import shutil
 import stat
 import tempfile
 from collections.abc import Callable, Iterable, Iterator, Mapping
-from concurrent.futures import CancelledError
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from functools import partial
@@ -46,6 +45,8 @@ def arrow_errors():
 def check_cancel() -> None:
     probe = _CANCEL.get()
     if probe is not None and probe():
+        from concurrent.futures import CancelledError
+
         raise CancelledError("report cancelled")
 
 

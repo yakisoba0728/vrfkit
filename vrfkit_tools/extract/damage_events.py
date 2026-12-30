@@ -4,12 +4,16 @@ from __future__ import annotations
 import math
 from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
+from operator import itemgetter
 
-from ..parquet import Export
+from ..core.columnar import column_values
+from ..parquet import Export, projected_file
+from ..parquet._io import check_cancel
 from ..parquet.ability_classes import ABILITY_CLASSES, ability_segment
 from ..parquet.damage_calls import CALLS, CNC, read_value
 from ..parquet.equippable_table import EQUIPPABLE_BY_PATH
 from ..parquet.player_identity import PendingBodies, manifest_subjects
+from ..parquet.reader import require_projection, require_text_columns
 from ..wire import (OBJECT_COORDINATES, VALUE_COLUMNS, InputError, check_typed_column, finite_vector_text,
                     is_u32, require_field_keys, require_u32_keys)
 from ._model import Table
@@ -22,6 +26,7 @@ LAYOUT = (
     "direction_y:d direction_z:d kill_credit_player_state:l damage_type:l is_zoomed:b is_focus_mode:b "
     "impact_normal_x:d impact_normal_y:d impact_normal_z:d damage_type_name:s weapon_source:s"
 )
+COLUMNS = tuple(item.partition(":")[0] for item in LAYOUT.split())
 SCALARS = {
     "value_i64": {"DamagerPlayerState": "damager_player_state", "EquippableUsed": "weapon_net_guid",
                   "RegionalDamage": "regional_damage", "RespawnNumber": "respawn_number",
@@ -37,6 +42,8 @@ VECTORS = {"DamageOrigin": "origin", "DamageDirection": "direction",
            "DamageImpactLocation": "impact", "DamageImpactNormal": "impact_normal"}
 PARAMS = {name: (key, label) for key, fields in SCALARS.items() for name, label in fields.items()}
 PARAMS.update({name: ("value_str", label) for name, label in VECTORS.items()})
+MEMBERS = {fn + "." + key: (key, *spec) for fn in CALLS for key, spec in PARAMS.items()}
+COORDINATES = itemgetter(*OBJECT_COORDINATES)
 SENTINEL = {"net_timestamp": -3.4028234663852886e38, "respawn_number": -1}
 LAG_MS = 50
 COUNT_KEYS = (
@@ -68,7 +75,7 @@ def invocations(source: Export, counts, *, spawns: PendingBodies | None = None):
             continue
         require_field_keys(i, row)
         require_u32_keys(i, row, "fields", "channel_index")
-        origin = function, *(row[k] for k in OBJECT_COORDINATES)
+        origin = function, COORDINATES(row)
         if group and (last + 1 != i or key != origin or parameter in members):
             counts["repeated-parameter splits"] += int(key == origin and last + 1 == i)
             yield group
@@ -152,16 +159,32 @@ def _deaths(source, records, identity, counts):
         counts["killing blows on a player body"] += len(hits)
 
 
+def _net_paths(source):
+    names = {}
+    if not source.has("net_guids"):
+        return names
+    columns = ["net_guid", "path"]
+    with projected_file(source.table("net_guids")) as table:
+        require_projection(table, columns)
+        require_text_columns(table.schema_arrow, "path")
+        base = 0
+        for batch in table.iter_batches(columns=columns, use_threads=False):
+            check_cancel()
+            pairs = zip(column_values(batch["net_guid"]), column_values(batch["path"]), strict=True)
+            for i, (guid, path) in enumerate(pairs, base):
+                if not is_u32(guid):
+                    raise InputError(f"net_guids row {i} has invalid net_guid")
+                if guid in names:
+                    raise InputError("duplicate NetGUID")
+                names[guid] = path
+            base += len(batch)
+    return names
+
+
 def build(source: Export) -> Table:
     subjects = manifest_subjects(source.info)
     classes, conflicts = source.names(actors=True)
-    names = {}
-    if source.has("net_guids"):
-        for i, row in source.records("net_guids", ["net_guid", "path"], text=["path"]):
-            require_u32_keys(i, row, "net_guids", "net_guid")
-            if row["net_guid"] in names:
-                raise InputError("duplicate NetGUID")
-            names[row["net_guid"]] = row["path"]
+    names = _net_paths(source)
     counts = Counter(dict.fromkeys(COUNT_KEYS, 0))
     counts["actor GUIDs with two classes"] = len(conflicts)
     records, spawns = [], PendingBodies()
@@ -170,14 +193,14 @@ def build(source: Export) -> Table:
         fn = first["field_name"].split(".")[0]
         counts[fn] += 1
         victim = first["actor_net_guid"]
-        record = dict.fromkeys(k.partition(":")[0] for k in LAYOUT.split())
+        record = dict.fromkeys(COLUMNS)
         record.update(function=fn.rsplit("_", 1)[1], time_ms=first["time_ms"], packet_id=first["packet_id"],
                       victim_actor_net_guid=victim, victim_class_path=classes.get(victim))
         for _, row in run:
-            name = row["field_name"].partition(".")[2]
-            if name not in PARAMS:
+            member = MEMBERS.get(row["field_name"])
+            if member is None:
                 continue
-            column, label = PARAMS[name]
+            name, column, label = member
             value = _parameter(row, name, column)
             if name in VECTORS:
                 point = finite_vector_text(value)

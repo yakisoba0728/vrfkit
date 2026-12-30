@@ -5,12 +5,15 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
+import pyarrow as pa
+import pyarrow.compute as pc
+
 from tests.support.evidence import Window, export, field, write
 from tests.support.firing import (AMMO, BUCKY, STATE, button, calls, command, firing_export, gear,
                                   point, samples)
 from tests.support.isolated import invoke, read_stream, receipt
 from vrfkit_tools.extract import firing, write_view
-from vrfkit_tools.parquet import Export
+from vrfkit_tools.parquet import Export, firing_motion
 from vrfkit_tools.parquet.firing_geometry import interval
 from vrfkit_tools.wire import InputError
 
@@ -25,6 +28,44 @@ class FiringTests(unittest.TestCase):
         if parts:
             options["fields"] = [row for part in parts for row in part]
         return firing.build(Export.open(firing_export(self.root, **options)))
+
+    def test_motion_reuses_shot_direction_only_with_samples(self):
+        motion = firing_motion.Motion(pa.Table.from_pylist(samples()))
+        shot = dict(firing={"character_net_guid": 8}, time_ms=500, packet_id=500,
+                    movement_time=.5, position=(0., 0., 0.))
+        with patch.object(firing_motion, "_forward", wraps=firing_motion._forward) as forward:
+            view = motion.shot(dict(shot, rotation=(0., 90., 0.)))
+            for key in ("previous", "next", "plus_2s"):
+                self.assertEqual(view[key]["view_error_degrees"], 90.)
+            self.assertEqual(forward.call_count, 4)
+            missing = motion.shot(dict(shot, firing={"character_net_guid": 42}))
+            self.assertTrue(all(missing[k] is None for k in ("previous", "next", "plus_2s")))
+            self.assertEqual(forward.call_count, 4)
+
+    def test_control_uses_time_even_when_packet_order_disagrees_and_refuses_ties(self):
+        rows = samples()
+        for when, ordinal in ((506, 2), (485, 0), (495, None)):
+            with self.subTest(time=when):
+                rows[2]["time_ms"] = when
+                motion = firing_motion.Motion(pa.Table.from_pylist(rows))
+                sample = motion.control(8, 510)
+                self.assertEqual(sample and sample["physical_row_ordinal"], ordinal)
+
+    def test_dictionary_mask_preserves_name_and_slot_conflicts(self):
+        select = firing._probe()
+        groups = [firing.location.CNC, firing.damage_calls.CNC, "elsewhere", "elsewhere",
+                  firing.context.MACHINE, firing.context.AMMO, firing.context.AMMO, "elsewhere"]
+        names = [None, "unknown", firing.damage_calls.POINT + ".DamageTaken", "Owner",
+                 firing.context.STATE, firing.context.AMOUNT, firing.context.STATE, None]
+        slots = [2, 1, 99, 99, 2, 2, 2, None]
+        for step in (1, -1):
+            arrays = [pa.array(groups[::step]), pa.array(names[::step]), pa.array(slots[::step], pa.uint32())]
+            expected = list(range(6)) if step > 0 else list(range(2, 8))
+            for encoded in (False, True):
+                data = [c.dictionary_encode() if encoded and pa.types.is_string(c.type) else c for c in arrays]
+                batch = pa.record_batch(data, names=["group_path", "field_name", "handle"])
+                with self.subTest(step=step, encoded=encoded):
+                    self.assertEqual(pc.indices_nonzero(select(batch)).to_pylist(), expected)
 
     def test_physical_join_and_review_contract(self):
         root = firing_export(self.root, checkpoints=False)

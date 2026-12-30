@@ -168,9 +168,6 @@ def _verified_report(directory: Path) -> tuple[dict, bytes]:
                 for key, value in compact.items():
                     full.setdefault(key, value)
         doc[name] = records
-    for name in ("economy", "plants"):
-        if items := list(report_rows(directory, doc, name)):
-            doc[name] = items
     return doc, hashlib.sha256(raw).digest()
 
 
@@ -197,14 +194,15 @@ def load_match(
     *,
     kind: InputKind | str = InputKind.AUTO,
     profile: Profile | None = None,
-    purpose: Literal["analysis", "card", "tables"] = "analysis",
+    purpose: Literal["analysis", "tactical", "card", "tables"] = "analysis",
 ) -> Match:
     """Load gameplay, compact match JSON, or a report with its required companions.
 
-    Analysis requires an intact receipt for a directory. Cards can use sparse
-    summaries and table export can consume old reports without receipts.
+    Analysis and tactical metrics verify the core report against its receipt.
+    Analysis also reads session companions. Cards can use sparse summaries and
+    table export can read older reports and their companions without receipts.
     """
-    require(profile in (None, "gameplay", "report") and purpose in ("analysis", "card", "tables"))
+    require(profile in (None, "gameplay", "report") and purpose in ("analysis", "tactical", "card", "tables"))
     requested = InputKind(kind)
     if requested is not InputKind.AUTO:
         require(profile in (None, requested.value))
@@ -229,6 +227,10 @@ def load_match(
                     doc[name] = list(report_rows(path, doc, name))
             else:
                 doc, digest = _verified_report(path)
+                if purpose == "analysis":
+                    for name in ("economy", "plants"):
+                        if items := list(report_rows(path, doc, name)):
+                            doc[name] = items
                 return Match("report", doc, protected, digest)
             return Match("report", doc, protected)
         require(io.is_file(path), "missing document")

@@ -415,7 +415,7 @@ class SpatialTests(unittest.TestCase):
 
 class ArtifactTests(unittest.TestCase):
     def setUp(self):
-        self.root = Path(self.enterContext(TemporaryDirectory()))
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
         self.input = put(
             self.root / "sample",
             game((1, 6, 500), plant_ms=300, plant_site=0, plant_x=0, plant_y=-200, plant_site_source="both"),
@@ -500,6 +500,56 @@ class ArtifactTests(unittest.TestCase):
         with self.assertRaises(InvalidInput):
             api.load_match(directory)
 
+    def test_tactical_reads_only_verified_core_streams(self):
+        directory = save_report(self.root / "report", report(contact()))
+        expected = api.tactical_metrics(directory)
+
+        def render(name):
+            output = self.root / name
+            self.assertEqual(run("tactical", "--match-report", directory, "--output", output)[0], 0)
+            return output.read_bytes()
+
+        control = render("control")
+        put(directory / "economy.json", [])
+        (directory / "economy.ndjson").touch()
+        self.assertEqual(api.tactical_metrics(directory), expected)
+        self.assertEqual(render("competing"), control)
+        with self.assertRaises(InvalidInput):
+            api.publish_session(directory, output=self.root / "pack")
+        with self.assertRaises(InvalidInput):
+            api.publish_session(self.input, baseline=[directory], output=self.root / "next")
+        with self.assertRaises(InvalidInput):
+            api.export_tables(directory, format="ndjson", output=self.root / "tables")
+        (directory / "economy.json").unlink()
+        (directory / "plants.ndjson").write_bytes(b"invalid\n")
+        self.assertEqual(api.tactical_metrics(directory), expected)
+        self.assertEqual(render("plants"), control)
+        with self.assertRaises(InvalidInput):
+            api.publish_session(directory, output=self.root / "pack")
+        (directory / "plants.ndjson").unlink()
+        (directory / "trades.ndjson").write_bytes(b"\n")
+        with self.assertRaises(InvalidInput):
+            api.tactical_metrics(directory)
+        self.assertEqual(run("tactical", "--match-report", directory, "--output", self.root / "bad")[0], 2)
+
+    def test_prior_pack_adr_uses_interpreter_sum_in_input_order(self):
+        prior, output = self.root / "prior", self.root / "next"
+        api.publish_session(report(contact()), output=prior)
+        path = prior / "tactical_metrics.json"
+        metrics = read_object(path)
+        values = [10.51, 72.0, 104.03, 0.0]
+        players = metrics["matches"][0]["players"]
+        for i, player in enumerate(players):
+            player["adr"].update(observed=values[i] if i < len(values) else 0, eligible=int(i < len(values)))
+        put(path, metrics)
+        api.publish_session(report(contact()), output=output, baseline=[prior])
+        pair, = read_object(output / "diff.json")["comparisons"]
+        expected = round(sum(values) / 4, 2)
+        self.assertEqual(pair["baseline"]["adr_eligible"], 4)
+        self.assertEqual(pair["baseline"]["adr"], expected)
+        change, = (d for d in pair["differences"] if d["field"] == "adr")
+        self.assertEqual(change["delta"], round(pair["candidate"]["adr"] - expected, 2))
+
     def test_session_and_previous_pack_without_cross_match_links(self):
         directory = save_report(self.root / "report", report(contact()))
         prior = self.root / "prior"
@@ -544,6 +594,30 @@ class ArtifactTests(unittest.TestCase):
         b["tracks"].append(deepcopy(b["tracks"][0]))
         with self.assertRaises(InvalidInput):
             api.replay_diff(a, b)
+
+    def test_cli_diff_compares_viewer_event_scalars_and_presence(self):
+        def compare(kind, left, right, fields):
+            paths = [
+                put(self.root / name, dict(viewer(), events=[dict(event, kind=kind, t=500)]))
+                for name, event in (("before", left), ("after", right))
+            ]
+            status, out, err = run("diff", *paths, "--format", "json")
+            self.assertEqual((status, err), (int(bool(fields)), ""))
+            result = json.loads(out)
+            self.assertEqual(result["equivalent"], not fields)
+            self.assertEqual([d["field"] for d in result["differences"]], ["events[0]." + k for k in fields])
+            return result["differences"]
+
+        for kind, key in (("shot", "ammo"), ("shot", "burst"), ("fuse", "seconds"),
+                          ("progress", "section"), ("ability", "slot")):
+            with self.subTest(key=key):
+                compare(kind, {key: 1}, {key: 2}, [key])
+                compare(kind, {key: 0}, {key: 0}, [])
+        compare("progress", {"seconds": 1}, {"section": 1}, ["seconds", "section"])
+        for left, right in (({}, {"section": None}), ({}, {"section": 0}), ({"section": None}, {"section": 0})):
+            change, = compare("progress", left, right, ["section"])
+            self.assertEqual(change["baseline"], left.get("section", "missing"))
+            self.assertEqual(change["candidate"], right["section"])
 
     def test_diff_report_canonical_order_and_stale_receipt(self):
         dirs = [self.root / name for name in ("a", "b")]

@@ -96,6 +96,9 @@ def build(source: Export) -> Report:
         report = nested["effects"] = _gameplay_effects.build(source, main_fields=effects, main_registry=registry)
         effect_errors = report.metadata["rejection_reasons"]
         causes = list(activity.causers(report.streams["windows"], actors))
+    # A class opening alone need not produce any patches. Drop an unused
+    # deferred projection before reading the movement population.
+    del effects
     activity.compare(source)
     counts, errors, states = Counter(dict.fromkeys(METRICS, 0)), Counter(), Counter()
     for kind, records in reports.items():

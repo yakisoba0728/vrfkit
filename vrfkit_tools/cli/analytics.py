@@ -140,7 +140,7 @@ def _tactical(args):
 
     if not args.sources:
         raise UsageError
-    report = document([tactical_metrics(load_match(p, profile=k)) for k, p in args.sources])
+    report = document([tactical_metrics(load_match(p, profile=k, purpose="tactical")) for k, p in args.sources])
     _render(args, report, markdown, ".md", [p for _, p in args.sources])
 
 

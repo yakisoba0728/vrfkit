@@ -12,8 +12,8 @@ from ..parquet.inventory_slots import BUILDS, INVENTORY, LEGACY, SHIFTED, actor_
 from ..parquet.movement_evidence import Actors, boundaries
 from ..parquet.player_identity import COLUMNS, player_bodies
 from ..parquet.reader import projected_file
-from ..parquet.spike_calls import BOT
-from ..wire import (FIELDS, InputError, is_u32, optional_scalar, owner_reference, remember_component,
+from ..parquet.spike_events import BOT
+from ..wire import (FIELDS, PROPERTY_COLUMNS, InputError, is_u32, optional_scalar, owner_reference, remember_component,
                     require_field_keys, same_coordinates)
 from ._model import Table
 
@@ -141,7 +141,8 @@ def build(source: Export, *, strict=False) -> Table:
         entries.sort(key=KEY)
     log = defaultdict(list)
     fields = ("SpawnedCharacter", "Owner", "Instigator", "CurrentEquippable", "NewCurrentEquippable")
-    for i, row in source.fields(fields, required=FIELDS if strict else COLUMNS):
+    columns = FIELDS if strict else PROPERTY_COLUMNS
+    for i, row in source.fields(fields, columns=columns, required=FIELDS if strict else COLUMNS):
         name, group = row["field_name"], row["group_path"]
         body, obj, value = row["actor_net_guid"], row["object_net_guid"], row["value_i64"]
         if name == "SpawnedCharacter":
@@ -214,7 +215,8 @@ def build(source: Export, *, strict=False) -> Table:
             j = bisect_right(history, at, key=KEY)
             changes = [(at, holder(at, owner, history[j - 1][1] if j else None))]
             if changes[0][1][0] not in ("player", "loose"):
-                for when, proxy_body in history[j:]:
+                for index in range(j, len(history)):
+                    when, proxy_body = history[index]
                     if close is not None and when >= close:
                         break
                     new = holder(when, owner, proxy_body)

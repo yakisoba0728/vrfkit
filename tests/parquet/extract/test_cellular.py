@@ -15,6 +15,7 @@ from tests.support.isolated import invoke, read_stream, receipt
 from vrfkit_tools.extract import cellular_patches
 from vrfkit_tools.parquet import Export
 from vrfkit_tools.parquet.reader import FieldScan
+from vrfkit_tools.wire import InputError
 
 
 class CellularTests(unittest.TestCase):
@@ -66,6 +67,13 @@ class CellularTests(unittest.TestCase):
                 self.assertEqual(tables.count("fields.parquet"), reads)
                 self.assertEqual(tables.count("net_guids.parquet"), 1)
         self.assertEqual(*reports)
+
+    def test_missing_raw_bits_is_an_input_error_even_with_shared_effects(self):
+        source = Export.open(cellular_export(self.root))
+        path = source.table("fields")
+        pq.write_table(pq.read_table(path).drop(["raw_bits"]), path)
+        with self.assertRaisesRegex(InputError, "raw_bits"):
+            cellular_patches.build(source)
 
     def test_changed_grid_refuses_to_reuse_the_previous_frame(self):
         report = self.read(fields=[*grid(), *grid()[:-1], pulse(empty=True), *shot()])

@@ -511,9 +511,9 @@ def build(root: Path, *, with_effects=False) -> Evidence:
     roster = Roster.read(source)
     scan = FieldScan(source)
     alarms = scan.defer(["PlayerState", "Owner", "Instigator"], prefixes=[signals.ALARM, signals.KILL])
-    mappings = scan.defer(["PlayerState"])
+    mappings = scan.defer(["PlayerState"], columns=death_events.MAPPING_COLUMNS)
     life = life_stream.observed(source, roster, scan=scan)
-    reader = Combat(roster, check_round=True).read(source, scan=scan)
+    reader = Combat(roster, check_round=True, window_names={"Character"}).read(source, scan=scan)
     claims = Claims(source, reader, alarms, mappings, life)
     deaths = tuple(claims.record(hit) for hit in claims.fatal)
     calls = claims.alarms

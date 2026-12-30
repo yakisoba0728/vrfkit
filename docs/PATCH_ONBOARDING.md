@@ -171,6 +171,9 @@ vrfkit-tools mode verify dossier.json
 profile at its measured build. Verify the game state, package link,
 sparse writes and the separate population counts. Use `--expect` to require
 the observed mode and `--require-checkpoints` to require saved evidence.
+Each checkpoint member must agree with its parent group's `path_name_index`,
+including groups outside the mode's selected paths. A mismatch produces
+`checkpoint_index_conflict` in a patch audit and a declaration refusal in mode inspection.
 A refusal returns 1. Successful inspection reports `profile_enabled` as
 false because inspection leaves the active rules unchanged.
 

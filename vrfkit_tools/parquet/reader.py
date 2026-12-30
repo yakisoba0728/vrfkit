@@ -17,6 +17,7 @@ from ._io import ManifestReader, PathArg, check_cancel, check_path, exists, requ
 Numbered = tuple[int, dict]
 Selector = Callable[[Any], Any]
 TEXT_FIELDS = ("field_name", "group_path", "value_str", "checkpoint_id")
+FIELD_BATCH_ROWS = 65536
 
 
 def require_projection(source, columns: Sequence[str]) -> None:
@@ -96,6 +97,37 @@ def match_labels(column: str, names: Iterable[str] = (), prefixes: Iterable[str]
     return lambda batch: text_mask(batch, column, choose)
 
 
+def label_masks(column: str, *tests: Selector):
+    """Evaluate independent label tests with a single dictionary gather."""
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
+    zero = pa.scalar(0, pa.uint8())
+    bits = [pa.scalar(1 << i, pa.uint8()) for i in range(min(len(tests), 8))]
+
+    def evaluate(batch):
+        labels = batch[column]
+        if not isinstance(labels, pa.DictionaryArray) or not 2 <= len(tests) <= 8:
+            return tuple(test(batch) for test in tests)
+        import numpy as np
+
+        words = pa.record_batch([labels.dictionary], names=[column])
+        masks = [test(words) for test in tests]
+        # A null word may give a different validity bit for each test.
+        # Null indices, in contrast, invalidate every bit in the gathered byte.
+        if any(mask.null_count for mask in masks):
+            return tuple(pc.take(mask, labels.indices) for mask in masks)
+        flags = np.packbits([mask.to_numpy(zero_copy_only=False) for mask in masks],
+                            axis=0, bitorder="little")[0]
+        # The packed bytes have no validity bitmap. Passing their buffer
+        # directly also avoids importing NumPy's masked-array machinery.
+        packed = pa.Array.from_buffers(pa.uint8(), len(flags), [None, pa.py_buffer(flags)])
+        gathered = pc.take(packed, labels.indices)
+        return tuple(pc.not_equal(pc.bit_wise_and(gathered, bit), zero) for bit in bits)
+
+    return evaluate
+
+
 def group_slots(groups, slots, *, suffixes=()) -> Selector:
     import pyarrow as pa
     import pyarrow.compute as pc
@@ -168,6 +200,11 @@ def rows(path: PathArg, columns: Sequence[str] | None = None, *, required: Seque
     Missing optional names stay absent in the result. The source always closes
     on iterator exhaustion or cancellation, including a failed mask.
     """
+    return _rows(path, columns, required=required, select=select, text=text, batch_size=batch_size, window=window)
+
+
+def _rows(path, columns, *, required, select, text, batch_size, window=None, result_columns=None):
+    """Apply the selector to the full input projection before narrowing returned rows."""
     import pyarrow.compute as pc
 
     if type(batch_size) is not int or batch_size < 1:
@@ -188,6 +225,7 @@ def rows(path: PathArg, columns: Sequence[str] | None = None, *, required: Seque
         base = 0
         for batch in source.iter_batches(columns=projection, use_threads=False, batch_size=batch_size):
             check_cancel()
+            size = len(batch)
             indices = None
             if window:
                 key, low, high = window
@@ -205,8 +243,14 @@ def rows(path: PathArg, columns: Sequence[str] | None = None, *, required: Seque
             if indices is None:
                 yield from enumerate(batch_records(batch), start=base)
             elif len(indices):
-                yield from _numbered(base, indices, batch.take(indices))
-            base += len(batch)
+                if result_columns is not None:
+                    batch = batch.select(result_columns)
+                # Release the full batch before Python rows and the next
+                # Parquet batch can overlap it.
+                batch = batch.take(indices)
+                yield from _numbered(base, indices, batch)
+            base += size
+            del batch
 
 
 def unique_names(pairs: Iterable[tuple[int, str | None]]) -> tuple[dict[int, str], set[int]]:
@@ -268,7 +312,7 @@ class Export:
             columns = CP_FIELDS if checkpoint else FIELDS
         return self.records("checkpoint_fields" if checkpoint else "fields", columns,
                             required=required, select=_field_mask(names, prefixes, groups, mask),
-                            text=TEXT_FIELDS, batch_size=65536)
+                            text=TEXT_FIELDS, batch_size=FIELD_BATCH_ROWS)
 
     def events(self, groups: Collection[str] = (), columns=None, *, required=None) -> Iterator[Numbered]:
         return self.records("events", columns, required=required, text=("group", "payload_name"),
@@ -321,6 +365,27 @@ def _compact(batch):
     return pa.record_batch(columns, names=batch.schema.names)
 
 
+def _over_budget(batch, indices, remaining):
+    """Reject a projection that cannot fit before copying any large payloads."""
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
+    if batch.get_total_buffer_size() <= remaining:
+        return False
+    # Count only guaranteed data bytes. The compacted result is charged
+    # separately, including offsets, validity buffers and local dictionaries.
+    for column in batch.columns:
+        kind = column.type
+        if pa.types.is_integer(kind) or pa.types.is_floating(kind):
+            remaining -= len(indices) * (kind.bit_width // 8)
+        elif kind in (pa.binary(), pa.large_binary(), pa.string(), pa.large_string()):
+            lengths = pc.binary_length(column).take(indices)
+            remaining -= pc.sum(lengths).as_py() or 0
+        if remaining < 0:
+            return True
+    return False
+
+
 class _DeferredFields:
     """A single-use projection whose final predicate can depend on earlier rows."""
 
@@ -338,10 +403,18 @@ class _DeferredFields:
         indices = pc.indices_nonzero(_mask(batch, self.select))
         if not len(indices):
             return
+        self.remaining -= indices.nbytes
+        if self.remaining < 0:
+            self.buffered.clear()
+            return
         if self.columns is not None:
             batch = batch.select(self.columns)
+        if _over_budget(batch, indices, self.remaining):
+            self.remaining = -1
+            self.buffered.clear()
+            return
         hits = _compact(batch.take(indices))
-        self.remaining -= indices.nbytes + hits.get_total_buffer_size()
+        self.remaining -= hits.get_total_buffer_size()
         if self.remaining < 0:
             self.buffered.clear()
         else:
@@ -357,34 +430,38 @@ class _DeferredFields:
             raise InputError("incomplete or consumed field scan")
         self.consumed = True
         if self.remaining < 0:
-            def both(batch):
-                selected = _mask(batch, self.select)
-                if refine is None:
-                    return selected
-                # Apply the delayed predicate to the same projected candidates
-                # in both paths, even when an unrelated row is malformed.
-                hits = batch.filter(selected)
-                if not len(hits):
-                    return selected
-                if self.columns is not None:
-                    hits = hits.select(self.columns)
-                return pc.replace_with_mask(selected, selected, _mask(hits, refine))
+            yield from self._reread(refine)
+            return
+        try:
+            while self.buffered:
+                check_cancel()
+                base, indices, hits = self.buffered.popleft()
+                if refine is not None:
+                    keep = pc.indices_nonzero(_mask(hits, refine))
+                    if not len(keep):
+                        continue
+                    indices, hits = indices.take(keep), hits.take(keep)
+                yield from _numbered(base, indices, hits)
+        finally:
+            self.buffered.clear()
 
-            rows = self.scan.source.fields(mask=both)
-            if self.columns is None:
-                yield from rows
-            else:
-                for i, row in rows:
-                    yield i, {key: row[key] for key in self.columns}
-        while self.buffered:
-            check_cancel()
-            base, indices, hits = self.buffered.popleft()
-            if refine is not None:
-                keep = pc.indices_nonzero(_mask(hits, refine))
-                if not len(keep):
-                    continue
-                indices, hits = indices.take(keep), hits.take(keep)
-            yield from _numbered(base, indices, hits)
+    def _reread(self, refine):
+        import pyarrow.compute as pc
+
+        def both(batch):
+            selected = _mask(batch, self.select)
+            if refine is None:
+                return selected
+            # Refine only candidates, with exactly the columns seen in memory.
+            if self.columns is not None:
+                batch = batch.select(self.columns)
+            hits = batch.filter(selected)
+            if not len(hits):
+                return selected
+            return pc.replace_with_mask(selected, selected, _mask(hits, refine))
+
+        return _rows(self.scan.source.table("fields"), FIELDS, required=None, select=both,
+                     text=TEXT_FIELDS, batch_size=FIELD_BATCH_ROWS, result_columns=self.columns)
 
 
 class FieldScan:
@@ -418,9 +495,6 @@ class FieldScan:
         if self._started:
             raise InputError("field scan already started")
         self._started = True
-        select = _field_mask(names, prefixes, groups, mask)
-        if select is None:
-            raise InputError("missing primary field selection")
         base = 0
 
         def choose(batch):
@@ -432,9 +506,15 @@ class FieldScan:
             return selected
 
         try:
+            select = _field_mask(names, prefixes, groups, mask)
+            if select is None:
+                raise InputError("missing primary field selection")
             yield from self.source.fields(mask=choose)
             self._complete = True
         finally:
+            if not self._complete:
+                for projection in self._pending:
+                    projection.buffered.clear()
             self._pending.clear()
 
 

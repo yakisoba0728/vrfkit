@@ -4,6 +4,7 @@ from __future__ import annotations
 import math
 import struct
 from functools import lru_cache
+from types import MappingProxyType
 from typing import NamedTuple
 
 from ..wire import ExactBits, WireError, field_scope, same_coordinates
@@ -19,9 +20,11 @@ AMOUNT = "DamageTaken"
 ROUTES = {**CALLS, RESET: (8, 1280092974)}
 PATHS = {CNC, *(BASE + ":" + name for name in ROUTES)}
 NAMES = {fn + "." + key for fn in ROUTES for key in (LIFE, INDEX, AMOUNT) if key != AMOUNT or fn != RESET}
-RESET_MEMBERS = dict(enumerate(zip((LIFE, *LIFE_KEYS), (785272984, 1916404200, 2548634715, 1295195562, 68895389),
-                                  strict=True)))
-RESET_MEMBERS[10] = (INDEX, 4106646596)
+RESET_MEMBERS = MappingProxyType({
+    **dict(enumerate(zip((LIFE, *LIFE_KEYS), (785272984, 1916404200, 2548634715, 1295195562, 68895389),
+                         strict=True))),
+    10: (INDEX, 4106646596),
+})
 
 
 class Element(NamedTuple):
@@ -55,7 +58,7 @@ def _signature(fn, version):
     index = next(h for h, entry in signature.items() if entry[0] == INDEX)
     signature.update(enumerate(nested[parent], parent + 1))
     count = (44 if fn == POINT else 36) + sum(version >= k for k in ("12.01", "12.08", "13.01", "13.10"))
-    return signature, parent, count, index
+    return MappingProxyType(signature), parent, count, index
 
 
 def _scope(reader, fn, first):

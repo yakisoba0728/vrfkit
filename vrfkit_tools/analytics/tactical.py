@@ -382,7 +382,7 @@ def report_metrics(doc: dict) -> TacticalMatch:
 
 
 def _match(source: Source) -> TacticalMatch:
-    match = load_match(source)
+    match = load_match(source, purpose="tactical")
     return report_metrics(match.document) if match.report else gameplay(match.document)
 
 

@@ -4,13 +4,15 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
+import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from tests.support.evidence import actor, field, ref
 from tests.support.isolated import invoke
 from tests.support.spike import BOMB, POSITION, beep, defuse, plant, prop, rpc, spike_export
 from vrfkit_tools.extract.spike_interactions import build
-from vrfkit_tools.parquet import Export, player_identity, spike_calls
+from vrfkit_tools.parquet import Export, player_identity, spike_attempts, spike_calls, spike_clock
 from vrfkit_tools.parquet.roster import Roster
 from vrfkit_tools.parquet.spike_attempts import recovered_starts
 from vrfkit_tools.wire import InputError, WireError
@@ -24,6 +26,28 @@ class SpikeTests(unittest.TestCase):
 
     def source(self, rows, **options):
         return Export.open(spike_export(self.root, rows=rows, **options))
+
+    def test_local_dicts_preserve_null_calls_marker_and_independent_beep_evidence(self):
+        groups = [spike_calls.CACHE, spike_calls.BOMB, spike_attempts.DESTINATION, "other",
+                  spike_calls.CACHE, spike_calls.BOMB, spike_clock.CACHE, None, "other"]
+        names = [None, spike_calls.STATE, spike_calls.SITE_EFFECT, "Instigator",
+                 "BombPlantStartRPC", "SpawnedCharacter", None, "Instigator", "Instigator"]
+        objects = [None] * 8 + [1]
+        handles = [0, 0, 0, 0, 0, 15, 1, 0, 0]
+        for beeps in (False, True):
+            select = spike_attempts._probe(beeps)
+            for step in (1, -1):
+                plain = pa.record_batch([pa.array(groups[::step]), pa.array(names[::step]),
+                                         pa.array(objects[::step]), pa.array(handles[::step], type=pa.uint32())],
+                                        names=["group_path", "field_name", "object_net_guid", "handle"])
+                encoded = pa.record_batch([a.dictionary_encode() if pa.types.is_string(a.type) else a
+                                           for a in plain.columns], names=plain.schema.names)
+                expected = list(range(7 if beeps else 5)) + [7]
+                if step < 0:
+                    expected = sorted(8 - i for i in expected)
+                for batch in (plain, encoded):
+                    with self.subTest(beeps=beeps, step=step, dtype=batch[0].type):
+                        self.assertEqual(pc.indices_nonzero(select(batch)).to_pylist(), expected)
 
     def test_real_command_and_interleaved_beeps(self):
         path = invoke("spike_interactions", spike_export(self.root), "--with-beeps", directory=False)
@@ -152,7 +176,7 @@ class SpikeEvidenceTests(unittest.TestCase):
         from vrfkit_tools.extract.rounds import spike_evidence
 
         with TemporaryDirectory() as name:
-            return spike_evidence(spike_export(Path(name), rows=records))
+            return spike_evidence(spike_export(Path(name).resolve(), rows=records))
 
     def test_explicit_window_requires_independent_completion_sources(self):
         evidence = self.read([*plant(), *defuse()])

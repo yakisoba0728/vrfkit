@@ -39,10 +39,22 @@ class EffectsTests(unittest.TestCase):
             write_view(self.root, view="active_effects", out=self.effects, tracks=self.tracks)
             self.assertEqual(parse.call_count, 1)
 
+    def test_class_metadata_never_reuses_spawn_values_or_skips_validation(self):
+        actors = [actor(guid, SMOKE, spawn_x=guid, spawn_y=2, spawn_z=3) for guid in (10, 20)]
+        source = Export.open(export(self.root, actors=actors))
+        with patch.object(active_effects, "_class_info", wraps=active_effects._class_info) as classify:
+            result = active_effects.build(source)
+            self.assertEqual([r["spawn_x"] for r in result.records], [10., 20.])
+            self.assertEqual(classify.call_count, 1)
+        actors[-1]["spawn_z"] = None
+        export(self.root, actors=actors)
+        with self.assertRaisesRegex(InputError, "invalid effect spawn"):
+            active_effects.build(source)
+
     def test_track_components_validate_unprojected_rotation_and_integer_precision(self):
         def measurement(roll):
             value = '{"location":{"x":-0,"y":1,"z":0},"rotation":{"pitch":2,"yaw":3,"roll":' + roll + '}}'
-            return active_effects._measurements(field("ReplicatedMovement", 5, 10, value))
+            return dict(active_effects._measurements(field("ReplicatedMovement", 5, 10, value)))
 
         measured = measurement("0")
         self.assertEqual(measured, {"x": -0.0, "y": 1.0, "z": 0.0, "yaw": 3.0})
@@ -50,6 +62,19 @@ class EffectsTests(unittest.TestCase):
         for roll in ("true", "null", '"1"', "1e512", str(2**53 + 1)):
             with self.subTest(roll=roll), self.assertRaises(InputError):
                 measurement(roll)
+
+    def test_track_cache_preserves_row_validation_and_distinct_records(self):
+        value = '{"location":{"x":1,"y":2,"z":3}}'
+        rows = [field("ReplicatedMovement", time, 10, value) for time in range(4)]
+        rows[1]["value_bool"] = False
+        rows[2]["object_net_guid"] = 12
+        source = Export.open(export(self.root, fields=rows))
+        with patch.object(active_effects, "_coordinates", wraps=active_effects._coordinates) as decode:
+            result = active_effects.tracks(source)
+        self.assertEqual(decode.call_count, 1)
+        self.assertEqual([r["x"] for r in result.records], [1., None, None, 1.])
+        result.records[0]["x"] = 9.
+        self.assertEqual(result.records[-1]["x"], 1.)
 
     def test_wrong_projection_keeps_sample_without_coordinates(self):
         path = self.root / "fields.parquet"

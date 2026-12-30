@@ -1,13 +1,14 @@
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from tests.support.evidence import actor, event, export, field, ref
 from vrfkit_tools.extract import active_effects, rounds, spike_carrier
 from vrfkit_tools.parquet import Export
 from vrfkit_tools.parquet.equippable_table import BOMB
 from vrfkit_tools.parquet.player_identity import PLAYER_STATE_GROUPS, player_bodies
-from vrfkit_tools.parquet.spike_calls import BOMB as TIMER, CACHE
+from vrfkit_tools.parquet.spike_calls import BOMB as TIMER, BOT, CACHE
 from vrfkit_tools.wire import InputError
 
 
@@ -30,12 +31,21 @@ class RoundTests(unittest.TestCase):
     def setUp(self):
         temporary = TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
+        self.root = Path(temporary.name).resolve()
         self.fields = phases() + results()
         self.events = [event("roundStarted", 19, 0), event("spikePlanted", 32), event("spikeDefused", 39)]
 
     def source(self, extra=()):
         return Export.open(export(self.root, fields=self.fields + list(extra), events=self.events))
+
+    def test_only_result_writes_need_call_coordinates_in_a_round_without_plants(self):
+        self.events = self.events[:1]
+        source = self.source()
+        with patch.object(rounds.bomb, "call_key", wraps=rounds.bomb.call_key) as key:
+            result = rounds.build(source)
+            self.assertEqual(result.records[0]["result"], "defuse")
+            self.assertEqual([call.args[0]["field_name"] for call in key.call_args_list],
+                             [row["field_name"] for row in results()])
 
     def test_result_resend_and_unplayed_award(self):
         result = rounds.build(self.source([*results(), *results(1, "surrendered")]))
@@ -84,6 +94,20 @@ class RoundTests(unittest.TestCase):
         self.assertEqual(spike_carrier.carrier_at(result.records, 32)["carrier_pawn_guid"], 20)
         self.assertIsNone(spike_carrier.carrier_at(result.records, 35))
         self.assertEqual(result.records[1]["to_ms"], 42)
+
+    def test_proxy_history_stops_at_next_owner_and_at_close(self):
+        info = {"players": [dict(actor_net_guid=2, character_net_guid=20, subject="slot-0")]}
+        fields = [field("Owner", 21, 100, 24, group=BOMB, bits=ref(24)),
+                  field("Owner", 35, 100, 20, group=BOMB, bits=ref(20)),
+                  field("Owner", 38, 100, 24, group=BOMB, bits=ref(24))]
+        fields.extend(field("Instigator", t, 24, value, group=BOT, bits=ref(value))
+                      for t, value in ((18, 20), (25, 0), (30, 20), (36, 0), (40, 20), (45, 0)))
+        actors = [actor(100, BOMB), actor(24, BOT), actor(100, None, 42, "close")]
+        source = Export.open(export(self.root, fields=fields, actors=actors, manifest=info))
+        rows = spike_carrier.build(source).records
+        self.assertEqual([(r["from_ms"], r["to_ms"], r["holder_kind"]) for r in rows],
+                         [(21, 25, "proxy"), (25, 30, "unknown"), (30, 35, "proxy"),
+                          (35, 38, "player"), (38, 40, "unknown"), (40, 42, "proxy")])
 
     def test_wake_keeps_first_transform_and_nulls_invalid_motion(self):
         path = "/Game/Characters/Wushu/S0/Ability_4/GameObject_Wushu_4_SmokeZone.GameObject_Wushu_4_SmokeZone_C"

@@ -7,7 +7,7 @@ from tests.support.armor import BASIC, CACHE, PLASMA, POOL, armor_export, loss, 
 from tests.support.evidence import export, field, packed
 from tests.support.isolated import invoke, read_stream, receipt
 from vrfkit_tools.extract import armor, write_view
-from vrfkit_tools.parquet import Export
+from vrfkit_tools.parquet import Export, armor_sections
 from vrfkit_tools.wire import InputError
 
 
@@ -15,10 +15,17 @@ class ArmorTests(unittest.TestCase):
     def setUp(self):
         folder = TemporaryDirectory()
         self.addCleanup(folder.cleanup)
-        self.root = Path(folder.name) / "source"
+        self.root = Path(folder.name).resolve() / "source"
 
     def read(self, **opts):
         return armor.build(Export.open(armor_export(self.root, **opts)))
+
+    def test_cached_section_members_are_read_only(self):
+        for name in armor_sections.ROUTES:
+            members, _, _, index = armor_sections._signature(name, "13.11")
+            with self.subTest(name=name), self.assertRaises(TypeError):
+                members[index] = ("changed", 0)
+            self.assertEqual(members[index][0], armor_sections.INDEX)
 
     def test_ownership_and_pool_in_isolation(self):
         root = armor_export(self.root)

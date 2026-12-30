@@ -171,13 +171,19 @@ class History:
         return (r for r in self.records if r.ordinary_body is None and r.player and not r.existing)
 
 
-def _route(row, path, spawn_slot):
+def _role_maps(spawn_slot):
+    common = {11: OWNER, 13: INSTIGATOR}
+    pawn = {**common, 14: STATE}
+    player = {**common, spawn_slot: SPAWN}
+    both = {**pawn, spawn_slot: SPAWN}
+    by_path = dict.fromkeys((*PAWNS, *CHARACTER_CLASSES), pawn)
+    for path in PLAYER_STATE_GROUPS:
+        by_path[path] = both if path in by_path else player
+    return common, by_path
+
+
+def _route(row, path, routes):
     named = row["field_name"]
-    routes = {11: OWNER, 13: INSTIGATOR}
-    if path in PAWNS or path in CHARACTER_CLASSES:
-        routes[14] = STATE
-    if path in PLAYER_STATE_GROUPS:
-        routes[spawn_slot] = SPAWN
     if path == row["group_path"] and row["handle"] in routes:
         return routes[row["handle"]]
     return named if named in routes.values() else None
@@ -207,17 +213,18 @@ class _Bindings:
 
     def read(self, source):
         spawn_slot = self.slots[SPAWN][0]
+        common, by_path = _role_maps(spawn_slot)
         for i, row in source.fields(groups=(SPACE,), mask=_probe(spawn_slot)):
             require_u32_keys(i, row, "fields", "time_ms", "packet_id")
             actor = row["actor_net_guid"]
-            path = self.actors.opens.get(actor, {}).get("class_path")
-            if not path or actor & 1:
+            opened = self.actors.opens.get(actor)
+            if not opened or not (path := opened.get("class_path")) or actor & 1:
                 continue
             try:
                 self.world.observe(path, i, row)
             except InputError:
                 self.refused.append(i)
-            if row["object_net_guid"] is not None or not (role := _route(row, path, spawn_slot)):
+            if row["object_net_guid"] is not None or not (role := _route(row, path, by_path.get(path, common))):
                 continue
             value = None
             if row["group_path"] == path and row["field_name"] == role and self.actors.on_channel(row):
@@ -369,8 +376,11 @@ class _Lineage:
             if not pending:
                 break
             affected.update(pending)
-        for child in affected.intersection(self.lives):
-            if (child, INSTIGATOR) in self.heads and self.lives[child].includes(at):
+        # A write normally reaches only a few actors. Intersecting a set
+        # with the lifetime dict would walk the full dict on every write.
+        for child in affected:
+            life = self.lives.get(child)
+            if life is not None and (child, INSTIGATOR) in self.heads and life.includes(at):
                 self._update(child, at)
 
     def _record(self, life):
