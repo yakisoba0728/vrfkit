@@ -139,11 +139,31 @@ trusted digest before extracting, verify the exact revision and version in
 `build.json` and preserve all notices. The tag is null for an untagged
 revision. The adjacent digest covers the archive and each installed file.
 
-For standalone tests, set `VRFKIT_SYNTH_DIR` to an empty private directory
-outside the checkout. Run `cargo +1.86.0 test --locked -p vrfkit-wasm --test
-contract` to emit plain, stored, at-limit and order-limit binary inputs.
-The full build compares the first three with freshly generated native CLI
-JSON after removing one LF. Run `node crates/vrfkit-wasm/tests/module.mjs
-"$OUT/pkg"` and `node crates/vrfkit-wasm/tests/abi.mjs "$OUT/pkg"
-"$VRFKIT_SYNTH_DIR"` with those matching JSON files. Remove the synthetic
-directory afterwards. The build script handles this lifecycle automatically.
+To run the tests separately against the retained package, start in the same
+checkout and set `OUT` as above. The Rust test writes four synthetic binaries.
+The native CLI supplies comparison JSON for the three successful inputs at
+12 Hz. The order-limit input only checks error 11. Keep all JSON bytes except
+the CLI's single final LF. The subshell removes its private fixtures on exit.
+
+```sh
+(
+  set -eu
+  VRFKIT_SYNTH_DIR=$(mktemp -d)
+  export VRFKIT_SYNTH_DIR
+  trap 'rm -rf "$VRFKIT_SYNTH_DIR"' EXIT
+  cargo +1.86.0 test --locked -p vrfkit-wasm --test contract
+  python3 -B -S -c '
+import os, pathlib, subprocess
+root = pathlib.Path(os.environ["VRFKIT_SYNTH_DIR"])
+cli = ["cargo", "+1.86.0", "run", "--locked", "-p", "vrfkit", "--bin", "vrfkit",
+       "--", "vrfview", "--sample-hz", "12", "--"]
+for label in ("plain", "stored", "at-limit"):
+    data = subprocess.check_output([*cli, root / (label + ".bin")])
+    if not data.endswith(b"\n") or data[:-1].endswith((b"\n", b"\r")):
+        raise ValueError("Invalid native document terminator")
+    (root / (label + ".json")).write_bytes(data[:-1])
+'
+  node crates/vrfkit-wasm/tests/module.mjs "$OUT/pkg"
+  node crates/vrfkit-wasm/tests/abi.mjs "$OUT/pkg" "$VRFKIT_SYNTH_DIR"
+)
+```

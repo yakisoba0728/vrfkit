@@ -50,10 +50,14 @@ impl History {
 
     fn span_before_reset(&self, table: &RoundTable, s: &Entry) -> Option<usize> {
         let time = s.step.time_ms;
-        let n = table.transitions.partition_point(|p| p.time_ms <= time);
-        let [.., prior, last] = &table.transitions[..n] else {
-            return None;
-        };
+        // Keep the physical order for phase_before. Adjacency here uses
+        // phase_at's chronological order, including ordinal ties.
+        let last = table.phase_at(time)?;
+        let prior = table
+            .transitions
+            .iter()
+            .filter(|p| (p.time_ms, p.field_row_ordinal) < (last.time_ms, last.field_row_ordinal))
+            .max_by_key(|p| (p.time_ms, p.field_row_ordinal))?;
         if prior.phase != RoundPhase::Reset
             || last.phase != RoundPhase::RoundStart
             || last.time_ms != time

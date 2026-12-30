@@ -33,23 +33,11 @@ pub(crate) struct Provenance {
 fn level(replay: &ReplaySummary) -> Map {
     // Use only exact public level packages. A query string may contain
     // session parameters, so taking a leaf or stripping a suffix is unsafe.
-    const LEVELS: &[&str] = &[
-        "/Game/Maps/Ascent/Ascent",
-        "/Game/Maps/Bonsai/Bonsai",
-        "/Game/Maps/Canyon/Canyon",
-        "/Game/Maps/Duality/Duality",
-        "/Game/Maps/Foxtrot/Foxtrot",
-        "/Game/Maps/Infinity/Infinity",
-        "/Game/Maps/Jam/Jam",
-        "/Game/Maps/Juliett/Juliett",
-        "/Game/Maps/Pitt/Pitt",
-        "/Game/Maps/Plummet/Plummet",
-        "/Game/Maps/Port/Port",
-        "/Game/Maps/Rook/Rook",
-        "/Game/Maps/Triad/Triad",
-    ];
     for (name, _) in &replay.metadata.header.level_names_and_times {
-        if let Some(&url) = LEVELS.iter().find(|&&known| known == name) {
+        if let Some(&url) = vrf_data::LEVEL_PACKAGES
+            .iter()
+            .find(|&&known| known == name)
+        {
             return Map {
                 name: url.rsplit('/').next().unwrap_or("Unknown map"),
                 url: Some(url),

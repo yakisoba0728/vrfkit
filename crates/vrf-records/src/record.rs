@@ -127,14 +127,17 @@ impl FieldRecord {
     /// A shared path counts once per occurrence.
     #[must_use]
     pub fn variable_bytes(&self) -> usize {
-        [
+        let text_bytes = [
             self.group_path.len(),
             self.field_name.as_deref().map_or(0, str::len),
-            self.raw_bits.as_deref().map_or(0, <[u8]>::len),
             self.value_str().map_or(0, str::len),
         ]
         .into_iter()
-        .fold(0, usize::saturating_add)
+        .fold(0, usize::saturating_add);
+        match &self.raw_bits {
+            Some(bits) => text_bytes.saturating_add(bits.len()),
+            None => text_bytes,
+        }
     }
 
     #[must_use]

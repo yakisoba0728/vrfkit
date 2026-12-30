@@ -36,12 +36,9 @@ pub fn run(
 
 /// Run with the process streams, returning the numeric exit status.
 pub fn run_cli(args: &[String]) -> Result<u8, CommandError> {
-    dispatch(
-        args,
-        &mut io::stdout().lock(),
-        &mut io::stderr().lock(),
-        true,
-    )
+    // Worker panic hooks may write to either stream before a join returns.
+    // Let the standard handles lock around individual writes.
+    dispatch(args, &mut io::stdout(), &mut io::stderr(), true)
 }
 
 // Keep the large validation, projection and export stack frames in their

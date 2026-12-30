@@ -129,7 +129,7 @@ pub(super) fn viewer(
         }
     };
     match target {
-        None => write(out).map_err(|e| CommandError::Io(e).redacted()),
+        None => write(out).map_err(CommandError::stdout),
         Some(file) => file.publish(write),
     }
 }

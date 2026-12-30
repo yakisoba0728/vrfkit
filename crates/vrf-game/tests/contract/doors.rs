@@ -62,6 +62,119 @@ fn exact_classes_independent_functions_and_default_bytes() {
 }
 
 #[test]
+fn known_level_conflicts_disable_even_direct_class_observations() {
+    let site = Site::Bind;
+    let actor = Actor::new(Build::V1311, 2, 3);
+    let frame = Frame::new(1.)
+        .schema(&site.schema(1, actor.guid))
+        .bunch(actor.open(None, &actor.properties(&timed_fields(1, 0))))
+        .encode();
+    let bind = "/Game/Maps/Duality/Duality";
+    let triad = "/Game/Maps/Triad/Triad";
+    let mut default_report = None;
+    for (a, b, expected) in [
+        (triad, bind, None),
+        (bind, triad, None),
+        ("Duality", "Triad", None),
+        ("Canyon", bind, None),
+        (bind, "Duality", Some(Map::Bind)),
+        ("Duality", "/Game/Other/Triad", Some(Map::Bind)),
+        (bind, "/Game/Maps/Triad/Triad?extra", Some(Map::Bind)),
+    ] {
+        let header = Header {
+            levels: vec![(a, 0), (b, 0)],
+            ..Header::for_build(actor.build)
+        };
+        let mut input = Replay::from_parts(&Info::default(), &header);
+        input.data(0, 1000, &frame);
+        let bytes = input.finish();
+        let observed = doors::read(&bytes).unwrap().value;
+        assert_eq!(observed.map, expected);
+        assert_eq!(
+            observed.events.len(),
+            if expected.is_some() { 2 } else { 0 }
+        );
+        let game = vrf_game::read(&bytes).unwrap();
+        let report = game.value.to_json(&game.summary).unwrap();
+        assert_eq!(
+            &report,
+            default_report.get_or_insert_with(|| report.clone())
+        );
+    }
+}
+
+#[test]
+fn nonstatic_reopen_replaces_the_incoming_binding_before_fields() {
+    use super::support::{count, summary};
+    use vrf_engine::{ReplayEvent, ReplayRecords, Routes};
+    use vrf_records::ActorRecord;
+
+    let registry = schema(&Site::Bind.schema(1, 3));
+    let key = wire::DOOR_STATE;
+    let mut state = field(3, key.path, key.handle, key.name, key.checksum);
+    state.bit_count = 3;
+    state.raw_bits = Some(vec![2].into());
+    for actor_count in [8, 9] {
+        for dynamic in [true, false] {
+            let mut report = summary(Routes::NONE);
+            report.metadata.header.level_names_and_times = vec![("Duality".into(), 0)];
+            let mut observer = doors::Builder::default();
+            observer
+                .observe(&ReplayEvent::Metadata(&report.metadata))
+                .unwrap();
+            let mut packet = |actors: &[ActorRecord], fields: &[FieldRecord]| {
+                observer
+                    .observe(&ReplayEvent::Records(ReplayRecords {
+                        schema: registry.packet_schema(),
+                        actors,
+                        fields,
+                        ..Default::default()
+                    }))
+                    .unwrap();
+                count(&mut report, fields, actors, &[]);
+            };
+            let initial = ActorRecord {
+                event: "open",
+                // The static case must use the new open (and its index for
+                // the larger packet), rather than an existing binding.
+                actor_net_guid: if dynamic { 3 } else { 5 },
+                channel_index: 3,
+                ..Default::default()
+            };
+            packet(std::slice::from_ref(&initial), &[]);
+            let mut actors = vec![
+                ActorRecord {
+                    event: "close",
+                    packet_id: 1,
+                    ..initial.clone()
+                },
+                ActorRecord {
+                    packet_id: 1,
+                    actor_net_guid: 3,
+                    class_path: dynamic.then(|| "dynamic".into()),
+                    ..initial
+                },
+            ];
+            for i in 2..actor_count {
+                actors.push(ActorRecord {
+                    event: "open",
+                    packet_id: 1,
+                    channel_index: i + 10,
+                    actor_net_guid: 11 + i * 2,
+                    ..Default::default()
+                });
+            }
+            state.packet_id = 1;
+            packet(&actors, std::slice::from_ref(&state));
+            state.packet_id = 2;
+            packet(&[], std::slice::from_ref(&state));
+            let history = observer.finish(&report).unwrap();
+            assert_eq!(history.events.len(), if dynamic { 0 } else { 2 });
+        }
+    }
+}
+
+#[test]
 fn packet_reuse_preserves_both_static_actors_and_the_last_open() {
     use vrf_testkit::packet::{Bunch, packet};
 

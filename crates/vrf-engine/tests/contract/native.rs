@@ -8,6 +8,98 @@ use vrf_engine::{
 use vrf_testkit::TestDir;
 
 #[test]
+fn independent_cursors_keep_the_original_input_across_a_directory_change() {
+    // Change the process-wide working directory only inside this test's child.
+    const CHILD: &str = "VRFKIT_CURSOR_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let root = TestDir::temp();
+        for (dir, seconds) in [("first", 1), ("second", 2)] {
+            let actor = Actor::new(BUILD, 3, 5);
+            let frame = Frame::new(seconds as f32)
+                .schema(&declarations(MAIN, "MainValue"))
+                .bunch(actor.open(None, &actor.properties(&[(1, vec![true])])))
+                .encode();
+            let mut replay = Replay::new(BUILD);
+            replay
+                .data(0, 2000, &frame)
+                .checkpoint(0, seconds * 1000, &saved());
+            fs::create_dir(root.join(dir)).unwrap();
+            fs::write(root.join(dir).join("input"), replay.finish()).unwrap();
+        }
+        assert_eq!(
+            fs::metadata(root.join("first/input")).unwrap().len(),
+            fs::metadata(root.join("second/input")).unwrap().len()
+        );
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg(std::thread::current().name().unwrap())
+            .current_dir(root.join("first"))
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(root.join("second/verified").is_file());
+        return;
+    }
+
+    let input = ReplayFile::open("input").unwrap();
+    let serial = ReplayFile::open("input").unwrap();
+    let mut index = CheckpointReader::open("input").unwrap();
+    // Even the absolute path from the first open now resolves to the
+    // equal-length replacement. The original handle must remain authoritative.
+    #[cfg(unix)]
+    {
+        fs::rename("input", "original").unwrap();
+        std::os::unix::fs::symlink("../second/input", "input").unwrap();
+    }
+    std::env::set_current_dir("../second").unwrap();
+    let reopened = input.reopen().unwrap();
+    for (file, serial) in [(serial, true), (input, false)] {
+        let mut times = Vec::new();
+        file.read(
+            ReadOptions::default().with_serial(serial),
+            &mut |event: ReplayEvent<'_>| {
+                if let ReplayEvent::Records(rows) = event {
+                    times.extend(rows.fields.iter().map(|f| f.time_ms));
+                }
+                Ok::<_, ()>(())
+            },
+            |_, _| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(times, [1000]);
+    }
+    let options = ReadOptions::default();
+    let mut times = Vec::new();
+    reopened
+        .write_checkpoints(
+            options,
+            |event| {
+                if let TableEvent::CheckpointEnd { checkpoint, .. } = event {
+                    times.push(checkpoint.time1);
+                }
+                Ok::<_, ()>(())
+            },
+            |_, _| Ok(()),
+        )
+        .unwrap();
+    assert_eq!(times, [1000]);
+    let first = index.read(0, options, |_| Ok::<_, ()>(())).unwrap();
+    assert_eq!(first.metadata.time1, 1000);
+    fs::write("verified", []).unwrap();
+}
+
+#[test]
+fn reopening_rejects_a_length_change() {
+    let root = TestDir::temp();
+    let path = root.join("input");
+    fs::write(&path, timeline()).unwrap();
+    let file = ReplayFile::open(&path).unwrap();
+    fs::write(&path, []).unwrap();
+    assert!(matches!(file.reopen(), Err(Fault::Io(_))));
+}
+
+#[test]
 fn checkpoint_ties_original_ordinals_retries_and_local_offsets() {
     let dir = TestDir::temp();
     let path = dir.join("synthetic.vrf");
@@ -97,6 +189,30 @@ fn visitor_stop_is_immediate_and_writer_stop_is_deferred_to_frame_end() {
         );
         assert!(matches!(written, Err(ReadError::Replay(_))));
         assert_eq!(records, 1);
+    }
+}
+
+#[test]
+fn main_writers_can_keep_the_checkpoint_preamble_shared_through_completion() {
+    let dir = TestDir::temp();
+    let path = dir.join("synthetic.vrf");
+    fs::write(&path, timeline()).unwrap();
+    for serial in [true, false] {
+        let file = ReplayFile::open(&path).unwrap();
+        let saved = file.reopen().unwrap();
+        let stats = file
+            .write_main_shared(
+                reader().options().with_serial(serial),
+                |_| Ok::<_, ()>(()),
+                |_, _| Ok(()),
+            )
+            .unwrap();
+        assert!(std::ptr::eq(stats.metadata.as_ref(), saved.metadata()));
+        let owned: vrf_engine::MainStats = saved
+            .write_main(reader().options(), |_| Ok::<_, ()>(()), |_, _| Ok(()))
+            .unwrap();
+        assert_eq!(owned.metadata, *stats.metadata);
+        assert_eq!(owned.sink, stats.sink);
     }
 }
 
@@ -378,6 +494,53 @@ fn table_movement_rows_and_raw_markers_match_the_record_visitor() {
     assert_eq!(stats.sink, summary.decode);
     assert_eq!(actual_moves, moves);
     assert_eq!(actual_fields, fields);
+}
+
+#[test]
+fn counts_preserve_row_summaries_and_all_raw_markers_in_both_schedules() {
+    use vrf_engine::MovementMode;
+    let dir = TestDir::temp();
+    let path = dir.join("movement");
+    fs::write(&path, movement_stream()).unwrap();
+    let walk = |mode, serial| {
+        let mut markers = Vec::new();
+        let mut moves = 0;
+        let options = ReadOptions::default()
+            .with_movement(mode)
+            .with_serial(serial);
+        let summary = ReplayReader::new(options)
+            .read_path(&path, &mut |event: ReplayEvent<'_>| {
+                if let ReplayEvent::Records(rows) = event {
+                    if mode == MovementMode::Counts {
+                        assert!(rows.movement.is_empty() && rows.movement_provenance.is_empty());
+                        assert!(rows.movement_wire.is_none());
+                    } else {
+                        assert_eq!(rows.movement.len() as u64, rows.movement_count);
+                    }
+                    moves += rows.movement_count;
+                    markers.extend_from_slice(rows.fields);
+                }
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+        assert_eq!(moves, summary.movement_rows);
+        assert!(moves > 0 && summary.decode.movement_rpc_errors > 0);
+        (summary, markers)
+    };
+    let (rows, expected) = walk(MovementMode::Rows, true);
+    for serial in [false, true] {
+        let (counts, markers) = walk(MovementMode::Counts, serial);
+        assert_eq!(markers, expected);
+        assert_eq!(counts.decode, rows.decode);
+        assert_eq!(counts.decode_counters, rows.decode_counters);
+        assert_eq!(counts.decode_error_count, rows.decode_error_count);
+        assert_eq!(counts.first_movement_error, rows.first_movement_error);
+        assert_eq!(counts.movement_rows, rows.movement_rows);
+        assert_eq!(counts.partial_rows, rows.partial_rows);
+        assert_eq!(counts.field_rows, rows.field_rows);
+        assert_eq!(counts.network.counters(), rows.network.counters());
+        assert_eq!(counts.block_verdict(), rows.block_verdict());
+    }
 }
 
 #[test]

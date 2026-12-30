@@ -221,6 +221,14 @@ pub unsafe extern "C" fn vrfkit_buffer_free(buf: VrfkitBuffer) {
     });
 }
 
+#[cfg(test)]
+fn validate_slot(path: &CStr, out: Option<&mut VrfkitBuffer>) -> VrfkitStatus {
+    let slot = out.map_or(ptr::null_mut(), ptr::from_mut);
+    // SAFETY: The path is a live, immutable C string. The slot is either
+    // null or an exclusive, disjoint reference for the duration of the call.
+    unsafe { vrfkit_validate_path(path.as_ptr(), slot) }
+}
+
 #[test]
 fn a_panicking_reader_cannot_unwind_through_the_c_abi() {
     struct PanicOnDrop;

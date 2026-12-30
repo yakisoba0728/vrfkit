@@ -8,6 +8,35 @@ use vrfkit::{
     ReplayReader, ReplaySummary, ReplayVisitor, Routes, ValidationVerdict,
 };
 
+#[test]
+fn checkpoint_comparisons_are_available_from_the_facade() {
+    use vrfkit::{
+        ActorListComparator, ActorListComparison, ActorListHistory, ActorListState,
+        CheckpointComparator, CheckpointComparison, ComparisonError,
+    };
+
+    let bytes = stream();
+    let lists: ActorListHistory = ReplayReader::new(ActorListComparator::requirements())
+        .project(&bytes, ActorListComparator::default())
+        .unwrap()
+        .value;
+    let comparisons: &[ActorListComparison] = lists.comparisons();
+    assert_eq!(comparisons, &[ActorListComparison::default()]);
+    let state: Option<&ActorListState> = lists.at(1, 2, 1500);
+    assert!(state.is_none());
+
+    let comparisons: Vec<CheckpointComparison> =
+        ReplayReader::new(CheckpointComparator::requirements())
+            .project(&bytes, CheckpointComparator::default())
+            .unwrap()
+            .value;
+    assert_eq!(comparisons.len(), 1);
+    assert!(matches!(
+        ReplayReader::default().project(&bytes, CheckpointComparator::default()),
+        Err(ReadError::Consumer(ComparisonError::Incomplete))
+    ));
+}
+
 #[derive(Default)]
 struct Projection {
     fields: u64,

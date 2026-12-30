@@ -200,6 +200,46 @@ fn inventory(delayed: bool, broken: bool) -> items::History {
 }
 
 #[test]
+fn hand_queries_ignore_other_clocks_and_preserve_primary_clears() {
+    use items::Member::{Hand, LegacyHand};
+    let mut history = inventory(false, false);
+    let mut hand = history.hand_writes[0];
+    let mut write = |body, time, ordinal, member, value| {
+        hand.position.source.actor_net_guid = body;
+        hand.position.source.time_ms = time;
+        hand.position.field_row_ordinal = ordinal;
+        hand.member = member;
+        hand.value = value;
+        hand
+    };
+    let future = write(4, 503, 1, Hand, Some(6));
+    let other = write(8, 500, 2, Hand, Some(10));
+    history.hand_writes = vec![future, other];
+    assert_eq!(history.held_at(2, 501).count(), 1);
+    assert_eq!(history.hand_evidence(4, 501), None);
+    assert_eq!(history.equipped_at(2, 501).count(), 0);
+    assert_eq!(history.hand_evidence(8, 501), Some(other));
+    assert_eq!(history.equipped_at(2, 503).count(), 1);
+    let fallback = write(4, 500, 3, LegacyHand, Some(6));
+    let correction = write(4, 501, 5, Hand, Some(6));
+    let clear = write(4, 502, 6, Hand, None);
+    history.hand_writes.extend([
+        fallback,
+        write(4, 501, 4, Hand, Some(14)),
+        correction,
+        clear,
+        write(4, 502, 7, LegacyHand, Some(6)),
+    ]);
+    assert_eq!(history.hand_evidence(4, 500), Some(fallback));
+    assert_eq!(history.hand_evidence(4, 501), Some(correction));
+    assert_eq!(history.equipped_at(2, 501).count(), 1);
+    assert_eq!(history.hand_evidence(4, 502), Some(clear));
+    assert_eq!(history.equipped_at(2, 502).count(), 0);
+    assert_eq!(history.hand_evidence(4, 503), Some(future));
+    assert_eq!(&history.hand_writes[..2], &[future, other]);
+}
+
+#[test]
 fn ownership_requires_a_unique_slot_and_a_continuous_link_until_confirmation() {
     for delayed in [false, true] {
         let h = inventory(delayed, false);

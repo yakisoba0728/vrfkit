@@ -30,9 +30,9 @@ pub(super) struct SavedPartials {
 }
 
 impl SavedPartials {
-    /// Admit a complete packet before copying any payload. The charge
+    /// Admit a complete packet before copying or moving any payload. The charge
     /// includes row storage even for a zero-bit rejection.
-    pub(super) fn store(
+    fn admit(
         &mut self,
         id: &CheckpointIdentity,
         rows: &[PartialRecord],
@@ -50,11 +50,34 @@ impl SavedPartials {
             }
         }
         self.bytes = next;
-        self.rows.extend(rows.iter().map(|row| PartialRecord {
+        Ok(())
+    }
+
+    fn append(&mut self, id: &CheckpointIdentity, rows: impl Iterator<Item = PartialRecord>) {
+        self.rows.extend(rows.map(|row| PartialRecord {
             source: "checkpoint",
             checkpoint_id: Some(Arc::clone(&id.checkpoint_id)),
-            ..row.clone()
+            ..row
         }));
+    }
+
+    pub(super) fn store(
+        &mut self,
+        id: &CheckpointIdentity,
+        rows: &[PartialRecord],
+    ) -> Result<(), ExportError> {
+        self.admit(id, rows)?;
+        self.append(id, rows.iter().cloned());
+        Ok(())
+    }
+
+    pub(super) fn drain(
+        &mut self,
+        id: &CheckpointIdentity,
+        rows: &mut Vec<PartialRecord>,
+    ) -> Result<(), ExportError> {
+        self.admit(id, rows)?;
+        self.append(id, rows.drain(..));
         Ok(())
     }
 

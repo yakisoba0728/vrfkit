@@ -21,6 +21,10 @@ impl<'a> FileCursor<'a> {
     pub fn metadata(&self) -> io::Result<Metadata> {
         self.file.metadata()
     }
+
+    pub fn file(&self) -> &'a File {
+        self.file
+    }
 }
 
 impl Read for FileCursor<'_> {

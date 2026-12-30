@@ -344,6 +344,41 @@ fn conflicting_files_and_wrong_stream_identity_fail_without_overwriting() {
 }
 
 #[test]
+fn draining_partials_preserves_empty_payloads_and_admits_a_whole_packet_at_the_cap() {
+    let mut saved = CheckpointWriters::new(|_| Ok(io::sink()), true).unwrap();
+    let n = 1024;
+    let fixed = size_of::<PartialRecord>();
+    let identity = CheckpointIdentity::new(1, "x".repeat(MAX_CHECKPOINT_PARTIAL_BYTES / n - fixed));
+    let mut empty = partial(0);
+    empty.bit_count = 0;
+    empty.raw_bits.clear();
+    let mut rows = vec![empty.clone(); n];
+    let capacity = rows.capacity();
+    rows[n - 1].raw_bits.push(0);
+    rows[n - 1].bit_count = 1;
+    assert!(matches!(
+        saved.records_draining_partials(&identity, &[], &[], &[], &mut rows),
+        Err(ExportError::Usage(_))
+    ));
+    assert_eq!(rows.len(), n);
+    assert_eq!(rows[n - 1].raw_bits, [0]);
+    rows[n - 1] = empty;
+    saved
+        .records_draining_partials(&identity, &[], &[], &[], &mut rows)
+        .unwrap();
+    assert!(rows.is_empty());
+    assert_eq!(rows.capacity(), capacity);
+    assert!(saved.records(&id(2), &[], &[], &[], &[partial(2)]).is_err());
+    let pending = MainWriters::new(|_| Ok(io::sink()), true)
+        .unwrap()
+        .finish(&[])
+        .unwrap();
+    let stats = pending.finish(Some(saved.finish().unwrap())).unwrap();
+    assert_eq!(stats.partials.rows, n as u64);
+    assert_eq!(stats.checkpoints.unwrap().partials.bits, 0);
+}
+
+#[test]
 fn saved_partial_budget_charges_shared_ids_before_copying_a_packet() {
     let mut saved = CheckpointWriters::new(|_| Ok(io::sink()), true).unwrap();
     let identity = CheckpointIdentity::new(1, "x".repeat(128 << 10));

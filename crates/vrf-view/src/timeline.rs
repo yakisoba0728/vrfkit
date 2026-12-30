@@ -16,6 +16,9 @@ use vrf_game::{
     scores, ultimates,
 };
 
+#[cfg(test)]
+mod shots;
+
 fn opening(round: &PlayedRound) -> u32 {
     let start = round.declaration.map(|d| d.time_ms).or(round.start_ms);
     match (round.reset_ms, start) {
@@ -255,7 +258,7 @@ impl Timeline {
         }
     }
 
-    pub fn shots(&mut self, players: &Players, history: &firing::History) {
+    pub fn shots(&mut self, players: &Players, history: firing::History) {
         if !history.supported || history.plays.observed == 0 {
             self.note("missingLocationPlays");
         }
@@ -268,7 +271,7 @@ impl Timeline {
                 _ => "refusedLocationPlay",
             });
         }
-        for row in history.shots() {
+        for row in history.into_shots() {
             let params = row.parameters;
             let Some(id) = players.pair(params.player_state_net_guid, params.character_net_guid)
             else {
@@ -282,7 +285,7 @@ impl Timeline {
             );
             let shot = Shot {
                 at: point(row.location.to_array()),
-                vectors: row.vectors.clone(),
+                vectors: row.vectors,
                 count: params.projectile_count,
                 ammo: params.ammo_remaining,
                 burst: params.burst_shot_number,

@@ -178,13 +178,22 @@ impl Motion {
             return Ok(());
         }
 
-        self.merge(consume)
+        self.merge(consume, || {})
     }
 
     #[cold]
-    fn merge(self, mut consume: impl FnMut(Row) -> Result<(), ViewError>) -> Result<(), ViewError> {
-        // Merge by clock, packet and page number. Release finished pages
-        // immediately so the sampler can reuse the same sized allocations.
+    fn merge(
+        self,
+        mut consume: impl FnMut(Row) -> Result<(), ViewError>,
+        mut allocated: impl FnMut(),
+    ) -> Result<(), ViewError> {
+        // The iterator holds a 2.5 KiB pose cache. Queue just the first key
+        // until the page is reached. Only interleaved pages need to pause.
+        enum Run<I> {
+            Waiting(Page),
+            Paused(Box<Option<I>>),
+        }
+        drop(self.previous);
         let mut queue = BinaryHeap::with_capacity(self.pages.len());
         let mut pages: Vec<_> = self
             .pages
@@ -193,11 +202,23 @@ impl Motion {
             .map(|(index, page)| {
                 let page = page.sorted();
                 queue.push(Reverse((page.first, index)));
-                Some(page.rows().peekable())
+                Some(Run::Waiting(page))
             })
             .collect();
+        let mut spare = None;
         while let Some(Reverse((_, index))) = queue.pop() {
-            let page = pages[index].as_mut().expect("one position per active page");
+            let mut slot = match pages[index].take().expect("one position per active page") {
+                Run::Waiting(page) => {
+                    let mut slot = spare.take().unwrap_or_else(|| {
+                        allocated();
+                        Box::new(None)
+                    });
+                    *slot = Some(page.rows().peekable());
+                    slot
+                }
+                Run::Paused(slot) => slot,
+            };
+            let page = slot.as_mut().as_mut().expect("active page");
             let next = queue.peek().map(|&Reverse(key)| key);
             while let Some(row) =
                 page.next_if(|r| next.is_none_or(|limit| (r.key(), index) < limit))
@@ -206,8 +227,12 @@ impl Motion {
             }
             if let Some(first) = page.peek() {
                 queue.push(Reverse((first.key(), index)));
+                pages[index] = Some(Run::Paused(slot));
             } else {
-                pages[index] = None;
+                // Release the page words immediately, retaining one cache
+                // allocation for the next page even on a long ordered run.
+                *slot = None;
+                spare = Some(slot);
             }
         }
         Ok(())
@@ -346,6 +371,67 @@ mod tests {
             })
             .unwrap();
         assert!(expected.next().is_none());
+    }
+
+    #[test]
+    fn merging_allocates_only_for_overlapping_pages_and_preserves_sample_bytes() {
+        use crate::{Counters, actors::Players, motion::tests::actors};
+
+        // The first case has a single late boundary regression. In the
+        // second, all seven pages overlap at every key, with physical ties.
+        for (count, expected_caches) in [(1000, 2), (7, 7)] {
+            let mut motion = Motion::default();
+            let mut expected = Vec::new();
+            for i in 0..count {
+                let base = match count {
+                    7 => 100,
+                    _ if i + 1 == count => i * 10 - 8,
+                    _ => i * 10,
+                };
+                let mut page = Page::new((base, 19), 4 * MAX_WORDS);
+                let mut previous = [[0; 5]; SLOTS];
+                for j in 0..4 {
+                    let row = Row::from(&movement(base + 2 * j, 19, 2, (4 * i + j) as f32));
+                    expected.push(row);
+                    page.push(row, &mut previous);
+                }
+                motion.pages.push(page);
+            }
+            expected.sort_by_key(Row::key);
+            let mut actual = Vec::new();
+            let mut allocations = 0;
+            motion
+                .merge(
+                    |row| {
+                        actual.push(row);
+                        Ok(())
+                    },
+                    || allocations += 1,
+                )
+                .unwrap();
+            // Both cases hit their maximum overlap once, before any of
+            // the interleaved pages can release its cache.
+            assert_eq!(allocations, expected_caches);
+            assert_eq!(actual, expected);
+            let players = Players::fixture();
+            let classes = actors();
+            let sample = |rows: &[Row], hz| {
+                let mut diag = Counters::default();
+                let mut sampling =
+                    Sampling::new(&players, &classes, vec![], &[], hz, &mut diag, None).unwrap();
+                for &row in rows {
+                    if let Some((id, pose)) = sampling.identify(row) {
+                        sampling.push(id, pose).unwrap();
+                    }
+                }
+                let tracks = sampling.finish().unwrap();
+                assert!(!tracks.is_empty());
+                (serde_json::to_vec(&tracks).unwrap(), diag)
+            };
+            for hz in [0, 12] {
+                assert_eq!(sample(&actual, hz), sample(&expected, hz));
+            }
+        }
     }
 
     #[test]

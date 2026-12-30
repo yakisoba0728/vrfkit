@@ -9,7 +9,7 @@ use std::io;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::thread::{Builder, Scope, ScopedJoinHandle};
 use vrf_base::BitSpan;
-use vrf_decode::RpcDecodeReport;
+use vrf_decode::movement;
 
 const MAX_CALLS: usize = 256;
 const BATCH_BYTES: usize = 64 << 10;
@@ -35,7 +35,7 @@ impl Batch {
                 continue;
             };
             let window = BitSpan::new(&self.bytes, start, bits).expect("copied movement window");
-            let report = RpcDecodeReport::decode(&mut window.cursor(), |_, _| {});
+            let report = movement::count(window);
             totals.moves += u64::from(report.counts.total_moves);
             totals.stats.movement(&report);
         }

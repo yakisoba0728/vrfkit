@@ -6,7 +6,7 @@
 pub(crate) mod movement;
 
 use crate::packet::{Buffers, Mode};
-use crate::source::{Source, seek_to};
+use crate::source::Source;
 use crate::walk::{Job, Outcome, Prefetch, Progress, SnapshotPass, Target, structural};
 use crate::{
     CheckpointMetadata, CheckpointStats, DecodeStats, Decoded, DiagnosticSummary, Fault,
@@ -15,7 +15,7 @@ use crate::{
 };
 use std::fs::File;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::sync_channel;
@@ -66,10 +66,11 @@ pub struct ReplayFile {
     pub(crate) metadata: Arc<Preamble>,
     pub(crate) file: File,
     pub(crate) len: u64,
-    path: PathBuf,
+    #[cfg(not(unix))]
+    origin: Origin,
 }
 
-fn open_file(path: &Path) -> io::Result<(File, u64)> {
+fn open_file(path: &Path) -> io::Result<(File, std::fs::Metadata)> {
     let file = match File::open(path) {
         Err(_) if path.is_dir() => return Err(io::ErrorKind::IsADirectory.into()),
         result => result?,
@@ -78,29 +79,65 @@ fn open_file(path: &Path) -> io::Result<(File, u64)> {
     if info.is_dir() {
         return Err(io::ErrorKind::IsADirectory.into());
     }
-    Ok((file, info.len()))
+    Ok((file, info))
 }
 
-fn reopen(path: &Path, len: u64, pos: u64) -> io::Result<File> {
-    // A cloned OS handle can share the seek position with the original.
-    let (mut file, current) = open_file(path)?;
-    if current != len {
+// Each clone shares the kernel offset. All subsequent cursors use read_at
+// with their own logical offset, never seek or read on the raw handle.
+#[cfg(unix)]
+fn reopen(original: &File, len: u64) -> io::Result<File> {
+    let file = original.try_clone()?;
+    if file.metadata()?.len() != len {
         return Err(io::Error::other("replay length changed while opening"));
     }
-    seek_to(&mut file, pos)?;
     Ok(file)
+}
+
+// Seek-based platforms need separate handles. Resolve links and the working
+// directory before the first open. Windows file indexes are not available
+// through stable Rust on MSRV, so compare both available file timestamps.
+#[cfg(not(unix))]
+#[derive(Clone)]
+pub(crate) struct Origin {
+    path: std::path::PathBuf,
+    created: Option<std::time::SystemTime>,
+    modified: Option<std::time::SystemTime>,
+}
+
+#[cfg(not(unix))]
+impl Origin {
+    fn reopen(&self, len: u64, pos: u64) -> io::Result<File> {
+        let (mut file, info) = open_file(&self.path)?;
+        if info.len() != len {
+            return Err(io::Error::other("replay length changed while opening"));
+        }
+        if self.created != info.created().ok() || self.modified != info.modified().ok() {
+            return Err(io::Error::other("replay changed while opening"));
+        }
+        crate::source::seek_to(&mut file, pos)?;
+        Ok(file)
+    }
 }
 
 impl ReplayFile {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, Fault> {
-        let path = path.as_ref().to_owned();
-        let (mut file, len) = open_file(&path)?;
+        #[cfg(not(unix))]
+        let path = std::fs::canonicalize(path)?;
+        let (mut file, info) = open_file(path.as_ref())?;
+        let len = info.len();
+        #[cfg(not(unix))]
+        let origin = Origin {
+            path,
+            created: info.created().ok(),
+            modified: info.modified().ok(),
+        };
         let metadata = read_preamble_seek(&mut file)?;
         Ok(Self {
             metadata: Arc::new(metadata),
             file,
             len,
-            path,
+            #[cfg(not(unix))]
+            origin,
         })
     }
 
@@ -116,12 +153,18 @@ impl ReplayFile {
 
     /// Obtain an independent cursor for an optional parallel snapshot pass.
     pub fn reopen(&self) -> Result<Self, Fault> {
-        let file = reopen(&self.path, self.len, self.metadata.remaining_offset as u64)?;
+        #[cfg(unix)]
+        let file = reopen(&self.file, self.len)?;
+        #[cfg(not(unix))]
+        let file = self
+            .origin
+            .reopen(self.len, self.metadata.remaining_offset as u64)?;
         Ok(Self {
             metadata: self.metadata.clone(),
             file,
             len: self.len,
-            path: self.path.clone(),
+            #[cfg(not(unix))]
+            origin: self.origin.clone(),
         })
     }
 
@@ -140,8 +183,12 @@ impl ReplayFile {
     fn with_job<T>(self, options: ReadOptions, action: impl FnOnce(Job<'_>) -> T) -> T {
         let mut file = self.file;
         let source = Source::file(&mut file, self.len, self.metadata.remaining_offset as u64);
-        let mut job = Job::new(self.metadata, source, options);
-        job.path = Some(self.path);
+        let job = Job::new(self.metadata, source, options);
+        #[cfg(not(unix))]
+        let job = Job {
+            origin: Some(self.origin),
+            ..job
+        };
         action(job)
     }
 
@@ -176,15 +223,36 @@ impl ReplayFile {
     pub fn write_main<E>(
         self,
         options: ReadOptions,
+        send: impl FnMut(TableEvent<'_>) -> Result<(), E>,
+        progress: impl FnMut(u64, u64) -> Result<(), E>,
+    ) -> Result<MainStats, ReadError<E>> {
+        let outcome = self.main_outcome(options, send, progress)?;
+        Ok(MainStats::from_outcome(outcome, Arc::unwrap_or_clone))
+    }
+
+    /// Like [Self::write_main], retaining shared ownership of the immutable
+    /// preamble when a reopened checkpoint cursor is still live.
+    pub fn write_main_shared<E>(
+        self,
+        options: ReadOptions,
+        send: impl FnMut(TableEvent<'_>) -> Result<(), E>,
+        progress: impl FnMut(u64, u64) -> Result<(), E>,
+    ) -> Result<MainStats<Arc<Preamble>>, ReadError<E>> {
+        let outcome = self.main_outcome(options, send, progress)?;
+        Ok(MainStats::from_outcome(outcome, std::convert::identity))
+    }
+
+    fn main_outcome<E>(
+        self,
+        options: ReadOptions,
         mut send: impl FnMut(TableEvent<'_>) -> Result<(), E>,
         mut progress: impl FnMut(u64, u64) -> Result<(), E>,
-    ) -> Result<MainStats, ReadError<E>> {
+    ) -> Result<Outcome, ReadError<E>> {
         let target = Target::Writer {
             snapshots: false,
             send: &mut send,
         };
-        let outcome = self.with_job(options, |job| job.run(target, &mut progress))?;
-        Ok(MainStats::from(outcome))
+        self.with_job(options, |job| job.run(target, &mut progress))
     }
 
     /// Independent snapshot tables only. No ReplayData prefetch, even when
@@ -208,8 +276,8 @@ impl ReplayFile {
 /// declarations and GUID output. Writers can release its lookup tables.
 #[derive(Debug)]
 #[non_exhaustive]
-pub struct MainStats {
-    pub metadata: Preamble,
+pub struct MainStats<M = Preamble> {
+    pub metadata: M,
     pub file_size: u64,
     pub packets: u32,
     pub frames: u32,
@@ -228,11 +296,11 @@ pub struct MainStats {
     pub players: Vec<(u32, PlayerIdentity)>,
 }
 
-impl From<Outcome> for MainStats {
-    fn from(out: Outcome) -> Self {
+impl<M> MainStats<M> {
+    fn from_outcome(out: Outcome, metadata: impl FnOnce(Arc<Preamble>) -> M) -> Self {
         let main = out.main;
         Self {
-            metadata: Arc::unwrap_or_clone(out.metadata),
+            metadata: metadata(out.metadata),
             file_size: out.len,
             packets: main.packets,
             frames: main.frames,
@@ -325,8 +393,12 @@ pub(crate) fn schedule<E>(
     progress: Progress<'_, E>,
 ) -> Result<Outcome, ReadError<E>> {
     let (len, pos) = (job.source.len, job.source.pos);
-    let mut ahead = if let Some(path) = &job.path {
-        Ahead::File(reopen(path, len, pos)?)
+    #[cfg(unix)]
+    let file = job.source.file_handle().map(|file| reopen(file, len));
+    #[cfg(not(unix))]
+    let file = job.origin.as_ref().map(|origin| origin.reopen(len, pos));
+    let mut ahead = if let Some(file) = file {
+        Ahead::File(file?)
     } else if let Some(data) = job.source.slice_bytes() {
         Ahead::Slice(data)
     } else {

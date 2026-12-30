@@ -9,7 +9,7 @@ use thiserror::Error;
 use vrf_data::{BuildId, Scope};
 use vrf_decode::doors as wire;
 use vrf_engine::{Preamble, RecordOrder, ReplayEvent, ReplaySummary};
-use vrf_records::{FieldRecord, FxHashMap, PacketSchema};
+use vrf_records::{ActorRecord, FieldRecord, FxHashMap, FxHashSet, PacketSchema};
 
 pub use wire::Value as DoorKind;
 pub use wire::{
@@ -29,10 +29,10 @@ pub enum Map {
 impl Map {
     fn level(level: &str) -> Option<Self> {
         match level {
-            "Duality" | "/Game/Maps/Duality/Duality" => Some(Self::Bind),
-            "Foxtrot" | "/Game/Maps/Foxtrot/Foxtrot" => Some(Self::Breeze),
-            "Canyon" | "/Game/Maps/Canyon/Canyon" => Some(Self::Fracture),
-            "Ascent" | "/Game/Maps/Ascent/Ascent" => Some(Self::Ascent),
+            "Duality" => Some(Self::Bind),
+            "Foxtrot" => Some(Self::Breeze),
+            "Canyon" => Some(Self::Fracture),
+            "Ascent" => Some(Self::Ascent),
             _ => None,
         }
     }
@@ -96,13 +96,23 @@ fn scope(metadata: &Preamble) -> Option<(BuildId, Map)> {
     if build.version() != "13.11" {
         return None;
     }
+    // Another known map makes even a directly registered class ambiguous.
+    // Resolve both exact aliases before applying the measured-map filter.
     let mut maps = metadata
         .header
         .level_names_and_times
         .iter()
-        .filter_map(|(level, _)| Map::level(level));
+        .filter_map(|(level, _)| {
+            vrf_data::LEVEL_PACKAGES.iter().find_map(|&package| {
+                let (_, name) = package.rsplit_once('/')?;
+                (level == package || level == name).then_some(name)
+            })
+        });
     let map = maps.next()?;
-    maps.all(|other| other == map).then_some((build, map))
+    if maps.any(|other| other != map) {
+        return None;
+    }
+    Some((build, Map::level(map)?))
 }
 
 /// Return the exact actor name only for a directly registered class or a
@@ -210,6 +220,26 @@ impl Builder {
         Self::default()
     }
 
+    fn static_opens(&mut self, actors: &[ActorRecord]) -> Option<FxHashSet<(u32, u32)>> {
+        let mut index = (actors.len() > 8).then(FxHashSet::default);
+        for actor in actors.iter().filter(|a| a.event == "open") {
+            let key = (actor.channel_index, actor.actor_net_guid);
+            if actor.class_path.is_some() {
+                // There is no cross-row ordering between fields and actor
+                // records. Never reuse a stale static binding for this pair.
+                if self.channels.get(&actor.channel_index) == Some(&actor.actor_net_guid) {
+                    self.channels.remove(&actor.channel_index);
+                }
+                if let Some(opens) = &mut index {
+                    opens.remove(&key);
+                }
+            } else if let Some(opens) = &mut index {
+                opens.insert(key);
+            }
+        }
+        index
+    }
+
     pub fn observe(&mut self, event: &ReplayEvent<'_>) -> Result<(), Error> {
         if self.invalid {
             return Err(Error::Incomplete);
@@ -225,19 +255,27 @@ impl Builder {
                 if let Some((build, map)) = self.active {
                     // Fields already carry the actor resolved at their bunch.
                     // A packet can close and reuse one channel several times.
-                    // Accept the incoming binding and any static open in this
-                    // packet, then carry only the final binding forward.
+                    // Check the latest open of each channel/GUID pair, then
+                    // carry only the final channel binding forward.
+                    let opens = self.static_opens(rows.actors);
                     for (i, row) in rows.fields.iter().enumerate() {
                         if row.actor_net_guid & 1 == 0 {
                             continue;
                         }
+                        let key = (row.channel_index, row.actor_net_guid);
+                        let opened = || match &opens {
+                            Some(index) => index.contains(&key),
+                            None => rows
+                                .actors
+                                .iter()
+                                .rfind(|actor| {
+                                    actor.event == "open"
+                                        && (actor.channel_index, actor.actor_net_guid) == key
+                                })
+                                .is_some_and(|actor| actor.class_path.is_none()),
+                        };
                         if self.channels.get(&row.channel_index) != Some(&row.actor_net_guid)
-                            && !rows.actors.iter().any(|actor| {
-                                actor.channel_index == row.channel_index
-                                    && actor.actor_net_guid == row.actor_net_guid
-                                    && actor.event == "open"
-                                    && actor.class_path.is_none()
-                            })
+                            && !opened()
                         {
                             continue;
                         }

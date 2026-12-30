@@ -302,59 +302,54 @@ impl Inventory {
 /// exclusively opened handle, and require that every sink was dropped
 /// before renaming or removing any staged file.
 pub(in crate::native) struct Sink {
-    file: File,
+    file: Option<File>,
+    path: PathBuf,
     bytes: u64,
-    closed: Arc<OnceLock<Written>>,
+    closed: Arc<OnceLock<Stamp>>,
+    #[cfg(test)]
+    on_flush: Option<fn() -> io::Result<()>>,
 }
 
-struct Written {
-    bytes: u64,
-    // On Windows LastWriteTime may not be final until after CloseHandle.
-    #[cfg(unix)]
-    modified: Option<SystemTime>,
-}
-
-impl Written {
-    fn matches(&self, stamp: &Stamp) -> bool {
-        #[cfg(unix)]
-        if self.modified != stamp.modified {
-            return false;
-        }
-        self.bytes == stamp.bytes
+impl Sink {
+    fn file(&mut self) -> &mut File {
+        self.file.as_mut().expect("file only taken on drop")
     }
 }
 
 impl Write for Sink {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        let written = self.file.write(data)?;
+        let written = self.file().write(data)?;
         self.bytes += written as u64;
         Ok(written)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.file.flush()?;
-        self.file.sync_all()
+        #[cfg(test)]
+        if let Some(hook) = self.on_flush.take() {
+            hook()?;
+        }
+        self.file().flush()?;
+        self.file().sync_all()
     }
 }
 
 impl Drop for Sink {
     fn drop(&mut self) {
-        #[cfg(unix)]
-        let Ok(metadata) = self.file.metadata() else {
-            // Without an ownership record, neither publish nor remove it.
+        // Last-write timestamps can be finalized at close, including on
+        // network mounts. Keep the original handle identity in Writer.
+        drop(self.file.take());
+        let Ok(metadata) = fs::symlink_metadata(&self.path) else {
             return;
         };
-        let _ = self.closed.set(Written {
-            bytes: self.bytes,
-            #[cfg(unix)]
-            modified: metadata.modified().ok(),
-        });
+        if regular(&metadata) && metadata.len() == self.bytes {
+            let _ = self.closed.set(Stamp::new(&metadata));
+        }
     }
 }
 
 struct Writer {
     id: Identity,
-    closed: Arc<OnceLock<Written>>,
+    closed: Arc<OnceLock<Stamp>>,
 }
 
 #[derive(Default)]
@@ -362,10 +357,11 @@ pub(super) struct Writers(BTreeMap<&'static str, Writer>);
 
 impl Writers {
     pub fn create(&mut self, dir: &Path, name: &'static str) -> io::Result<Sink> {
-        let file = File::create_new(dir.join(name))?;
+        let path = dir.join(name);
+        let file = File::create_new(&path)?;
         let meta = file.metadata()?;
         if !regular(&meta) || self.0.contains_key(name) {
-            return Err(changed(&dir.join(name)));
+            return Err(changed(&path));
         }
         let closed = Arc::new(OnceLock::new());
         self.0.insert(
@@ -376,9 +372,12 @@ impl Writers {
             },
         );
         Ok(Sink {
-            file,
+            file: Some(file),
+            path,
             bytes: 0,
             closed,
+            #[cfg(test)]
+            on_flush: super::tests::flush_hook(name),
         })
     }
 
@@ -387,9 +386,11 @@ impl Writers {
             return Err(changed(stage));
         }
         for (&name, output) in &self.0 {
-            if !current.files.get(name).is_some_and(|stamp| {
-                output.id == stamp.id && output.closed.get().is_some_and(|w| w.matches(stamp))
-            }) {
+            if !current
+                .files
+                .get(name)
+                .is_some_and(|stamp| output.id == stamp.id && output.closed.get() == Some(stamp))
+            {
                 return Err(changed(&stage.join(name)));
             }
         }

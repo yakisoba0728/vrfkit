@@ -162,7 +162,7 @@ pub(super) fn run(
             idle: Some((tables, Batch::default())),
             pending: Batch::default(),
         };
-        let decoded = file.write_main(options, |event| queue.push(event), progress);
+        let decoded = file.write_main_shared(options, |event| queue.push(event), progress);
         let last = if decoded.is_ok() {
             queue.submit()
         } else {

@@ -2,6 +2,7 @@
 
 use super::*;
 use serde_json::{Value, json};
+use std::ffi::CString;
 use std::fs;
 use std::mem::{align_of, offset_of, size_of};
 use vrf_testkit::{
@@ -44,6 +45,29 @@ fn native_layout_and_codes_match_abi_one() {
         ],
         [0, 1, 2, 3, 4, 5, 6, 7]
     );
+}
+
+#[test]
+fn validation_rejects_bad_slots_and_clears_outputs_before_path_errors() {
+    let dir = TestDir::temp();
+    let file = dir.join("empty");
+    fs::write(&file, []).unwrap();
+    let directory = CString::new(file.parent().unwrap().to_str().unwrap()).unwrap();
+    let empty = CString::new(file.to_str().unwrap()).unwrap();
+    assert_eq!(validate_slot(c"\xff", None), VRFKIT_STATUS_NULL_POINTER);
+    for (path, expected) in [
+        (c"\xff", VRFKIT_STATUS_INVALID_UTF8),
+        (directory.as_c_str(), VRFKIT_STATUS_IO),
+        (empty.as_c_str(), VRFKIT_STATUS_REPLAY),
+    ] {
+        let mut out = VrfkitBuffer {
+            ptr: ptr::dangling_mut(),
+            len: 1,
+        };
+        assert_eq!(validate_slot(path, Some(&mut out)), expected);
+        assert!(out.ptr.is_null());
+        assert_eq!(out.len, 0);
+    }
 }
 
 #[test]

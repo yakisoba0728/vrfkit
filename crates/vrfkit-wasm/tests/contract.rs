@@ -50,6 +50,57 @@ fn failure_numbers_are_stable() {
 }
 
 #[test]
+fn header_extent_and_format_limit_precede_the_browser_budget() {
+    use vrfkit::{ContainerError, Fault, ReadError};
+    let start = vrf_testkit::container::replay_info(&Info::default()).len() + 8;
+    let budget = 1 << 20;
+    let limit = vrfkit::MAX_HEADER_CHUNK_BYTES;
+    let mut bytes = Replay::default().finish();
+    for (size, missing, code) in [
+        (budget, 0, 0),
+        (budget + 1, 0, 10),
+        (limit, 0, 10),
+        (limit + 1, 0, 3),
+        (limit + 1, 1, 3),
+    ] {
+        bytes[start - 4..start].copy_from_slice(&(size as u32).to_le_bytes());
+        bytes.resize(start + size - missing, 0);
+        let mut input = io::Cursor::new(&bytes);
+        let result = ReplayReader::default().read_browser(
+            &mut input,
+            bytes.len() as u32,
+            &mut |_: ReplayEvent<'_>| Ok::<_, Failure>(()),
+            |_| Ok(()),
+        );
+        if code == 0 {
+            assert_eq!(result.unwrap().metadata.remaining_offset, start + size);
+            continue;
+        }
+        let error = result.unwrap_err();
+        assert_eq!(input.position() as usize, start);
+        if let ReadError::Replay(Fault::Container(cause)) = &error {
+            let cause = cause.downcast_ref::<ContainerError>().unwrap();
+            if missing == 0 {
+                assert!(matches!(cause, ContainerError::CountOverflow { .. }));
+            } else {
+                assert!(matches!(cause, ContainerError::Truncated { .. }));
+            }
+        }
+        assert_eq!(Failure::from(error) as u32, code);
+    }
+}
+
+#[test]
+fn plaintext_reservation_and_codec_failures_have_distinct_codes() {
+    use vrfkit::{ContainerError, Fault, ReadError};
+    let allocation = io::Error::from(io::ErrorKind::OutOfMemory);
+    let codec = ContainerError::OodleDecompression("decode failed".into());
+    for (error, code) in [(Fault::from(allocation), 10), (Fault::from(codec), 6)] {
+        assert_eq!(Failure::from(ReadError::Replay(error)) as u32, code);
+    }
+}
+
+#[test]
 fn no_implicit_size_coercions() {
     assert_eq!(MAX_INPUT_BYTES, 64 << 20);
     assert_eq!(MAX_WINDOW_BYTES, 256 << 10);

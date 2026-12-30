@@ -57,19 +57,13 @@ impl History {
         })
     }
     pub fn hand_evidence(&self, body: u32, ms: u32) -> Option<Write> {
-        let end = self.hand_writes.partition_point(|w| w.time_ms() <= ms);
-        let mut fallback = None;
-        for &hand in self.hand_writes[..end]
+        // The public evidence is in packet order. Different bodies can
+        // advance on different clocks, and a primary clear still wins.
+        self.hand_writes
             .iter()
-            .rev()
-            .filter(|w| w.actor() == body)
-        {
-            if hand.member == Member::Hand {
-                return Some(hand);
-            }
-            fallback.get_or_insert(hand);
-        }
-        fallback
+            .filter(|w| w.actor() == body && w.time_ms() <= ms)
+            .max_by_key(|w| (w.member == Member::Hand, w.time_ms(), w.row()))
+            .copied()
     }
     pub fn equipped_at(&self, player: u32, ms: u32) -> impl Iterator<Item = &Item> {
         self.held_at(player, ms).filter(move |item| {

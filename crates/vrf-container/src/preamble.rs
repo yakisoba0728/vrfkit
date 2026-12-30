@@ -65,9 +65,9 @@ pub fn read_preamble_seek<R: Read + Seek + ?Sized>(reader: &mut R) -> Result<Pre
 }
 
 /// Like [read_preamble_seek], with an additional caller budget on the Header
-/// payload. After checking its extent and kind, report [io::ErrorKind::OutOfMemory]
-/// if the payload would exceed the budget. Never read a rejected payload.
-/// The format limit [MAX_HEADER_CHUNK_BYTES] still applies.
+/// payload. After checking its extent, kind and [MAX_HEADER_CHUNK_BYTES],
+/// report [io::ErrorKind::OutOfMemory] if the payload would exceed the budget.
+/// Never read a rejected payload.
 pub fn read_preamble_seek_with_limit<R: Read + Seek + ?Sized>(
     reader: &mut R,
     max_header_bytes: usize,
@@ -91,10 +91,6 @@ fn read_front<R: Read + ?Sized>(
         (h.chunk_type, h.size())
     };
 
-    if kind == ChunkType::Header && size > max_header_bytes {
-        return Err(io::Error::from(io::ErrorKind::OutOfMemory).into());
-    }
-
     // Without a file length, verify invalid/oversized extents by counting
     // bytes only. Never size a buffer from an untrusted, oversized header.
     let mut payload = Vec::new();
@@ -107,6 +103,9 @@ fn read_front<R: Read + ?Sized>(
             size
         }
     } else {
+        if size > max_header_bytes {
+            return Err(io::Error::from(io::ErrorKind::OutOfMemory).into());
+        }
         if file_size.is_some() {
             payload
                 .try_reserve_exact(size)

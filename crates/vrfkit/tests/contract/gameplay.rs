@@ -60,6 +60,38 @@ fn gameplay_remains_a_core_command_and_uses_the_facade_report() {
     assert!(plain.err.is_empty());
 }
 
+#[test]
+fn mutated_gameplay_coordinates_keep_valid_json_and_finite_display_bytes() {
+    let mut game = api::read(&Replay::new(Build::V1311).finish()).unwrap();
+    game.value.rounds.played.push(api::PlayedRound::default());
+    for coordinates in [
+        [f64::NAN, f64::INFINITY, f64::NEG_INFINITY],
+        [-0.0, 42.125, -0.000_001],
+    ] {
+        game.value.rounds.played[0].spike.location = Some(coordinates);
+        let json = game.value.to_json(&game.summary).unwrap();
+        let mut bytes = Vec::new();
+        game.value.write_json(&game.summary, &mut bytes).unwrap();
+        assert_eq!(bytes, json.as_bytes());
+        let parsed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        for (key, value) in ["plant_x", "plant_y", "plant_z"]
+            .into_iter()
+            .zip(coordinates)
+        {
+            let scalar = if value.is_finite() {
+                value.to_string()
+            } else {
+                "null".into()
+            };
+            assert!(json.contains(&format!("\"{key}\": {scalar},")));
+            assert_eq!(
+                parsed["rounds"][0][key].as_f64(),
+                value.is_finite().then_some(value)
+            );
+        }
+    }
+}
+
 #[derive(Default)]
 struct Events(Vec<GameplayEvent>);
 

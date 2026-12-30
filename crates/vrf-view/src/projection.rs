@@ -294,8 +294,7 @@ impl View {
         }
         out.blinds(players, &histories.blinds);
         drop(histories.blinds);
-        out.shots(players, &histories.shots);
-        drop(histories.shots);
+        out.shots(players, histories.shots);
         out.objective(players, &self.game.custody, self.actions);
         self.equipment.finish(
             players,
