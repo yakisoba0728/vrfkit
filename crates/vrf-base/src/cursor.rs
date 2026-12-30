@@ -134,13 +134,9 @@ impl<'a> Cursor<'a> {
         }
         self.require(count.into())?;
         let pos = self.at;
+        let value = extract(self.span.data, (pos >> 3) as usize, (pos & 7) as u32, count);
         self.at += u64::from(count);
-        Ok(extract(
-            self.span.data,
-            (pos >> 3) as usize,
-            (pos & 7) as u32,
-            count,
-        ))
+        Ok(value)
     }
 
     /// The next 57 or more physical bits. Used for variable-length reads that

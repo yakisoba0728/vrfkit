@@ -209,6 +209,29 @@ impl RawPacketReader {
         }
         // The highest set bit is the sentinel. All bits below it are data.
         let bits = (data.len() as u64 - 1) * 8 + u64::from(end.ilog2());
+        // A single short data bunch needs no per-channel state. Exclude
+        // control, reliable, channel continuation and partial bits. The
+        // declared length must account for everything up to the sentinel.
+        if let Some(bytes) = data.first_chunk() {
+            let word = u32::from_le_bytes(*bytes);
+            let size = (word >> 15) & 0x3fff;
+            if word & 0x200d == 0 && bits == u64::from(29 + size) {
+                let header = BunchHeader {
+                    packet_id,
+                    channel_index: (word >> 4) & 127,
+                    replication_paused: word & 2 != 0,
+                    has_package_map_exports: word & (1 << 11) != 0,
+                    has_must_be_mapped_guids: word & (1 << 12) != 0,
+                    payload_bit_offset: 29,
+                    payload_bit_count: size as i32,
+                    ..BunchHeader::default()
+                };
+                let payload = BitSpan::new(data, 29, u64::from(size)).expect("complete bunch");
+                accept(0, &header, payload)?;
+                report.bunch_count = 1;
+                return Ok(report);
+            }
+        }
         let mut input = Cursor::with_bit_len(data, bits).expect("sentinel is in the last byte");
         while !input.at_end() {
             let left = input.remaining();

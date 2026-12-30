@@ -274,8 +274,7 @@ macro_rules! width {
                 } else {
                     bytes
                 };
-                let result = bytes.map(|b| table.$table[b as usize]);
-                Self(<$ty>::from_le_bytes(result), self.1)
+                Self(table.$table(bytes), self.1)
             }
         }
     };

@@ -240,11 +240,18 @@ fn shifted(src: &[u8], shift: u32) -> impl Iterator<Item = u64> {
 /// Width is in 1..=64 and the caller checked the bit extent.
 #[inline(always)]
 pub(crate) fn extract(data: &[u8], byte: usize, shift: u32, width: u32) -> u64 {
-    let mut value = word(data, byte) >> shift;
-    if width + shift > 64 {
-        value |= u64::from(data[byte + 8]) << (64 - shift);
-    }
-    value & (u64::MAX >> (64 - width))
+    let mask = u64::MAX >> (64 - width);
+    let value = if let Some(bytes) = data.get(byte..byte + 9) {
+        let lo = u64::from_le_bytes(*bytes.first_chunk().unwrap());
+        // Seven bits of alignment leave at least 57 bits of the low
+        // word. For narrower fields the high byte drops out entirely.
+        let hi = bytes[8] & u8::from(width > 57).wrapping_neg();
+        let wide = u128::from(lo) | (u128::from(hi) << 64);
+        (wide >> shift) as u64
+    } else {
+        tail_word(data, byte) >> shift
+    };
+    value & mask
 }
 
 /// Speculative loads can see bits after a subspan. No caller commits them
