@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import re
 from collections import Counter
+from collections.abc import Container
 
 from ..core.errors import ConflictError
 from ..core.privacy import PLAYED, TEAMS
@@ -63,7 +64,7 @@ def _digests(data, keys):
         check(re.fullmatch("[0-9a-f]{64}", digest))
 
 
-def receipt_info(receipt: dict, *, source_digests: frozenset[str]) -> str:
+def receipt_info(receipt: dict, *, source_digests: Container[str]) -> str:
     exact(
         receipt,
         (

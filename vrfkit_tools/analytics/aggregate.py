@@ -9,7 +9,7 @@ import re
 import stat
 import tempfile
 from collections import Counter
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Container, Iterable, Mapping, Sequence
 from contextlib import closing, contextmanager
 from fractions import Fraction
 from pathlib import Path
@@ -57,15 +57,26 @@ REPORT_SOURCES = frozenset(
 )
 
 
-def _source_digests() -> frozenset[str]:
-    allowed = REPORT_SOURCES
-    for name in ("_match_report.py", "match_report.py"):
-        producer = io.PACKAGE / "extract" / name
-        if io.is_file(producer):
+class _InstalledSources:
+    """Check full package receipts first. Discover older scoped receipts on demand."""
+
+    def __init__(self, producers: list[Path]):
+        self.pending = producers
+        self.allowed = set(REPORT_SOURCES)
+        self.allowed.add(hashlib.sha256(canonical(package_hashes(io.PACKAGE))).hexdigest())
+
+    def __contains__(self, digest: object) -> bool:
+        while digest not in self.allowed and self.pending:
+            producer = self.pending.pop()
             closure = io.source_hashes(source_files(producer, root=io.PACKAGE))
-            for files in (closure, package_hashes(io.PACKAGE)):
-                allowed |= {hashlib.sha256(canonical(files)).hexdigest()}
-    return allowed
+            self.allowed.add(hashlib.sha256(canonical(closure)).hexdigest())
+        return digest in self.allowed
+
+
+def _source_digests() -> Container[str]:
+    folder = io.PACKAGE / "extract"
+    producers = [folder / name for name in ("_match_report.py", "match_report.py") if io.is_file(folder / name)]
+    return _InstalledSources(producers) if producers else REPORT_SOURCES
 
 
 def _check_values(doc):
@@ -176,7 +187,7 @@ def unchanged(checks):
     check(all(_stamp(path.lstat()) == stamp for path, stamp, _ in checks))
 
 
-def _report(path: Path, snapshot: _Snapshot, secret: bytes, allowed: frozenset[str], digest: bytes | None):
+def _report(path: Path, snapshot: _Snapshot, secret: bytes, allowed: Container[str], digest: bytes | None):
     check(stat.S_ISDIR(path.lstat().st_mode) and not io.is_link(path))
     receipt = snapshot.document(path / "receipt.json", digest.hex() if digest is not None else None)
     match = Recording(reports.receipt_info(receipt, source_digests=allowed))
