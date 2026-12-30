@@ -1,12 +1,17 @@
 #![forbid(unsafe_code)]
 //! Fixed work per block. Consume at most 250 ticks of packet buffers before
 //! flushing a data chunk, while the decoder keeps its main channel state.
-use crate::scene::{Scene, body, movement_call, snapshot, word};
+use crate::scene::{GAME, MONEY, OWNER, Scene, TEAM, body, movement_call, player, word};
 use serde::Serialize;
-use vrf_engine::{
-    CheckpointEvent, CheckpointMode, ReadOptions, ReplayEvent, ReplayReader, Route, Routes, Verdict,
+mod verify;
+pub use verify::witness;
+#[cfg(test)]
+use vrf_engine::{ReadOptions, ReplayReader, Verdict};
+use vrf_testkit::{
+    Build, Header, Info, Replay,
+    movement::{PLAYER_STATE, SLOTS},
+    replication::{guid, layout},
 };
-use vrf_testkit::{Build, Header, Info, Replay, movement::SLOTS, replication::layout};
 
 const PULSE: &str = "/Script/Synthetic.TickSource";
 const TICKS: u32 = 1000;
@@ -23,6 +28,87 @@ fn position(k: u32, p: u32) -> [f32; 3] {
     ]
 }
 
+/// Both namespaces carry complete team, game and economy declarations,
+/// including slots for values that this particular match never changes.
+fn match_roster(t: u32) -> Scene {
+    let mut scene = Scene::new(Build::V1311);
+    scene.game(t, false, false);
+    scene.roster(t, 10, 10, false);
+    // Both native classes belong to the same script package. Keep one
+    // parent GUID in each namespace as in the fixed-work reference.
+    let (package, leaf) = OWNER.rsplit_once('.').unwrap();
+    assert_eq!(TEAM.rsplit_once('.').unwrap().0, package);
+    let team = scene.schema.guids.iter().find(|g| g.id == 9).unwrap();
+    scene.path(43, team.outer, leaf);
+    scene.team_report(t, 10, 43);
+    scene.extend_group(TEAM, &[(20, "Wins", 1645329855), (21, "Points", 438473869)]);
+    scene.extend_group(
+        MONEY,
+        &[
+            (3, "StartOfRoundMoney", 920301311),
+            (4, "TotalMoneyGranted", 3974878511),
+        ],
+    );
+    scene.extend_group(
+        GAME,
+        &[
+            (50, "WinningTeam", 2491438094),
+            (51, "WinningTeamPoints", 4138790570),
+            (52, "CompletionState", 1086860633),
+            (114, "PenalizedPlayers", 2079537864),
+            (115, "PenalizedPlayers", 955739231),
+        ],
+    );
+    scene
+}
+
+fn score(s: &mut Scene, t: u32, p: u32, points: u32) {
+    s.component(
+        t,
+        player(p),
+        380 + 2 * p,
+        49,
+        true,
+        layout(&[(2, word(points))]),
+    );
+}
+
+// The score pointer, its initial value, and the three combat counters
+// precede the first reset. Later resets reuse those component identities.
+fn scoreboard(s: &mut Scene) {
+    let stats = "/Script/ShooterGame.BasicCombatStatsComponent";
+    let scores = "/Script/ShooterGame.PlayerScoreComponent";
+    s.extend_group(PLAYER_STATE, &[(37, "PlayerScoreComponent", 2775027286)]);
+    s.path(41, 0, stats);
+    s.path(49, 0, scores);
+    s.declare(
+        stats,
+        5,
+        &[
+            (2, "AggregateKills", 1809942570),
+            (3, "AggregateDeaths", 2265733878),
+            (4, "AggregateAssists", 4072814933),
+        ],
+    );
+    s.declare(scores, 3, &[(2, "Score", 2734335126)]);
+    for p in 0..10 {
+        let counters = 360 + 2 * p;
+        let points = 380 + 2 * p;
+        s.path(counters, player(p), "BasicCombatStatsComponent");
+        s.path(points, player(p), "PlayerScoreComponent");
+        s.props(1000, player(p), vec![(37, guid(points))]);
+        score(s, 1000, p, 0);
+        s.component(
+            1000,
+            player(p),
+            counters,
+            41,
+            true,
+            layout(&[(2, word(0)), (3, word(0)), (4, word(0))]),
+        );
+    }
+}
+
 pub fn generate(blocks: u32) -> Vec<u8> {
     encode(blocks, position)
 }
@@ -35,12 +121,15 @@ fn encode(blocks: u32, coordinates: impl Fn(u32, u32) -> [f32; 3]) -> Vec<u8> {
         ..Default::default()
     };
     let mut output = Replay::from_parts(&info, &Header::for_build(Build::V1311));
-    let mut s = Scene::new(Build::V1311);
-    s.game(1000, false, false);
-    s.roster(1000, 10, 10, false);
-    s.teams(1000, 10);
+    let mut s = match_roster(1000);
     s.combat_schema(10);
-    s.path(17, 0, PULSE);
+    s.archetype(
+        507,
+        "/Game/DamageTypesShared/DmgType_FallDamage.DmgType_FallDamage_C",
+    );
+    scoreboard(&mut s);
+    s.full_inventories(1000, 10);
+    s.archetype(17, PULSE);
     s.cache(PULSE, 1, &[(0, "SyntheticTick", 1)]);
     s.declare(&format!("{PULSE}:SyntheticTick"), 2, &[(0, "Serial", 2)]);
     s.open(1000, 6, 17);
@@ -75,6 +164,8 @@ fn encode(blocks: u32, coordinates: impl Fn(u32, u32) -> [f32; 3]) -> Vec<u8> {
                 if phase == 2 {
                     for p in 0..10 {
                         s.money(t, p, 800 + 100 * block + p);
+                        s.loadout(t, p, true);
+                        score(&mut s, t, p, block * 10);
                     }
                 }
                 if phase == 5 {
@@ -91,7 +182,14 @@ fn encode(blocks: u32, coordinates: impl Fn(u32, u32) -> [f32; 3]) -> Vec<u8> {
             96..=888 if within % 8 == 0 => {
                 let hit = (within - 96) / 8;
                 let target = hit % 10;
-                s.damage(t, (target + 5) % 10, target, 1 + hit / 10, false);
+                s.damage(
+                    t,
+                    (target + 5) % 10,
+                    target,
+                    1 + hit / 10,
+                    false,
+                    [120, 100, 70],
+                );
                 remaining -= 1;
             }
             992 if block == 11 => {
@@ -118,7 +216,10 @@ fn encode(blocks: u32, coordinates: impl Fn(u32, u32) -> [f32; 3]) -> Vec<u8> {
             output.data(ms(tick - 249), t, &chunk);
             chunk.clear();
             if within == 499 {
-                snapshot(&mut output, block, t, 10, "scale");
+                let mut saved = match_roster(t);
+                saved.saved_players(block, t, 10);
+                let frame = saved.frame(t).encode();
+                output.checkpoint(block, t, &saved.schema.encode(&frame));
             }
         }
     }
@@ -156,125 +257,4 @@ pub struct Work {
     pub checkpoints: u64,
     pub saved_motion: u64,
     pub saved_fields: u64,
-}
-
-/// Independently check each coordinate, frame clock, typed call and serial.
-/// Refuse a syntactically valid workload whose contents have changed.
-pub fn witness(bytes: &[u8], blocks: u32) -> Result<Work, &'static str> {
-    if !(1..=MAX_BLOCKS).contains(&blocks) {
-        return Err("invalid block count");
-    }
-    let reader = ReplayReader::new(
-        ReadOptions::default()
-            .with_checkpoints(CheckpointMode::Include)
-            .with_routes(Routes::only(&[
-                Route::DamagePoint,
-                Route::SectionLifeChange,
-                Route::RoundResults,
-            ])),
-    );
-    let mut serials = 0u32;
-    let (mut damage, mut life, mut rounds) = (0, 0, 0);
-    let (mut moves, mut saved) = (0u32, 0u32);
-    let summary = reader
-        .read(bytes, &mut |event: ReplayEvent<'_>| {
-            match event {
-                ReplayEvent::Records(rows) => {
-                    for m in rows.movement {
-                        let (k, p) = (moves / 10, moves % 10);
-                        // Alternate derivation using the two half-periods.
-                        let wave = |n: u32| {
-                            let v = n % 128;
-                            v.min(128 - v)
-                        };
-                        let x = 200 * p + 4 * wave(k + 7 * p);
-                        let y = 100 * (1 + p % 5) + 2 * wave(k + 17 * p);
-                        if (m.time_ms, m.timestamp, m.character_net_guid)
-                            != (1000 + 31 * k + (k + 2) / 4, k + 1, 40 + 2 * p)
-                            || [m.pos_x, m.pos_y, m.pos_z, m.yaw]
-                                != [x as f32, y as f32, 0., 90. * (p % 2) as f32]
-                        {
-                            return Err("movement mismatch");
-                        }
-                        moves += 1;
-                    }
-                    for row in rows.fields {
-                        if row.field_name.as_deref() == Some("SyntheticTick.Serial") {
-                            serials += 1;
-                            if row.raw_bits.as_deref() != Some(serials.to_le_bytes().as_slice())
-                                || row.bit_count != 32
-                            {
-                                return Err("serial mismatch");
-                            }
-                        }
-                    }
-                    for obs in rows.wire_values.ok_or("capture disabled")? {
-                        if obs.value.is_err() {
-                            return Err("typed observation refused");
-                        }
-                        match obs.route {
-                            Route::DamagePoint => damage += 1,
-                            Route::SectionLifeChange => life += 1,
-                            Route::RoundResults => rounds += 1,
-                            _ => return Err("unexpected route"),
-                        }
-                    }
-                }
-                ReplayEvent::Checkpoint(CheckpointEvent::Records { records, .. }) => {
-                    for m in records.movement {
-                        let (b, p) = (saved / 10, saved % 10);
-                        if (m.character_net_guid, m.time_ms, m.pos_x)
-                            != (40 + 2 * p, ms(b * TICKS + 499), (2000 + 100 * b + p) as f32)
-                        {
-                            return Err("saved pose mismatch");
-                        }
-                        saved += 1;
-                    }
-                }
-                _ => (),
-            }
-            Ok(())
-        })
-        .map_err(|e| match e {
-            vrf_base::ReadError::Consumer(message) => message,
-            _ => "workload read failed",
-        })?;
-    let b = u64::from(blocks);
-    let cp = summary.checkpoints;
-    if summary.block_verdict() != Verdict::Passed
-        || summary.decode_error_count != 0
-        || summary.frames != blocks * TICKS
-        || summary.replay_data_chunks != 4 * b
-        || cp.chunks != b
-        || summary.network.rpcs != 17500 * b
-        || summary.movement_rows != 10000 * b
-        || cp.movement_rows != 10 * b
-        || (moves, saved, life, damage, rounds)
-            != (
-                10000 * blocks,
-                10 * blocks,
-                10 * blocks,
-                100 * blocks,
-                blocks,
-            )
-        || serials != 7383 * blocks - 2 * u32::from(blocks >= 12)
-        || summary.players.len() != 10
-    {
-        return Err("workload census mismatch");
-    }
-    Ok(Work {
-        blocks,
-        ticks: summary.frames,
-        motion: summary.movement_rows,
-        rpcs: summary.network.rpcs,
-        serials,
-        damage,
-        life,
-        fields: summary.field_rows,
-        actors: summary.actor_rows,
-        chunks: summary.replay_data_chunks,
-        checkpoints: cp.chunks,
-        saved_motion: cp.movement_rows,
-        saved_fields: cp.field_rows,
-    })
 }

@@ -57,6 +57,7 @@ pub struct Scene {
     pub schema: Snapshot,
     pub frames: BTreeMap<u32, Frame>,
     pub events: Vec<(u32, EventKind)>,
+    emitted_events: usize,
 }
 
 impl Scene {
@@ -68,6 +69,7 @@ impl Scene {
             schema,
             frames: BTreeMap::new(),
             events: Vec::new(),
+            emitted_events: 0,
         };
         scene.archetype(3, movement::CONTROLLER);
         scene
@@ -269,11 +271,15 @@ impl Scene {
     }
     /// Independent membership witnesses for main roster and report projections.
     pub fn teams(&mut self, ms: u32, count: u32) {
+        self.archetype(43, OWNER);
+        self.team_report(ms, count, 43);
+    }
+
+    pub fn team_report(&mut self, ms: u32, count: u32, owner_class: u32) {
         const CODE: &str = "/Script/ShooterGame.BombTeamComponent";
         const REPORT: &str =
             "/Game/GameModes/Bomb/Bomb_CombatReportComponent.Bomb_CombatReportComponent_C";
-        self.archetype(43, OWNER);
-        self.open(ms, 8, 43);
+        self.open(ms, 8, owner_class);
         self.path(45, 0, CODE);
         self.path(47, 0, REPORT);
         self.path(304, 8, "CombatReport");
@@ -326,12 +332,25 @@ impl Scene {
             layout(&[(2, word(amount))]),
         );
     }
+    pub fn saved_players(&mut self, index: u32, time: u32, count: u32) {
+        for p in 0..count {
+            self.money(time, p, 900 + index + p);
+            self.movement(
+                time,
+                body(p),
+                [(2000 + 100 * index + p) as f32, 100., 0.],
+                false,
+            );
+        }
+    }
+
     pub fn write_events(&mut self, replay: &mut Replay) {
         self.events.sort_by_key(|(time, _)| *time);
-        for (i, (time, kind)) in self.events.drain(..).enumerate() {
+        for (time, kind) in self.events.drain(..) {
             let mut event = kind.at(time);
-            event.id = format!("synthetic-{i}");
+            event.id = format!("synthetic-{}", self.emitted_events);
             replay.event(&event);
+            self.emitted_events += 1;
         }
     }
     pub fn write_main(&mut self, replay: &mut Replay) {
@@ -355,15 +374,7 @@ pub fn snapshot(replay: &mut Replay, index: u32, time: u32, count: u32, variant:
     saved.game(time, false, false);
     saved.roster(time, count, count, false);
     saved.teams(time, count);
-    for p in 0..count {
-        saved.money(time, p, 900 + index + p);
-        saved.movement(
-            time,
-            body(p),
-            [(2000 + 100 * index + p) as f32, 100., 0.],
-            false,
-        );
-    }
+    saved.saved_players(index, time, count);
     if index == 1 {
         match variant {
             // Keep the RPC handle but withhold the argument declaration. A

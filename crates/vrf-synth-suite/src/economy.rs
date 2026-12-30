@@ -8,7 +8,7 @@ use vrf_testkit::{
 };
 
 impl Scene {
-    pub fn weapons(&mut self, players: u32, shield: bool) {
+    fn inventory_schema(&mut self) {
         let rifle = "/Game/Equippables/Guns/Rifles/AK/AssaultRifle_AK.AssaultRifle_AK_C";
         let pistol = "/Game/Equippables/Guns/Sidearms/BasePistol/BasePistol.BasePistol_C";
         let inventory = "/Script/ShooterGame.AresInventory";
@@ -30,30 +30,55 @@ impl Scene {
             self.archetype(class, path);
             self.declare(path, 20, &[(11, "Owner", 1022089157)]);
         }
-        for p in 0..players {
-            let owner = body(p);
-            let inv = 620 + 2 * p;
-            let base = 700 + 6 * p;
-            self.path(inv, owner, "InventoryComponent");
-            let mut slots = vec![];
-            for (index, h) in [2, 3, 13].into_iter().enumerate() {
-                let item = base + index as u32 * 2;
-                if h == 13 {
-                    if !shield || p != 0 {
-                        continue;
-                    }
-                } else {
-                    self.open(700, item, 35 + index as u32 * 2);
-                    self.props(750, item, vec![(11, guid(owner))]);
-                }
-                let id = item + 100;
-                slots.push((h, guid(id)));
-                self.component(1300, owner, id, 33, true, layout(&[(0, guid(item))]));
-            }
-            slots.push((22, guid(base)));
-            self.component(1300, owner, inv, 31, true, layout(&slots));
+    }
+
+    /// Register each piece of equipment once. A new round refreshes the
+    /// slots on the same inventory without spawning duplicate items.
+    fn spawn_items(&mut self, slot: u32, open_ms: u32, owner_ms: u32, count: u32) {
+        let owner = body(slot);
+        self.path(620 + 2 * slot, owner, "InventoryComponent");
+        for index in 0..count {
+            let item = 700 + 6 * slot + 2 * index;
+            self.open(open_ms, item, 35 + 2 * index);
+            self.props(owner_ms, item, vec![(11, guid(owner))]);
         }
     }
+
+    pub fn loadout(&mut self, ms: u32, slot: u32, shield: bool) {
+        let owner = body(slot);
+        let base = 700 + 6 * slot;
+        let mut slots = vec![];
+        for (index, handle) in [2, 3, 13].into_iter().enumerate() {
+            if handle == 13 && !shield {
+                continue;
+            }
+            let item = base + index as u32 * 2;
+            let id = item + 100;
+            slots.push((handle, guid(id)));
+            self.component(ms, owner, id, 33, true, layout(&[(0, guid(item))]));
+        }
+        slots.push((22, guid(base)));
+        self.component(ms, owner, 620 + 2 * slot, 31, true, layout(&slots));
+    }
+
+    pub fn weapons(&mut self, players: u32, shield: bool) {
+        self.inventory_schema();
+        for p in 0..players {
+            self.spawn_items(p, 700, 750, 2);
+            self.loadout(1300, p, shield && p == 0);
+        }
+    }
+
+    pub fn full_inventories(&mut self, ms: u32, players: u32) {
+        let armor = "/Game/Gear/PlasmaArmor/PlasmaArmorItem.PlasmaArmorItem_C";
+        self.inventory_schema();
+        self.archetype(39, armor);
+        self.declare(armor, 20, &[(11, "Owner", 1022089157)]);
+        for p in 0..players {
+            self.spawn_items(p, ms, ms, 3);
+        }
+    }
+
     pub fn transfer(&mut self) {
         let ammo = "/Script/ShooterGame.AmmoComponent";
         let machine = "/Script/ShooterGame.EquippableStateMachineComponent";

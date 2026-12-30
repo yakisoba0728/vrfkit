@@ -146,7 +146,15 @@ impl Scene {
             subcall(8, 9, args),
         );
     }
-    pub fn damage(&mut self, ms: u32, source: u32, target: u32, index: u32, lethal: bool) {
+    pub fn damage(
+        &mut self,
+        ms: u32,
+        source: u32,
+        target: u32,
+        index: u32,
+        lethal: bool,
+        impact_at: [u16; 3],
+    ) {
         let amount = if lethal { 100. } else { 1. };
         let mut sections = guid(1);
         let remaining = if lethal { 0. } else { 100. - index as f32 };
@@ -192,7 +200,7 @@ impl Scene {
             vec![false],
             float(1.),
             normal(65535),
-            location([12, 3, 8]),
+            location(impact_at),
             normal(1),
             location([0, 2, 4]),
         ];
@@ -278,10 +286,11 @@ impl Scene {
                 to,
                 i as u32 + 1,
                 true,
+                [12, 3, 8],
             );
         }
         if case == "s2" {
-            self.damage(10010, 1, 4, 12, true);
+            self.damage(10010, 1, 4, 12, true, [12, 3, 8]);
         }
     }
 }
