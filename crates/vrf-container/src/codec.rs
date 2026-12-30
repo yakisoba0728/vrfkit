@@ -50,13 +50,16 @@ impl Input<'_> {
         self.cursor += n;
         if let Source::Forward(source, bytes) = &mut self.source {
             if bytes.capacity() < self.cursor {
+                bytes.truncate(start);
                 let grow = bytes.capacity().max(4096).min(n + self.left);
                 bytes
                     .try_reserve_exact(n.max(grow))
                     .map_err(|_| std::io::Error::from(std::io::ErrorKind::OutOfMemory))?;
             }
-            bytes.resize(self.cursor, 0);
-            source.read_exact(&mut bytes[start..])?;
+            if self.cursor > bytes.len() {
+                bytes.resize(self.cursor, 0);
+            }
+            source.read_exact(&mut bytes[start..self.cursor])?;
         }
         Ok(start..self.cursor)
     }
@@ -80,8 +83,11 @@ impl Input<'_> {
     ) -> Result<Action> {
         const SHORT: &str = "incomplete stored Oodle block";
         let can_seed = dst.end < output && policy == MermaidPolicy::CheckedHistory;
+        // A terminal stored block can share the forward snapshot with the
+        // preceding coded run when their aggregate input fits in the output.
+        let append = dst.end == output && self.cursor <= dst.start && out.is_empty();
         match &mut self.source {
-            Source::Forward(source, _) if !can_seed => {
+            Source::Forward(source, _) if !can_seed && !append => {
                 self.left = self
                     .left
                     .checked_sub(dst.len())
@@ -152,8 +158,17 @@ pub(super) fn decode_reader(
     // Limit before buffering. Even an eager read-ahead cannot cross from
     // the declared codec stream into its outer trailer.
     let mut source = BufReader::new(reader.take(len as u64));
+    // Retain the caller's allocation for compressed streams that can
+    // fit their snapshot in the planned output. Only the bytes just read
+    // are exposed to the preflight and the decoder.
+    let bytes = if len <= output {
+        trim_retained(out);
+        std::mem::take(out)
+    } else {
+        Vec::new()
+    };
     let mut stream = Input {
-        source: Source::Forward(&mut source, Vec::new()),
+        source: Source::Forward(&mut source, bytes),
         cursor: 0,
         left: len,
     };
@@ -184,6 +199,12 @@ fn execute(
 ) -> Result<usize> {
     trim_retained(out);
     let plan = preflight(stream, output, policy, out)?;
+    if let Source::Forward(_, bytes) = &mut stream.source {
+        if stream.cursor <= output && decode_in_place(bytes, &plan, stream.cursor, output)? {
+            *out = std::mem::take(bytes);
+            return Ok(stream.left);
+        }
+    }
     grow_output(out, output, output)?;
     let mut scratch = Vec::new();
     for run in plan.runs {
@@ -222,6 +243,60 @@ fn execute(
         }
     }
     Ok(stream.left)
+}
+
+// A forward-only source must keep every checked byte until we know whether
+// the complete run is supported. The mode-1 walk over unit slices proves this
+// without touching the staged bytes. Keep the input at the high end of the
+// allocation so each decoded prefix ends before its unread quantum.
+fn decode_in_place(
+    bytes: &mut Vec<u8>,
+    plan: &Plan,
+    encoded: usize,
+    output: usize,
+) -> Result<bool> {
+    let (run, tail) = match plan.runs.as_slice() {
+        [run] => (run, 0),
+        [run, last] if matches!(last.action, Action::Copy) => (run, last.write.len()),
+        _ => return Ok(false),
+    };
+    let sizes = &plan.mermaid_sizes[..run.write.end.div_ceil(BLOCK)];
+    if sizes.contains(&0) {
+        return Ok(false);
+    }
+    // Put each body at space - (encoded - at). It must start at or
+    // after the end of the corresponding decoded block.
+    let mut at = 0;
+    let mut space = output;
+    for (i, &size) in sizes.iter().enumerate() {
+        at += 5;
+        let end = output.min((i + 1) * BLOCK);
+        if !direct::check(&bytes[at..at + size], end, i * BLOCK) {
+            return Ok(false);
+        }
+        space = space.max(end + (encoded - at));
+        at += size;
+    }
+    if space > crate::MAX_CHUNK_SIZE as usize {
+        return Ok(false);
+    }
+    debug_assert_eq!(at, run.encoded.end);
+    grow_output(bytes, space, space)?;
+    at = space - encoded;
+    bytes.copy_within(..encoded, at);
+    for (i, &size) in sizes.iter().enumerate() {
+        at += 5;
+        let end = output.min((i + 1) * BLOCK);
+        let (dst, src) = bytes.split_at_mut(at);
+        direct::quantum(&src[..size], &mut dst[..end], i * BLOCK)
+            .ok_or_else(|| invalid("inconsistent Mermaid output plan"))?;
+        at += size;
+    }
+    if tail != 0 {
+        bytes.copy_within(space - tail..space, output - tail);
+    }
+    bytes.truncate(output);
+    Ok(true)
 }
 
 // A plain Mermaid run borrows both byte streams from the current quantum.

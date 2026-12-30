@@ -43,35 +43,34 @@ impl Cursor<'_> {
     pub fn packed(&mut self) -> Result<u32, Fault> {
         let raw = self.lookahead();
         let remaining = self.remaining();
-        // With no stop bit among the first four bytes, trailing_zeros
-        // returns 32. The fifth group has only four usable payload bits.
-        let last = (!raw as u32 & 0x0101_0101).trailing_zeros();
+        // A sentinel at bit 32 bounds the scan and keeps the mask nonzero.
+        // The fifth group has four payload bits and no continuation.
+        let last = ((!raw & 0x0101_0101) | (1 << 32)).trailing_zeros();
         let size = last + 8;
         if remaining < u64::from(size) {
             self.at += remaining & !7;
             return Err(self.eof(8));
         }
         self.at += u64::from(size);
-        if last < 32 {
-            let bits = size - size / 8;
-            return Ok(four_groups(raw as u32) & ((1 << bits) - 1));
+        let value = four_groups(raw as u32);
+        if last == 32 {
+            let fifth = (raw >> 32) as u8;
+            if fifth & 0xe1 != 0 {
+                return Err(self.fifth_error(fifth));
+            }
+            return Ok(value | u32::from(fifth) << 27);
         }
-        self.fifth_group(raw)
+        let bits = size - size / 8;
+        Ok(value & ((1 << bits) - 1))
     }
 
     #[cold]
-    fn fifth_group(&self, raw: u64) -> Result<u32, Fault> {
-        let final_byte = (raw >> 32) as u8;
-        if final_byte & 1 != 0 {
-            Err(Fault::MalformedIntPacked {
-                position: self.bit_pos() - 40,
-            })
-        } else if final_byte > 30 {
-            Err(Fault::IntPackedOverflow {
-                position: self.bit_pos() - 40,
-            })
+    fn fifth_error(&self, fifth: u8) -> Fault {
+        let position = self.bit_pos() - 40;
+        if fifth & 1 != 0 {
+            Fault::MalformedIntPacked { position }
         } else {
-            Ok(four_groups(raw as u32) | (u32::from(final_byte) << 27))
+            Fault::IntPackedOverflow { position }
         }
     }
 

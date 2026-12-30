@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use super::{EXTENDED, HALF, SEGMENT, far_list, far_offset, quantum};
+use super::{EXTENDED, HALF, SEGMENT, check, far_list, far_offset, quantum};
 
 fn raw(out: &mut Vec<u8>, bytes: &[u8], short: bool) {
     if short {
@@ -39,6 +39,7 @@ fn compare(input: &[u8], size: usize) {
         size
     );
     let mut got = vec![0xd7; size];
+    assert!(check(input, size, 0));
     assert!(quantum(input, &mut got, 0).is_some());
     assert!(got == expected);
 }
@@ -142,6 +143,62 @@ fn first_quantum() -> Vec<u8> {
         input.extend(mode_one(&body));
     }
     input
+}
+
+#[test]
+fn checking_the_stream_agrees_with_materializing_every_mutation() {
+    let mut input = first_quantum();
+    let mut output = vec![0x51; 2 * HALF];
+    for i in 0..input.len() {
+        for bit in 0..8 {
+            input[i] ^= 1 << bit;
+            let valid = check(&input, output.len(), 0);
+            assert_eq!(valid, quantum(&input, &mut output, 0).is_some());
+            input[i] ^= 1 << bit;
+        }
+        assert!(!check(&input[..i], output.len(), 0));
+    }
+}
+
+#[test]
+fn forward_snapshot_and_stored_tail_share_a_prefilled_allocation() {
+    use crate::{InflateContext, MermaidPolicy, inflate_reader_with_policy};
+
+    let first = first_quantum();
+    let mut out = vec![0xed; 2 * HALF + 1024];
+    let allocation = out.as_ptr();
+    // A coded run alone, then each way to declare a terminal stored block.
+    for header in [&[][..], &[0x4c, 10], &[0x0c, 10, 0, 0, 4]] {
+        let tail = if header.is_empty() { &[][..] } else { b"final" };
+        let size = 2 * HALF + tail.len();
+        let mut wire = vec![0x8c, 10];
+        wire.extend_from_slice(&((first.len() - 1) as u32).to_be_bytes()[1..]);
+        wire.extend_from_slice(&first);
+        wire.extend_from_slice(header);
+        wire.extend_from_slice(tail);
+        let mut body = (size as u32).to_le_bytes().to_vec();
+        body.extend((wire.len() as u32).to_le_bytes());
+        body.extend(wire);
+        body.push(0xab);
+        for policy in [MermaidPolicy::CheckedHistory, MermaidPolicy::StrictReset] {
+            let mut input = body.as_slice();
+            out.fill(0xed);
+            let info = inflate_reader_with_policy(
+                &mut input,
+                body.len() - 1,
+                InflateContext::checkpoint(true, false),
+                policy,
+                &mut out,
+            )
+            .unwrap();
+            assert_eq!(out.as_ptr(), allocation);
+            assert_eq!(info.decoded_bytes, size);
+            assert_eq!(info.trailing_bytes, 0);
+            assert!(out[..2 * HALF].chunks_exact(8).all(|x| x == b"abcdefgh"));
+            assert_eq!(&out[2 * HALF..], tail);
+            assert_eq!(input, [0xab]);
+        }
+    }
 }
 
 #[test]

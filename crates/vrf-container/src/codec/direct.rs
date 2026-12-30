@@ -9,16 +9,52 @@ const HALF: usize = 1 << 17;
 const SEGMENT: usize = HALF / 2;
 const EXTENDED: usize = 0xc0_0000;
 
+/// Mode 1 never branches on decoded bytes. A slice of zero-sized units
+/// checks the same lengths, stream positions and history offsets without
+/// allocating an output or mutating the encoded input.
+pub(super) fn check(input: &[u8], end: usize, start: usize) -> bool {
+    decode(
+        input,
+        &mut [(); crate::MAX_CHUNK_SIZE as usize][..end],
+        start,
+    )
+    .is_some()
+}
+
+trait Destination: Copy + Default {
+    const WRITES: bool;
+    fn write(dst: &mut [Self], src: &[u8]);
+}
+
+impl Destination for u8 {
+    const WRITES: bool = true;
+
+    #[inline(always)]
+    fn write(dst: &mut [Self], src: &[u8]) {
+        dst.copy_from_slice(src);
+    }
+}
+
+impl Destination for () {
+    const WRITES: bool = false;
+
+    fn write(_: &mut [Self], _: &[u8]) {}
+}
+
 /// The prefix up to start is this run's dictionary. A quantum contains
 /// one or two sub-blocks, each with a fresh pair of command streams.
-pub(super) fn quantum(mut input: &[u8], output: &mut [u8], mut start: usize) -> Option<()> {
+pub(super) fn quantum(input: &[u8], output: &mut [u8], start: usize) -> Option<()> {
+    decode(input, output, start)
+}
+
+fn decode<T: Destination>(mut input: &[u8], output: &mut [T], mut start: usize) -> Option<()> {
     while start < output.len() {
         let end = (start + HALF).min(output.len());
         let size = end - start;
         let header = be24(&mut input)?;
         let body = take(&mut input, header & 0x7_ffff)?;
         match header >> 19 {
-            0x10 if body.len() == size => output[start..end].copy_from_slice(body),
+            0x10 if body.len() == size => T::write(&mut output[start..end], body),
             0x11 if (10..size).contains(&body.len()) => {
                 commands(body, &mut output[..end], start)?;
             }
@@ -67,10 +103,10 @@ fn plain<'a>(src: &mut &'a [u8], limit: usize) -> Option<&'a [u8]> {
     take(src, size)
 }
 
-fn commands(mut src: &[u8], out: &mut [u8], base: usize) -> Option<()> {
+fn commands<T: Destination>(mut src: &[u8], out: &mut [T], base: usize) -> Option<()> {
     let size = out.len() - base;
     if base == 0 {
-        out[..8].copy_from_slice(take(&mut src, 8)?);
+        T::write(&mut out[..8], take(&mut src, 8)?);
     }
     let literals = plain(&mut src, size)?;
     let codes = plain(&mut src, size)?;
@@ -146,9 +182,9 @@ struct Streams<'a> {
 }
 
 impl Streams<'_> {
-    fn segment(
+    fn segment<T: Destination>(
         mut self,
-        out: &mut [u8],
+        out: &mut [T],
         base: usize,
         codes: &[u8],
         mut far: &[u8],
@@ -179,11 +215,11 @@ impl Streams<'_> {
             // Fixed-size copies for the interior of a segment. Bytes past
             // a command are overwritten before becoming history. A distance
             // of at least 16 keeps both words of the match in history.
-            if distance >= 16 {
+            if T::WRITES && distance >= 16 {
                 if let (Some(room), Some(head)) =
                     (out.get_mut(pos..pos + 23), lit.first_chunk::<8>())
                 {
-                    room[..8].copy_from_slice(head);
+                    T::write(&mut room[..8], head);
                     lit = &lit[literals..];
                     pos += literals;
                     let from = pos.checked_sub(distance)?;
@@ -197,7 +233,7 @@ impl Streams<'_> {
             pos += matched;
         }
         let trailing = out.len() - pos;
-        out[pos..].copy_from_slice(take(&mut lit, trailing)?);
+        T::write(&mut out[pos..], take(&mut lit, trailing)?);
         self.literals = lit;
         self.near = near;
         self.distance = distance;
@@ -205,9 +241,9 @@ impl Streams<'_> {
     }
 
     #[cold]
-    fn long_command(
+    fn long_command<T: Destination>(
         &mut self,
-        out: &mut [u8],
+        out: &mut [T],
         mut pos: usize,
         cmd: usize,
         base: usize,
@@ -243,19 +279,32 @@ impl Streams<'_> {
         Some(bias + n + extra)
     }
 
-    fn literal_run(lit: &mut &[u8], dst: &mut [u8], pos: &mut usize, n: usize) -> Option<()> {
+    fn literal_run<T: Destination>(
+        lit: &mut &[u8],
+        dst: &mut [T],
+        pos: &mut usize,
+        n: usize,
+    ) -> Option<()> {
         let end = *pos + n;
-        dst.get_mut(*pos..end)?.copy_from_slice(take(lit, n)?);
+        T::write(dst.get_mut(*pos..end)?, take(lit, n)?);
         *pos = end;
         Some(())
     }
 }
 
-fn copy_match(out: &mut [u8], pos: usize, distance: usize, len: usize) -> Option<()> {
+fn copy_match<T: Destination>(
+    out: &mut [T],
+    pos: usize,
+    distance: usize,
+    len: usize,
+) -> Option<()> {
     let from = pos.checked_sub(distance)?;
     let end = pos + len;
     if distance == 0 || end > out.len() {
         return None;
+    }
+    if !T::WRITES {
+        return Some(());
     }
     if distance >= len {
         out.copy_within(from..from + len, pos);
@@ -271,7 +320,7 @@ fn copy_match(out: &mut [u8], pos: usize, distance: usize, len: usize) -> Option
     } else {
         // Each eight-byte word snapshots history before its own write.
         // Any byte it samples beyond that history must start at zero.
-        out[pos..end].fill(0);
+        out[pos..end].fill(T::default());
         for i in (0..len).step_by(8) {
             out.copy_within(from + i..from + (i + 8).min(len), pos + i);
         }
