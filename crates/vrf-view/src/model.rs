@@ -102,16 +102,15 @@ impl Numbers {
             entries: vec![Decimal::default(); slots],
         }
     }
-}
 
-impl serde_json::ser::Formatter for Numbers {
     #[inline]
-    fn write_f64<W: Write + ?Sized>(&mut self, out: &mut W, n: f64) -> std::io::Result<()> {
+    fn decimal(&mut self, n: f64) -> std::io::Result<Option<&Decimal>> {
+        use serde_json::ser::Formatter;
         let bits = n.to_bits();
         let hash = ((bits >> 29).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 52) as usize;
         let index = hash & self.entries.len().wrapping_sub(1);
         let Some(entry) = self.entries.get_mut(index) else {
-            return serde_json::ser::CompactFormatter.write_f64(out, n);
+            return Ok(None);
         };
         if entry.len == 0 || entry.bits != bits {
             let mut free = &mut entry.bytes[..];
@@ -119,7 +118,17 @@ impl serde_json::ser::Formatter for Numbers {
             entry.len = (24 - free.len()) as u8;
             entry.bits = bits;
         }
-        out.write_all(&entry.bytes[..usize::from(entry.len)])
+        Ok(Some(entry))
+    }
+}
+
+impl serde_json::ser::Formatter for Numbers {
+    #[inline]
+    fn write_f64<W: Write + ?Sized>(&mut self, out: &mut W, n: f64) -> std::io::Result<()> {
+        match self.decimal(n)? {
+            Some(entry) => out.write_all(&entry.bytes[..usize::from(entry.len)]),
+            None => serde_json::ser::CompactFormatter.write_f64(out, n),
+        }
     }
 }
 
