@@ -3,7 +3,7 @@
 //! Append the scalar values used by gameplay v1 directly into the report.
 //! Floats and quoted strings keep the shared Display and escaping policies.
 use std::fmt::Write;
-use vrf_base::json::{Optional, Quoted};
+use vrf_base::json::{Optional, Quoted, finite64};
 
 pub(super) trait Atom {
     fn append(self, text: &mut String);
@@ -32,7 +32,7 @@ impl Atom for Quoted<'_> {
 
 impl Atom for f64 {
     fn append(self, text: &mut String) {
-        write!(text, "{self}").unwrap();
+        write!(text, "{}", finite64(self)).unwrap();
     }
 }
 

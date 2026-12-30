@@ -40,6 +40,9 @@ fn pair(time: u32, held: i32, acquired: i32) -> [FieldRecord; 2] {
     [column(time, 201, held), column(time, 202, acquired)]
 }
 fn read(fields: &[FieldRecord], uses: &[u32]) -> evidence::History {
+    read_with_start(fields, uses, None)
+}
+fn read_with_start(fields: &[FieldRecord], uses: &[u32], start: Option<u32>) -> evidence::History {
     let class = Agent::Phoenix.character_class();
     let schema = schema(&Snapshot {
         guids: vec![],
@@ -64,6 +67,9 @@ fn read(fields: &[FieldRecord], uses: &[u32]) -> evidence::History {
     let mut builder = Builder::new(selection);
     let opts = builder.requirements();
     let mut native = Replay::new(Build::V1311);
+    if let Some(t) = start {
+        native.event(&EventKind::RoundStarted(1).at(t));
+    }
     for &t in uses {
         native.event(&EventKind::CharacterUltimateUsed(4).at(t));
     }
@@ -84,6 +90,35 @@ fn read(fields: &[FieldRecord], uses: &[u32]) -> evidence::History {
     let history = builder.finish(&replay).unwrap();
     assert!(history.orbs.is_some() && history.rewards.is_some() && history.combat.is_none());
     history.ultimates.unwrap()
+}
+
+#[test]
+fn reset_adjacency_uses_phase_time_and_ordinal_even_after_a_clock_regression() {
+    for (unknown, expected) in [(800, true), (650, false), (700, false)] {
+        let mut rows = pair(500, 7, 7).to_vec();
+        rows.extend([column(510, 200, 1), column(600, 200, 0)]);
+        for (code, ms) in [(2, 600), (201, unknown), (3, 700)] {
+            for mut row in phase(code, ms) {
+                row.actor_net_guid = 6;
+                row.channel_index = 6;
+                row.packet_id = 0;
+                rows.push(row);
+            }
+        }
+        rows.push(column(700, 201, 0));
+        let history = read_with_start(&rows, &[], Some(700));
+        let debit = history.steps.last().unwrap();
+        assert_eq!(debit.debit_pattern, Some(Debit::Other));
+        assert_eq!(debit.reset_span, expected.then_some(0));
+        assert_eq!(
+            debit.debit_with_reset(),
+            Some(if expected {
+                Debit::ResetThenBuy
+            } else {
+                Debit::Other
+            })
+        );
+    }
 }
 
 #[test]

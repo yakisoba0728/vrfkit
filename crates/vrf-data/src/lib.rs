@@ -26,6 +26,24 @@ pub use versions::{
     RevealLayout, RoundLayout, Scope, SelectionLayout, VERSIONS, measured_version,
 };
 
+/// Exact public top-level map packages. Never publish an input-derived URL
+/// or a package with a path suffix or session query.
+pub const LEVEL_PACKAGES: &[&str] = &[
+    "/Game/Maps/Ascent/Ascent",
+    "/Game/Maps/Bonsai/Bonsai",
+    "/Game/Maps/Canyon/Canyon",
+    "/Game/Maps/Duality/Duality",
+    "/Game/Maps/Foxtrot/Foxtrot",
+    "/Game/Maps/Infinity/Infinity",
+    "/Game/Maps/Jam/Jam",
+    "/Game/Maps/Juliett/Juliett",
+    "/Game/Maps/Pitt/Pitt",
+    "/Game/Maps/Plummet/Plummet",
+    "/Game/Maps/Port/Port",
+    "/Game/Maps/Rook/Rook",
+    "/Game/Maps/Triad/Triad",
+];
+
 /// Provenance for a runtime table, including its exact input for contract export.
 #[derive(Clone, Copy)]
 pub struct Table {
