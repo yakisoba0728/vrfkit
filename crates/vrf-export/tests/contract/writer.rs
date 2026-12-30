@@ -150,6 +150,38 @@ fn an_unaligned_group_limit_releases_only_that_groups_payload() {
 }
 
 #[test]
+fn a_buffered_group_tail_cannot_spend_the_next_groups_byte_budget() {
+    let root = TestDir::temp();
+    let limit = BATCH + 1;
+    for gap in [0, 1] {
+        let path = root.join(format!("spanning-{gap}"));
+        let mut writer =
+            PartialWriter::with_row_group_size(File::create_new(&path).unwrap(), limit).unwrap();
+        let mut row = partial(0);
+        row.raw_bits.clear();
+        for _ in 0..BATCH {
+            writer.push_ref(&row).unwrap();
+        }
+        row.raw_bits
+            .resize(PartialsTable::MAX_BUFFERED_BYTES - 1, 1);
+        writer.push_ref(&row).unwrap();
+        assert_eq!(writer.pending_bytes(), 0);
+        row.raw_bits.truncate(1);
+        for _ in 0..gap {
+            writer.push_ref(&row).unwrap();
+        }
+        row.raw_bits.push(2);
+        writer.push_ref(&row).unwrap();
+        // Only the new group is open. Its second row may force a batch
+        // submission but must never force an early row-group boundary.
+        assert_eq!(writer.pending_bytes(), gap + 2);
+        assert_eq!(writer.buffered_rows(), 1);
+        writer.finish().unwrap();
+        assert_eq!(group_lengths(&path), [limit as i64, 1 + gap as i64]);
+    }
+}
+
+#[test]
 fn repeated_checkpoint_text_is_charged_before_expanding_to_arrow() {
     let root = TestDir::temp();
     let path = root.join("ids");

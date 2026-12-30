@@ -68,6 +68,7 @@ pub struct TableWriter<T: Table, W: Write + Send> {
     batch_limit: usize,
     group_limit: usize,
     buffered: usize,
+    batch_budget: usize,
     group_rows: usize,
     group_bytes: usize,
     failed: Option<String>,
@@ -114,6 +115,7 @@ impl<T: Table, W: Write + Send> TableWriter<T, W> {
             batch_limit,
             group_limit: group_rows,
             buffered: 0,
+            batch_budget: T::MAX_BUFFERED_BYTES,
             group_rows: 0,
             group_bytes: 0,
             failed: None,
@@ -195,8 +197,15 @@ impl<T: Table, W: Write + Send> TableWriter<T, W> {
     ) -> Result<(), ExportError> {
         self.ready()?;
         let limit = T::MAX_BUFFERED_BYTES;
-        if limit != 0 && self.group_rows != 0 && self.group_bytes.saturating_add(bytes) > limit {
-            self.end_group()?;
+        let incoming = self.group_bytes.saturating_add(bytes);
+        if limit != 0 && incoming > self.batch_budget {
+            if self.group_rows != 0 && incoming > limit {
+                self.end_group()?;
+            } else if self.buffered != 0 {
+                // A prior group's tail still occupies these columns.
+                // Submit it without closing the new group prematurely.
+                self.submit()?;
+            }
         }
 
         if let Err(error) = append(&mut self.columns) {
@@ -211,8 +220,9 @@ impl<T: Table, W: Write + Send> TableWriter<T, W> {
             return self.end_group();
         }
         if self.group_rows == self.group_limit {
-            // Arrow splits the batch at the same row. Charge only its
-            // suffix to the next group, even for unaligned custom limits.
+            // Arrow splits an unaligned batch at this row. Until the
+            // batch is submitted, both groups must share one budget.
+            self.batch_budget = limit.saturating_sub(self.group_bytes);
             self.group_rows = 0;
             self.group_bytes = 0;
         }
@@ -230,6 +240,7 @@ impl<T: Table, W: Write + Send> TableWriter<T, W> {
                 self.columns.reuse(batch);
             }
             self.buffered = 0;
+            self.batch_budget = T::MAX_BUFFERED_BYTES;
         }
         Ok(())
     }
