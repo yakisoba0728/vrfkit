@@ -78,12 +78,13 @@ impl Scene {
         self.open(3000, 60, 17);
         self.open(4000, 62, 21);
         self.props(4100, 60, vec![(11, guid(40))]);
+        self.select_objective(4150, 0, 60);
         for (id, h, owner) in [(62, 13, 40), (60, 11, 62), (62, 13, 42)] {
             self.props(44100, id, vec![(h, guid(owner))]);
         }
-        for (t, id, x, delay) in [(43500, 40, 15., 480), (44200, 42, 105., 481)] {
-            self.reset(t, id, x);
-            self.movement(t + delay, id, [x as f32 + 1., 100., 0.], false);
+        for (t, id, reset, delay, x) in [(43500, 40, 15., 480, 16.), (44200, 42, 105., 481, 110.)] {
+            self.reset(t, id, reset);
+            self.movement(t + delay, id, [x, 100., 0.], false);
         }
         let events = "/Game/GameModes/Components/Comp_BombEvents.Comp_BombEvents_C";
         self.path(23, 0, events);
@@ -115,7 +116,12 @@ impl Scene {
             66,
             vec![(15, uint(45f64.to_bits(), 64)), (16, uint(1, 2))],
         );
-        for (t, on) in [(49000, true), (52600, false), (54000, true)] {
+        self.props(
+            49000,
+            66,
+            vec![(18, uint(1, 2)), (19, guid(42)), (22, word(0))],
+        );
+        for (t, on) in [(52600, false), (54000, true)] {
             self.props(
                 t,
                 66,
@@ -126,7 +132,6 @@ impl Scene {
             );
         }
         for (t, index) in [
-            (49000, 0),
             (52500, if case == "section-invalid" { 3 } else { 1 }),
             (57500, 2),
         ] {
@@ -139,20 +144,12 @@ impl Scene {
         ]);
     }
     pub fn armor(&mut self, rival: bool) {
-        self.weapons(if rival { 1 } else { 2 }, true);
+        let equipped = if rival { 1 } else { 2 };
+        self.weapons(equipped, true);
         if !rival {
             self.transfer();
             self.rewards();
-        }
-        for (ms, slot, balance) in [
-            (1150, 0, 800),
-            (1150, 1, 900),
-            (5000, 0, 3800),
-            (6000, 0, 800),
-            (6000, 1, 800),
-            (11150, 0, 5000),
-        ] {
-            self.money(ms, slot, balance);
+            self.round_balances();
         }
         let armor = "/Game/Gear/PlasmaArmor/PlasmaArmorItem.PlasmaArmorItem_C";
         let section =
@@ -187,10 +184,10 @@ impl Scene {
             2,
             &[(0, "NewLife", 483411744), (1, "bNewAlive", 3653658445)],
         );
-        self.open(700, 704, 17);
-        self.props(750, 704, vec![(11, guid(40))]);
-        for (ms, pool) in [(1400, 50f64), (3750, 47.)] {
-            self.props(ms, 704, vec![(15, uint(pool.to_bits(), 64))]);
+        for slot in 0..equipped {
+            let item = 704 + 6 * slot;
+            self.open(700, item, 17);
+            self.props(750, item, vec![(11, guid(body(slot)))]);
         }
         self.path(900, 704, "AttachedDamageSection");
         if rival {
@@ -219,6 +216,10 @@ impl Scene {
                 _ => subcall(2, 3, vec![(0, float(hp)), (1, vec![true])]),
             };
             self.component(ms, 704, 900, 19, false, payload);
+        }
+        // Within a frame the pool update follows the section's life write.
+        for (ms, pool) in [(1400, 50f64), (3750, 47.)] {
+            self.props(ms, 704, vec![(15, uint(pool.to_bits(), 64))]);
         }
     }
     pub fn shots(&mut self, sparse: bool) {

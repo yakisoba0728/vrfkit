@@ -142,6 +142,21 @@ fn stored_stream_ends_at_the_last_declared_output_byte() {
             assert_eq!(encoded.take(block.len()), block);
         }
         encoded.done();
+
+        let kraken = vrf_testkit::archive_with_unread_input(&bytes, 3);
+        let mut outer = Bytes(&kraken);
+        assert_eq!(outer.word(), len as u32);
+        let mut encoded = Bytes(outer.blob());
+        outer.done();
+        if bytes.is_empty() {
+            assert_eq!(encoded.take(2), [0x4c, 6]);
+        }
+        for block in bytes.chunks(BLOCK) {
+            assert_eq!(encoded.take(2), [0x4c, 6]);
+            assert_eq!(encoded.take(block.len()), block);
+        }
+        assert_eq!(encoded.take(3), [0xab; 3]);
+        encoded.done();
     }
 }
 

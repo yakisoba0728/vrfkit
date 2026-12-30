@@ -138,11 +138,24 @@ fn header(reset: bool) -> u8 {
 }
 
 /// Regression case for unread bytes inside the archive size using Kraken.
+/// Keep the historical single header for an empty output. In this case
+/// the decoder counts the two header bytes as unread as well.
 pub fn archive_with_unread_input(plain: &[u8], unread: usize) -> Vec<u8> {
-    let mut stream = vec![0x4c, 6];
-    stream.extend_from_slice(plain);
-    stream.extend(std::iter::repeat_n(0xab, unread));
-    archive(plain.len(), &stream)
+    let blocks = plain.len().div_ceil(BLOCK).max(1);
+    let encoded = (plain.len() + 2 * blocks)
+        .checked_add(unread)
+        .expect("archive size overflow");
+    let mut out = Vec::new();
+    add_i32(&mut out, size(plain.len()));
+    add_i32(&mut out, size(encoded));
+    out.reserve(encoded);
+    for index in 0..blocks {
+        out.extend([0x4c, 6]);
+        let start = index * BLOCK;
+        out.extend_from_slice(&plain[start..(start + BLOCK).min(plain.len())]);
+    }
+    out.extend(std::iter::repeat_n(0xab, unread));
+    out
 }
 
 /// The historic short Mermaid LZ table. The vendored reader rejects it.

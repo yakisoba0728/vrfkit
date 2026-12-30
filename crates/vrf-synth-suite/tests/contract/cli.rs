@@ -1,7 +1,6 @@
 #![forbid(unsafe_code)]
-use serde_json::Value;
 use std::{env, fs, path::Path, process::Command};
-use vrf_synth_suite::{MARKER, generate, inventory};
+use vrf_synth_suite::{MARKER, evidence::document, generate, inventory};
 use vrf_testkit::{
     Replay, TestDir, frame::actor_frame, packet::unresolved_packet, schema::checkpoint_tables,
 };
@@ -15,7 +14,16 @@ fn separate_processes_generate_exactly_the_inventory() {
     let dir = TestDir::temp();
     let identity = driver().arg("identity").output().unwrap();
     assert!(identity.status.success());
-    let doc: Value = serde_json::from_slice(&identity.stdout).unwrap();
+    let doc = document(&identity.stdout).unwrap();
+    assert_eq!(doc["suite"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(doc["compiler"], env!("GENERATOR_COMPILER"));
+    assert_eq!(doc["target"], env!("GENERATOR_TARGET"));
+    assert_eq!(doc["profile"], env!("GENERATOR_PROFILE"));
+    assert_eq!(doc["opt_level"], env!("GENERATOR_OPT_LEVEL"));
+    for key in ["compiler", "target", "profile", "opt_level"] {
+        let text = doc[key].as_str().unwrap();
+        assert!(!text.is_empty() && !text.contains(['\n', '\r', '/', '\\']));
+    }
     assert_eq!(
         doc["cases"],
         serde_json::json!(inventory().collect::<Vec<_>>())
@@ -111,7 +119,7 @@ fn probe_refusals_and_redaction(cli: &Path) {
     fs::write(&path, input.finish()).unwrap();
     let diagnostic = run(&["diag", "--redact-identifiers"]);
     assert!(diagnostic.status.success());
-    let doc: Value = serde_json::from_slice(&diagnostic.stdout).unwrap();
+    let doc = document(&diagnostic.stdout).unwrap();
     assert!(!doc.to_string().contains(MARKER));
     assert!(
         !String::from_utf8(diagnostic.stderr)
@@ -157,7 +165,7 @@ fn probe_viewer_rates(cli: &Path) {
         let output = run(&[&format!("--sample-hz={hz}")]);
         assert!(output.status.success() && output.stderr.is_empty());
         assert_eq!(output.stdout == default.stdout, hz == 12);
-        let doc: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let doc = document(&output.stdout).unwrap();
         assert_eq!(doc["provenance"]["sampleHz"], hz);
         let samples = doc["tracks"][0]["samples"].as_array().unwrap();
         let x = |time: u32| {
@@ -226,7 +234,7 @@ fn caller_supplied_cli_conformance_and_benchmark() {
         "{}",
         String::from_utf8_lossy(&checked.stderr)
     );
-    let doc: Value = serde_json::from_slice(&checked.stdout).unwrap();
+    let doc = document(&checked.stdout).unwrap();
     assert_eq!(doc["cases"], 31);
     assert_eq!(doc["invocations"], 310);
     assert_eq!(doc["gameplay"], true);
@@ -248,7 +256,12 @@ fn caller_supplied_cli_conformance_and_benchmark() {
         "{}",
         String::from_utf8_lossy(&timed.stderr)
     );
-    let result: Value = serde_json::from_slice(&fs::read(report).unwrap()).unwrap();
+    let result = document(&fs::read(report).unwrap()).unwrap();
+    assert_eq!(
+        result["generator"],
+        document(&driver().arg("identity").output().unwrap().stdout).unwrap()
+    );
+    assert_eq!(result["candidate_first"], false);
     assert_eq!(result["work"]["motion"], 10000);
     let samples = result["samples"].as_array().unwrap();
     let modes = [

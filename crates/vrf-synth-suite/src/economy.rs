@@ -8,9 +8,7 @@ use vrf_testkit::{
 };
 
 impl Scene {
-    pub fn weapons(&mut self, players: u32, shield: bool) {
-        let rifle = "/Game/Equippables/Guns/Rifles/AK/AssaultRifle_AK.AssaultRifle_AK_C";
-        let pistol = "/Game/Equippables/Guns/Sidearms/BasePistol/BasePistol.BasePistol_C";
+    fn slot_schema(&mut self) {
         let inventory = "/Script/ShooterGame.AresInventory";
         let slot = "/Script/ShooterGame.ItemSlot";
         self.path(31, 0, inventory);
@@ -26,34 +24,79 @@ impl Scene {
             ],
         );
         self.declare(slot, 1, &[(0, "Contents", 914122246)]);
+    }
+
+    pub fn select_objective(&mut self, ms: u32, slot: u32, item: u32) {
+        self.slot_schema();
+        let inventory = 620 + 2 * slot;
+        self.path(inventory, body(slot), "InventoryComponent");
+        self.component(
+            ms,
+            body(slot),
+            inventory,
+            31,
+            true,
+            layout(&[(22, guid(item))]),
+        );
+    }
+
+    fn inventory_schema(&mut self) {
+        self.slot_schema();
+        let rifle = "/Game/Equippables/Guns/Rifles/AK/AssaultRifle_AK.AssaultRifle_AK_C";
+        let pistol = "/Game/Equippables/Guns/Sidearms/BasePistol/BasePistol.BasePistol_C";
         for (class, path) in [(35, rifle), (37, pistol)] {
             self.archetype(class, path);
             self.declare(path, 20, &[(11, "Owner", 1022089157)]);
         }
-        for p in 0..players {
-            let owner = body(p);
-            let inv = 620 + 2 * p;
-            let base = 700 + 6 * p;
-            self.path(inv, owner, "InventoryComponent");
-            let mut slots = vec![];
-            for (index, h) in [2, 3, 13].into_iter().enumerate() {
-                let item = base + index as u32 * 2;
-                if h == 13 {
-                    if !shield || p != 0 {
-                        continue;
-                    }
-                } else {
-                    self.open(700, item, 35 + index as u32 * 2);
-                    self.props(750, item, vec![(11, guid(owner))]);
-                }
-                let id = item + 100;
-                slots.push((h, guid(id)));
-                self.component(1300, owner, id, 33, true, layout(&[(0, guid(item))]));
-            }
-            slots.push((22, guid(base)));
-            self.component(1300, owner, inv, 31, true, layout(&slots));
+    }
+
+    /// Register each piece of equipment once. A new round refreshes the
+    /// slots on the same inventory without spawning duplicate items.
+    fn spawn_items(&mut self, slot: u32, open_ms: u32, owner_ms: u32, count: u32) {
+        let owner = body(slot);
+        self.path(620 + 2 * slot, owner, "InventoryComponent");
+        for index in 0..count {
+            let item = 700 + 6 * slot + 2 * index;
+            self.open(open_ms, item, 35 + 2 * index);
+            self.props(owner_ms, item, vec![(11, guid(owner))]);
         }
     }
+
+    pub fn loadout(&mut self, ms: u32, slot: u32, shield: bool) {
+        let owner = body(slot);
+        let base = 700 + 6 * slot;
+        let mut slots = vec![];
+        for (index, handle) in [2, 3, 13].into_iter().enumerate() {
+            if handle == 13 && !shield {
+                continue;
+            }
+            let item = base + index as u32 * 2;
+            let id = item + 100;
+            slots.push((handle, guid(id)));
+            self.component(ms, owner, id, 33, true, layout(&[(0, guid(item))]));
+        }
+        slots.push((22, guid(base)));
+        self.component(ms, owner, 620 + 2 * slot, 31, true, layout(&slots));
+    }
+
+    pub fn weapons(&mut self, players: u32, shield: bool) {
+        self.inventory_schema();
+        for p in 0..players {
+            self.spawn_items(p, 700, 750, 2);
+            self.loadout(1300, p, shield);
+        }
+    }
+
+    pub fn full_inventories(&mut self, ms: u32, players: u32) {
+        let armor = "/Game/Gear/PlasmaArmor/PlasmaArmorItem.PlasmaArmorItem_C";
+        self.inventory_schema();
+        self.archetype(39, armor);
+        self.declare(armor, 20, &[(11, "Owner", 1022089157)]);
+        for p in 0..players {
+            self.spawn_items(p, ms, ms, 3);
+        }
+    }
+
     pub fn transfer(&mut self) {
         let ammo = "/Script/ShooterGame.AmmoComponent";
         let machine = "/Script/ShooterGame.EquippableStateMachineComponent";
@@ -90,6 +133,40 @@ impl Scene {
         }
         self.close(3100, 700);
     }
+
+    pub fn round_balances(&mut self) {
+        self.declare_money_totals();
+        for (time, slot, balance) in [
+            (1150, 0, 800),
+            (1150, 1, 900),
+            (5000, 0, 3800),
+            (6000, 0, 800),
+            (6000, 1, 800),
+        ] {
+            self.money(time, slot, balance);
+        }
+        // A grant and the next buy's starting balance arrive separately.
+        self.component(
+            10500,
+            20,
+            600,
+            11,
+            true,
+            layout(&[(3, word(0)), (4, word(5000))]),
+        );
+        self.component(11150, 20, 600, 11, true, layout(&[(3, word(5000))]));
+        self.money(11150, 0, 5000);
+    }
+
+    pub fn declare_money_totals(&mut self) {
+        self.extend_group(
+            MONEY,
+            &[
+                (3, "StartOfRoundMoney", 920301311),
+                (4, "TotalMoneyGranted", 3974878511),
+            ],
+        );
+    }
     pub fn rewards(&mut self) {
         let info = crate::scene::OWNER;
         self.declare(
@@ -124,13 +201,6 @@ impl Scene {
                 (202, "TotalAcquiredUltimatePoints", 256783480),
             ],
         );
-        self.extend_group(
-            MONEY,
-            &[
-                (3, "StartOfRoundMoney", 920301311),
-                (4, "TotalMoneyGranted", 3974878511),
-            ],
-        );
         for actor in [8, 20] {
             self.props(800, actor, vec![(11, guid(4))]);
         }
@@ -149,14 +219,5 @@ impl Scene {
         for (ms, held, acquired) in [(1200, 2, 2), (4000, 3, 3), (6000, 0, 3), (8000, 1, 4)] {
             self.props(ms, 20, vec![(201, word(held)), (202, word(acquired))]);
         }
-        self.component(
-            10500,
-            20,
-            600,
-            11,
-            true,
-            layout(&[(3, word(0)), (4, word(5000))]),
-        );
-        self.component(11150, 20, 600, 11, true, layout(&[(3, word(5000))]));
     }
 }

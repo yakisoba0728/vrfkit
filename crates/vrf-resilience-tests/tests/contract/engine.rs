@@ -1,5 +1,10 @@
 #![forbid(unsafe_code)]
 
+#[path = "engine/movement.rs"]
+mod movement;
+#[path = "engine/streams.rs"]
+mod streams;
+
 use super::fixtures::{CLASS, NAME, populated, read, replay, schema};
 use std::{cell::Cell, fs, io::Cursor, path::Path};
 use vrf_container::{ChunkIter, preamble};

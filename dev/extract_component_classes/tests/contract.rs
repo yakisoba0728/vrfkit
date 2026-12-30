@@ -6,18 +6,14 @@ mod support;
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Output};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use support::*;
+use vrf_testkit::TestDir;
 
-struct Tree(PathBuf);
+struct Tree(TestDir);
 
 impl Tree {
     fn new() -> Self {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let seq = NEXT.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!("ecc-contract-{}-{seq}", std::process::id()));
-        fs::create_dir(&root).unwrap();
-        let tree = Self(root);
+        let tree = Self(TestDir::temp());
         fs::create_dir(tree.input()).unwrap();
         tree.pair("global", 5, 0, &scripts(), &[]);
         tree
@@ -62,12 +58,6 @@ impl Tree {
             String::from_utf8_lossy(&output.stderr)
         );
         output
-    }
-}
-
-impl Drop for Tree {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
@@ -139,6 +129,106 @@ fn worker_count_does_not_affect_duplicate_definitions_rows_or_diagnostics() {
     assert!(data.contains("\"duplicate_class_keys\": 3,"));
     assert!(data.contains("\"conflicting_class_keys\": 0,"));
     assert_eq!(data.matches("\"instance\":").count(), 12);
+}
+
+#[test]
+fn mixed_case_files_are_paired_and_legacy_directories_are_not_files() {
+    let tree = Tree::new();
+    tree.widget("one");
+    let dir = tree.input();
+    for (old, new) in [
+        ("global.utoc", "Global.UTOC"),
+        ("global.ucas", "GLOBAL.UcAs"),
+        ("one.utoc", "one.uTOc"),
+        ("one.ucas", "one.UCAS"),
+    ] {
+        // Use an intermediate name on case-insensitive filesystems.
+        fs::rename(dir.join(old), dir.join("renaming")).unwrap();
+        fs::rename(dir.join("renaming"), dir.join(new)).unwrap();
+    }
+    fs::create_dir(dir.join("nested.utoc")).unwrap();
+    fs::create_dir(dir.join("other.pak")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        symlink(dir.join("nested.utoc"), dir.join("alias.utoc")).unwrap();
+        symlink(dir.join("other.pak"), dir.join("alias.pak")).unwrap();
+    }
+    fs::write(dir.join("nested.utoc/ignore.utoc"), b"ignored").unwrap();
+    fs::write(dir.join("legacy.PAK"), b"ignored").unwrap();
+    let result = tree.run(&["--format", "json"], 0);
+    let json = String::from_utf8(result.stdout).unwrap();
+    assert!(json.contains("\"legacy_paks_not_read\": 1,"));
+    assert!(json.contains("\"containers\": 1,"));
+    assert!(json.contains("\"packages_read\": 1,"));
+    assert_eq!(json.matches("\"instance\":").count(), 3);
+    assert!(
+        String::from_utf8(result.stderr)
+            .unwrap()
+            .contains("legacy.PAK")
+    );
+}
+
+#[test]
+fn a_directory_has_no_data_file_size_or_modification_time() {
+    let tree = Tree::new();
+    tree.widget("one");
+    let data = tree.input().join("one.ucas");
+    fs::remove_file(&data).unwrap();
+    fs::create_dir(data).unwrap();
+    let result = tree.run(&["--format", "json"], 1);
+    let json = String::from_utf8(result.stdout).unwrap();
+    assert!(json.contains("\"ucas_bytes\": null, \"ucas_modified_unix\": null"));
+    assert!(json.contains("\"packages_failed\": 1,"));
+    assert!(json.contains("\"packages_read\": 0,"));
+    assert!(
+        String::from_utf8(result.stderr)
+            .unwrap()
+            .contains("expected a regular file")
+    );
+}
+
+#[test]
+fn absent_data_does_not_reuse_a_neighboring_container_handle() {
+    let tree = Tree::new();
+    for name in ["a", "b", "c"] {
+        tree.widget(name);
+    }
+    fs::remove_file(tree.input().join("b.ucas")).unwrap();
+    let serial = tree.run(&["--jobs", "1", "--format", "json"], 1);
+    let parallel = tree.run(&["--jobs", "3", "--format", "json"], 1);
+    assert_eq!(serial.stdout, parallel.stdout);
+    assert_eq!(serial.stderr, parallel.stderr);
+    let json = String::from_utf8(serial.stdout).unwrap();
+    assert!(json.contains("\"ucas_bytes\": null, \"ucas_modified_unix\": null"));
+    assert!(json.contains("\"packages_read\": 2,"));
+    assert!(json.contains("\"packages_failed\": 1,"));
+    assert_eq!(json.matches("\"instance\":").count(), 6);
+    assert!(
+        String::from_utf8(serial.stderr)
+            .unwrap()
+            .contains("b entry 0")
+    );
+}
+
+#[test]
+fn empty_script_map_and_no_readable_packages_each_fail_self_checks() {
+    let tree = Tree::new();
+    tree.widget("one");
+    tree.pair("global", 5, 0, &[0; 8], &[]);
+    let result = tree.run(&["--format", "json"], 1);
+    let json = String::from_utf8(result.stdout).unwrap();
+    assert!(json.contains("\"script_objects\": 0,"));
+    assert!(json.contains("\"class_kind.script_import_unresolved\": 1,"));
+    assert_eq!(json.matches("\"instance\":").count(), 3);
+    tree.pair("global", 5, 0, &scripts(), &[]);
+    fs::write(tree.input().join("one.utoc"), b"bad").unwrap();
+    let result = tree.run(&["--format", "json"], 1);
+    let json = String::from_utf8(result.stdout).unwrap();
+    assert!(json.contains("\"containers_failed\": 1,"));
+    assert!(json.contains("\"packages_read\": 0,"));
+    assert_eq!(json.matches("\"instance\":").count(), 0);
 }
 
 #[test]

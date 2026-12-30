@@ -219,7 +219,7 @@ fn event_payload_mutation_is_detected_outside_framing() {
 
 #[test]
 fn fixed_workload_checks_every_serial_and_pose() {
-    let input = scale::generate(1);
+    let mut input = scale::generate(1);
     assert!(input == scale::generate(1));
     let work = scale::witness(&input, 1).unwrap();
     assert_eq!(
@@ -227,6 +227,23 @@ fn fixed_workload_checks_every_serial_and_pose() {
         (1000, 10000, 17500, 7383)
     );
     assert_eq!((work.damage, work.life, work.saved_motion), (100, 10, 10));
+    assert_eq!((work.fields, work.actors, work.chunks), (21795, 56, 4));
+    assert_eq!((work.checkpoints, work.saved_fields), (1, 100));
+    assert_eq!(scale::witness(&input, 0), Err("invalid block count"));
     assert!(scale::witness(&input, 2).is_err());
     assert!(scale::witness(&input[..input.len() - 1], 1).is_err());
+    input.push(0);
+    assert_eq!(scale::witness(&input, 1), Err("unexpected workload suffix"));
+    input.pop();
+
+    // Well-framed event with a different identity. This must fail before
+    // the much larger replay-data payload is decoded.
+    let start = vrf_container::preamble(&input).unwrap().remaining_offset;
+    let event = vrf_container::ChunkIter::new(&input, start)
+        .next_chunk()
+        .unwrap()
+        .unwrap();
+    assert_eq!(event.chunk_type, vrf_container::ChunkType::Event);
+    input[event.data_offset + 4] = b'x';
+    assert_eq!(scale::witness(&input, 1), Err("native event mismatch"));
 }

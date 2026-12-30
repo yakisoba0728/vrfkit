@@ -10,7 +10,8 @@ use vrf_net::{
 };
 use vrf_records::Registry;
 use vrf_testkit::{
-    BitBuf, BitWrite, Build, container::DEFAULT_FLAGS, frame::Frame, pack, packet::Bunch,
+    BitBuf, BitWrite, Build, actor::Actor, container::DEFAULT_FLAGS, frame::Frame, pack,
+    packet::Bunch,
 };
 
 #[test]
@@ -116,6 +117,8 @@ fn active_limits_are_independent_and_release_on_close() {
         assert_eq!(push(Bunch::new(channel, [])).channel_limit_count, 0);
     }
     assert_eq!(push(Bunch::new(u32::MAX, [])).channel_limit_count, 1);
+    push(Bunch::close(0, 1));
+    assert_eq!(push(Bunch::new(u32::MAX, [])).channel_limit_count, 1);
     push(Bunch::close(0, 0));
     assert_eq!(push(Bunch::new(u32::MAX, [])).channel_limit_count, 0);
 
@@ -127,6 +130,8 @@ fn active_limits_are_independent_and_release_on_close() {
     for channel in 1..=MAX_ACTIVE_PARTIAL_BUNCHES as u32 {
         assert_eq!(push(unreliable(channel)).partial_error_count, 0);
     }
+    assert_eq!(push(unreliable(0)).partial_error_count, 1);
+    push(Bunch::close(1, 1));
     assert_eq!(push(unreliable(0)).partial_error_count, 1);
     push(Bunch::close(1, 0));
     assert_eq!(push(unreliable(0)).partial_error_count, 0);
@@ -211,17 +216,31 @@ fn aggregate_bytes_are_charged_across_channels_and_released_exactly_once() {
     assert!(input.rejected.is_empty());
     let extra = fragment(channels, true, false, 8).packet();
     input.send(&extra);
-    assert_eq!(
-        input.rejected,
-        [(channels, PartialPayloadReason::BufferedBitsLimit, 8)]
+    // Dormancy retains the pending chain. Destruction must release exactly
+    // its own charge. Refill that channel and prove the next byte is refused.
+    input.send(&Bunch::close(1, 1).packet());
+    input.send(&extra);
+    input.send(&Bunch::close(1, 0).packet());
+    input.fill(1);
+    input.send(&extra);
+    let full = (channels, PartialPayloadReason::BufferedBitsLimit, 8);
+    let dropped = (
+        1,
+        PartialPayloadReason::ChannelClosed,
+        MAX_SINGLE_PARTIAL_BITS as u64,
     );
+    assert_eq!(input.rejected, [full, full, dropped, full]);
     input.send(&fragment(0, false, true, 0).packet());
     input.send(&extra);
-    assert_eq!(input.rejected.len(), 1);
+    assert_eq!(input.rejected.len(), 4);
     input.net.finish();
     input.net.finish();
     let stats = input.net.stats();
-    assert_eq!(stats.partial_resource_limit_failures, 1);
+    assert_eq!(stats.partial_resource_limit_failures, 3);
+    assert_eq!(stats.partial_channel_close, 1);
+    assert_eq!(stats.partial_completed, 1);
+    assert_eq!(stats.partial_errors, 4);
+    assert_eq!(stats.skipped_bits, MAX_SINGLE_PARTIAL_BITS as u64 + 24);
     assert_eq!(stats.unfinished_partials, u64::from(channels));
     assert_eq!(
         stats.unfinished_partial_bits,
@@ -255,4 +274,151 @@ fn unfinished_evidence_is_ordered_and_not_replayed_by_a_second_finish() {
     }
     assert_eq!(delivered, [0, 9, 22, u32::MAX]);
     assert_eq!(input.net.stats().unfinished_partial_bits, 64);
+}
+
+#[test]
+fn interrupted_assemblies_charge_each_window_once_and_discard_the_chain() {
+    use PartialPayloadReason::*;
+    for (reason, first, last, reliable) in [
+        (MismatchedContinuation, false, true, false),
+        (NonByteAlignedFragment, false, false, true),
+        (OverlappingInitial, true, true, true),
+    ] {
+        let mut input = Assembly::new();
+        let id = u32::MAX;
+        input.send(&fragment(id, true, false, 16).packet());
+        input.send(&fragment(id, false, false, 8).packet());
+        let mut bad = fragment(id, first, last, 5);
+        bad.reliable = reliable;
+        input.send(&bad.packet());
+        input.send(&fragment(id, false, true, 3).packet());
+        input.net.finish();
+        assert_eq!(
+            input.rejected,
+            [(id, reason, 24), (id, reason, 5), (id, MissingInitial, 3)]
+        );
+        let stats = input.net.stats();
+        assert_eq!(stats.skipped_bits, 32);
+        assert_eq!((stats.partial_bunches, stats.partial_errors), (4, 2));
+        assert_eq!(stats.partial_overlapping_initial, u64::from(first));
+        assert_eq!(stats.partial_non_byte_aligned, u64::from(!last));
+        assert_eq!(stats.partial_mismatched_continuation, u64::from(!reliable));
+        assert_eq!(stats.partial_missing_initial_bits, 3);
+        assert_eq!((stats.partial_completed, stats.unfinished_partials), (0, 0));
+    }
+}
+
+#[test]
+fn reused_channel_delivers_closes_and_rejections_to_the_right_generation() {
+    #[derive(Debug, PartialEq)]
+    enum Step {
+        Open(u32, i32),
+        Close(u32, bool),
+        Reject(PartialPayloadReason, i32, i32, i32),
+        Block(u32, i32, i32),
+        Field(u32),
+    }
+    let id = 7;
+    let a = Actor::new(Build::V1311, id, 3);
+    let b = Actor::new(Build::V1311, id, 5);
+    let mut bunches = vec![
+        a.open(None, &[]),
+        fragment(id, true, false, 16),
+        Bunch::close(id, 1),
+        a.update([false; 5]),
+        b.open(None, &[]),
+        b.destroy(),
+        fragment(id, false, true, 3),
+    ];
+    let mut replacement = a.open(None, &a.properties(&[(3, vec![true])]));
+    replacement.close = Some(14);
+    bunches.extend(replacement.fragments(2));
+    let last = bunches.len() as i32 - 1;
+    assert!(last > 7);
+    bunches.push(a.destroy());
+
+    let mut seen = Vec::new();
+    let mut net = ReplicationReader::new(Build::V1311.branch()).unwrap();
+    let mut registry = Registry::new();
+    for (i, bunch) in bunches.into_iter().enumerate() {
+        net.process_packet(
+            &bunch.packet(),
+            i as i32,
+            &mut registry,
+            &mut |event: BlockEvent<'_>, _: &Registry| {
+                seen.push(match event {
+                    BlockEvent::ActorOpen(state) => {
+                        Step::Open(state.actor_net_guid.0, state.open_packet_id)
+                    }
+                    BlockEvent::ActorClose {
+                        actor_net_guid,
+                        dormant,
+                        ..
+                    } => Step::Close(actor_net_guid.0, dormant),
+                    BlockEvent::ContentBlock { context, .. } => Step::Block(
+                        context.actor_net_guid.0,
+                        context.initial_packet_id,
+                        context.completion_packet_id,
+                    ),
+                    BlockEvent::Field { handle, payload } => {
+                        assert_eq!(payload.bit_len(), 1);
+                        assert_eq!(payload.to_vec(), [1]);
+                        Step::Field(handle)
+                    }
+                    BlockEvent::RejectedPartial(row) => {
+                        let saved = row.to_record();
+                        assert_eq!(saved.channel_index, id);
+                        assert_eq!(saved.raw_bits, if i == 5 { vec![255; 2] } else { vec![7] });
+                        Step::Reject(
+                            row.reason,
+                            saved.source_packet_id,
+                            saved.rejection_packet_id.unwrap(),
+                            saved.channel_sequence,
+                        )
+                    }
+                    _ => panic!("unexpected replication event"),
+                });
+                Ok::<_, ()>(BlockDecision::Continue)
+            },
+        )
+        .unwrap();
+    }
+    net.finish();
+    assert_eq!(
+        seen,
+        [
+            Step::Open(3, 0),
+            Step::Close(3, true),
+            Step::Open(5, 4),
+            Step::Close(5, false),
+            Step::Reject(PartialPayloadReason::ChannelClosed, 1, 5, 2),
+            Step::Reject(PartialPayloadReason::MissingInitial, 6, 6, 1),
+            Step::Open(3, 7),
+            Step::Block(3, 7, last),
+            Step::Field(3),
+            Step::Close(3, false),
+        ]
+    );
+    let stats = net.stats();
+    assert_eq!((stats.actor_opens, stats.actor_closes), (3, 3));
+    assert_eq!(
+        (
+            stats.channel_reopens_while_open,
+            stats.failed_reopens_while_open
+        ),
+        (0, 0)
+    );
+    assert_eq!(
+        (
+            stats.bunches_on_unopened_channel,
+            stats.unopened_channel_bits
+        ),
+        (1, 5)
+    );
+    assert_eq!(
+        (stats.partial_channel_close, stats.partial_missing_initial),
+        (1, 1)
+    );
+    assert_eq!((stats.partial_completed, stats.unfinished_partials), (1, 0));
+    assert_eq!(stats.skipped_bits, 19);
 }

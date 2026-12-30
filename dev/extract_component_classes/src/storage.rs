@@ -1,11 +1,28 @@
+#![forbid(unsafe_code)]
+
 //! Translate virtual chunk offsets into bounded, independent UCAS block reads.
 
 use crate::{Result, package, toc::Toc};
+use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 const LIMIT: u64 = 64 << 20;
+
+// Keep the original spelling for case-sensitive copies of an installation.
+pub type DataFiles = BTreeMap<OsString, Vec<PathBuf>>;
+
+fn regular(path: &Path) -> Result<()> {
+    let info = path
+        .metadata()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if !info.is_file() {
+        return Err(format!("{}: expected a regular file", path.display()));
+    }
+    Ok(())
+}
 
 pub struct Container {
     pub name: String,
@@ -34,7 +51,7 @@ fn buffer(size: usize) -> Result<Vec<u8>> {
 fn inflate(input: &[u8], size: usize) -> Result<Vec<u8>> {
     // Each block starts with a fresh decoder. Never expose partially decoded
     // bytes after a codec error, short write or unwind.
-    std::panic::catch_unwind(|| {
+    guard_codec(|| {
         let mut source = input;
         let mut output = buffer(size)?;
         let n = oozextract::Extractor::new()
@@ -52,7 +69,12 @@ fn inflate(input: &[u8], size: usize) -> Result<Vec<u8>> {
         }
         Ok(output)
     })
-    .unwrap_or_else(|cause| {
+}
+
+pub(crate) fn guard_codec<T>(
+    decode: impl FnOnce() -> Result<T> + std::panic::UnwindSafe,
+) -> Result<T> {
+    std::panic::catch_unwind(decode).unwrap_or_else(|cause| {
         let reason = cause
             .downcast_ref::<String>()
             .map(String::as_str)
@@ -63,21 +85,37 @@ fn inflate(input: &[u8], size: usize) -> Result<Vec<u8>> {
 }
 
 impl Container {
-    pub fn open(utoc: &Path) -> Result<Self> {
+    pub fn open(utoc: &Path, data: &DataFiles) -> Result<Self> {
         let prefix = utoc.display();
+        regular(utoc)?;
         let bytes = std::fs::read(utoc).map_err(|e| format!("{prefix}: {e}"))?;
+        let toc = Toc::parse(&bytes).map_err(|e| format!("{prefix}: {e}"))?;
+        let expected = utoc.with_extension("ucas");
+        let key = expected
+            .file_name()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let path = match data.get(&key).map(Vec::as_slice) {
+            Some([only]) => only.clone(),
+            Some(files) if !files.contains(&expected) => {
+                return Err(format!("{prefix}: ambiguous .ucas file"));
+            }
+            // A missing UCAS is reported per package, when it is needed.
+            _ => expected,
+        };
         Ok(Self {
             name: utoc
                 .file_stem()
                 .unwrap_or_default()
                 .to_string_lossy()
                 .into_owned(),
-            path: utoc.with_extension("ucas"),
-            toc: Toc::parse(&bytes).map_err(|e| format!("{prefix}: {e}"))?,
+            path,
+            toc,
         })
     }
 
     pub fn data(&self) -> Result<File> {
+        regular(&self.path)?;
         File::open(&self.path).map_err(|e| format!("{}: {e}", self.path.display()))
     }
 

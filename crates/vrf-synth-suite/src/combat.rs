@@ -1,11 +1,12 @@
 #![forbid(unsafe_code)]
 //! Fixed 13.11 parameter slots. Empty names represent holes in the layout.
+mod ledger;
+mod scenarios;
+
 use crate::scene::{Scene, body, name, player, subcall, word};
 use vrf_testkit::{
-    BitBuf, BitWrite,
-    event::EventKind,
-    life_change,
-    replication::{float, guid, uint},
+    BitBuf, BitWrite, life_change,
+    replication::{dense, float, guid, uint},
 };
 
 const HANDLER: &str = "/Script/ShooterGame.DamageableComponent";
@@ -75,6 +76,60 @@ fn normal(axis: u16) -> BitBuf {
     bits
 }
 
+#[derive(Clone, Copy)]
+enum Origin {
+    Direct,
+    Fall,
+    Scout,
+}
+
+#[derive(Clone, Copy)]
+enum Assist {
+    Damage(u32),
+    Heal(u32),
+}
+
+/// The dealer, physical source and player credited by the ledger can
+/// differ. Keep the independently transmitted claims separate.
+#[derive(Clone, Copy)]
+struct Point {
+    source: u32,
+    target: u32,
+    credited: u32,
+    origin: Origin,
+    assist: Option<Assist>,
+    index: u32,
+}
+
+impl Point {
+    fn direct(source: u32, target: u32) -> Self {
+        Self {
+            source,
+            target,
+            credited: source,
+            origin: Origin::Direct,
+            assist: None,
+            index: 1,
+        }
+    }
+    fn damage_type(self) -> u32 {
+        if matches!(self.origin, Origin::Fall) {
+            507
+        } else {
+            503
+        }
+    }
+    fn pawn(self) -> u32 {
+        match self.origin {
+            Origin::Direct => body(self.source),
+            Origin::Fall => body(self.target),
+            Origin::Scout => 60,
+        }
+    }
+}
+
+const CONTROLLERS: [u32; 6] = [4, 6, 64, 66, 68, 70];
+
 impl Scene {
     pub fn combat_schema(&mut self, count: u32) {
         self.path(15, 0, HANDLER);
@@ -114,6 +169,10 @@ impl Scene {
                 self.path(base + 2 * slot, body(slot), label);
             }
         }
+        self.archetype(
+            507,
+            "/Game/DamageTypesShared/DmgType_FallDamage.DmgType_FallDamage_C",
+        );
     }
     pub fn restore(&mut self, ms: u32, slot: u32) {
         let mut sections = guid(2);
@@ -146,7 +205,20 @@ impl Scene {
             subcall(8, 9, args),
         );
     }
-    pub fn damage(&mut self, ms: u32, source: u32, target: u32, index: u32, lethal: bool) {
+    pub fn chip_damage(&mut self, ms: u32, source: u32, target: u32, index: u32) {
+        let hit = Point {
+            index,
+            ..Point::direct(source, target)
+        };
+        self.damage(ms, hit, false);
+    }
+    fn damage(&mut self, ms: u32, hit: Point, lethal: bool) {
+        let Point {
+            source,
+            target,
+            index,
+            ..
+        } = hit;
         let amount = if lethal { 100. } else { 1. };
         let mut sections = guid(1);
         let remaining = if lethal { 0. } else { 100. - index as f32 };
@@ -160,23 +232,26 @@ impl Scene {
             !lethal,
         );
         sections.int_packed(0);
-        let attack = guid(body(source));
-        let credit = guid(player(source));
+        let (instigator, causer) = match hit.origin {
+            Origin::Direct => (0, hit.pawn()),
+            Origin::Fall => (CONTROLLERS[target as usize], 0),
+            Origin::Scout => (CONTROLLERS[source as usize], hit.pawn()),
+        };
         let mut fields = vec![
             (0, float(amount)),
             (1, float(amount)),
             (2, vec![lethal]),
             (3, vec![!lethal]),
-            (4, guid(0)),
-            (5, attack.clone()),
-            (6, location([220, 110, 40])),
+            (4, guid(instigator)),
+            (5, guid(causer)),
+            (6, location([100, 200, 300])),
             (7, guid(0)),
             (8, uint(0, 8)),
-            (9, guid(503)),
+            (9, guid(hit.damage_type())),
             (10, sections),
-            (16, attack),
-            (17, credit.clone()),
-            (18, credit),
+            (16, guid(hit.pawn())),
+            (17, guid(player(source))),
+            (18, guid(player(hit.credited))),
             (19, uint(1, 8)),
             (20, guid(body(target))),
             (21, float(ms as f32 / 1000.)),
@@ -192,11 +267,26 @@ impl Scene {
             vec![false],
             float(1.),
             normal(65535),
-            location([12, 3, 8]),
+            location([120, 100, 70]),
             normal(1),
-            location([0, 2, 4]),
+            location([5, 0, 3]),
         ];
         fields.extend((25..).zip(impact));
+        if let Some(assist) = hit.assist {
+            let (kind, slot, tag) = match assist {
+                Assist::Damage(p) => (1, p, 65535),
+                Assist::Heal(p) => (3, p, 221),
+            };
+            fields.push((
+                35,
+                dense(&[vec![
+                    (36, uint(kind, 5)),
+                    (37, guid(player(slot))),
+                    (38, guid(0)),
+                    (39, guid(tag)),
+                ]]),
+            ));
+        }
         fields.extend((41..).zip([
             word(lethal.into()),
             word(0),
@@ -213,75 +303,5 @@ impl Scene {
             false,
             subcall(1, 9, fields),
         );
-    }
-    pub fn combat(&mut self, case: &str) {
-        self.combat_schema(6);
-        for p in 0..6 {
-            self.restore(1500, p);
-        }
-        let returns: &[(u32, u32)] = match case {
-            "reuse" => &[(3010, 3), (5700, 5), (6700, 5), (7700, 5)],
-            "duel" => &[(3700, 3)],
-            "lag" => &[(3700, 3), (4700, 3), (5700, 3), (6700, 3)],
-            _ => &[
-                (3700, 3),
-                (4700, 3),
-                (5700, 3),
-                (6700, 3),
-                (9400, 3),
-                (9800, 4),
-            ],
-        };
-        for &(ms, slot) in returns {
-            self.resurrect(ms, 24, player(slot));
-            self.reset(ms + 1, body(slot), 100. * slot as f64);
-        }
-        if case == "s2" {
-            self.reset(10000, 48, 400.);
-        }
-        let offsets: &[i32] = match case {
-            "duel" => &[0, 50],
-            "reuse" => &[0, 20, 0, 100, 101, -100, -101],
-            "lag" => &[0, 50, 51, -50, -51],
-            _ => &[0, 50, 51, -50, -51, 0, 0, 0, 0, 0, -10],
-        };
-        for (i, delta) in offsets.iter().enumerate() {
-            let ms = [
-                3000, 4000, 5000, 6000, 7000, 7500, 8000, 8500, 9000, 9500, 10000,
-            ][i];
-            let (when, from, to) = match (case, i) {
-                ("reuse", 0) => (3000, 0, 3),
-                ("reuse", 1) => (3020, 0, 3),
-                ("reuse", 2) => (4000, 4, 4),
-                ("reuse", n) => (2000 + 1000 * n as u32, 1, 5),
-                (_, 0..=4) => (ms, 0, 3),
-                (_, 5) => (ms, 0, 4),
-                (_, 6) => (ms, 5, 0),
-                (_, 7) => (ms, 0, 5),
-                (_, 8) => (ms, 2, 2),
-                (_, 9) => (ms, 1, 3),
-                _ => (ms, 1, 4),
-            };
-            self.events.push((
-                when,
-                EventKind::CharacterDeath {
-                    instigator: body(from),
-                    victim: body(to),
-                },
-            ));
-            if case == "reuse" && i == 0 {
-                continue;
-            }
-            self.damage(
-                when.checked_add_signed(*delta).unwrap(),
-                from,
-                to,
-                i as u32 + 1,
-                true,
-            );
-        }
-        if case == "s2" {
-            self.damage(10010, 1, 4, 12, true);
-        }
     }
 }

@@ -100,6 +100,10 @@ impl Bunch {
     /// Append a single bunch, without a packet sentinel.
     pub fn write_to(&self, out: &mut BitBuf) {
         self.write_header(out);
+        self.write_payload(out);
+    }
+
+    fn write_payload(&self, out: &mut BitBuf) {
         out.serialized_int(count(self.payload.len()), MAX_PACKET_BITS)
             .extend_bits(&self.payload);
     }
@@ -113,14 +117,15 @@ impl Bunch {
     /// two extra partial flags. The final packet also keeps its sentinel.
     pub fn packets(self) -> Vec<Vec<u8>> {
         assert!(self.partial.is_none(), "expected an unsplit bunch");
-        let mut header = BitBuf::new();
-        self.write_header(&mut header);
-        let overhead = header.len() + MAX_PACKET_BITS.ilog2() as usize + 1;
+        let mut bits = BitBuf::new();
+        self.write_header(&mut bits);
+        let overhead = bits.len() + MAX_PACKET_BITS.ilog2() as usize + 1;
         let available = (MAX_PACKET_BITS as usize)
             .checked_sub(overhead)
             .expect("bunch header exceeds packet limit");
         if self.payload.len() <= available {
-            return vec![self.packet()];
+            self.write_payload(&mut bits);
+            return vec![bits.terminated()];
         }
         assert!(
             available >= 10,
@@ -137,7 +142,7 @@ impl Bunch {
     /// [Self::packets] to account for the transport limit automatically.
     pub fn fragments(mut self, max_bytes: usize) -> Vec<Self> {
         assert!(self.partial.is_none() && max_bytes > 0);
-        let limit = max_bytes.checked_mul(8).unwrap();
+        let limit = max_bytes.saturating_mul(8);
         if self.payload.len() <= limit {
             return vec![self];
         }

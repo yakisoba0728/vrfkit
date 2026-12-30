@@ -26,36 +26,63 @@ use scan::{Classes, Job, KINDS, Scan};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use storage::Container;
+use storage::{Container, DataFiles};
 
 type Result<T> = std::result::Result<T, String>;
 
-fn discover(folder: &Path) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+struct Inputs {
+    global: PathBuf,
+    tables: Vec<PathBuf>,
+    legacy: Vec<PathBuf>,
+    data: DataFiles,
+}
+
+fn discover(folder: &Path) -> Result<Inputs> {
+    let mut global = None;
     let mut tables = Vec::new();
     let mut legacy = Vec::new();
+    let mut data = DataFiles::new();
     let failure = |e| format!("{}: {e}", folder.display());
     for item in std::fs::read_dir(folder).map_err(failure)? {
-        let path = item.map_err(failure)?.path();
+        let item = item.map_err(failure)?;
+        let kind = item.file_type().map_err(failure)?;
+        let path = item.path();
+        if kind.is_dir() || (kind.is_symlink() && path.is_dir()) {
+            continue;
+        }
+        let regular = || kind.is_file() || (kind.is_symlink() && path.is_file());
         match path.extension() {
+            Some(_) if item.file_name().eq_ignore_ascii_case("global.utoc") => {
+                if global.replace(path).is_some() {
+                    return Err(format!("{}: multiple global.utoc files", folder.display()));
+                }
+            }
             Some(ext) if ext.eq_ignore_ascii_case("utoc") => tables.push(path),
-            Some(ext) if ext.eq_ignore_ascii_case("pak") => legacy.push(path),
+            Some(ext) if ext.eq_ignore_ascii_case("ucas") && regular() => data
+                .entry(item.file_name().to_ascii_lowercase())
+                .or_default()
+                .push(path),
+            Some(ext) if ext.eq_ignore_ascii_case("pak") && regular() => legacy.push(path),
             _ => {}
         }
     }
-    if tables.is_empty() {
+    if global.is_none() && tables.is_empty() {
         return Err(format!("{}: no .utoc files", folder.display()));
     }
+    let global =
+        global.ok_or_else(|| format!("{}: not found", folder.join("global.utoc").display()))?;
     tables.sort();
     legacy.sort();
-    Ok((tables, legacy))
+    Ok(Inputs {
+        global,
+        tables,
+        legacy,
+        data,
+    })
 }
 
-fn scripts(folder: &Path, report: &mut Report) -> Result<Scripts> {
-    let global = folder.join("global.utoc");
-    if !global.is_file() {
-        return Err(format!("{}: not found", global.display()));
-    }
-    let c = Container::open(&global)?;
+fn scripts(global: &Path, data: &DataFiles, report: &mut Report) -> Result<Scripts> {
+    let c = Container::open(global, data)?;
     let mut ids = c
         .toc
         .chunks
@@ -77,17 +104,18 @@ fn scripts(folder: &Path, report: &mut Report) -> Result<Scripts> {
     counts.script_paths_resolved = scripts.resolved;
     counts.script_hash_matches = scripts.verified();
     counts.script_hash_mismatches = scripts.resolved - scripts.verified();
-    report.sources.push(Source::new(&c, &global, 0));
+    report.sources.push(Source::new(&c, global, 0));
     Ok(scripts)
 }
 
 fn add_container(
     path: &Path,
+    data: &DataFiles,
     id: usize,
     report: &mut Report,
     jobs: &mut Vec<Job>,
 ) -> Result<Container> {
-    let mut c = Container::open(path)?;
+    let mut c = Container::open(path, data)?;
     let files = index::listing(&c.toc.directory).map_err(|e| format!("{}: {e}", c.name))?;
     // The directory has served its purpose. Do not keep it in every worker's input.
     c.toc.directory = Vec::new();
@@ -216,23 +244,22 @@ fn run(options: Options, diagnostics: &mut impl Write) -> Result<u8> {
         .as_ref()
         .map(|p| output::destination(&options.paks, p))
         .transpose()?;
-    let (tables, legacy) = discover(&options.paks)?;
+    let Inputs {
+        global,
+        tables,
+        legacy,
+        data,
+    } = discover(&options.paks)?;
     let mut report = Report {
         legacy,
         ..Report::default()
     };
     report.counts.legacy_paks_not_read = report.legacy.len();
-    let scripts = scripts(&options.paks, &mut report)?;
+    let scripts = scripts(&global, &data, &mut report)?;
     let mut containers = Vec::new();
     let mut jobs = Vec::new();
     for path in tables {
-        if path
-            .file_name()
-            .is_some_and(|s| s.eq_ignore_ascii_case("global.utoc"))
-        {
-            continue;
-        }
-        match add_container(&path, containers.len(), &mut report, &mut jobs) {
+        match add_container(&path, &data, containers.len(), &mut report, &mut jobs) {
             Ok(container) => containers.push(container),
             Err(error) => {
                 report.counts.containers_failed += 1;

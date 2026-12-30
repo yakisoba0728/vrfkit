@@ -153,14 +153,23 @@ fn every_prefix_and_extra_inner_byte_in_each_storage_form_is_rejected() {
         forms[1].quantum(&plain, reset);
         forms[2].fill(plain[0], reset);
         forms[3].rle(plain.len(), plain[0], reset);
-        for mut stream in forms {
+        for (mut stream, reason) in
+            forms
+                .into_iter()
+                .zip(["stored", "stored", "fill", "compressed"])
+        {
             both(&stream, plain.len(), Ok(&plain));
             both(&stream, 0, Err("trailing"));
             for cut in 0..stream.bytes.len() {
+                let why = match cut {
+                    0 | 1 => "cannot hold",
+                    2..=4 if stream.bytes[0] & 0x40 == 0 => "quantum header",
+                    _ => reason,
+                };
                 both(
                     Mermaid::new().raw(&stream.bytes[..cut]),
                     plain.len(),
-                    Err(""),
+                    Err(why),
                 );
             }
             stream.raw(&[0]);
@@ -245,17 +254,23 @@ fn last_partial_block_obeys_its_own_extent_in_all_storage_modes() {
     expected.resize(2 * BLOCK, 2);
     expected.extend([3; 13]);
     let mut last = Mermaid::new();
-    for tail in [
-        Mermaid::new().stored(&[3; 13], false).bytes.clone(),
-        Mermaid::new().quantum(&[3; 13], true).bytes.clone(),
-        Mermaid::new().fill(3, false).bytes.clone(),
-        Mermaid::new().rle(13, 3, true).bytes.clone(),
+    for (tail, reason) in [
+        (
+            Mermaid::new().stored(&[3; 13], false).bytes.clone(),
+            "stored",
+        ),
+        (
+            Mermaid::new().quantum(&[3; 13], true).bytes.clone(),
+            "stored",
+        ),
+        (Mermaid::new().fill(3, false).bytes.clone(), "fill"),
+        (Mermaid::new().rle(13, 3, true).bytes.clone(), "compressed"),
     ] {
         last.bytes.clone_from(&stream.bytes);
         last.raw(&tail);
         both(&last, expected.len(), Ok(&expected));
         last.bytes.pop();
-        both(&last, expected.len(), Err(""));
+        both(&last, expected.len(), Err(reason));
     }
 }
 
@@ -326,6 +341,111 @@ fn complete_bodies_cannot_mask_an_invalid_flag_or_method() {
                 1,
                 Err("invalid block"),
             );
+        }
+    }
+}
+
+#[test]
+fn history_match_length_escape_and_last_segment_edge_reproduce_exact_bytes() {
+    let seed: Vec<u8> = (0..BLOCK).map(|i| (i % 251) as u8).collect();
+    let mut scratch = Vec::new();
+    // A one-byte excess becomes a flag and a little-endian word at 343.
+    // Test all four low-bit residues and the largest representable segment.
+    for (len, distance) in [
+        (91, 8),
+        (342, 251),
+        (343, 999),
+        (344, 32),
+        (345, 32),
+        (346, 32),
+        (65535, u16::MAX),
+        (65536, u16::MAX),
+    ] {
+        let archive = Mermaid::new()
+            .stored(&seed, true)
+            .copy_previous(len, distance)
+            .archive(BLOCK + len);
+        let error = inflate_with_policy(&archive, SAVED, StrictReset, &mut scratch).unwrap_err();
+        assert!(matches!(error, Error::OodleDecompression(s) if s.contains("dictionary")));
+        assert!(scratch.is_empty());
+        let counts = inflate_with_policy(&archive, SAVED, CheckedHistory, &mut scratch).unwrap();
+        assert_eq!(
+            (counts.decoded_bytes, counts.trailing_bytes),
+            (BLOCK + len, 0)
+        );
+        let period = usize::from(distance);
+        let history = &seed[BLOCK - period..];
+        assert!(scratch[..BLOCK] == seed);
+        assert!(
+            scratch[BLOCK..].iter().eq(history.iter().cycle().take(len)),
+            "len={len}"
+        );
+    }
+}
+
+#[test]
+fn truncating_a_resumed_history_match_cannot_borrow_from_the_next_body() {
+    let mut seed = Mermaid::new();
+    seed.fill(0x6c, true);
+    let mut copy = Mermaid::new();
+    copy.copy_previous(343, 8);
+    let size = BLOCK + 343;
+    for cut in 0..copy.bytes.len() {
+        let reason = match cut {
+            0 | 1 => "block header",
+            2..=4 => "quantum header",
+            _ => "compressed",
+        };
+        both(seed.clone().raw(&copy.bytes[..cut]), size, Err(reason));
+    }
+    // Once the entire resumed quantum is available only the strict policy
+    // refuses it. An explicit restart must work on the same scratch storage.
+    let complete = seed.clone().raw(&copy.bytes).archive(size);
+    let reset = seed.rle(343, 0x91, true).archive(size);
+    let mut out = vec![0xff; size];
+    for policy in [CheckedHistory, StrictReset] {
+        let result = inflate_with_policy(&complete, SAVED, policy, &mut out);
+        if policy == StrictReset {
+            assert!(
+                matches!(result, Err(Error::OodleDecompression(s)) if s.contains("dictionary"))
+            );
+            assert!(out.is_empty());
+        } else {
+            assert_eq!(result.unwrap().decoded_bytes, size);
+            assert_eq!(out.len(), size);
+            assert!(out.iter().all(|&b| b == 0x6c));
+        }
+        assert_eq!(
+            inflate_with_policy(&reset, SAVED, policy, &mut out)
+                .unwrap()
+                .decoded_bytes,
+            size
+        );
+        assert!(out[..BLOCK].iter().all(|&b| b == 0x6c));
+        assert!(out[BLOCK..].iter().all(|&b| b == 0x91));
+    }
+}
+
+#[test]
+fn shortest_entropy_remainders_do_not_change_the_decoded_extent() {
+    let half = BLOCK / 2;
+    let mut out = vec![];
+    for len in [
+        7,
+        half - 1,
+        half,
+        half + 1,
+        half + 2,
+        half + 6,
+        half + 7,
+        BLOCK,
+    ] {
+        let body = Mermaid::new().rle(len, 0x5d, true).archive(len);
+        for policy in [CheckedHistory, StrictReset] {
+            let info = inflate_with_policy(&body, SAVED, policy, &mut out).unwrap();
+            assert_eq!((info.consumed_bytes, info.decoded_bytes), (body.len(), len));
+            assert_eq!(out.len(), len);
+            assert!(out.iter().all(|&b| b == 0x5d));
         }
     }
 }

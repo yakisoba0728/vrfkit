@@ -179,7 +179,7 @@ impl Update {
         }
         let bytes = body.len().div_ceil(8);
         let padding = bytes * 8 - body.len();
-        let mut out = BitBuf::new();
+        let mut out = BitBuf::with_capacity(32 + bytes * 8 + 8);
         out.i32(size(bytes))
             .extend_bits(&body)
             .repeat(false, padding)

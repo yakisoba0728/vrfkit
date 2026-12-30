@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! The v5 table of contents uses big-endian 40-bit virtual ranges and
 //! little-endian 40/24/24-bit physical compression block descriptors.
 

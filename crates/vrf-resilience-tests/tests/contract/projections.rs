@@ -1,5 +1,10 @@
 #![forbid(unsafe_code)]
 
+#[path = "projections/gameplay.rs"]
+mod gameplay_parity;
+#[path = "projections/viewer.rs"]
+mod viewer_parity;
+
 use super::fixtures::{ShortWriter, bad_clock, check_gzip, replay, viewer};
 use std::{
     cell::Cell,
@@ -26,6 +31,48 @@ use vrfkit::{
 
 fn convert(input: &[u8]) -> Result<vrfview::Bundle, Failure> {
     browser::convert(&mut Cursor::new(input), |_, _, _| Ok(()))
+}
+
+#[test]
+fn one_changed_subject_checksum_prevents_a_verified_roster() {
+    let mut input = viewer();
+    let expected = 739_601_100_u32.to_le_bytes();
+    let offsets: Vec<_> = input
+        .windows(4)
+        .enumerate()
+        .filter_map(|(i, bytes)| (bytes == expected).then_some(i))
+        .collect();
+    assert_eq!(offsets.len(), 1);
+    input[offsets[0]] ^= 1;
+    assert!(gameplay::read(&input).is_err_and(|error| matches!(
+        error,
+        ReadError::Consumer(MatchError::Roster(gameplay::RosterError::Subject))
+    )));
+    assert!(matches!(
+        vrfview::read(&input, Options::default()),
+        Err(ReadError::Consumer(ViewError::Match(MatchError::Roster(
+            gameplay::RosterError::Subject
+        ))))
+    ));
+    assert_eq!(convert(&input).unwrap_err(), Failure::Roster);
+}
+
+#[test]
+fn sample_rate_endpoints_round_trip_and_invalid_values_are_refused() {
+    let input = viewer();
+    for hz in [0, 1, 1000] {
+        let options = Options::default().with_sample_hz(hz).unwrap();
+        assert_eq!(options.sample_hz(), hz);
+        let document = serde_json::to_value(options.read(&input).unwrap().value).unwrap();
+        assert_eq!(document["provenance"]["sampleHz"], hz);
+        assert_eq!(document["tracks"][0]["samples"][0], 1250);
+    }
+    for hz in [1001, u16::MAX] {
+        assert!(matches!(
+            Options::default().with_sample_hz(hz),
+            Err(ViewError::Rate)
+        ));
+    }
 }
 
 #[test]

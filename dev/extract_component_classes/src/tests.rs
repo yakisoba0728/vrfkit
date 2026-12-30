@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! No game files are required. Derive valid and invalid cases from small
 //! encoders independent of the parser.
 
@@ -5,11 +7,13 @@ use super::binary::{Name, Reader, names};
 use super::objects::{Scripts, package_id, path, script_id};
 use super::package::Package;
 use super::scan::{Classes, Definition, KINDS, Reference, inspect};
-use super::storage::Container;
+use super::storage::{Container, DataFiles, guard_codec};
 use super::support::*;
 use super::toc::Toc;
 use super::{cli, index, output, report};
 use std::io::Cursor;
+use std::path::Path;
+use vrf_testkit::TestDir;
 
 fn container(bytes: &[u8]) -> Container {
     Container {
@@ -43,6 +47,14 @@ fn bounded_reads_preserve_position_and_text_encoding() {
             .is_err()
     );
     assert!(Reader::new(&[255; 4], "negative").count(4).is_err());
+    assert!(Reader::new(&[1, 0, 0, 0], "empty").count(0).is_err());
+    assert_eq!(Reader::new(&[1, 0, 0, 0, 1], "one").count(0).unwrap(), 1);
+    for malformed in [
+        [0xfe, 0xff, 0xff, 0xff, 0, 0xd8, 0, 0],
+        [0xfe, 0xff, 0xff, 0xff, 0, 0, 1, 0],
+    ] {
+        assert!(Reader::new(&malformed, "wide").string().is_err());
+    }
     assert!(
         Reader::new(&[0; 4], "overflow")
             .table(usize::MAX, 8)
@@ -280,6 +292,8 @@ fn directory_walk_detects_cycles_missing_links_and_budget_exhaustion() {
     for (at, v) in [
         (14, 0),
         (14, 1),
+        (18, 0),
+        (18, 2),
         (22, u32::MAX),
         (26, u32::MAX),
         (30, 2),
@@ -304,6 +318,29 @@ fn directory_walk_detects_cycles_missing_links_and_budget_exhaustion() {
     );
     put(&mut nested, 34, 1);
     assert!(index::listing(&nested).is_err());
+    // An unlinked directory can go unnoticed even if all files are reachable.
+    put(&mut nested, 14, u32::MAX);
+    put(&mut nested, 22, 0);
+    nested[30..42].fill(0xff);
+    assert!(index::listing(&nested).unwrap_err().contains("unreachable"));
+}
+
+#[test]
+fn empty_directory_tables_and_the_mount_point_have_distinct_budgets() {
+    let mut empty = directory(&[]);
+    assert_eq!(index::walk(&empty, 1).unwrap(), []);
+    assert!(index::walk(&empty, 0).is_err());
+    put(&mut empty, 6, 0);
+    empty.drain(10..26);
+    assert_eq!(index::walk(&empty, 0).unwrap(), []);
+    let mut unmounted = directory(&[("File", 0)]);
+    put(&mut unmounted, 6, 0);
+    unmounted.drain(10..26);
+    assert!(
+        index::listing(&unmounted)
+            .unwrap_err()
+            .contains("directory 0")
+    );
 }
 
 #[test]
@@ -344,6 +381,44 @@ fn toc_checks_encryption_version_partition_signatures_and_references() {
     assert_eq!(Toc::parse(&signed).unwrap().blocks.len(), 2);
     put(&mut signed, 190, u32::MAX);
     assert!(Toc::parse(&signed).is_err());
+}
+
+#[test]
+fn toc_obeys_endianness_hash_tables_and_unflagged_directory_extent() {
+    let key = 0x08_07_06_05_04_03_02_01;
+    let mut bytes = toc(1, key, 0x10_0001, 0x10_0001, &[1, 2, 3]);
+    bytes[80] = 0;
+    put(&mut bytes, 84, 2);
+    put(&mut bytes, 96, 1);
+    bytes[166..171].copy_from_slice(&[1, 2, 3, 4, 5]);
+    bytes.splice(166..166, [0xa5; 12]);
+    let toc = Toc::parse(&bytes).unwrap();
+    assert!(toc.directory.is_empty());
+    assert_eq!(toc.chunks[0].id, key);
+    assert_eq!(toc.chunks[0].size, 0x10_0001);
+    assert_eq!(toc.blocks[0].offset, 0x05_04_03_02_01);
+    assert_eq!(toc.blocks[0].decoded, 0x10_0001);
+    put(&mut bytes, 96, 0);
+    assert!(Toc::parse(&bytes).is_err());
+}
+
+#[test]
+fn exact_data_name_wins_over_ambiguous_case_folded_matches() {
+    let dir = TestDir::temp();
+    let table = dir.join("Sample.utoc");
+    std::fs::write(&table, toc(1, 0, 1, 1, &[])).unwrap();
+    let mut files = DataFiles::new();
+    files.insert(
+        "sample.ucas".into(),
+        vec![dir.join("Sample.UCAS"), dir.join("sAMPLE.ucas")],
+    );
+    assert!(matches!(Container::open(&table, &files), Err(e) if e.contains("ambiguous")));
+    let exact = table.with_extension("ucas");
+    files
+        .get_mut(std::ffi::OsStr::new("sample.ucas"))
+        .unwrap()
+        .push(exact.clone());
+    assert_eq!(Container::open(&table, &files).unwrap().path, exact);
 }
 
 #[test]
@@ -423,6 +498,26 @@ fn oodle_requires_exact_consumption_and_a_known_method() {
 }
 
 #[test]
+fn mermaid_truncation_and_codec_unwinds_are_package_errors() {
+    let mut c = container(&toc(1, 7, 64, 64, &[]));
+    let short = [0x0c, 10, 0, 0, 7, 0x88, 0, 5, 0, 0, 0, 0, 0];
+    c.toc.codecs.push("Oodle".into());
+    c.toc.blocks[0].method = 1;
+    c.toc.blocks[0].stored = short.len();
+    let result = c.read(&mut Cursor::new(short), 0, Some(64));
+    assert!(result.unwrap_err().contains("Oodle"));
+    assert_eq!(
+        guard_codec::<()>(|| panic!("inner")).unwrap_err(),
+        "decoder panicked: inner"
+    );
+    assert_eq!(
+        guard_codec::<()>(|| std::panic::panic_any(0u32)).unwrap_err(),
+        "decoder panicked: non-string panic payload"
+    );
+    assert_eq!(guard_codec(|| Ok(3)), Ok(3));
+}
+
+#[test]
 fn arguments_and_terminal_output_have_separate_escaping() {
     let parse = |words: &[&str]| cli::parse(words.iter().copied().map(Into::into));
     for args in [
@@ -470,17 +565,16 @@ fn arguments_and_terminal_output_have_separate_escaping() {
     assert!(r.json(Path::new(".")).contains("a\\t\\\\\\n\\ud83d\\udca1"));
 }
 
-use std::path::Path;
-
 #[test]
 fn failed_publish_retains_old_data_and_removes_sibling() {
-    let dir = std::env::temp_dir().join(format!("vrfkit-component-fail-{}", std::process::id()));
-    std::fs::create_dir(&dir).unwrap();
+    let dir = TestDir::temp();
     let target = dir.join("report.tsv");
     std::fs::write(&target, b"keep").unwrap();
     assert!(output::replace(&target, |_| Err(std::io::Error::other("stop"))).is_err());
     assert_eq!(std::fs::read(&target).unwrap(), b"keep");
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
-    std::fs::remove_file(target).unwrap();
-    std::fs::remove_dir(dir).unwrap();
+    std::fs::remove_file(&target).unwrap();
+    assert!(output::replace(&target, |_| std::fs::create_dir(&target)).is_err());
+    assert!(target.is_dir());
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
 }
