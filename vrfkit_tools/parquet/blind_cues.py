@@ -4,7 +4,7 @@ from __future__ import annotations
 import math
 from collections import defaultdict
 
-from ..wire import WireError, packed_guid
+from ..wire import WireError, check_typed_column, packed_guid
 from . import continuous_effects as fx
 from .blind_assets import CAUSERS, DECOY, GUIDE
 from .blind_effects import COLUMNS, command
@@ -31,7 +31,8 @@ BUILDS = {HIT: ACTIVE, MISS: ACTIVE | release_builds("13.09"),
                                 "13.05 13.06 13.10 13.11 china-13.11")}
 
 
-def _arguments(roster, fn, run):
+def arguments(roster, fn, run, *, allow_raw=False):
+    """Check one-shot declarations. Projectile cues can also carry raw-only arguments."""
     if fn not in ROUTES:
         raise WireError("cue_route")
     first = run[0][1]
@@ -51,14 +52,17 @@ def _arguments(roster, fn, run):
     permitted = {i: value for i, value in slots.items() if fx._declared(members, i, fx.INNER.get(value[0], ()))}
     result = parameters(run, fn, permitted, members, (k for k, _ in slots.values()))
     for key, row in result.items():
-        typed(row, TYPES[key])
+        if allow_raw:
+            check_typed_column(row, TYPES[key], "report_columns")
+        else:
+            typed(row, TYPES[key])
     return result
 
 
 def _decode(roster, run):
     first = run[0][1]
     fn = (first["field_name"] or "").partition(".")[0]
-    args = _arguments(roster, fn, run)
+    args = arguments(roster, fn, run)
     rule = GUIDE if fn == AT else DECOY
     asset = fx.container(roster.registry, args["EffectContainer"])
     name = asset["container_path"]

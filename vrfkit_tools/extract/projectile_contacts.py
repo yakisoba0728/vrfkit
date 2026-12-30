@@ -20,6 +20,7 @@ from ..parquet.roster import Roster
 from ..parquet.validate_type_evidence import decode_exact, exported_value, rep_movement_location_scale
 from ..wire import (InputError, Vector, WireError, check_typed_column, field_scope, require_field_keys,
                     same_coordinates, same_number)
+from ._projectile_bolts import BOLTS, HEAD, ONE_SHOT, Cue, read_cue, rivals, terminal_hits
 
 PATH = arrays.PATH[1]
 STOP = "MulticastStopProjectile"
@@ -32,9 +33,6 @@ CURVES = {character_asset("Phoenix/S0/Ability_E/Production/Projectile_Phoenix_E_
 HOOK = character_asset("Cable/S0/Ability_X/Actor_FishingHook")
 WARNING = character_asset("Cable/S0/Ability_X/GameObject_FishingHook_BouncingTrajectoryWarning")
 MISSILE = character_asset("Cashew/S0/Ability_E/AIPawn_Cashew_E_SeekingTargetMissile")
-BOLTS = {character_asset(path) for path in (
-    "Hunter/S0/Ability_Q/Projectile_Hunter_Q_RevealBolt", "Hunter/S0/Ability_4/Projectile_Hunter_4_ExplosiveBolt",
-    "Hunter/S0/Ability_4/AnimationUpdatePrototype/Projectile_Hunter_4_ExplosiveBolt_PrototypeBalance")}
 INDICATOR = "/Game/Abilities/GrenadeExplodeIndicator.GrenadeExplodeIndicator_C"
 INDICATORS = {"GrenadeExplodeIndicator": "generic", "GrenadeExplodeIndicator_Bounce": "bounce",
               "GrenadeExplodeIndicator_Destroy": "destroy"}
@@ -100,7 +98,7 @@ class Trail(NamedTuple):
 
 class Placement(NamedTuple):
     projectile: Lifetime
-    reported: Indicator
+    reported: Indicator | Cue
     stop: Stop
     destination: Lifetime
     spawn: Vector
@@ -126,7 +124,7 @@ class History:
     forecasts: tuple[Forecast, ...] = ()
 
 
-def _select(roster):
+def _select(roster, *, with_placements):
     import pyarrow as pa
     import pyarrow.compute as pc
 
@@ -136,11 +134,16 @@ def _select(roster):
     identity = match_labels("field_name", ("Owner", "Instigator"))
     spatial = match_labels("field_name", (STOP, MAXIMUM, MOVEMENT, "NumCollisions", "TrailPosition", EXPLODE,
                                            WARNINGS, SEGMENTS), prefixes=(PATH, INITIALIZE + "."))
+    # A hit is delivered to the replay controller, not the projectile channel.
+    cues = None
+    if with_placements and any(op["class_path"] in BOLTS for op in registry.values()):
+        cues = match_labels("field_name", prefixes=(ONE_SHOT + ".",))
 
     def include(batch):
         actors = batch["actor_net_guid"]
-        return pc.or_kleene(pc.and_kleene(identity(batch), pc.is_in(actors, value_set=all_ids)),
+        keep = pc.or_kleene(pc.and_kleene(identity(batch), pc.is_in(actors, value_set=all_ids)),
                             pc.and_kleene(spatial(batch), pc.is_in(actors, value_set=direct)))
+        return pc.or_kleene(keep, cues(batch)) if cues else keep
 
     return include
 
@@ -154,6 +157,8 @@ def _groups(records):
             key, head = PATH, False
         elif name.startswith(INITIALIZE + "."):
             key, head = INITIALIZE, name.startswith(INITIALIZE + ".SegmentLocation_")
+        elif name.startswith(ONE_SHOT + "."):
+            key, head = ONE_SHOT, name == HEAD
         else:
             key, head = name, True
         if batch and (head or role != key or batch[-1][0] + 1 != i):
@@ -268,6 +273,7 @@ class _Flights:
         self.paths, self.movement, self.stops, self.refused = [], [], [], []
         self.collisions, self.maximum, self.indicators, self.trails = [], [], [], []
         self.forecasts = Forecasts()
+        self.cues = []
         self.writes = defaultdict(list)
 
     def _apply(self, key, at, row, rows):
@@ -342,6 +348,14 @@ class _Flights:
     def add(self, key, rows):
         index, row = rows[-1 if key == PATH else 0]
         at = Position.read(index, row)
+        if key == ONE_SHOT:
+            try:
+                if cue := read_cue(self.roster, self.lives, rows):
+                    self.cues.append(cue)
+            except InputError as exc:
+                for actor in rivals(rows, self.lives):
+                    self.refused.append(Refusal(at, key, str(exc), actor))
+            return
         try:
             self._apply(key, at, row, rows)
         except InputError as exc:
@@ -358,7 +372,7 @@ def build(root: Path, *, with_placements=True) -> History:
         raise WireError("projectile_build")
     roster = Roster.read(source)
     reader = _Flights(roster)
-    for key, observations in _groups(source.fields(mask=_select(roster))):
+    for key, observations in _groups(source.fields(mask=_select(roster, with_placements=with_placements))):
         reader.add(key, observations)
     placements = tuple(_placements(source, reader)) if with_placements else ()
     return History(tuple(reader.lives.values()), tuple(reader.paths), tuple(reader.movement), tuple(reader.stops),
@@ -402,16 +416,24 @@ def _spawn(value):
     return struct.unpack("<f", struct.pack("<f", tenth))[0]
 
 
+def _origins(reader, stops, broken):
+    for indicator in reader.indicators:
+        if indicator.role == "generic":
+            yield indicator.at, indicator.at.actor, indicator
+    disputed = broken.union(r.projectile for r in reader.refused if r.role in (MAXIMUM, "NumCollisions", "TrailPosition"))
+    for hit in terminal_hits(reader, stops, disputed):
+        yield hit.first, hit.projectile.actor, hit
+
+
 def _placements(source, reader):
     registry = reader.roster.actors
     origins, destinations, stops = defaultdict(list), defaultdict(list), defaultdict(list)
-    broken = {x.projectile for x in reader.refused if x.role in (STOP, EXPLODE)}
+    broken = {x.projectile for x in reader.refused if x.role in (STOP, EXPLODE, ONE_SHOT)}
     for stop in reader.stops:
         stops[stop.at.actor].append(stop)
-    for item in reader.indicators:
-        at = item.at
-        steps = reader.writes[at.actor, "Instigator"]
-        if item.role != "generic" or len(steps) != 1 or any(abs(v) > 1e37 for v in item.location):
+    for at, actor, item in sorted(_origins(reader, stops, broken), key=lambda entry: entry[0].row):
+        steps = reader.writes[actor, "Instigator"]
+        if len(steps) != 1 or any(abs(v) > 1e37 for v in item.location):
             continue
         point, guid = steps[0]
         if (not guid or guid & 1 or not at.follows(point) or not registry.at(guid, point.clock())
@@ -419,7 +441,7 @@ def _placements(source, reader):
             continue
         xyz = tuple(map(_spawn, item.location))
         if any(xyz):
-            origins[guid, at.time_ms, xyz].append((item, point))
+            origins[item.role, guid, at.time_ms, xyz].append((actor, item, point))
     if not origins:
         return
     keys = ("spawn_x", "spawn_y", "spawn_z")
@@ -435,21 +457,22 @@ def _placements(source, reader):
         for point, guid in reader.writes[actor, "Instigator"]:
             if guid and point.time_ms == opening["time_ms"]:
                 destinations[guid, point.time_ms, xyz].append((point, xyz))
-    for key, candidates in origins.items():
-        if len(candidates) != 1 or len(destinations[key]) != 1:
+    for (_, guid, ms, location), candidates in origins.items():
+        children = destinations.get((guid, ms, location), ())
+        if len(candidates) != 1 or len(children) != 1:
             continue
-        signal, original = candidates[0]
-        point, xyz = destinations[key][0]
-        actor, child = signal.at.actor, point.actor
+        actor, signal, original = candidates[0]
+        point, xyz = children[0]
+        child = point.actor
         if actor in broken or len(stops[actor]) != 1 or len(reader.writes[child, "Instigator"]) != 1:
             continue
         launched, received = reader.lives[actor], Lifetime.read(registry, child)
         label = launched.path.split(".")[-1].removeprefix("Projectile_").removesuffix("_C")
         stop = stops[actor][0]
-        if (stop.at.time_ms != key[1] or stop.at.packet_id >= received.packet_id or point.packet_id != received.packet_id
-                or not registry.at(key[0], point.clock()) or _PLACED.get(label) != received.path.split(".")[-1].removesuffix("_C")):
+        if (stop.at.time_ms != ms or stop.at.packet_id >= received.packet_id or point.packet_id != received.packet_id
+                or not registry.at(guid, point.clock()) or _PLACED.get(label) != received.path.split(".")[-1].removesuffix("_C")):
             continue
         before, after = (reader.writes[x, "Owner"] for x in (actor, child))
         owner = after[0][1] if len(after) == 1 else None
         same = bool(owner and len(before) == 1 and before[0][1] == owner)
-        yield Placement(launched, signal, stop, received, xyz, key[0], original, point, owner == actor, same)
+        yield Placement(launched, signal, stop, received, xyz, guid, original, point, owner == actor, same)
