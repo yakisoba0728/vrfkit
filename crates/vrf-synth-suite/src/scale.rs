@@ -1,9 +1,13 @@
 #![forbid(unsafe_code)]
 //! Fixed work per block. Consume at most 250 ticks of packet buffers before
 //! flushing a data chunk, while the decoder keeps its main channel state.
-use crate::scene::{GAME, MONEY, OWNER, Scene, TEAM, body, movement_call, player, word};
-use serde::Serialize;
+
+mod projection;
 mod verify;
+
+use crate::scene::{GAME, MONEY, OWNER, Scene, TEAM, body, movement_call, player, word};
+pub use projection::{check_gameplay, check_viewer};
+use serde::Serialize;
 pub use verify::witness;
 #[cfg(test)]
 use vrf_engine::{ReadOptions, ReplayReader, Verdict};

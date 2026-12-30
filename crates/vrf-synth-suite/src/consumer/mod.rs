@@ -274,10 +274,10 @@ impl Run<'_> {
                 }
                 Ok(())
             }
-            Route::Gameplay => projections::gameplay(bytes, e),
-            Route::Raw => projections::viewer(bytes, 0, e),
+            Route::Gameplay => projections::gameplay(bytes, e, self.id),
+            Route::Raw => projections::viewer(bytes, 0, e, self.id),
             Route::Sampled => {
-                projections::viewer(bytes, 12, e)?;
+                projections::viewer(bytes, 12, e, self.id)?;
                 fs::write(self.path.join("plain"), bytes)?;
                 Ok(())
             }

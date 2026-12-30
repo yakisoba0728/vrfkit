@@ -3,12 +3,15 @@
 use super::{Result, ensure, redacted};
 use serde_json::Value;
 use vrf_engine::Verdict;
-use vrf_synth_suite::evidence::Evidence;
+use vrf_synth_suite::{evidence::Evidence, scale};
 
-pub fn gameplay(bytes: &[u8], e: &Evidence) -> Result<()> {
+pub fn gameplay(bytes: &[u8], e: &Evidence, case: &str) -> Result<()> {
     let doc: Value = serde_json::from_slice(bytes)?;
     redacted(&serde_json::to_vec(&doc)?, Some(e))?;
     let s = &e.summary;
+    if case == "scale" {
+        scale::check_gameplay(&doc, s.checkpoints.chunks.try_into()?)?;
+    }
     let players = doc["players"].as_array().ok_or("missing gameplay roster")?;
     ensure(
         players.len() == s.players.len(),
@@ -58,12 +61,15 @@ pub fn gameplay(bytes: &[u8], e: &Evidence) -> Result<()> {
     )
 }
 
-pub fn viewer(bytes: &[u8], hz: u16, e: &Evidence) -> Result<()> {
+pub fn viewer(bytes: &[u8], hz: u16, e: &Evidence, case: &str) -> Result<()> {
     let doc: Value = serde_json::from_slice(bytes)?;
     redacted(&serde_json::to_vec(&doc)?, Some(e))?;
     let players = doc["players"].as_array().ok_or("missing viewer roster")?;
     let tracks = doc["tracks"].as_array().ok_or("missing viewer tracks")?;
     let s = &e.summary;
+    if case == "scale" {
+        scale::check_viewer(&doc, s.checkpoints.chunks.try_into()?, hz)?;
+    }
     let active = s
         .players
         .iter()
