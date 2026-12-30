@@ -14,8 +14,8 @@ from pathlib import Path
 import stat
 from types import MappingProxyType
 
-_PIN = "cdec62103794c2e943974d4f9eaf603e9d2d9323bb3c098cb93bec4a05bb827c"
-_ADAPTER = "a33a3caca65465cfdc7540ba23e79555a86f67b0ef5fc895050fb9174b890de5"
+_PIN = "a3cdd6c176998f7b5db9329519f6aac4d2316447f8240dbb6b75ab25ef75ffe8"
+_ADAPTER = "a55bea8f71a4dd2df0d9dc19a0f20da28841bfc548edc7954ac16c72830bb902"
 _FILE = Path(__file__).absolute()
 _PACKAGE = _FILE.parents[1] / "vrfkit_tools"
 

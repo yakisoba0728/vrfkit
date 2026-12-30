@@ -76,6 +76,9 @@ def _signed_int(token: str):
 
 
 _NESTING_LIMIT = 512
+_DECODER = json.JSONDecoder(object_pairs_hook=_object, parse_constant=_number, parse_float=_number)
+_SIGNED_DECODER = json.JSONDecoder(object_pairs_hook=_object, parse_constant=_number, parse_float=_number,
+                                   parse_int=_signed_int)
 _COMPACT = json.JSONEncoder(allow_nan=False, ensure_ascii=True, separators=(",", ":"))
 
 
@@ -86,10 +89,12 @@ def loads(raw: str | bytes, *, preserve_negative_zero=False) -> Any:
             raise InputError("expected JSON text")
         if exceeds_json_depth(text, _NESTING_LIMIT):
             raise InputError("excessive JSON nesting")
-        return json.loads(text, object_pairs_hook=_object, parse_constant=_number, parse_float=_number,
-                          parse_int=_signed_int if preserve_negative_zero else int)
-    except (RecursionError, UnicodeError, json.JSONDecodeError) as exc:
-        raise InputError("invalid JSON") from exc
+        return (_SIGNED_DECODER if preserve_negative_zero else _DECODER).decode(text)
+    except InputError:
+        raise
+    except (RecursionError, ValueError):
+        # Includes oversized integer tokens as well as encoding and syntax failures.
+        raise InputError("invalid JSON") from None
 
 
 def encoded(obj: Any, *, pretty: bool = False) -> bytes:

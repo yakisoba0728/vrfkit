@@ -261,6 +261,18 @@ class AtomicTests(TemporaryTest):
         with self.assertRaises(InvalidInput):
             strict_json_loads(json.dumps([text])[:-2], max_depth=1)
 
+    def test_depth_scan_respects_escape_parity_at_every_block_boundary(self):
+        for slashes in range(7):
+            value = ("\\\\" * slashes) + '"[]{}\\\u2603"'
+            inner = json.dumps({"[": [value]}, ensure_ascii=False)
+            outer = json.dumps([value, value, value], ensure_ascii=False)
+            for block in range(1, len(inner) + 1):
+                with self.subTest(slashes=slashes, block=block), patch("vrfkit_tools.core.json_io._BLOCK", block):
+                    self.assertEqual(strict_json_loads(outer, max_depth=1), [value] * 3)
+                    self.assertEqual(strict_json_loads(inner, max_depth=2), {"[": [value]})
+                    with self.assertRaisesRegex(InvalidInput, "nesting"):
+                        strict_json_loads(inner, max_depth=1)
+
     def test_depth_scan_counts_siblings_and_escaped_keys_independently(self):
         key = '"]}' + chr(92) + "[{"
         items = [{key: [None, 42, False, key]} for _ in range(1000)]

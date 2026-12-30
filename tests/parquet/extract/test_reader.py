@@ -1,5 +1,6 @@
 import json
 import os
+import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -196,6 +197,15 @@ class ReaderTests(unittest.TestCase):
         for value in (b"[" * 513 + b"]" * 513, '{"x":' * 513 + "0" + "}" * 513, b"\xff\xfe{\0}\0"):
             with self.assertRaises(InputError):
                 loads(value)
+
+    def test_large_integer_tokens_are_input_errors_for_both_zero_modes(self):
+        limit = sys.get_int_max_str_digits()
+        if limit:
+            for preserve in (False, True):
+                with self.assertRaises(InputError):
+                    loads("9" * (limit + 1), preserve_negative_zero=preserve)
+        self.assertIs(type(loads("-0")), int)
+        self.assertIs(type(loads("-0", preserve_negative_zero=True)), float)
 
     def test_pair_restores_both_on_second_failure(self):
         first, second = self.work / "a", self.work / "b"
