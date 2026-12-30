@@ -6,9 +6,11 @@ mod identity;
 pub(crate) use identity::{ActorChange, Edge};
 pub use identity::{DeathIdentity, IdentityStatus};
 
-use crate::{ActorReference, KillEvent, MatchError, RoundStart, kill_events, records::KILLS};
-use std::collections::BTreeMap;
-use vrf_records::FieldRecord;
+use crate::{
+    ActorReference, KillEvent, MatchError, Projection, RoundStart,
+    records::{KILLS, append_kills},
+};
+use vrf_records::{FieldRecord, FxHashMap};
 
 const MAX_LAG: u32 = 50;
 type Key = (u32, u32, u32);
@@ -135,8 +137,10 @@ impl DeathLedger {
 pub(crate) struct Ledger {
     pub links: identity::Links,
     native: Vec<(u64, u32, ActorReference, ActorReference)>,
-    objects: BTreeMap<u32, u32>,
-    first: BTreeMap<(u32, usize), usize>,
+    objects: FxHashMap<u32, u32>,
+    first: FxHashMap<(u32, usize), usize>,
+    // Drain after each validated parent and reuse the projection capacity.
+    pending: Projection<KillEvent>,
     writes: Vec<KillObservation>,
     parents: u64,
 }
@@ -174,11 +178,11 @@ impl Ledger {
             return Err(err);
         }
         self.parents += 1;
-        let updates = kill_events(rows);
-        if updates.refused != 0 || updates.parents_without_elements != 0 {
+        append_kills(&mut self.pending, rows);
+        if self.pending.refused != 0 || self.pending.parents_without_elements != 0 {
             return Err(err);
         }
-        for update in updates.items {
+        for update in self.pending.items.drain(..) {
             let key = (object, update.index);
             let fields = [
                 update.victim.is_some(),
@@ -256,49 +260,48 @@ impl Ledger {
     }
 }
 
-type Index = BTreeMap<Key, Vec<(u32, usize)>>;
-fn within(index: &Index, key: Key, from: u32, through: u32) -> &[(u32, usize)] {
-    let Some(items) = index.get(&key) else {
-        return &[];
-    };
-    &items[items.partition_point(|v| v.0 < from)..items.partition_point(|v| v.0 <= through)]
+// Sort two flat indexes once. Equal times remain distinct candidates and
+// the physical row index keeps both public vectors in their original order.
+type Entry = (Key, u32, usize);
+
+fn within(index: &[Entry], key: Key, from: u32, through: u32) -> &[Entry] {
+    let start = index.partition_point(|&(k, t, _)| (k, t) < (key, from));
+    let tail = &index[start..];
+    &tail[..tail.partition_point(|&(k, t, _)| (k, t) <= (key, through))]
 }
 
 fn pair(deaths: &mut [Death], writes: &mut [KillObservation]) {
-    let mut events = Index::new();
-    let mut updates = Index::new();
-    for (i, d) in deaths.iter().enumerate() {
-        if let Some(key) = d.key() {
-            events.entry(key).or_default().push((d.time_ms, i));
+    if deaths.is_empty() || writes.is_empty() {
+        return;
+    }
+    let mut events = Vec::with_capacity(deaths.len());
+    for (i, death) in deaths.iter().enumerate() {
+        if let Some(key) = death.key() {
+            events.push((key, death.time_ms, i));
         }
     }
-    for rows in events.values_mut() {
-        rows.sort_unstable();
-    }
+    events.sort_unstable();
+    let mut updates = Vec::with_capacity(writes.len());
     for (i, write) in writes.iter_mut().enumerate() {
         let Some(key) = write.key() else { continue };
         let t = write.update.source.time_ms;
         write.candidate_deaths = within(&events, key, t.saturating_sub(MAX_LAG), t).len();
-        updates.entry(key).or_default().push((t, i));
+        updates.push((key, t, i));
     }
-    for rows in updates.values_mut() {
-        rows.sort_unstable();
-    }
-    for (key, native) in events {
-        for (t, i) in native {
-            deaths[i].corroboration = match within(&updates, key, t, t.saturating_add(MAX_LAG)) {
-                [] => KillMatch::NoCandidate,
-                &[(at, j)] if writes[j].candidate_deaths == 1 => {
-                    writes[j].matched_death = Some(i);
-                    KillMatch::Matched {
-                        observation_index: j,
-                        replication_lag_ms: at - t,
-                    }
+    updates.sort_unstable();
+    for (key, t, i) in events {
+        deaths[i].corroboration = match within(&updates, key, t, t.saturating_add(MAX_LAG)) {
+            [] => KillMatch::NoCandidate,
+            &[(_, at, j)] if writes[j].candidate_deaths == 1 => {
+                writes[j].matched_death = Some(i);
+                KillMatch::Matched {
+                    observation_index: j,
+                    replication_lag_ms: at - t,
                 }
-                options => KillMatch::Ambiguous {
-                    candidates: options.len(),
-                },
-            };
-        }
+            }
+            options => KillMatch::Ambiguous {
+                candidates: options.len(),
+            },
+        };
     }
 }

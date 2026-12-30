@@ -3,8 +3,7 @@
 //! PlayerState declarations and packet-boundary lifetimes. These joins use
 //! physical packet order, independent of frame clock regressions.
 use crate::{ActorReference, groups::PLAYER};
-use smallvec::SmallVec;
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeSet, sync::Arc};
 use thiserror::Error;
 use vrf_engine::ReplayRecords;
 use vrf_records::{ActorRecord, FieldRecord, FxHashMap, MovementProvenance, MovementRecord};
@@ -75,6 +74,7 @@ pub(crate) fn checked_unique(
     Some(id)
 }
 
+#[inline]
 pub fn spawned_character_observation(
     row: &FieldRecord,
 ) -> Result<Option<SpawnedCharacterObservation<'_>>, IdentityError> {
@@ -160,19 +160,44 @@ struct History {
     lives: Vec<Life>,
     class: Option<Arc<str>>,
     end: Option<u32>,
+    links: Option<Box<Links>>,
+}
+
+#[derive(Default, Debug)]
+struct Links {
+    // A GUID can appear in either role. Keep the uncommon links only on
+    // actors that participate in SpawnedCharacter declarations.
+    declarations: Vec<FieldRecord>,
+    claimants: BTreeSet<u32>,
+    last_claim: Option<u32>,
+}
+
+impl History {
+    fn declarations(&self) -> &[FieldRecord] {
+        self.links.as_ref().map_or(&[], |links| &links.declarations)
+    }
+
+    #[inline]
+    fn before(&self, packet: u32) -> Option<&Life> {
+        prior(&self.lives, packet, |l| l.first.packet_id)
+    }
 }
 
 #[derive(Default, Debug)]
 pub struct MainIdentityTimeline {
-    states: BTreeMap<u32, Vec<FieldRecord>>,
     actors: FxHashMap<u32, History>,
     channels: FxHashMap<u32, u32>,
     packet: Option<u32>,
     last_write: Option<u32>,
+    last_actor: Option<u32>,
     invalid: bool,
 }
 
 fn prior<T>(entries: &[T], packet: u32, key: impl Fn(&T) -> u32) -> Option<&T> {
+    let last = entries.last()?;
+    if key(last) < packet {
+        return Some(last);
+    }
     entries[..entries.partition_point(|entry| key(entry) < packet)].last()
 }
 
@@ -226,12 +251,20 @@ impl MainIdentityTimeline {
         }
         for row in fields {
             if let Some(write) = spawned_character_observation(row)? {
-                self.states
-                    .entry(write.player_state_net_guid)
-                    .or_default()
+                let body = write.character.net_guid;
+                if body != 0 {
+                    let links = self.links(body);
+                    links.claimants.insert(write.player_state_net_guid);
+                    links.last_claim = Some(packet);
+                }
+                self.links(write.player_state_net_guid)
+                    .declarations
                     .push(row.clone());
                 self.last_write = Some(packet);
             }
+        }
+        if !actors.is_empty() {
+            self.last_actor = Some(packet);
         }
         for row in actors {
             match row.event {
@@ -283,7 +316,9 @@ impl MainIdentityTimeline {
             life.channel = channel;
         } else {
             history.class.clone_from(&row.class_path);
-            history.lives.reserve_exact(1);
+            if history.lives.is_empty() {
+                history.lives.reserve_exact(1);
+            }
             history.lives.push(Life {
                 first: row.clone(),
                 channel,
@@ -295,10 +330,12 @@ impl MainIdentityTimeline {
         self.channels.insert(channel, actor);
     }
 
-    fn before(&self, actor: u32, packet: u32) -> Option<&Life> {
-        prior(&self.actors.get(&actor)?.lives, packet, |l| {
-            l.first.packet_id
-        })
+    fn links(&mut self, actor: u32) -> &mut Links {
+        self.actors
+            .entry(actor)
+            .or_default()
+            .links
+            .get_or_insert_default()
     }
 
     /// Resolve only evidence strictly before the requested packet.
@@ -319,16 +356,27 @@ impl MainIdentityTimeline {
         if self.packet.is_none_or(|p| p.saturating_add(1) < packet) {
             return Unresolved(UnobservedPacket);
         }
-        let body = self.before(guid, packet);
+        let Some(history) = self.actors.get(&guid) else {
+            return Unresolved(NoReference);
+        };
+        let Some(claims) = history.links.as_ref() else {
+            return Unresolved(NoReference);
+        };
+        let body = history.before(packet);
         let mut reason = NoReference;
-        let mut candidates = SmallVec::<[(&FieldRecord, Option<&Life>); 1]>::new();
-        for writes in self.states.values() {
-            let Some(row) = prior(writes, packet, |r| r.packet_id)
+        let mut candidate = None;
+        let mut ambiguous = Vec::new();
+        // A state's most recent write can name a different body. Resolve the
+        // full state history before accepting the reverse link. BTreeSet
+        // iteration preserves GUID order for ambiguous declarations.
+        for state in &claims.claimants {
+            let history = &self.actors[state];
+            let Some(row) = prior(history.declarations(), packet, |r| r.packet_id)
                 .filter(|r| r.value_i64() == Some(guid.into()))
             else {
                 continue;
             };
-            let state = self.before(row.actor_net_guid, packet);
+            let state = history.before(packet);
             if state.and_then(|l| l.close).is_some_and(|end| end < packet) {
                 if reason == NoReference {
                     reason = Lifecycle;
@@ -343,16 +391,22 @@ impl MainIdentityTimeline {
                 reason = PreviousLifetime;
                 continue;
             }
-            candidates.push((row, state));
-        }
-        let [(declaration, state)] = candidates.as_slice() else {
-            return if candidates.is_empty() {
-                Unresolved(reason)
-            } else {
-                Ambiguous {
-                    declarations: candidates.into_iter().map(|c| c.0).collect(),
+            if let Some((first, _)) = candidate {
+                if ambiguous.is_empty() {
+                    ambiguous.push(first);
                 }
+                ambiguous.push(row);
+            } else {
+                candidate = Some((row, state));
+            }
+        }
+        if !ambiguous.is_empty() {
+            return Ambiguous {
+                declarations: ambiguous,
             };
+        }
+        let Some((declaration, state)) = candidate else {
+            return Unresolved(reason);
         };
         let Some((state, body)) = state
             .zip(body)
@@ -378,24 +432,33 @@ impl MainIdentityTimeline {
     }
 
     fn changed_since(&self, at: u32, id: BodyIdentity<'_>) -> bool {
-        let ids = [id.player_state_net_guid, id.character_net_guid];
-        let transitioned = ids
-            .iter()
-            .filter_map(|key| self.actors.get(key)?.lives.last())
-            .any(|life| {
-                life.first.packet_id >= at
-                    || life.close.is_some_and(|p| p >= at)
-                    || life.conflict.is_some_and(|p| p >= at)
-            });
-        transitioned
-            || self.last_write.is_some_and(|last| last >= at)
-                && self.states.values().any(|rows| {
-                    rows.iter()
-                        .rev()
-                        .take_while(|row| row.packet_id >= at)
-                        .any(|row| {
-                            row.actor_net_guid == ids[0] || row.value_i64() == Some(ids[1].into())
-                        })
+        // Ordinary movement-only packets cannot change a link or a life.
+        // Fragments still have to include changes since their first packet.
+        if self.last_actor.is_none_or(|last| last < at)
+            && self.last_write.is_none_or(|last| last < at)
+        {
+            return false;
+        }
+        // Both histories exist for a resolved pair. A null or a new body
+        // changes the state, and a different state can also claim this body.
+        let state = &self.actors[&id.player_state_net_guid];
+        let body = &self.actors[&id.character_net_guid];
+        state
+            .declarations()
+            .last()
+            .is_some_and(|r| r.packet_id >= at)
+            || body
+                .links
+                .as_ref()
+                .and_then(|l| l.last_claim)
+                .is_some_and(|p| p >= at)
+            || [state, body]
+                .into_iter()
+                .filter_map(|a| a.lives.last())
+                .any(|life| {
+                    life.first.packet_id >= at
+                        || life.close.is_some_and(|p| p >= at)
+                        || life.conflict.is_some_and(|p| p >= at)
                 })
     }
 

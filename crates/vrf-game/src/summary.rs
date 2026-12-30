@@ -159,12 +159,7 @@ impl MatchBuilder {
 
     /// A refusal permanently poisons this projection.
     pub fn observe(&mut self, event: &ReplayEvent<'_>) -> Result<(), MatchError> {
-        if let Some(error) = self.error {
-            return Err(error);
-        }
-        let result = self.accept(event);
-        self.error = result.err();
-        result
+        sticky!(self, self.accept(event))
     }
 
     fn accept(&mut self, event: &ReplayEvent<'_>) -> Result<(), MatchError> {
@@ -176,7 +171,7 @@ impl MatchBuilder {
                 self.branch = Some(preamble.header.replay_version.branch.clone());
             }
             (true, ReplayEvent::ContainerEvent(chunk)) => self.native(chunk)?,
-            (true, ReplayEvent::Records(rows)) => self.packet(*rows)?,
+            (true, ReplayEvent::Records(rows)) => self.packet(rows)?,
             (true, ReplayEvent::Checkpoint(_)) => {}
             _ => return Err(MatchError::Incomplete),
         }
@@ -214,7 +209,11 @@ impl MatchBuilder {
         Ok(())
     }
 
-    fn prepare(&mut self, rows: ReplayRecords<'_>, rewards: bool) -> Result<(), MatchError> {
+    #[inline(never)]
+    fn prepare(&mut self, rows: &ReplayRecords<'_>, rewards: bool) -> Result<(), MatchError> {
+        if !self.shared {
+            self.roster.actors(rows.actors);
+        }
         if rewards {
             self.rewards.record(
                 rows.fields,
@@ -229,49 +228,60 @@ impl MatchBuilder {
         Ok(())
     }
 
-    fn packet(&mut self, rows: ReplayRecords<'_>) -> Result<(), MatchError> {
-        // The roster has packet-wide error precedence. Defer a lower-priority
-        // refusal while checking the remaining roster rows in the same scan.
-        if !self.shared {
-            self.roster.actors(rows.actors);
-        }
+    fn packet(&mut self, rows: &ReplayRecords<'_>) -> Result<(), MatchError> {
         let rewards = rows.wire_routes.contains(Route::TrackedRewards);
-        let mut result = self.prepare(rows, rewards);
+        let mut result =
+            if rows.actors.is_empty() && (!rewards || matches!(rows.wire_values, Some([]))) {
+                Ok(())
+            } else {
+                self.prepare(rows, rewards)
+            };
         for (i, row) in rows.fields.iter().enumerate() {
-            let Some(name) = row.field_name.as_deref() else {
-                continue;
-            };
-            use fields::Target;
-            let Some(target) = fields::classify(name) else {
-                continue;
-            };
-            let ordinal = self.fields + i as u64;
-            result = match target {
-                Target::Roster => {
-                    if !self.shared {
-                        self.roster.field(rows.fields, i, ordinal)?;
-                    }
-                    continue;
-                }
-                _ if result.is_err() => continue,
-                Target::Owner if rewards => self
-                    .custody
-                    .field(row, ordinal)
-                    .and_then(|()| self.rewards.owner(row)),
-                Target::Owner | Target::Custody => self.custody.field(row, ordinal),
-                Target::PlayerState => self.deaths.links.write(row, ordinal),
-                Target::KillData => self.deaths.record(parent(rows.fields, i, name), ordinal),
-                Target::Results => round_result_update(rows, i)
-                    .ok_or(MatchError::Result)
-                    .and_then(|edits| self.rounds.results(row, edits)),
-                Target::Round(field) => self.rounds.field(row, field, ordinal),
-                Target::Spike(field) => {
-                    self.rounds.spike.field(row, field, rows.fields[..i].last())
-                }
-            };
+            if let Some(target) = row.field_name.as_deref().and_then(fields::classify) {
+                self.selected(rows, i, target, &mut result)?;
+            }
         }
         self.fields += rows.fields.len() as u64;
         result
+    }
+
+    // Keep the stack and branches for sparse evidence off the common packet
+    // path. Roster errors have packet-wide precedence over earlier refusals.
+    #[inline(never)]
+    fn selected(
+        &mut self,
+        rows: &ReplayRecords<'_>,
+        i: usize,
+        target: fields::Target,
+        result: &mut Result<(), MatchError>,
+    ) -> Result<(), RosterError> {
+        use fields::Target;
+        let row = &rows.fields[i];
+        let ordinal = self.fields + i as u64;
+        *result = match target {
+            Target::Roster => {
+                if !self.shared {
+                    self.roster.field(rows.fields, i, ordinal)?;
+                }
+                return Ok(());
+            }
+            _ if result.is_err() => return Ok(()),
+            Target::Owner if rows.wire_routes.contains(Route::TrackedRewards) => self
+                .custody
+                .field(row, ordinal)
+                .and_then(|()| self.rewards.owner(row)),
+            Target::Owner | Target::Custody => self.custody.field(row, ordinal),
+            Target::PlayerState => self.deaths.links.write(row, ordinal),
+            Target::KillData => self
+                .deaths
+                .record(parent(rows.fields, i, "KillData"), ordinal),
+            Target::Results => round_result_update(*rows, i)
+                .ok_or(MatchError::Result)
+                .and_then(|edits| self.rounds.results(row, edits)),
+            Target::Round(field) => self.rounds.field(row, field, ordinal),
+            Target::Spike(field) => self.rounds.spike.field(row, field, rows.fields[..i].last()),
+        };
+        Ok(())
     }
 
     pub fn finish(self, replay: &ReplaySummary) -> Result<MatchSummary, MatchError> {

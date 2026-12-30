@@ -117,6 +117,20 @@ fn counts_only() -> ReadOptions {
 }
 
 fn checked_location(row: &FieldRecord) -> Option<vrf_decode::FVector> {
+    use std::fmt::{self, Write};
+
+    // Compare the exact Display spelling without allocating another vector
+    // string for every cast target, damage point or spike location.
+    struct Expected<'a>(&'a str);
+    impl Write for Expected<'_> {
+        fn write_str(&mut self, part: &str) -> fmt::Result {
+            self.0 = self.0.strip_prefix(part).ok_or(fmt::Error)?;
+            Ok(())
+        }
+    }
+
     let vector = vrf_decode::FVector::from_finite_doubles(row.raw_bits.as_deref()?, row.bit_count)?;
-    (vector.to_string() == row.value_str()?).then_some(vector)
+    let mut expected = Expected(row.value_str()?);
+    write!(expected, "{vector}").ok()?;
+    expected.0.is_empty().then_some(vector)
 }

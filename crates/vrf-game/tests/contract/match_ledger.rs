@@ -233,3 +233,75 @@ fn lifecycle_regressions_disqualify_even_earlier_events() {
     assert_eq!(d.victim.status, IdentityStatus::Resolved);
     assert_eq!(d.killer.player_state_net_guid, None);
 }
+
+#[test]
+fn out_of_order_updates_keep_their_original_indexes_across_keys_and_lag_windows() {
+    let mut other = kill(0, 110, false);
+    for row in &mut other {
+        row.actor_net_guid = 14;
+        row.object_net_guid = Some(8);
+    }
+    let rows = [bindings(), kill(0, 250, false), other, kill(1, 100, false)].concat();
+    let h = match_history(
+        &[(5, RoundStarted(1)), (100, DEATH), (200, DEATH)],
+        &rows,
+        &actors(),
+        false,
+    )
+    .unwrap()
+    .ledger;
+    assert_eq!(h.observations[0].matched_death, Some(1));
+    assert_eq!(h.observations[1].candidate_deaths, 0);
+    assert_eq!(h.observations[2].matched_death, Some(0));
+    assert_eq!(
+        h.deaths[1].corroboration,
+        KillMatch::Matched {
+            observation_index: 0,
+            replication_lag_ms: 50,
+        }
+    );
+}
+
+#[test]
+fn report_preserves_numeric_boundaries_and_optional_values() {
+    use vrf_engine::{ReplayEvent, ReplayRecords, Routes};
+    use vrf_game::MatchBuilder;
+
+    let mut replay = summary(Routes::GAMEPLAY);
+    let mut builder = MatchBuilder::default();
+    builder
+        .observe(&ReplayEvent::Metadata(&replay.metadata))
+        .unwrap();
+    let rows = kill(0, 120, false);
+    builder
+        .observe(&ReplayEvent::Records(ReplayRecords {
+            fields: &rows,
+            wire_routes: Routes::GAMEPLAY,
+            wire_values: Some(&[]),
+            ..Default::default()
+        }))
+        .unwrap();
+    count(&mut replay, &rows, &[], &[]);
+    let mut game = builder.finish(&replay).unwrap();
+
+    game.unknown_events = u64::MAX;
+    let kill = &mut game.ledger.observations[0];
+    kill.candidate_deaths = usize::MAX;
+    kill.update.source.time_ms = u32::MAX;
+    kill.update.damage_region = Some(i64::MIN);
+    kill.update.damage_taken = Some(-0.0);
+    kill.update.round_number = Some(i64::MAX);
+    let json = game.to_json(&replay).unwrap();
+    for (key, expected) in [
+        ("unknown_events", u64::MAX.to_string()),
+        ("candidate_deaths", usize::MAX.to_string()),
+        ("time_ms", u32::MAX.to_string()),
+        ("damage_region", i64::MIN.to_string()),
+        ("damage_taken", (-0.0_f64).to_string()),
+        ("round_number", i64::MAX.to_string()),
+        ("triggered_finisher", "false".to_owned()),
+        ("revises", "null".to_owned()),
+    ] {
+        assert!(json.contains(&format!("\"{key}\": {expected},")), "{key}");
+    }
+}

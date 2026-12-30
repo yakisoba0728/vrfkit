@@ -176,6 +176,17 @@ fn array<T>(
     read: impl Fn(RecordProvenance, usize, &[Member<'_>]) -> Option<T>,
 ) -> Projection<T> {
     let mut result = Projection::default();
+    append_array(&mut result, fields, group, label, read);
+    result
+}
+
+fn append_array<T>(
+    result: &mut Projection<T>,
+    fields: &[FieldRecord],
+    group: &str,
+    label: &str,
+    read: impl Fn(RecordProvenance, usize, &[Member<'_>]) -> Option<T>,
+) {
     let mut members = SmallVec::<[Member; 12]>::new();
     batches(fields, group, &[label], |_, parts, _| {
         members.clear();
@@ -193,7 +204,6 @@ fn array<T>(
             result.append(read(RecordProvenance::of(row), i, edit));
         }
     });
-    result
 }
 
 fn actor(row: &FieldRecord) -> Option<ActorReference> {
@@ -221,7 +231,13 @@ pub struct KillEvent {
 }
 
 pub fn kill_events(fields: &[FieldRecord]) -> Projection<KillEvent> {
-    array(fields, KILLS, "KillData", |source, index, children| {
+    let mut result = Projection::default();
+    append_kills(&mut result, fields);
+    result
+}
+
+pub(crate) fn append_kills(result: &mut Projection<KillEvent>, fields: &[FieldRecord]) {
+    fn read(source: RecordProvenance, index: usize, children: &[Member<'_>]) -> Option<KillEvent> {
         let mut kill = KillEvent {
             source,
             index,
@@ -251,7 +267,8 @@ pub fn kill_events(fields: &[FieldRecord]) -> Projection<KillEvent> {
         }
         kill.assisting_players.extend(helpers.into_values());
         Some(kill)
-    })
+    }
+    append_array(result, fields, KILLS, "KillData", read);
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

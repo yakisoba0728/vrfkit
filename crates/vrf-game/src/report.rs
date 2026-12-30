@@ -2,17 +2,23 @@
 
 //! The v1 field order and number spelling are part of the public format.
 //! Only explicitly listed fields can cross this privacy boundary.
+mod atom;
+
 use crate::{
     CustodyInterval, CustodySource, Death, DeathIdentity, DeathRound, KillMatch, KillObservation,
     MatchError, MatchSummary, PlayedRound, Player, RewardEnd, RewardLedger, RewardLife, RoundWin,
     SiteSource, SpikeHolder, Team,
 };
-use std::{
-    fmt::{Display, Write},
-    io,
-};
+use atom::Atom;
+use std::io;
 use vrf_base::json::{Optional as Opt, ascii};
 use vrf_engine::{ReplaySummary, Verdict};
+
+macro_rules! fields {
+    ($out:ident, $($key:ident = $value:expr),+ $(,)?) => {
+        $($out.atom(concat!("\"", stringify!($key), "\": "), $value);)+
+    };
+}
 
 impl MatchSummary {
     /// Redacted gameplay v1 report, including the single final LF. Pass the
@@ -20,12 +26,17 @@ impl MatchSummary {
     pub fn to_json(&self, replay: &ReplaySummary) -> Result<String, MatchError> {
         let rewards = self.rewards.as_ref().ok_or(MatchError::Incomplete)?;
         let ledger = &self.ledger;
-        let mut json = Json::new();
+        let rows = self.rounds.played.len()
+            + self.custody.intervals.len()
+            + ledger.deaths.len()
+            + ledger.observations.len()
+            + rewards.lives.len();
+        let mut json = Json::new(rows);
         json.object(|root| {
-            root.atom("schema_version", 1);
-            root.atom(
-                "replay_build",
-                ascii(&replay.metadata.header.replay_version.branch),
+            fields!(
+                root,
+                schema_version = 1,
+                replay_build = ascii(&replay.metadata.header.replay_version.branch),
             );
             root.section("coverage", |o| coverage(o, self, replay));
             root.section("counts", |o| counts(o, self, rewards));
@@ -40,7 +51,7 @@ impl MatchSummary {
             });
             root.rows("custody", &self.custody.intervals, custody);
             root.rows("awarded", &self.rounds.awarded, |o, award| {
-                o.atom("round_number", award.round_number);
+                fields!(o, round_number = award.round_number);
                 winner(o, Some(award));
             });
             root.rows("deaths", &ledger.deaths, death);
@@ -70,17 +81,18 @@ struct Json {
 }
 
 impl Json {
-    fn new() -> Self {
+    fn new(rows: usize) -> Self {
+        // Reserve a bounded estimate for the fixed keys and indentation.
+        // Actual string and number lengths remain unconstrained.
         Self {
-            text: String::with_capacity(4096),
+            text: String::with_capacity(4096 + rows.min(2048) * 640),
             depth: 0,
         }
     }
     fn newline(&mut self) {
-        self.text.push('\n');
-        for _ in 0..self.depth {
-            self.text.push_str("  ");
-        }
+        // The deepest v1 values are death identities and reward words.
+        const PREFIX: [&str; 5] = ["\n", "\n  ", "\n    ", "\n      ", "\n        "];
+        self.text.push_str(PREFIX[self.depth]);
     }
     fn object(&mut self, fill: impl FnOnce(&mut Self)) {
         self.text.push('{');
@@ -90,18 +102,22 @@ impl Json {
         self.newline();
         self.text.push('}');
     }
-    fn key(&mut self, key: &'static str) {
+    fn before_key(&mut self) {
         if !self.text.ends_with('{') {
             self.text.push(',');
         }
         self.newline();
+    }
+    fn key(&mut self, key: &'static str) {
+        self.before_key();
         self.text.push('"');
         self.text.push_str(key);
         self.text.push_str("\": ");
     }
-    fn atom(&mut self, key: &'static str, value: impl Display) {
-        self.key(key);
-        write!(self.text, "{value}").unwrap();
+    fn atom(&mut self, prefix: &'static str, value: impl Atom) {
+        self.before_key();
+        self.text.push_str(prefix);
+        value.append(&mut self.text);
     }
     fn section(&mut self, key: &'static str, fill: impl FnOnce(&mut Self)) {
         self.key(key);
@@ -139,15 +155,9 @@ impl Json {
     ) {
         self.array(key, items, |out, item| out.object(|o| render(o, item)));
     }
-    fn list<T: Display>(&mut self, key: &'static str, items: impl IntoIterator<Item = T>) {
-        self.array(key, items, |out, item| write!(out.text, "{item}").unwrap());
+    fn list<T: Atom>(&mut self, key: &'static str, items: impl IntoIterator<Item = T>) {
+        self.array(key, items, |out, item| item.append(&mut out.text));
     }
-}
-
-macro_rules! fields {
-    ($out:ident, $($key:ident = $value:expr),+ $(,)?) => {
-        $($out.atom(stringify!($key), $value);)+
-    };
 }
 
 fn coverage(out: &mut Json, game: &MatchSummary, summary: &ReplaySummary) {
@@ -223,7 +233,7 @@ fn player(out: &mut Json, p: &Player) {
         red_reports = p.reports_for(Team::Red),
         character_net_guid = Opt(p.character_net_guid()),
     );
-    out.list("character_net_guids", &p.character_net_guids);
+    out.list("character_net_guids", p.character_net_guids.iter().copied());
 }
 
 fn winner(out: &mut Json, win: Option<&RoundWin>) {

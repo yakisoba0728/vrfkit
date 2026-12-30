@@ -44,7 +44,7 @@ impl Builder {
                     self.legacy = window::legacy(branch);
                 }
                 ReplayEvent::ContainerEvent(c) => self.native(c)?,
-                ReplayEvent::Records(rows) => self.packet(*rows)?,
+                ReplayEvent::Records(rows) => self.packet(rows)?,
                 _ => {}
             }
             Ok(())
@@ -79,7 +79,7 @@ impl Builder {
         Ok(())
     }
 
-    fn packet(&mut self, rows: ReplayRecords<'_>) -> Result<()> {
+    fn packet(&mut self, rows: &ReplayRecords<'_>) -> Result<()> {
         let layout = self.layout.ok_or(Error::Incomplete)?;
         if !rows.wire_routes.contains(Route::MultiContents) {
             return Err(Error::Incomplete);
@@ -88,35 +88,40 @@ impl Builder {
             .wire_values
             .ok_or(Error::Incomplete)?
             .iter()
-            .filter(|o| o.route == Route::MultiContents)
-            .peekable();
+            .filter(|o| o.route == Route::MultiContents);
+        let mut next = updates.next();
         for input in window::inputs(rows.fields, self.fields) {
             match input? {
-                window::Input::Cast(start, block) => self.cast(rows, start, block)?,
+                window::Input::Cast(start, block) => self.cast(*rows, start, block)?,
                 window::Input::Other(index, field) => {
                     let actors = self.health.actors();
                     self.accounts.observe(field, index, rows.schema, actors)?;
                     if let Some(ev) =
                         self.health
-                            .supporting(field, rows.schema, index, sources::additional)
+                            .ownership(field, rows.schema, index, sources::additional)
                     {
                         ev.value.ok_or(Error::Actor)?;
                         self.extra.push(ev);
                     }
                     let contents =
-                        updates.next_if(|o| o.fields.start as u64 == index - self.fields);
+                        if next.is_some_and(|o| o.fields.start as u64 == index - self.fields) {
+                            std::mem::replace(&mut next, updates.next())
+                        } else {
+                            None
+                        };
                     self.loadout
                         .observe(field, index, rows.schema, actors, layout, contents)?;
                 }
             }
         }
-        if updates.next().is_some() {
+        if next.is_some() {
             return Err(Error::Inventory);
         }
         self.fields += rows.fields.len() as u64;
         Ok(())
     }
 
+    #[inline(never)]
     fn cast(&mut self, packet: ReplayRecords<'_>, start: u64, block: &[FieldRecord]) -> Result<()> {
         let mut update = Update::new(start, block)?;
         let previous = self.history.previous(&update)?;

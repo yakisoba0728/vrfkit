@@ -261,7 +261,7 @@ impl Builder {
             }
         }
         for (i, row) in batch.fields.iter().enumerate() {
-            let evidence = self.abilities.health.supporting(
+            let evidence = self.abilities.health.ownership(
                 row,
                 batch.schema,
                 start + i as u64,

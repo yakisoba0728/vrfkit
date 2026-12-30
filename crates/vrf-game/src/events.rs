@@ -250,11 +250,11 @@ pub(crate) fn project_native<'a>(
         },
         _ => unreachable!(),
     };
-    let name = input
-        .read_terminated_fstring(MAX_ARCHIVE_FSTRING_BYTES)
-        .map_err(|_| PayloadLayout)?;
+    if !group_name(&mut input, suffix, true) {
+        return Err(PayloadLayout);
+    }
     let seconds = input.read_f32().map_err(|_| PayloadLayout)?;
-    if !input.at_end() || name.strip_prefix("EReplayEventGroup::") != Some(suffix) {
+    if !input.at_end() {
         return Err(PayloadLayout);
     }
     if !seconds.is_finite() || (1000.0 * f64::from(seconds) - f64::from(event.time1)).abs() > 1.001
@@ -264,7 +264,8 @@ pub(crate) fn project_native<'a>(
     if strict {
         match kind {
             GameplayKind::SwitchTeams { completed_round }
-                if completed_round.to_string() != event.metadata =>
+                if !matches!(event.metadata.as_bytes(), b"0" | [b'1'..=b'9', ..])
+                    || event.metadata.parse::<u32>() != Ok(completed_round) =>
             {
                 return Err(ActivityWord);
             }
@@ -295,9 +296,23 @@ pub(crate) fn project_native<'a>(
 pub fn round_phase_event(
     row: &FieldRecord,
 ) -> Result<Option<GameplayObservation<'_>>, GameplayError> {
+    Ok(phase(row)?.map(|phase| GameplayObservation {
+        kind: GameplayKind::RoundPhaseObserved(phase),
+        source: GameplaySource::MainField(row),
+    }))
+}
+
+// Streaming needs only the byte and clock. Keep the name check at the
+// scan site, without building borrowed evidence for unrelated fields.
+#[inline]
+pub(crate) fn phase(row: &FieldRecord) -> Result<Option<RoundPhase>, GameplayError> {
     if row.field_name.as_deref() != Some("MulticastSetPhase.NewPhase") {
         return Ok(None);
     }
+    decode_phase(row).map(Some)
+}
+
+pub(crate) fn decode_phase(row: &FieldRecord) -> Result<RoundPhase, GameplayError> {
     if !matches!(row.group_path.as_ref(), STATE_RPC | SWIFT_RPC)
         || row.object_net_guid.is_some()
         || row.compatible_checksum != Some(3_954_716_686)
@@ -311,10 +326,36 @@ pub fn round_phase_event(
     if row.bit_count != 8 || row.raw_bits.as_deref() != Some(&[value][..]) {
         return Err(GameplayError::PhaseRawValue);
     }
-    Ok(Some(GameplayObservation {
-        kind: GameplayKind::RoundPhaseObserved(RoundPhase::from_wire(value)),
-        source: GameplaySource::MainField(row),
-    }))
+    Ok(RoundPhase::from_wire(value))
+}
+
+// All supported names are ASCII. Compare the entire declared FString in
+// place, including the high bytes of a wide string and the optional NUL
+// permitted by the weaker conflicting-group probe.
+fn group_name(input: &mut Cursor<'_>, suffix: &str, require_nul: bool) -> bool {
+    const PREFIX: &str = "EReplayEventGroup::";
+    let Ok(length) = input.read_i32() else {
+        return false;
+    };
+    let units = length.unsigned_abs() as usize;
+    let expected = PREFIX.len() + suffix.len();
+    let nul = units == expected + 1;
+    if !nul && (require_nul || units != expected) {
+        return false;
+    }
+    let size = units as u64 * if length < 0 { 2 } else { 1 };
+    if size > MAX_ARCHIVE_FSTRING_BYTES as u64 {
+        return false;
+    }
+    let Some(bytes) = input.take(size * 8).ok().and_then(|span| span.as_bytes()) else {
+        return false;
+    };
+    let name = PREFIX.bytes().chain(suffix.bytes()).chain(nul.then_some(0));
+    if length < 0 {
+        bytes.chunks_exact(2).eq(name.map(|b| [b, 0]))
+    } else {
+        bytes.iter().copied().eq(name)
+    }
 }
 
 /// Detect a payload under a conflicting group. This checks only the layout
@@ -328,10 +369,5 @@ pub(crate) fn payload_named(bytes: &[u8], words: usize, suffix: &str) -> bool {
         return false;
     };
     let mut cursor = Cursor::new(tail);
-    let Ok(name) = cursor.read_fstring(MAX_ARCHIVE_FSTRING_BYTES) else {
-        return false;
-    };
-    name.strip_prefix("EReplayEventGroup::") == Some(suffix)
-        && cursor.read_f32().is_ok()
-        && cursor.at_end()
+    group_name(&mut cursor, suffix, false) && cursor.read_f32().is_ok() && cursor.at_end()
 }

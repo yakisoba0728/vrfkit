@@ -219,3 +219,43 @@ fn many_stream_observations_have_fixed_storage_and_no_source_strings() {
         (4096, 4096, 4096)
     );
 }
+
+#[test]
+fn switch_metadata_must_be_the_exact_unsigned_decimal_word() {
+    for n in [0, 1, 100, u32::MAX] {
+        inspect(&Native::SwitchTeams(n).at(0), |chunk| {
+            chunk.metadata = n.to_string();
+            let projected = native_event_with_activity(chunk).unwrap().unwrap();
+            assert_eq!(projected.kind, Kind::SwitchTeams { completed_round: n });
+            for text in [
+                format!("+{n}"),
+                format!("0{n}"),
+                format!("{n} "),
+                String::new(),
+            ] {
+                chunk.metadata = text;
+                assert_eq!(
+                    native_event_with_activity(chunk).unwrap_err(),
+                    Error::ActivityWord
+                );
+            }
+        });
+    }
+}
+
+#[test]
+fn a_wide_event_name_must_match_both_bytes_of_every_unit() {
+    let mut event = Native::RoundStarted(1).at(0);
+    let mut payload = event.payload[..8].to_vec();
+    let name = "EReplayEventGroup::RoundStart\0";
+    payload.extend_from_slice(&(-(name.len() as i32)).to_le_bytes());
+    payload.extend(name.encode_utf16().flat_map(u16::to_le_bytes));
+    payload.extend_from_slice(&0f32.to_le_bytes());
+    for index in [13, payload.len() - 5, payload.len() - 6] {
+        event.payload.clone_from(&payload);
+        event.payload[index] = 1;
+        inspect(&event, |chunk| {
+            assert_eq!(native_event(chunk).unwrap_err(), Error::PayloadLayout);
+        });
+    }
+}

@@ -4,6 +4,7 @@
 //! pair (time, packet) breaks ties between writes, while a time tied with
 //! the event itself is always an unresolved boundary.
 use crate::{ActorReference, MatchError, identity::checked_guid};
+use smallvec::SmallVec;
 use std::{collections::BTreeMap, sync::Arc};
 use vrf_records::{ActorRecord, FieldRecord, FxHashMap};
 
@@ -109,7 +110,7 @@ struct Pawn {
 struct Sample {
     state: Option<u32>,
     conflict: bool,
-    rows: Vec<u64>,
+    rows: SmallVec<[u64; 1]>,
     frozen: Option<Arc<[u64]>>,
 }
 
@@ -154,7 +155,7 @@ impl Links {
             .or_insert_with(|| Sample {
                 state,
                 conflict: false,
-                rows: Vec::new(),
+                rows: SmallVec::new(),
                 frozen: None,
             });
         slot.conflict |= state != slot.state;
@@ -292,7 +293,7 @@ impl Links {
         id.mapping_packet_id = Some(packet);
         id.mapping_field_rows = sample
             .frozen
-            .get_or_insert_with(|| std::mem::take(&mut sample.rows).into())
+            .get_or_insert_with(|| Arc::from(std::mem::take(&mut sample.rows).as_slice()))
             .clone();
         match sample.state {
             None => UntypedPlayerState,

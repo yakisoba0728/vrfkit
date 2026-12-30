@@ -10,7 +10,7 @@ use crate::{
 };
 use MatchError::Custody as Invalid;
 use std::{collections::BTreeMap, sync::Arc};
-use vrf_records::FieldRecord;
+use vrf_records::{FieldRecord, FxHashMap};
 
 pub(crate) const EQUIPPABLE: &str = "/Game/Equippables/Bomb/BombEquippable.BombEquippable_C";
 pub(crate) const GROUND: &str =
@@ -159,6 +159,27 @@ struct At {
     row: u64,
 }
 
+// A selection is always a field write. Keep its rank implicit until a
+// selected Spike (or its successor) needs an interval boundary.
+#[derive(Clone, Copy, PartialOrd, Ord, PartialEq, Eq)]
+struct Selection {
+    time: u32,
+    packet: u32,
+    row: u64,
+    item: u32,
+}
+
+impl Selection {
+    fn at(&self) -> At {
+        At {
+            time: self.time,
+            packet: self.packet,
+            row: self.row,
+            rank: 1,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Change {
     at: At,
@@ -184,7 +205,7 @@ pub(crate) struct Possession {
     pub fold_wakes: bool,
     owners: BTreeMap<u32, Vec<Change>>,
     instigators: BTreeMap<u32, Vec<Change>>,
-    selections: BTreeMap<u32, Vec<(At, u32)>>,
+    selections: FxHashMap<u32, Vec<Selection>>,
 }
 
 impl Possession {
@@ -219,10 +240,12 @@ impl Possession {
                 {
                     return Err(Invalid);
                 }
-                self.selections
-                    .entry(id)
-                    .or_default()
-                    .push((at, reference(row)?));
+                self.selections.entry(id).or_default().push(Selection {
+                    time: at.time,
+                    packet: at.packet,
+                    row: ordinal,
+                    item: reference(row)?,
+                });
                 return Ok(());
             }
             _ => return Ok(()),
@@ -248,7 +271,7 @@ impl Possession {
         if self.owners.is_empty() {
             return Ok(result);
         }
-        let mut relevant = BTreeMap::<u32, Actor>::new();
+        let mut relevant = FxHashMap::<u32, Actor>::default();
         for (&bomb, changes) in &self.owners {
             relevant.entry(bomb).or_default();
             for change in changes {
@@ -267,14 +290,14 @@ impl Possession {
         for (&id, actor) in &mut relevant {
             actor.merge(instigators.remove(&id))?;
         }
-        let mut selected = BTreeMap::<_, Vec<Equip>>::new();
+        let mut selected = FxHashMap::<_, Vec<Equip>>::default();
         for (id, mut writes) in self.selections {
-            writes.sort_unstable_by_key(|w| w.0);
-            for (i, &(at, item)) in writes.iter().enumerate() {
-                if self.owners.contains_key(&item) {
-                    selected.entry((item, id)).or_default().push(Equip {
-                        at,
-                        until: writes.get(i + 1).map(|w| w.0),
+            writes.sort_unstable();
+            for (i, write) in writes.iter().enumerate() {
+                if self.owners.contains_key(&write.item) {
+                    selected.entry((write.item, id)).or_default().push(Equip {
+                        at: write.at(),
+                        until: writes.get(i + 1).map(Selection::at),
                     });
                     result.inventory_writes += 1;
                 }

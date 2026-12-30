@@ -51,6 +51,7 @@ impl Builder {
         Ok(())
     }
 
+    #[inline]
     fn field(&mut self, schema: PacketSchema<'_>, f: &FieldRecord, row: u64) -> Result<(), Error> {
         let state = f.actor_net_guid;
         if let Some(e) = Evidence::binding(&self.stream.actors, self.layout.spawn, f, schema, row) {
@@ -73,7 +74,7 @@ impl Builder {
         }
         let name = f.field_name.as_deref().unwrap_or_default();
         let path = f.group_path.as_ref();
-        let function = matches!(path, STATE_RPC | SWIFT_RPC) && f.handle == self.layout.reset;
+        let function = f.handle == self.layout.reset && matches!(path, STATE_RPC | SWIFT_RPC);
         let crc = Some(3_160_740_819);
         if name == TARGET
             || function
@@ -105,6 +106,7 @@ impl Builder {
         Ok(())
     }
 
+    #[inline(never)]
     fn property(
         &mut self,
         schema: PacketSchema<'_>,
