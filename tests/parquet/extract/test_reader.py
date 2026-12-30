@@ -12,7 +12,7 @@ import pyarrow.parquet as pq
 from tests.support.evidence import export, field, write
 from vrfkit_tools.core.columnar import batch_records, column_values
 from vrfkit_tools.parquet import Export, discover_exports, match_labels, read_declarations, rows
-from vrfkit_tools.parquet import _io
+from vrfkit_tools.parquet import _io, reader
 from vrfkit_tools.parquet._io import loads, staging
 from vrfkit_tools.parquet.reader import FieldScan, batch_records as field_records, write_table
 from vrfkit_tools.parquet.registry import scoped_guids
@@ -170,13 +170,94 @@ class ReaderTests(unittest.TestCase):
         later = scan.defer(["B"])
         primary = scan.fields(["A"])
         next(primary)
+        self.assertTrue(later.buffered)
         primary.close()
+        self.assertFalse(later.buffered)
         with self.assertRaisesRegex(InputError, "incomplete"):
             list(later)
         with self.assertRaises(InputError):
             scan.defer(["A"])
         with self.assertRaises(InputError):
             list(scan.fields(["B"]))
+
+    def test_failed_selection_releases_all_incomplete_projections(self):
+        source = Export.open(export(self.root, fields=[field("A"), field("B")]))
+        scan = FieldScan(source)
+        first = scan.defer(["A"])
+        second = scan.defer(["B"])
+
+        def invalid(batch):
+            self.assertTrue(first.buffered and second.buffered)
+            return pa.array([True])
+
+        scan.defer(mask=invalid)
+        with self.assertRaisesRegex(InputError, "selection"):
+            list(scan.fields(["B"]))
+        for handle in (first, second):
+            self.assertFalse(handle.buffered)
+            with self.assertRaisesRegex(InputError, "incomplete"):
+                list(handle)
+
+    def test_deferred_close_or_failure_discards_only_the_consumed_buffer(self):
+        source = Export.open(export(self.root, fields=[field("A", i) for i in range(5)]))
+        scan = FieldScan(source)
+        early, failed, complete = [scan.defer(["A"], columns=["time_ms"]) for _ in range(3)]
+        with patch.object(reader, "FIELD_BATCH_ROWS", 2):
+            self.assertEqual(list(scan.fields(["absent"])), [])
+        self.assertEqual(len(early.buffered), 3)
+        iterator = iter(early)
+        self.assertEqual(next(iterator), (0, {"time_ms": 0}))
+        with self.assertRaisesRegex(InputError, "consumed"):
+            list(early)
+        self.assertEqual(len(early.buffered), 2)
+        iterator.close()
+        self.assertFalse(early.buffered)
+        with self.assertRaisesRegex(InputError, "selection"):
+            list(failed.where(lambda batch: pa.array([True])))
+        self.assertFalse(failed.buffered)
+        self.assertEqual(list(complete), [(i, {"time_ms": i}) for i in range(5)])
+        for handle in (early, failed, complete):
+            with self.assertRaisesRegex(InputError, "consumed"):
+                list(handle)
+
+    def test_deferred_projection_precedes_conversion_and_preserves_nullable_wide_values(self):
+        source = Export.open(export(self.root, fields=[
+            field("A", 0, value=2**63 - 1), field("B", 1, value=-1), field(None, 2),
+            field("A", 3), field("A", 4, value=2**53 + 1), field("B", 5, value=-1),
+        ]))
+        columns = ("value_i64", "time_ms")
+
+        def select(batch):
+            self.assertEqual(tuple(batch.schema.names), FIELDS)
+            return pa.compute.equal(batch["field_name"], "A")
+
+        def refine(batch):
+            self.assertEqual(tuple(batch.schema.names), columns)
+            self.assertNotIn(-1, batch["value_i64"].to_pylist())
+            return pa.array([True] * len(batch))
+
+        expected = [(0, {"value_i64": 2**63 - 1, "time_ms": 0}), (3, {"value_i64": None, "time_ms": 3}),
+                    (4, {"value_i64": 2**53 + 1, "time_ms": 4})]
+        for budget in (0, FieldScan.BUFFER_BYTES):
+            with self.subTest(budget=budget), patch.object(FieldScan, "BUFFER_BYTES", budget), \
+                    patch.object(reader, "FIELD_BATCH_ROWS", 3):
+                scan = FieldScan(source)
+                later = scan.defer(mask=select, columns=columns)
+                self.assertEqual(list(scan.fields(["absent"])), [])
+                with patch.object(reader, "batch_records", wraps=field_records) as converted:
+                    self.assertEqual(list(later.where(refine)), expected)
+                self.assertEqual([tuple(c.args[0].schema.names) for c in converted.call_args_list], [columns] * 2)
+
+    def test_reread_still_requires_unused_field_columns(self):
+        source = Export.open(export(self.root, fields=[field("A")]))
+        with patch.object(FieldScan, "BUFFER_BYTES", 0):
+            scan = FieldScan(source)
+            later = scan.defer(["A"], columns=["time_ms"])
+            self.assertEqual(list(scan.fields(["absent"])), [])
+        path = source.table("fields")
+        pq.write_table(pq.read_table(path).drop(["raw_bits"]), path)
+        with self.assertRaisesRegex(InputError, "raw_bits"):
+            list(later)
 
     def test_dictionary_selection_preserves_nulls_offsets_and_integer_precision(self):
         words = pa.array(["unused", "b", None, "a", "b"])

@@ -17,6 +17,7 @@ from ._io import ManifestReader, PathArg, check_cancel, check_path, exists, requ
 Numbered = tuple[int, dict]
 Selector = Callable[[Any], Any]
 TEXT_FIELDS = ("field_name", "group_path", "value_str", "checkpoint_id")
+FIELD_BATCH_ROWS = 65536
 
 
 def require_projection(source, columns: Sequence[str]) -> None:
@@ -168,6 +169,11 @@ def rows(path: PathArg, columns: Sequence[str] | None = None, *, required: Seque
     Missing optional names stay absent in the result. The source always closes
     on iterator exhaustion or cancellation, including a failed mask.
     """
+    return _rows(path, columns, required=required, select=select, text=text, batch_size=batch_size, window=window)
+
+
+def _rows(path, columns, *, required, select, text, batch_size, window=None, result_columns=None):
+    """Apply the selector to the full input projection before narrowing returned rows."""
     import pyarrow.compute as pc
 
     if type(batch_size) is not int or batch_size < 1:
@@ -205,6 +211,8 @@ def rows(path: PathArg, columns: Sequence[str] | None = None, *, required: Seque
             if indices is None:
                 yield from enumerate(batch_records(batch), start=base)
             elif len(indices):
+                if result_columns is not None:
+                    batch = batch.select(result_columns)
                 yield from _numbered(base, indices, batch.take(indices))
             base += len(batch)
 
@@ -268,7 +276,7 @@ class Export:
             columns = CP_FIELDS if checkpoint else FIELDS
         return self.records("checkpoint_fields" if checkpoint else "fields", columns,
                             required=required, select=_field_mask(names, prefixes, groups, mask),
-                            text=TEXT_FIELDS, batch_size=65536)
+                            text=TEXT_FIELDS, batch_size=FIELD_BATCH_ROWS)
 
     def events(self, groups: Collection[str] = (), columns=None, *, required=None) -> Iterator[Numbered]:
         return self.records("events", columns, required=required, text=("group", "payload_name"),
@@ -338,10 +346,14 @@ class _DeferredFields:
         indices = pc.indices_nonzero(_mask(batch, self.select))
         if not len(indices):
             return
+        self.remaining -= indices.nbytes
+        if self.remaining < 0:
+            self.buffered.clear()
+            return
         if self.columns is not None:
             batch = batch.select(self.columns)
         hits = _compact(batch.take(indices))
-        self.remaining -= indices.nbytes + hits.get_total_buffer_size()
+        self.remaining -= hits.get_total_buffer_size()
         if self.remaining < 0:
             self.buffered.clear()
         else:
@@ -357,34 +369,38 @@ class _DeferredFields:
             raise InputError("incomplete or consumed field scan")
         self.consumed = True
         if self.remaining < 0:
-            def both(batch):
-                selected = _mask(batch, self.select)
-                if refine is None:
-                    return selected
-                # Apply the delayed predicate to the same projected candidates
-                # in both paths, even when an unrelated row is malformed.
-                hits = batch.filter(selected)
-                if not len(hits):
-                    return selected
-                if self.columns is not None:
-                    hits = hits.select(self.columns)
-                return pc.replace_with_mask(selected, selected, _mask(hits, refine))
+            yield from self._reread(refine)
+            return
+        try:
+            while self.buffered:
+                check_cancel()
+                base, indices, hits = self.buffered.popleft()
+                if refine is not None:
+                    keep = pc.indices_nonzero(_mask(hits, refine))
+                    if not len(keep):
+                        continue
+                    indices, hits = indices.take(keep), hits.take(keep)
+                yield from _numbered(base, indices, hits)
+        finally:
+            self.buffered.clear()
 
-            rows = self.scan.source.fields(mask=both)
-            if self.columns is None:
-                yield from rows
-            else:
-                for i, row in rows:
-                    yield i, {key: row[key] for key in self.columns}
-        while self.buffered:
-            check_cancel()
-            base, indices, hits = self.buffered.popleft()
-            if refine is not None:
-                keep = pc.indices_nonzero(_mask(hits, refine))
-                if not len(keep):
-                    continue
-                indices, hits = indices.take(keep), hits.take(keep)
-            yield from _numbered(base, indices, hits)
+    def _reread(self, refine):
+        import pyarrow.compute as pc
+
+        def both(batch):
+            selected = _mask(batch, self.select)
+            if refine is None:
+                return selected
+            # Refine only candidates, with exactly the columns seen in memory.
+            if self.columns is not None:
+                batch = batch.select(self.columns)
+            hits = batch.filter(selected)
+            if not len(hits):
+                return selected
+            return pc.replace_with_mask(selected, selected, _mask(hits, refine))
+
+        return _rows(self.scan.source.table("fields"), FIELDS, required=None, select=both,
+                     text=TEXT_FIELDS, batch_size=FIELD_BATCH_ROWS, result_columns=self.columns)
 
 
 class FieldScan:
@@ -418,9 +434,6 @@ class FieldScan:
         if self._started:
             raise InputError("field scan already started")
         self._started = True
-        select = _field_mask(names, prefixes, groups, mask)
-        if select is None:
-            raise InputError("missing primary field selection")
         base = 0
 
         def choose(batch):
@@ -432,9 +445,15 @@ class FieldScan:
             return selected
 
         try:
+            select = _field_mask(names, prefixes, groups, mask)
+            if select is None:
+                raise InputError("missing primary field selection")
             yield from self.source.fields(mask=choose)
             self._complete = True
         finally:
+            if not self._complete:
+                for projection in self._pending:
+                    projection.buffered.clear()
             self._pending.clear()
 
 

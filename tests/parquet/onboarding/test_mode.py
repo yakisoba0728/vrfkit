@@ -17,6 +17,7 @@ import pyarrow.parquet as pq
 from vrfkit_tools import cli, ops
 from vrfkit_tools.core import mode_fields as mf
 from vrfkit_tools.core.builds import CNC, INVENTORY, TEAM_STATE
+from vrfkit_tools.core.declarations import checkpoint_groups
 from vrfkit_tools.core.mode_evidence import PACKAGE, STATE
 from vrfkit_tools.core.privacy import RELEASE_PREFIX
 
@@ -201,6 +202,10 @@ class Observed(unittest.TestCase):
         self.data.emit(1)
         self.assertEqual(self.inspect()["mode"], "Swiftplay")
         self.change("checkpoint_export_fields", 1, path_name_index=80)
+        issues = set()
+        retained = list(checkpoint_groups(self.root, issues, labels={}, paths=mf.PATHS))
+        self.assertEqual([group.path for group in retained], [self.data.state])
+        self.assertEqual(issues, {"checkpoint_index_conflict"})
         with self.assertRaisesRegex(ops.Refusal, "declaration"):
             self.inspect()
 

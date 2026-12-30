@@ -104,6 +104,7 @@ def check_scope(path: Path, *, saved: bool) -> set[str]:
 def checkpoint_groups(
     directory: Path, issues: set[str], *, labels: dict[int, str] | None = None, paths: set[str] | None = None
 ) -> Iterator[Group]:
+    """Validate every physical parent join, even for groups excluded by the path filter."""
     left = directory / "checkpoint_export_groups.parquet"
     right = directory / "checkpoint_export_fields.parquet"
     left_keys = ("checkpoint_index", "ordinal", "group_path", "checkpoint_id", "declared_slots", "path_name_index")
