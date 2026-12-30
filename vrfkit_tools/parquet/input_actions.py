@@ -155,9 +155,9 @@ class Inputs:
                     data_parameter=_identity(data), player_id=number, association=link,
                     input=action, slot_observation=slot, status=status)
 
-    def records(self):
+    def records(self, selected=None):
         pending = None
-        for ordinal, row in self.source.fields(NAMES):
+        for ordinal, row in self.source.fields(NAMES) if selected is None else selected:
             name, path = row["field_name"], row["group_path"]
             if pending is not None:
                 first, pending = pending, None

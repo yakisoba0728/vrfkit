@@ -10,10 +10,13 @@ from ..parquet import gun_requests, life_stream, team_state
 from ..parquet.equippable_table import EQUIPPABLE_BY_PATH, FIREARM_CLASSES
 from ..parquet.events import event_rows, round_starts
 from ..parquet.hold_interactions import SPAWN
+from ..parquet.input_actions import NAMES as INPUT_NAMES
+from ..parquet.input_event import BUILDS as INPUT_BUILDS
 from ..parquet.inventory_slots import INVENTORY, SINGLE
 from ..parquet.parameters import split_calls
 from ..parquet.phase_clocks import Timeline
 from ..parquet.player_identity import PLAYER_STATE_GROUPS
+from ..parquet.reader import FieldScan
 from ..parquet.roster import OWNER as INFO, Roster
 from ..parquet.tactical_signals import DIRECT
 from ..wire import WireError, require_u32_keys
@@ -51,20 +54,24 @@ class Index:
         self.positive, self.departures = defaultdict(list), defaultdict(list)
         self.ever = defaultdict(set)
         self.pickups, self.refused = [], []
-        phases, _ = read_main(source, roster)
+        scan = FieldScan(source)
+        groups = [fields.PASSIVE, team_state.TEAM, gun_requests.CACHE]
+        selected = scan.defer(fields.PROBES, groups=groups, prefixes=[fields.PICKUP])
+        life = life_stream.deferred(scan, roster)
+        controls = scan.defer(INPUT_NAMES) if with_inputs and roster.build in INPUT_BUILDS else None
+        phases, _ = read_main(source, roster, scan=scan)
         self.timeline = Timeline(phases, round_starts(event_rows(source)))
-        self._scan(source)
-        for call in life_stream.observed(source, self.roster):
+        self._scan(selected)
+        for call in life:
             if call["function"] == life_stream.RAISE:
                 self.raised[call["target"]["character_net_guid"]].append(call["first_row_ordinal"])
-        self.inputs, self.input_calls = fields.inputs(source, roster) if with_inputs else ((), None)
+        self.inputs, self.input_calls = fields.inputs(source, roster, controls) if controls is not None else ((), None)
         self._slots()
 
-    def _scan(self, source):
+    def _scan(self, selected):
         requests = gun_requests.Ledger(self.roster)
         pickups, orders = [], []
-        groups = [fields.PASSIVE, team_state.TEAM, gun_requests.CACHE]
-        for i, row in source.fields(fields.PROBES, groups=groups, prefixes=[fields.PICKUP]):
+        for i, row in selected:
             group, key = row["group_path"], row["field_name"] or ""
             require_u32_keys(i, row, "fields", "time_ms", "packet_id")
             if group == fields.PASSIVE:
@@ -155,8 +162,10 @@ class Index:
         return one(during(self.seq(actor, key), ms))
 
     def fields(self, keys, actor=None):
-        records = (r for (k, key), writes in self.writes.items() if key in keys and (actor is None or k == actor)
-                   for r in writes)
+        if actor is None:
+            records = (r for (_, key), writes in self.writes.items() if key in keys for r in writes)
+        else:
+            records = (r for key in keys for r in self.seq(actor, key))
         return tuple(sorted(records, key=ROW))
 
     def generation(self, guid):

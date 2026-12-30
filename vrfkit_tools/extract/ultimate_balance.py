@@ -29,7 +29,7 @@ COUNTERS = (
 ).split()
 
 
-def _candidates(source, decoder=None):
+def _candidates(source, decoder=None, *, scan=None):
     routes = state_routes(source.build)
     keys = list(PROPERTIES)
     slots = [routes[key][0] for key in keys]
@@ -40,7 +40,9 @@ def _candidates(source, decoder=None):
         probes.extend([group_slots((), [STATE_SLOT[0]], suffixes=("_PC_C",)),
                        group_slots({g for g, _ in decoder.routes}, {h for _, h in decoder.routes})])
     probes.append(group_slots(PLAYER_STATE_GROUPS, slots))
-    return source.fields(keys, groups=[SCORE], checkpoint=decoder is None, mask=union(*probes))
+    if decoder is None:
+        return source.fields(keys, groups=[SCORE], checkpoint=True, mask=union(*probes))
+    return (scan or source).fields(keys, groups=[SCORE], mask=union(*probes))
 
 
 def _value(roster, ordinal, row, checkpoint):
@@ -79,11 +81,11 @@ def _record(roster, ordinal, row, checkpoint=None):
     return result
 
 
-def read_main(source, roster):
+def read_main(source, roster, *, scan=None):
     phases = phase_clocks.Decoder(roster)
     samples, writes, scores = [], [], {}
     slots = {state_routes(roster.build)[k][0] for k in PROPERTIES}
-    for i, row in _candidates(source, phases):
+    for i, row in _candidates(source, phases, scan=scan):
         group, h, actor = row["group_path"], row["handle"], row["actor_net_guid"]
         if group == SCORE or row["field_name"] in PROPERTIES or group in PLAYER_STATE_GROUPS and h in slots:
             item = _record(roster, i, row)

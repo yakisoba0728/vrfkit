@@ -15,6 +15,7 @@ from ..parquet.export_scan import RELEASE_PREFIX
 from ..parquet.hold_interactions import SPAWN
 from ..parquet.inventory_slots import BUILDS
 from ..parquet.player_identity import GAME
+from ..parquet.reader import FieldScan
 from ..parquet.roster import Roster
 from ..wire import WireError
 from . import ultimate_balance
@@ -245,10 +246,12 @@ def _combat(directory):
 def build(root: Path, *, with_combat=True) -> History:
     export = Export.open(root)
     roster = Roster.read(export)
-    phases, writes = ultimate_balance.read_main(export, roster)
+    scan = FieldScan(export)
+    selected = ultimate_orbs.candidates(scan.defer)
+    phases, writes = ultimate_balance.read_main(export, roster, scan=scan)
     events = event_rows(export)
     starts = round_starts(events)
-    orbs = ultimate_orbs.read(export, roster)
+    orbs = ultimate_orbs.read(export, roster, selected=selected)
     if not starts and (phases or writes or orbs.calls):
         raise WireError("ability_no_round")
     timeline = phase_clocks.Timeline(phases, starts)

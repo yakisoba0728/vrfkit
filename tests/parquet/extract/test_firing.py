@@ -154,11 +154,12 @@ class FiringTests(unittest.TestCase):
         target = root.parent / "published"
         original = firing._inputs
 
-        def after_commands(source, roster, ledger):
+        def after_commands(source, roster, ledger, selected):
             self.assertGreater(ledger.counts["commands"], 0)
             self.assertFalse(any(ledger.streams.values()))
             self.assertFalse(target.exists())
-            return original(source, roster, ledger)
+            with patch.object(Export, "fields", side_effect=AssertionError("unexpected second field scan")):
+                return original(source, roster, ledger, selected)
 
         with patch.object(firing, "_inputs", after_commands):
             write_view(root, view="firing", out=target)

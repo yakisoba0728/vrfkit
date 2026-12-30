@@ -51,10 +51,10 @@ class Combat:
         self.changes = combat_links.Changes(self.counts)
         self.hits, self.complete, self.by_hit = [], [], {}
 
-    def read(self, source, *, events=None, compact=None):
+    def read(self, source, *, events=None, compact=None, scan=None):
         """A compact consumer supplies its own team scan before finalizing the links."""
         self._reject = compact
-        for category, group in groupby(_selected(source, compact is None), key=itemgetter(0)):
+        for category, group in groupby(_selected(scan or source, compact is None), key=itemgetter(0)):
             records = map(itemgetter(1), group)
             if category == "history":
                 for i, row in records:

@@ -266,10 +266,15 @@ class Reader:
                         len(orbs), count, tuple(attempts[RECLAIM]))
 
 
-def read(source: Export, roster: Roster) -> Evidence:
-    reader = Reader(roster)
+def candidates(select):
     probe = group_slots([path + CACHE for path in GAME], [9])
-    selected = source.fields(prefixes=(RPC,), groups=(hold.USER, hold.USABLE), mask=probe)
+    return select(prefixes=(RPC,), groups=(hold.USER, hold.USABLE), mask=probe)
+
+
+def read(source: Export, roster: Roster, *, selected=None) -> Evidence:
+    reader = Reader(roster)
+    if selected is None:
+        selected = candidates(source.fields)
     reader.observe((i, r) for i, r in selected if r["group_path"] != hold.USABLE
                    or r["handle"] in (4, 5, 6) or (r["field_name"] or "").startswith(hold.AUTH)
                    or r["field_name"] == "HighestProgress")

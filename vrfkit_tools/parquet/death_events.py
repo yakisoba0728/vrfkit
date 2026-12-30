@@ -89,12 +89,14 @@ class ActorIdentityIndex:
             self.writes[row["actor_net_guid"]].append(dict(row, source_row=i))
 
     @classmethod
-    def read(cls, export):
+    def read(cls, export, *, mappings=None):
         required = ("time_ms", "packet_id", "actor_net_guid", "event", "class_path")
         actors = export.records("actors", (*required, "channel_index"), required=required)
-        fields = (*ACTOR_COORDINATES, "object_net_guid", "group_path", "field_name", *VALUE_COLUMNS,
-                  "bit_count", "raw_bits")
-        return cls((row for _, row in actors), export.fields(["PlayerState"], columns=fields))
+        if mappings is None:
+            fields = (*ACTOR_COORDINATES, "object_net_guid", "group_path", "field_name", *VALUE_COLUMNS,
+                      "bit_count", "raw_bits")
+            mappings = export.fields(["PlayerState"], columns=fields)
+        return cls((row for _, row in actors), mappings)
 
     def _candidates(self, actor, opened, end):
         rows = []
