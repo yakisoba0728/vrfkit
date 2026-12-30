@@ -14,6 +14,8 @@ from vrfkit_tools.core.columnar import batch_records
 from vrfkit_tools.parquet import Export, discover_exports, match_labels, read_declarations, rows
 from vrfkit_tools.parquet._io import loads, staging
 from vrfkit_tools.parquet.reader import FieldScan, write_table
+from vrfkit_tools.parquet.registry import scoped_guids
+from vrfkit_tools.parquet.replication_schema import checkpoint_groups, selected_declarations
 from vrfkit_tools.wire import InputError
 
 
@@ -165,6 +167,55 @@ class ReaderTests(unittest.TestCase):
         pq.write_table(table.set_column(3, "checkpoint_index", pa.array([0, 0, None])), saved)
         with self.assertRaises(InputError):
             source.registry(checkpoint=True)
+
+    def test_scope_selection_checks_indices_before_filtering_and_keeps_exact_labels(self):
+        source = Export.open(export(self.root))
+        path = source.table("checkpoint_net_guids")
+        data = dict(checkpoint_index=[0, 1, 1], checkpoint_id=["same"] * 3, net_guid=[2, 2, 4],
+                    path=["A", "B", "C"], outer_net_guid=[None, None, 2])
+
+        def read(**changes):
+            table = pa.table(data | changes)
+            pq.write_table(table, path, row_group_size=1)
+            return dict(scoped_guids(source, {1: "same"}, wanted={1, 2}))
+
+        expected = {1: {2: ("B", None), 4: ("C", 2)}, 2: {}}
+        self.assertEqual(read(), expected)
+        self.assertEqual(read(net_guid=[-1, 2, 4]), expected)
+        for change in (dict(checkpoint_index=[None, 1, 1]), dict(checkpoint_index=[-1, 1, 1]),
+                       dict(checkpoint_id=["same", "same", "new"]), dict(net_guid=[2, 2, 2]),
+                       dict(outer_net_guid=[None, -1, 2]), dict(net_guid=[2, 2, None])):
+            with self.subTest(change=change), self.assertRaises(InputError):
+                read(**change)
+
+    def test_older_checkpoint_layouts_keep_optional_columns_distinct_from_corruption(self):
+        source = Export.open(export(self.root))
+        key = dict(checkpoint_index=[0], checkpoint_id=["one"], path_name_index=[5])
+        groups = key | dict(group_path=["/Test"], declared_slots=[3])
+        members = key | dict(handle=[1], rendered_name=["X"], compatible_checksum=[2])
+        group_path = source.table("checkpoint_export_groups")
+        member_path = source.table("checkpoint_export_fields")
+        pq.write_table(pa.table(groups), group_path)
+        pq.write_table(pa.table(members), member_path)
+        with self.assertRaises(InputError):
+            list(selected_declarations(source, {"/Test"}))
+        self.assertEqual(list(selected_declarations(source, {"/Test"}, optional_ordinal=True)),
+                         [(0, "/Test", 3, [(1, "X", 2)])])
+        for change in (dict(slot=[0]), dict(slot=[None]), dict(handle=[3]), dict(compatible_checksum=[True]),
+                       dict(checkpoint_id=["wrong"]), dict(rendered_name=[None]), dict(path_name_index=[-1])):
+            pq.write_table(pa.table(members | change), member_path)
+            with self.subTest(change=change), self.assertRaises(InputError):
+                list(selected_declarations(source, {"/Test"}, optional_ordinal=True))
+        pq.write_table(pa.table(groups | dict(ordinal=[0])), group_path)
+        del members["compatible_checksum"]
+        pq.write_table(pa.table(members | dict(group_ordinal=[0])), member_path)
+        self.assertEqual(list(checkpoint_groups(source, allow_missing_checksum=True)),
+                         [(0, "/Test", 3, [(1, "X", None)])])
+        with self.assertRaises(InputError):
+            list(checkpoint_groups(source))
+        pq.write_table(pa.table(members | dict(group_ordinal=[0], compatible_checksum=[None])), member_path)
+        with self.assertRaises(InputError):
+            list(checkpoint_groups(source, allow_missing_checksum=True))
 
     def test_same_checkpoint_label_never_merges_indices(self):
         export(self.root)

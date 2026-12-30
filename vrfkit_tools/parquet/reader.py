@@ -248,27 +248,15 @@ class Export:
                             select=match_labels("group", groups) if groups else None)
 
     def registry(self, *, checkpoint: bool = False) -> dict:
-        table = "checkpoint_net_guids" if checkpoint else "net_guids"
-        required = ("net_guid", "path", "outer_net_guid")
-        if checkpoint:
-            required = ("checkpoint_index", *required)
+        from .registry import guid_batches
+
         result = {}
-        with projected_file(self.table(table), required, text_columns=("path",)) as source:
-            for batch in source.iter_batches(columns=required, use_threads=False):
-                check_cancel()
-                ids = u32_column(batch, "net_guid", source=table).to_numpy().tolist()
-                if checkpoint:
-                    scopes = u32_column(batch, "checkpoint_index", source=table)
-                    ids = zip(scopes.to_numpy().tolist(), ids, strict=True)
-                outers = batch["outer_net_guid"]
-                if outers.null_count != len(batch):
-                    outers = u32_column(batch, "outer_net_guid", source=table, nullable=True)
-                values = zip(column_values(batch["path"]), column_values(outers), strict=True)
-                # Every key must be unique, even across batches and row groups.
-                expected = len(result) + len(batch)
-                result.update(zip(ids, values, strict=True))
-                if len(result) != expected:
-                    raise InputError("duplicate NetGUID")
+        for scopes, ids, values in guid_batches(self, checkpoint=checkpoint):
+            keys = zip(scopes, ids, strict=True) if checkpoint else ids
+            expected = len(result) + len(ids)
+            result.update(zip(keys, values, strict=True))
+            if len(result) != expected:
+                raise InputError("duplicate NetGUID")
         return result
 
     def names(self, *, actors=False, predicate: Callable[[str], bool] | None = None,

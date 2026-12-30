@@ -9,6 +9,7 @@ from pathlib import Path
 
 from ..wire import ACTOR_COORDINATES, InputError, is_u32, require_u32_keys
 from .reader import Export, match_labels, projected_file, u32_column
+from .registry import scoped_guids
 from .replication_schema import snapshot_index
 
 ACTORS = (*ACTOR_COORDINATES, "event", "class_path")
@@ -215,26 +216,20 @@ def checkpoint_registries(export, scopes, *, include_static=False, labels=None):
     if not all(map(is_u32, wanted)):
         raise InputError("invalid checkpoint scope")
     actors = {k: Actors(include_static=include_static) for k in wanted}
-    guids = {k: {} for k in wanted}
+    guids = {}
     labels = {} if labels is None else labels
     if wanted:
         source = Export(Path(export), {})
-        for table in ("checkpoint_actors", "checkpoint_net_guids"):
-            for i, row in source.records(table, text=("class_path", "path", "event", "checkpoint_id")):
-                require_u32_keys(i, row, table, "checkpoint_index")
-                key = row["checkpoint_index"]
-                if key not in wanted:
-                    continue
-                if "checkpoint_id" in row:
-                    snapshot_index(row, labels)
-                if table.endswith("_actors"):
-                    actors[key].add(i, row)
-                else:
-                    require_u32_keys(i, row, table, "net_guid")
-                    guid, outer = row["net_guid"], row["outer_net_guid"]
-                    if guid in guids[key] or (outer is not None and not is_u32(outer)):
-                        raise InputError("ambiguous or invalid checkpoint NetGUID")
-                    guids[key][guid] = row["path"], outer
+        table = "checkpoint_actors"
+        for i, row in source.records(table, text=("class_path", "path", "event", "checkpoint_id")):
+            require_u32_keys(i, row, table, "checkpoint_index")
+            key = row["checkpoint_index"]
+            if key not in wanted:
+                continue
+            if "checkpoint_id" in row:
+                snapshot_index(row, labels)
+            actors[key].add(i, row)
+        guids = dict(scoped_guids(source, labels, wanted=wanted))
     return guids, actors
 
 
