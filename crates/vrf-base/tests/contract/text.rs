@@ -19,6 +19,18 @@ fn check(raw: i32, body: &[u8], cap: i64, strict: bool, expected: Result<&str, F
             (read.read_fstring(cap), validate.validate_fstring(cap))
         };
         assert_eq!(text.as_deref(), expected.as_deref());
+        if !strict {
+            let mut cursor = span.cursor();
+            let value = cursor.read_fstring_cow(cap);
+            assert_eq!(value.as_deref(), expected.as_deref());
+            assert_eq!(read.bit_pos(), cursor.bit_pos());
+            if let Ok(s) = value {
+                assert_eq!(
+                    matches!(s, std::borrow::Cow::Borrowed(_)),
+                    start == 0 && raw >= 0
+                );
+            }
+        }
         assert_eq!(valid, expected.clone().map(|_| ()));
         assert_eq!(read.bit_pos(), validate.bit_pos());
         if matches!(expected, Err(Fault::InvalidLength { .. })) {
@@ -78,6 +90,7 @@ fn unaligned_unicode_spans_validation_chunks() {
         let mut body = s.as_bytes().to_owned();
         body.push(0);
         check(body.len() as i32, &body, 1000, true, Ok(&s));
+        check(body.len() as i32, &body, 1000, false, Ok(&s));
         body[offset + 3] = 17;
         check(
             body.len() as i32,

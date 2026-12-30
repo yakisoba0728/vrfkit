@@ -122,6 +122,48 @@ fn all_declared_values_and_consumption_are_retained() {
 }
 
 #[test]
+fn large_game_string_is_checked_before_later_fields() {
+    let body = "a\0\u{2603}".repeat(5000);
+    let mut header = vrf_testkit::Header {
+        game_data: vec!["first", &body, "last"],
+        ..Default::default()
+    }
+    .payload();
+    let start = header
+        .windows(5)
+        .position(|s| s == &body.as_bytes()[..5])
+        .unwrap();
+    let check = |payload: &[u8]| {
+        let data = [info(), chunk(0, payload)].concat();
+        let parsed = preamble(&data);
+        assert_eq!(
+            read_preamble_seek(&mut Cursor::new(&data)).map_err(structure),
+            parsed
+        );
+        assert_eq!(
+            read_preamble(&mut Short(&data, 101)).map_err(structure),
+            parsed
+        );
+        parsed
+    };
+    assert_eq!(check(&header).unwrap().header.game_specific_data[1], body);
+    header[start + body.len()] = b'!';
+    assert_eq!(
+        check(&header).unwrap().header.game_specific_data[1],
+        body + "!"
+    );
+    header.pop();
+    header[start] = 0xff;
+    assert!(matches!(
+        check(&header),
+        Err(Error::FString {
+            context: "game specific data entry",
+            source: Fault::InvalidString { .. }
+        })
+    ));
+}
+
+#[test]
 fn every_preamble_prefix_has_the_same_structural_diagnostic() {
     let bytes = front();
     for end in 0..bytes.len() {

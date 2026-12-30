@@ -4,7 +4,7 @@
 //! extent check precedes every decision about the kind of that chunk.
 
 use crate::chunk::HEADER_BYTES;
-use crate::metadata::info_prefix;
+use crate::metadata::{info_prefix, parse_header};
 use crate::{
     ChunkIter, ChunkType, ContainerError as Error, ContainerReadError as ReadError, ReplayHeader,
     ReplayInfo, header, parse_replay_header, parse_replay_info, read_chunk_header,
@@ -135,7 +135,7 @@ fn read_front<R: Read + ?Sized>(
         }
         .into());
     }
-    let header = parse_replay_header(&payload)?;
+    let header = parse_header(std::borrow::Cow::Owned(payload))?;
     // Both terms are bounded by the info limits and MAX_HEADER_CHUNK_BYTES.
     Ok(Preamble {
         info,
