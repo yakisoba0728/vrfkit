@@ -148,6 +148,13 @@ fn mixed_case_files_are_paired_and_legacy_directories_are_not_files() {
     }
     fs::create_dir(dir.join("nested.utoc")).unwrap();
     fs::create_dir(dir.join("other.pak")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        symlink(dir.join("nested.utoc"), dir.join("alias.utoc")).unwrap();
+        symlink(dir.join("other.pak"), dir.join("alias.pak")).unwrap();
+    }
     fs::write(dir.join("nested.utoc/ignore.utoc"), b"ignored").unwrap();
     fs::write(dir.join("legacy.PAK"), b"ignored").unwrap();
     let result = tree.run(&["--format", "json"], 0);
@@ -160,6 +167,25 @@ fn mixed_case_files_are_paired_and_legacy_directories_are_not_files() {
         String::from_utf8(result.stderr)
             .unwrap()
             .contains("legacy.PAK")
+    );
+}
+
+#[test]
+fn a_directory_has_no_data_file_size_or_modification_time() {
+    let tree = Tree::new();
+    tree.widget("one");
+    let data = tree.input().join("one.ucas");
+    fs::remove_file(&data).unwrap();
+    fs::create_dir(data).unwrap();
+    let result = tree.run(&["--format", "json"], 1);
+    let json = String::from_utf8(result.stdout).unwrap();
+    assert!(json.contains("\"ucas_bytes\": null, \"ucas_modified_unix\": null"));
+    assert!(json.contains("\"packages_failed\": 1,"));
+    assert!(json.contains("\"packages_read\": 0,"));
+    assert!(
+        String::from_utf8(result.stderr)
+            .unwrap()
+            .contains("expected a regular file")
     );
 }
 

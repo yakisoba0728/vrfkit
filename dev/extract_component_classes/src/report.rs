@@ -77,7 +77,7 @@ pub struct Source {
 
 impl Source {
     pub fn new(c: &Container, path: &Path, packages: usize) -> Self {
-        let info = fs::metadata(&c.path).ok();
+        let info = fs::metadata(&c.path).ok().filter(|m| m.is_file());
         Self {
             name: c.name.clone(),
             id: c.toc.id,

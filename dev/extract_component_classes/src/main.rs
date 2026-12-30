@@ -45,10 +45,12 @@ fn discover(folder: &Path) -> Result<Inputs> {
     let failure = |e| format!("{}: {e}", folder.display());
     for item in std::fs::read_dir(folder).map_err(failure)? {
         let item = item.map_err(failure)?;
-        if item.file_type().map_err(failure)?.is_dir() {
+        let kind = item.file_type().map_err(failure)?;
+        let path = item.path();
+        if kind.is_dir() || (kind.is_symlink() && path.is_dir()) {
             continue;
         }
-        let path = item.path();
+        let regular = || kind.is_file() || (kind.is_symlink() && path.is_file());
         match path.extension() {
             Some(_) if item.file_name().eq_ignore_ascii_case("global.utoc") => {
                 if global.replace(path).is_some() {
@@ -56,11 +58,11 @@ fn discover(folder: &Path) -> Result<Inputs> {
                 }
             }
             Some(ext) if ext.eq_ignore_ascii_case("utoc") => tables.push(path),
-            Some(ext) if ext.eq_ignore_ascii_case("ucas") => data
+            Some(ext) if ext.eq_ignore_ascii_case("ucas") && regular() => data
                 .entry(item.file_name().to_ascii_lowercase())
                 .or_default()
                 .push(path),
-            Some(ext) if ext.eq_ignore_ascii_case("pak") => legacy.push(path),
+            Some(ext) if ext.eq_ignore_ascii_case("pak") && regular() => legacy.push(path),
             _ => {}
         }
     }
