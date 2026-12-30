@@ -1,7 +1,11 @@
 #![forbid(unsafe_code)]
 
 use std::{convert::Infallible, fs, io::Cursor};
-use vrf_synth_suite::{check_gzip, evidence::Facts, generate, inventory};
+use vrf_synth_suite::{
+    CASES, check_gzip,
+    evidence::{Facts, projections},
+    generate, inventory,
+};
 use vrf_testkit::{Build, Header, Info, Replay, TestDir, doors::Site, event::EventKind};
 use vrfkit::{
     ReadError,
@@ -67,6 +71,21 @@ fn stream_agrees_across_sources_and_counts_native_events_separately_from_phase_w
             assert_eq!(events[1].time_ms, 48000);
             assert_eq!(events[2].kind, GameplayKind::SpikeDefused);
             assert_eq!(events[2].time_ms, 57500);
+        }
+        if CASES.contains(&case) {
+            let report = gameplay::read(&bytes).unwrap();
+            let mut doc =
+                serde_json::from_str(&report.value.to_json(&report.summary).unwrap()).unwrap();
+            projections::check_gameplay(&doc, case).unwrap_or_else(|msg| panic!("{case}: {msg}"));
+            let field = match case {
+                "s2" | "reuse" | "lag" | "duel" => &mut doc["deaths"][0]["kill_data_status"],
+                "s3" => &mut doc["rounds"][0]["plant_custody_index"],
+                "s4" => &mut doc["rewards"][0]["word_bits"][1],
+                "overtime" => &mut doc["counts"]["repeated_named_rpcs"],
+                _ => &mut doc["rounds"][0]["winning_team"],
+            };
+            *field = serde_json::Value::Null;
+            assert!(projections::check_gameplay(&doc, case).is_err(), "{case}");
         }
     }
 }
@@ -162,6 +181,16 @@ fn browser_size_and_native_gzip_match_the_same_sampled_document() {
         assert_eq!(phases, [Evidence, Motion, Build]);
         let mut plain = Vec::new();
         bundle.write_json(&mut plain).unwrap();
+        if CASES.contains(&case) {
+            check_projection(&plain, case, 12);
+            if case == "s1" {
+                let raw =
+                    vrfview::read(&bytes, Options::default().with_sample_hz(0).unwrap()).unwrap();
+                let mut bytes = Vec::new();
+                raw.value.write_json(&mut bytes).unwrap();
+                check_projection(&bytes, case, 0);
+            }
+        }
         assert_eq!(size as usize, plain.len());
         assert!(!plain.ends_with(b"\n"));
         let mut projected = Vec::new();
@@ -172,4 +201,44 @@ fn browser_size_and_native_gzip_match_the_same_sampled_document() {
         plain.push(b'\n');
         check_gzip(&compressed, &plain).unwrap();
     }
+}
+
+fn check_projection(plain: &[u8], case: &str, hz: u16) {
+    let mut doc = serde_json::from_slice(plain).unwrap();
+    projections::check_viewer(&doc, case, hz).unwrap_or_else(|msg| panic!("{case}/{hz}: {msg}"));
+    // Change exactly one field without changing the document's table lengths.
+    let field = match case {
+        "s1" => &mut doc["tracks"][0]["samples"][1],
+        "duel" | "lag" | "s2" | "reuse" => &mut doc["events"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|e| e["kind"] == "kill")
+            .unwrap()["p"],
+        "s3" => &mut doc["events"][0]["end"],
+        "s4" => &mut doc["states"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|s| s["p"] == 2 && s["armorType"] == "Plasma")
+            .unwrap()["armorType"],
+        "s5" => &mut doc["events"][1]["at"][0],
+        "rays" | "sparse-ray" => &mut doc["events"][0]["extraVectors"][0][1],
+        "s6" => &mut doc["states"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|s| s["credits"] == 800)
+            .unwrap()["credits"],
+        "rival-armor" => &mut doc["provenance"]["diagnostics"]["invalidShield"],
+        "s7" | "swift-cn" => &mut doc["tracks"][0]["cuts"][0],
+        "overtime" | "switch-tie" => &mut doc["events"][0]["t"],
+        _ => &mut doc["rounds"][0]["result"],
+    };
+    assert!(!field.is_null());
+    *field = serde_json::Value::Null;
+    assert!(
+        projections::check_viewer(&doc, case, hz).is_err(),
+        "{case}/{hz}"
+    );
 }

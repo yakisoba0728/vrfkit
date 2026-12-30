@@ -109,6 +109,9 @@ The checker and benchmark always run gameplay and viewer routes. The old
 
 - Gameplay JSON must match the main roster, body attribution, round indices,
   native round and death clocks, validation verdict and skipped checkpoints.
+  Each positive case also has independently specified phase clocks, sides and
+  results. Additional checks cover kill corroboration, spike outcomes, reward
+  words and the unstarted final round in overtime.
   The event sink compares memory and file delivery in source order. The
   four 13.11 door fixtures verify that the opt-in history stays separate
   from the public event stream and gameplay report.
@@ -117,6 +120,11 @@ The checker and benchmark always run gameplay and viewer routes. The old
   0, 1, 12 and 1000 Hz, corrections, discontinuities and invalid rates.
   The browser adapter must reproduce native 12 Hz JSON and its exact byte
   count. The gzip member must reproduce the plain CLI document including LF.
+- The in-process and CLI checks share the expectations in
+  `src/evidence/projections.rs`. They cover corrected samples, kill credit and
+  location, spike transfers, equipment clears, paired casts, blind intervals,
+  projectile vectors and regional revivals. Tests alter one field in every
+  positive case and require rejection without changing any table length.
 
 ## Benchmark interpretation
 

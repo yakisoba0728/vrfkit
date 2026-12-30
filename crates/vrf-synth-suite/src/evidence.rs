@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 //! A small independent inventory plus the exact rows expected at the CLI
 //! boundary. Keep the dense movement projection, public event clocks and row counts.
+pub mod projections;
+
 use parquet::arrow::{
     ARROW_SCHEMA_META_KEY, arrow_reader::ParquetRecordBatchReaderBuilder, encode_arrow_schema,
 };
