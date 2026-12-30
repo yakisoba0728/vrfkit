@@ -9,7 +9,7 @@ from operator import itemgetter
 from sys import getsizeof
 
 from ..wire import InputError, is_u32, optional_scalar, require_u32_keys
-from .reader import Export
+from .reader import Export, batch_records, match_labels
 
 PLAYER_STATE_GROUPS = (
     "/Game/GameModes/Bomb/BombPlayerState.BombPlayerState_C",
@@ -147,6 +147,24 @@ class PendingBodies:
             self._rows.clear()
         else:
             self._rows.append(reduced)
+
+    def observe(self, select):
+        """Collect body writes without removing overlapping evidence from a view."""
+        import pyarrow.compute as pc
+
+        spawns = match_labels("field_name", ["SpawnedCharacter"])
+
+        def choose(batch):
+            if self._remaining >= 0:
+                hits = pc.indices_nonzero(spawns(batch))
+                if len(hits):
+                    for row in batch_records(batch.select(COLUMNS).take(hits)):
+                        self.append(row)
+                        if self._remaining < 0:
+                            break
+            return select(batch)
+
+        return choose
 
     def resolve(self, source: Export) -> PlayerBodies:
         if self._remaining < 0:

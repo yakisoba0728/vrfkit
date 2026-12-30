@@ -2,20 +2,23 @@ import json
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+import pyarrow.parquet as pq
 
 from tests.support.evidence import packed, ref
 from tests.support.isolated import invoke
 from tests.support.targeting import (COMPONENT, FUNCTIONS, GROUPS, MULTI, POINT, RECEIVER, SINGLE, commands, declarations,
                                      native, owner, points, recovered, target, targeting_export)
 from vrfkit_tools.extract.map_targeting import build
-from vrfkit_tools.parquet import Export
+from vrfkit_tools.parquet import Export, player_identity
 
 
 class TargetTests(unittest.TestCase):
     def setUp(self):
         temporary = TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name) / "export"
+        self.root = Path(temporary.name).resolve() / "export"
 
     def data(self, rows, *, recover=True, **options):
         root = targeting_export(self.root, rows=rows, **options)
@@ -71,6 +74,17 @@ class TargetTests(unittest.TestCase):
         bad = dict(declarations(groups), replay_build=info["replay_build"])
         refusal = self.data(rows, slots=6, manifest=bad)["recovery"]["windows"][0]
         self.assertEqual("declaration_mismatch", refusal["status"])
+
+    def test_body_scan_keeps_owner_and_raw_ordinals_on_fallback(self):
+        source = Export.open(targeting_export(self.root))
+        reports = []
+        for budget, reads in [(1 << 20, 1), (0, 2)]:
+            with self.subTest(budget=budget), patch.object(player_identity, "PENDING_LIMIT", budget), \
+                    patch.object(pq, "ParquetFile", wraps=pq.ParquetFile) as opened:
+                reports.append(build(source, recover_unresolved=True, include_ordinals=True))
+                self.assertEqual(sum(call.args[0].name == "fields.parquet" for call in opened.call_args_list), reads)
+        self.assertEqual(*reports)
+        self.assertEqual(reports[0]["clicks"][0]["subject"], "slot-0")
 
     def test_same_packet_owner_clears_and_conflicts(self):
         row = target(SINGLE + ".ClickedLocation", 350)

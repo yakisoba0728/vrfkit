@@ -7,7 +7,7 @@ from operator import itemgetter
 
 from ..parquet import Export, targeting as model
 from ..parquet.export_scan import read_round_starts
-from ..parquet.player_identity import load_player_bodies, manifest_players, owner_history
+from ..parquet.player_identity import PendingBodies, manifest_players, owner_history
 from ..parquet.reader import match_labels, owner_or_group, selected_names, union
 from ..parquet.recovered_rpcs import UNRESOLVED
 from ..wire import (GROUP_COORDINATES, VALUE_COLUMNS, InputError, check_typed_column, indexed_member, packed_guid,
@@ -35,7 +35,7 @@ COUNT_KEYS = (
 )
 
 
-def _rows(source, recover):
+def _rows(source, recover, spawns):
     import pyarrow.compute as pc
 
     mask = owner_or_group((model.COMPONENT, model.GROUP, model.MAP))
@@ -45,7 +45,7 @@ def _rows(source, recover):
         teleport = match_labels("group_path", [model.TELEPORT])
         payload = match_labels("field_name", [UNRESOLVED])
         mask = union(mask, lambda b: pc.and_kleene(teleport(b), payload(b)))
-    return source.fields(columns=columns, mask=mask)
+    return source.fields(columns=columns, mask=spawns.observe(mask))
 
 
 def _point(value):
@@ -123,7 +123,8 @@ class Records:
         self.recovery = model.Recovery(source) if recover else None
         self.windows, self.recovered = [], 0
         latest = -1
-        for i, row in _rows(source, recover):
+        self.spawns = PendingBodies()
+        for i, row in _rows(source, recover, self.spawns):
             require_field_keys(i, row)
             for key in ("channel_index", "handle"):
                 if row[key] is not None:
@@ -227,9 +228,9 @@ class Records:
             call["children"][index] = _vector(self.counts, row["value_str"], row["raw_bits"], row["bit_count"])
 
     def place(self, source, ordinals):
-        bodies = load_player_bodies(source.root, source.info).subjects
+        bodies = self.spawns.resolve(source).subjects
         holder = owner_history(self.owners, bodies)
-        times, rounds = read_round_starts(source.root)
+        times, rounds = read_round_starts(source)
         groups = self.cursor, self.clicks, self.actions
         ids = {row["actor_net_guid"] for rows in groups for row in rows}
         classes, conflicts = selected_names(source, ids, actors=True)
