@@ -306,6 +306,8 @@ pub(in crate::native) struct Sink {
     path: PathBuf,
     bytes: u64,
     closed: Arc<OnceLock<Stamp>>,
+    #[cfg(test)]
+    on_flush: Option<fn() -> io::Result<()>>,
 }
 
 impl Sink {
@@ -322,6 +324,10 @@ impl Write for Sink {
     }
 
     fn flush(&mut self) -> io::Result<()> {
+        #[cfg(test)]
+        if let Some(hook) = self.on_flush.take() {
+            hook()?;
+        }
         self.file().flush()?;
         self.file().sync_all()
     }
@@ -370,6 +376,8 @@ impl Writers {
             path,
             bytes: 0,
             closed,
+            #[cfg(test)]
+            on_flush: super::tests::flush_hook(name),
         })
     }
 

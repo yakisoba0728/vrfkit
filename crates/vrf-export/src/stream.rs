@@ -291,10 +291,34 @@ impl<W: Write + Send + 'static> CheckpointWriters<W> {
         blocks: &[CheckpointBlockRecord],
         partials: &[PartialRecord],
     ) -> Result {
+        self.packet(id, fields, actors, blocks)?;
+        self.partials.store(id, partials)
+    }
+
+    /// Like [Self::records], moving the rejected payloads into the deferred
+    /// buffer. A refused packet leaves the caller's partials intact.
+    pub fn records_draining_partials(
+        &mut self,
+        id: &CheckpointIdentity,
+        fields: &[FieldRecord],
+        actors: &[ActorRecord],
+        blocks: &[CheckpointBlockRecord],
+        partials: &mut Vec<PartialRecord>,
+    ) -> Result {
+        self.packet(id, fields, actors, blocks)?;
+        self.partials.drain(id, partials)
+    }
+
+    fn packet(
+        &mut self,
+        id: &CheckpointIdentity,
+        fields: &[FieldRecord],
+        actors: &[ActorRecord],
+        blocks: &[CheckpointBlockRecord],
+    ) -> Result {
         self.blocks.push_slice(blocks)?;
         self.fields.push_checkpoint(id, fields)?;
-        self.actors.push_checkpoint(id, actors)?;
-        self.partials.store(id, partials)
+        self.actors.push_checkpoint(id, actors)
     }
 
     /// Append one completed snapshot's final GUID-sorted mappings.

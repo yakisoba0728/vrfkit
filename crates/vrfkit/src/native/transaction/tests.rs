@@ -4,6 +4,114 @@ use super::*;
 use vrf_export::{MAIN_TABLES, MANIFEST};
 use vrf_testkit::TestDir;
 
+// Capture a one-shot fault at creation, before the sink moves to an encoder.
+type FlushHook = fn() -> io::Result<()>;
+thread_local! {
+    static FIELDS_FLUSH: std::cell::Cell<Option<FlushHook>> = const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn flush_hook(name: &str) -> Option<FlushHook> {
+    (name == MAIN_TABLES[0])
+        .then(|| FIELDS_FLUSH.take())
+        .flatten()
+}
+
+#[test]
+fn main_footer_error_precedes_a_malformed_snapshot_in_both_modes() {
+    use crate::native::publish;
+    let root = TestDir::temp();
+    let input = root.join("input");
+    let dest = root.join("out");
+    let mut replay = vrf_testkit::Replay::default();
+    replay.checkpoint(1, 500, b"invalid");
+    fs::write(&input, replay.finish()).unwrap();
+    let request = ExportRequest::new(&input, &dest).with_checkpoints(true);
+    fs::create_dir(&dest).unwrap();
+    fs::write(dest.join(MANIFEST), OLD).unwrap();
+    assert!(
+        publish(request)
+            .unwrap_err()
+            .to_string()
+            .starts_with("checkpoint ")
+    );
+    let errors = [true, false].map(|serial| {
+        FIELDS_FLUSH.set(Some(|| Err(io::Error::other("fields footer failed"))));
+        let error = publish(request.with_low_resource(serial)).unwrap_err();
+        assert_eq!(contents(&dest), OLD);
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+        error.to_string()
+    });
+    assert!(errors[0].contains("fields footer failed"), "{errors:?}");
+    assert_eq!(errors[0], errors[1]);
+}
+
+#[test]
+fn worker_panic_hooks_can_write_to_process_streams_during_publication() {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    const CHILD: &str = "VRFKIT_PROGRESS_TEST_CHILD";
+    const MARKER: &str = "encoder panic hook";
+    if std::env::var_os(CHILD).is_none() {
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let start = Instant::now();
+        while child.try_wait().unwrap().is_none() {
+            if start.elapsed() > Duration::from_secs(20) {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("encoder could not unwind before the deadline");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        for bytes in [output.stdout, output.stderr] {
+            assert_eq!(String::from_utf8(bytes).unwrap().matches(MARKER).count(), 2);
+        }
+        return;
+    }
+
+    let root = TestDir::temp();
+    let input = root.join("input");
+    let dest = root.join("out");
+    fs::write(&input, vrf_testkit::replay_preamble()).unwrap();
+    std::panic::set_hook(Box::new(|_| {
+        println!("{MARKER}");
+        eprintln!("{MARKER}");
+    }));
+    for cli in [false, true] {
+        FIELDS_FLUSH.set(Some(|| panic!("injected encoder panic")));
+        let failure = if cli {
+            let args = [
+                "vrfkit",
+                "export",
+                "--progress",
+                "--out",
+                dest.to_str().unwrap(),
+                "--",
+                input.to_str().unwrap(),
+            ]
+            .map(str::to_owned);
+            crate::run_cli(&args).unwrap_err()
+        } else {
+            let request = ExportRequest::new(&input, &dest).with_progress(true);
+            crate::native::publish(request).unwrap_err()
+        };
+        assert!(failure.to_string().contains("writer thread panicked"));
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+    }
+}
+
 const OLD: &[u8] = br#"{"source_file":"synthetic","source_size_bytes":0,"replay_build":"test","quality":{"movement_rows":0},"net_field_export_groups":[]}"#;
 
 fn setup(root: &TestDir) -> (PathBuf, PathBuf, Transaction) {

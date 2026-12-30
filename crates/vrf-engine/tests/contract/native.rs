@@ -184,6 +184,30 @@ fn visitor_stop_is_immediate_and_writer_stop_is_deferred_to_frame_end() {
 }
 
 #[test]
+fn main_writers_can_keep_the_checkpoint_preamble_shared_through_completion() {
+    let dir = TestDir::temp();
+    let path = dir.join("synthetic.vrf");
+    fs::write(&path, timeline()).unwrap();
+    for serial in [true, false] {
+        let file = ReplayFile::open(&path).unwrap();
+        let saved = file.reopen().unwrap();
+        let stats = file
+            .write_main_shared(
+                reader().options().with_serial(serial),
+                |_| Ok::<_, ()>(()),
+                |_, _| Ok(()),
+            )
+            .unwrap();
+        assert!(std::ptr::eq(stats.metadata.as_ref(), saved.metadata()));
+        let owned: vrf_engine::MainStats = saved
+            .write_main(reader().options(), |_| Ok::<_, ()>(()), |_, _| Ok(()))
+            .unwrap();
+        assert_eq!(owned.metadata, *stats.metadata);
+        assert_eq!(owned.sink, stats.sink);
+    }
+}
+
+#[test]
 fn export_can_drain_buffers_and_reopen_an_independent_cursor() {
     let dir = TestDir::temp();
     let path = dir.join("synthetic.vrf");

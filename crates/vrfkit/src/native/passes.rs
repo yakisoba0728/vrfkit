@@ -6,16 +6,17 @@
 mod rows;
 
 use super::transaction::Sink;
-use super::{CommandError, ExportRequest, Transaction, Written};
+use super::{CommandError, ExportRequest, MainStats, Transaction, Written};
 use crate::{CheckpointStats, Fault, MovementMode, ReadError, ReadOptions, ReplayFile};
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
-use vrf_engine::{MainStats, TableEvent};
-use vrf_export::{CheckpointWriters, CompletedCheckpoints, MainWriters};
+use vrf_engine::TableEvent;
+use vrf_export::{CheckpointWriters, CompletedCheckpoints, MainWriters, PendingPartials};
 
 type Saved = (CheckpointStats, CompletedCheckpoints);
+type Main = (MainStats, PendingPartials<Sink>);
 
 pub(super) fn write(
     request: ExportRequest<'_>,
@@ -31,40 +32,42 @@ pub(super) fn write(
     vrf_net::Transform::require(&input.metadata().header.replay_version.branch)
         .map_err(Fault::from)?;
     request.stage(err, "main");
-    let mut saved = None;
-    let mut deferred = None;
-    let main_pass = |status: &mut dyn Write| main_pass(request, input, &mut tables, start, status);
-    let mut main = match snapshots {
+    let concurrent = snapshots.is_some() && !serial;
+    let main = |status: &mut dyn Write| -> Result<Main, CommandError> {
+        let mut main = main_pass(request, input, &mut tables, start, status)?;
+        request.check()?;
+        if concurrent {
+            request.stage(status, "checkpoints");
+        }
+        request.stage(status, "finishing tables");
+        main.registry.release_group_lookup_tables();
+        let partials = tables.finish_registry(&main.registry)?;
+        main.registry.release_guid_lookup_tables();
+        Ok((main, partials))
+    };
+    let ((mut main, partials), saved) = match snapshots {
         Some(cursor) if !serial => {
             txn.check_stage()?;
-            let writers = CheckpointWriters::new(|name| txn.table(name), false)?;
-            let (main, concurrent) = together(request, cursor, writers, main_pass, err)?;
-            saved = Some(concurrent);
-            main
+            // Even a checkpoint writer setup error is secondary to a main
+            // stream or footer failure, just as in low-resource mode.
+            let writers = CheckpointWriters::new(|name| txn.table(name), false);
+            let (main, saved) = together(
+                || main(err),
+                |abort| saved_pass(request, cursor, writers?, abort),
+            )?;
+            (main, Some(saved))
         }
-        cursor => {
-            deferred = cursor;
-            main_pass(err)?
+        Some(cursor) => {
+            // Only the unfinished partials table spans the two serial passes.
+            let result = main(err)?;
+            request.stage(err, "checkpoints");
+            txn.check_stage()?;
+            let writers = CheckpointWriters::new(|name| txn.table(name), true)?;
+            let saved = saved_pass(request, cursor, writers, &AtomicBool::new(false))?;
+            (result, Some(saved))
         }
+        None => (main(err)?, None),
     };
-    request.check()?;
-    request.stage(err, "finishing tables");
-    main.registry.release_group_lookup_tables();
-    let partials = tables.finish_registry(&main.registry)?;
-    main.registry.release_guid_lookup_tables();
-
-    // In serial mode only the unfinished partials table spans the two passes.
-    if let Some(cursor) = deferred {
-        request.stage(err, "checkpoints");
-        txn.check_stage()?;
-        let writers = CheckpointWriters::new(|name| txn.table(name), true)?;
-        saved = Some(saved_pass(
-            request,
-            cursor,
-            writers,
-            &AtomicBool::new(false),
-        )?);
-    }
     request.check()?;
     let mut errors = std::mem::take(&mut main.sink.overlay.error_report);
     let (stats, tail) = match saved {
@@ -105,7 +108,7 @@ fn main_pass(
         return rows::run(input, options, writers, &mut progress);
     }
     input
-        .write_main(
+        .write_main_shared(
             options,
             |event| match event {
                 TableEvent::Records(b) if b.checkpoint.is_none() => writers
@@ -136,7 +139,7 @@ fn saved_pass(
                     TableEvent::Declaration(decl) => writers.declaration(&decl)?,
                     TableEvent::Records(b) => {
                         let snapshot = b.checkpoint.ok_or_else(unexpected)?;
-                        writers.records(
+                        writers.records_draining_partials(
                             &snapshot.identity,
                             b.fields,
                             b.actors,
@@ -182,27 +185,21 @@ impl Drop for Cancel<'_> {
 }
 
 fn together(
-    request: ExportRequest<'_>,
-    cursor: ReplayFile,
-    writers: CheckpointWriters<Sink>,
-    main: impl FnOnce(&mut dyn Write) -> Result<MainStats, CommandError>,
-    err: &mut dyn Write,
-) -> Result<(MainStats, Saved), CommandError> {
+    main: impl FnOnce() -> Result<Main, CommandError>,
+    saved: impl FnOnce(&AtomicBool) -> Result<Saved, CommandError> + Send,
+) -> Result<(Main, Saved), CommandError> {
     let abort = AtomicBool::new(false);
     thread::scope(|scope| {
         let worker = thread::Builder::new()
             .name("checkpoints".into())
-            .spawn_scoped(scope, || saved_pass(request, cursor, writers, &abort))
+            .spawn_scoped(scope, || saved(&abort))
             .map_err(|e| io::Error::new(e.kind(), format!("starting checkpoint worker: {e}")))?;
         let mut guard = Cancel {
             worker: &abort,
             armed: true,
         };
-        let result = main(err);
-        if result.is_ok() {
-            request.stage(err, "checkpoints");
-            guard.armed = false;
-        }
+        let result = main();
+        guard.armed = result.is_err();
         drop(guard);
         // Join unconditionally. The main stream determines error precedence.
         let joined = worker.join();

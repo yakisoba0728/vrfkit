@@ -17,7 +17,6 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use transaction::Transaction;
 use vrf_decode::OverlayErrorReport;
-use vrf_engine::MainStats;
 use vrf_export::manifest::{self, Manifest, Player};
 use vrf_export::{MANIFEST, TableStats};
 
@@ -193,6 +192,8 @@ pub(crate) fn publish_to(
         elapsed: written.elapsed,
     })
 }
+
+type MainStats = vrf_engine::MainStats<std::sync::Arc<crate::Preamble>>;
 
 struct Written {
     main: MainStats,

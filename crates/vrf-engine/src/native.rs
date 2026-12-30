@@ -223,15 +223,36 @@ impl ReplayFile {
     pub fn write_main<E>(
         self,
         options: ReadOptions,
+        send: impl FnMut(TableEvent<'_>) -> Result<(), E>,
+        progress: impl FnMut(u64, u64) -> Result<(), E>,
+    ) -> Result<MainStats, ReadError<E>> {
+        let outcome = self.main_outcome(options, send, progress)?;
+        Ok(MainStats::from_outcome(outcome, Arc::unwrap_or_clone))
+    }
+
+    /// Like [Self::write_main], retaining shared ownership of the immutable
+    /// preamble when a reopened checkpoint cursor is still live.
+    pub fn write_main_shared<E>(
+        self,
+        options: ReadOptions,
+        send: impl FnMut(TableEvent<'_>) -> Result<(), E>,
+        progress: impl FnMut(u64, u64) -> Result<(), E>,
+    ) -> Result<MainStats<Arc<Preamble>>, ReadError<E>> {
+        let outcome = self.main_outcome(options, send, progress)?;
+        Ok(MainStats::from_outcome(outcome, std::convert::identity))
+    }
+
+    fn main_outcome<E>(
+        self,
+        options: ReadOptions,
         mut send: impl FnMut(TableEvent<'_>) -> Result<(), E>,
         mut progress: impl FnMut(u64, u64) -> Result<(), E>,
-    ) -> Result<MainStats, ReadError<E>> {
+    ) -> Result<Outcome, ReadError<E>> {
         let target = Target::Writer {
             snapshots: false,
             send: &mut send,
         };
-        let outcome = self.with_job(options, |job| job.run(target, &mut progress))?;
-        Ok(MainStats::from(outcome))
+        self.with_job(options, |job| job.run(target, &mut progress))
     }
 
     /// Independent snapshot tables only. No ReplayData prefetch, even when
@@ -255,8 +276,8 @@ impl ReplayFile {
 /// declarations and GUID output. Writers can release its lookup tables.
 #[derive(Debug)]
 #[non_exhaustive]
-pub struct MainStats {
-    pub metadata: Preamble,
+pub struct MainStats<M = Preamble> {
+    pub metadata: M,
     pub file_size: u64,
     pub packets: u32,
     pub frames: u32,
@@ -275,11 +296,11 @@ pub struct MainStats {
     pub players: Vec<(u32, PlayerIdentity)>,
 }
 
-impl From<Outcome> for MainStats {
-    fn from(out: Outcome) -> Self {
+impl<M> MainStats<M> {
+    fn from_outcome(out: Outcome, metadata: impl FnOnce(Arc<Preamble>) -> M) -> Self {
         let main = out.main;
         Self {
-            metadata: Arc::unwrap_or_clone(out.metadata),
+            metadata: metadata(out.metadata),
             file_size: out.len,
             packets: main.packets,
             frames: main.frames,
