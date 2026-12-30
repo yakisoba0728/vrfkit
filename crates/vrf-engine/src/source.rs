@@ -16,6 +16,9 @@ use vrf_records::CheckpointIdentity;
 #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
 use std::fs::File;
 
+#[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+mod native;
+
 #[cfg(all(feature = "native", not(target_arch = "wasm32"), unix))]
 mod positioned;
 #[cfg(all(feature = "native", not(target_arch = "wasm32"), unix))]
@@ -245,7 +248,7 @@ impl<'a> Source<'a> {
                 inflate_seek(input, size, context, buf)?
             }
             #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
-            Input::File(file) => inflate_seek(file, size, context, buf)?,
+            Input::File(file) => native::replay_data(file, size, context, buf)?,
         };
         Ok(info.trailing_bytes)
     }
@@ -257,41 +260,61 @@ impl<'a> Source<'a> {
         context: InflateContext,
         buf: &'s mut Vec<u8>,
     ) -> Result<(CheckpointMetadata, &'s [u8]), Fault> {
-        let input: &mut dyn ReadSeek = match &mut self.inner {
+        match &mut self.inner {
             Input::Slice(data) => {
                 let end = self.pos as usize;
-                let (mut meta, archive) = checkpoint_slice(&data[end - size..end], index)?;
+                let body = &data[end - size..end];
                 if context == InflateContext::checkpoint(false, false) {
-                    return Ok((meta, archive));
+                    return checkpoint_slice(body, index);
                 }
-                let info = inflate(archive, context, buf)
-                    .map_err(|err| at_checkpoint(index, Some(&meta.identity.checkpoint_id), err))?;
-                meta.trailing_bytes += info.trailing_bytes as u64;
-                return Ok((meta, buf));
+                Ok((checkpoint_into(body, index, context, buf)?, buf))
             }
-            Input::Seek(input) => *input,
+            Input::Seek(input) => checkpoint_seek(*input, self.pos, size, index, context, buf),
             #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
-            Input::File(file) => file,
-        };
-        size_limit(size)?;
-        let cp = read_checkpoint_header_with_id(&mut *input, size)
-            .map_err(|(id, err)| at_checkpoint(index, id.as_deref(), err))?;
-        let info = inflate_seek(&mut &mut *input, cp.archive.len(), context, buf)
-            .map_err(|err| at_checkpoint(index, Some(&cp.id), err))?;
-        if cp.trailing_bytes != 0 {
-            seek_to(input, self.pos)?;
+            Input::File(file) => native::checkpoint(file, self.pos, size, index, context, buf),
         }
-        let meta = CheckpointMetadata {
-            identity: CheckpointIdentity::new(index, cp.id),
-            group: cp.group,
-            metadata: cp.metadata,
-            time1: cp.time1,
-            time2: cp.time2,
-            archive_size_bytes: cp.archive.len() as u64,
-            trailing_bytes: (cp.trailing_bytes + info.trailing_bytes) as u64,
-        };
-        Ok((meta, buf))
     }
+}
+
+fn checkpoint_seek<'s>(
+    mut input: &mut dyn ReadSeek,
+    end: u64,
+    size: usize,
+    index: u32,
+    context: InflateContext,
+    buf: &'s mut Vec<u8>,
+) -> Result<(CheckpointMetadata, &'s [u8]), Fault> {
+    size_limit(size)?;
+    let cp = read_checkpoint_header_with_id(&mut *input, size)
+        .map_err(|(id, err)| at_checkpoint(index, id.as_deref(), err))?;
+    let info = inflate_seek(&mut input, cp.archive.len(), context, buf)
+        .map_err(|err| at_checkpoint(index, Some(&cp.id), err))?;
+    if cp.trailing_bytes != 0 {
+        seek_to(input, end)?;
+    }
+    let meta = CheckpointMetadata {
+        identity: CheckpointIdentity::new(index, cp.id),
+        group: cp.group,
+        metadata: cp.metadata,
+        time1: cp.time1,
+        time2: cp.time2,
+        archive_size_bytes: cp.archive.len() as u64,
+        trailing_bytes: (cp.trailing_bytes + info.trailing_bytes) as u64,
+    };
+    Ok((meta, buf))
+}
+
+fn checkpoint_into(
+    body: &[u8],
+    index: u32,
+    context: InflateContext,
+    buf: &mut Vec<u8>,
+) -> Result<CheckpointMetadata, Fault> {
+    let (mut meta, archive) = checkpoint_slice(body, index)?;
+    let info = inflate(archive, context, buf)
+        .map_err(|err| at_checkpoint(index, Some(&meta.identity.checkpoint_id), err))?;
+    meta.trailing_bytes += info.trailing_bytes as u64;
+    Ok(meta)
 }
 
 fn checkpoint_slice(body: &[u8], index: u32) -> Result<(CheckpointMetadata, &[u8]), Fault> {
