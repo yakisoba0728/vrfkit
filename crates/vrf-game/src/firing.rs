@@ -147,6 +147,11 @@ impl History {
     pub fn shots(&self) -> &[Shot] {
         &self.shots
     }
+    /// Consume the history in evidence order, transferring ownership of
+    /// each shot and its projectile vectors to the caller.
+    pub fn into_shots(self) -> std::vec::IntoIter<Shot> {
+        self.shots.into_iter()
+    }
     pub fn refusals(&self) -> &[Refusal] {
         &self.refusals
     }
