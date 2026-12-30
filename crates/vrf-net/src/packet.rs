@@ -40,16 +40,12 @@ pub struct BunchHeader {
 
 impl BunchHeader {
     #[inline]
-    fn read(input: &mut Cursor<'_>, packet_id: i32) -> Result<Self, Fault> {
-        let mut h = Self {
-            packet_id,
-            ..Self::default()
-        };
-        if !h.simple(input) {
-            h.general(input)?;
+    fn read(&mut self, input: &mut Cursor<'_>) -> Result<(), Fault> {
+        if !self.simple(input) {
+            self.general(input)?;
         }
-        h.payload_bit_offset = input.bit_pos() as i64;
-        Ok(h)
+        self.payload_bit_offset = input.bit_pos() as i64;
+        Ok(())
     }
 
     // A data bunch with a one- or two-byte index and an optional one-byte
@@ -60,31 +56,27 @@ impl BunchHeader {
         let Ok(word) = input.clone().read_bits(46) else {
             return false;
         };
-        if word & 1 != 0 {
-            return false;
-        }
         let packed = (word >> 3) as u32;
+        if word & 1 != 0 || packed & 0x101 == 0x101 {
+            return false;
+        }
         let long = packed & 1;
-        if long != 0 && packed & 0x100 != 0 {
-            return false;
-        }
         let shift = 11 + long * 8;
-        let flags = word >> shift;
-        if flags & 4 != 0 {
+        let flags = (word >> shift) as u32;
+        let reliable = (word >> 2) as u32 & 1;
+        // No partial flag. A reliable bunch also needs the hardcoded name
+        // flag and a packed name with no continuation.
+        if (flags ^ 0x10) & (4 | (reliable * 0x30)) != 0 {
             return false;
         }
-        let reliable = word & 4 != 0;
-        if reliable && (flags >> 4) & 3 != 1 {
-            return false;
-        }
-        let name_width = u32::from(reliable) * 9;
+        let name_width = reliable * 9;
         let len = shift + 4 + name_width + 14;
         if input.skip_bits(len.into()).is_err() {
             return false;
         }
         self.channel_index = ((packed >> 1) & 127) | (((packed >> 2) & 0x3f80) * long);
         self.replication_paused = word & 2 != 0;
-        self.reliable = reliable;
+        self.reliable = reliable != 0;
         self.has_package_map_exports = flags & 1 != 0;
         self.has_must_be_mapped_guids = flags & 2 != 0;
         self.payload_bit_count = ((flags >> (4 + name_width)) & 0x3fff) as i32;
@@ -191,7 +183,7 @@ impl RawPacketReader {
         mut visit: impl FnMut(&BunchHeader, BitSpan<'a>),
     ) -> PacketReadResult {
         let Ok(report) = self.scan::<true, Infallible>(data, packet_id, |_, h, span| {
-            visit(&h, span);
+            visit(h, span);
             Ok(())
         });
         if report.is_malformed {
@@ -204,7 +196,7 @@ impl RawPacketReader {
         &mut self,
         data: &'a [u8],
         packet_id: i32,
-        mut accept: impl FnMut(u32, BunchHeader, BitSpan<'a>) -> Result<(), E>,
+        mut accept: impl FnMut(u32, &BunchHeader, BitSpan<'a>) -> Result<(), E>,
     ) -> Result<PacketReadResult, E> {
         let mut report = PacketReadResult::default();
         let Some(&end) = data.last() else {
@@ -217,12 +209,41 @@ impl RawPacketReader {
         }
         // The highest set bit is the sentinel. All bits below it are data.
         let bits = (data.len() as u64 - 1) * 8 + u64::from(end.ilog2());
+        // A single short data bunch needs no per-channel state. Exclude
+        // control, reliable, channel continuation and partial bits. The
+        // declared length must account for everything up to the sentinel.
+        if let Some(bytes) = data.first_chunk() {
+            let word = u32::from_le_bytes(*bytes);
+            let size = (word >> 15) & 0x3fff;
+            if word & 0x200d == 0 && bits == u64::from(29 + size) {
+                let header = BunchHeader {
+                    packet_id,
+                    channel_index: (word >> 4) & 127,
+                    replication_paused: word & 2 != 0,
+                    has_package_map_exports: word & (1 << 11) != 0,
+                    has_must_be_mapped_guids: word & (1 << 12) != 0,
+                    payload_bit_offset: 29,
+                    payload_bit_count: size as i32,
+                    ..BunchHeader::default()
+                };
+                let payload = BitSpan::new(data, 29, u64::from(size)).expect("complete bunch");
+                accept(0, &header, payload)?;
+                report.bunch_count = 1;
+                return Ok(report);
+            }
+        }
         let mut input = Cursor::with_bit_len(data, bits).expect("sentinel is in the last byte");
         while !input.at_end() {
             let left = input.remaining();
-            let next = BunchHeader::read(&mut input, packet_id)
-                .and_then(|h| input.take(h.payload_bit_count as u64).map(|span| (h, span)));
-            let Ok((mut header, span)) = next else {
+            // Fill and borrow one header in place, including its flag bytes.
+            let mut header = BunchHeader {
+                packet_id,
+                ..BunchHeader::default()
+            };
+            let next = header
+                .read(&mut input)
+                .and_then(|()| input.take(header.payload_bit_count as u64));
+            let Ok(span) = next else {
                 report.is_malformed = true;
                 report.malformed_bits = left;
                 break;
@@ -242,7 +263,7 @@ impl RawPacketReader {
                     self.tracking.remove(&header.channel_index);
                 }
             }
-            accept(report.bunch_count, header, span)?;
+            accept(report.bunch_count, &header, span)?;
             report.bunch_count += 1;
         }
         Ok(report)

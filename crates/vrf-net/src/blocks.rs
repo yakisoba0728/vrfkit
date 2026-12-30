@@ -168,7 +168,8 @@ impl Blocks {
 // miss the cursor is unchanged, so the full parser owns all diagnostics.
 #[inline]
 fn short_frame(input: &mut Cursor<'_>, actor: NetGuid) -> Option<(ContentBlockHeader, u32)> {
-    let word = input.clone().read_bits(43).ok()?;
+    let width = input.remaining().min(43) as u32;
+    let word = input.clone().read_bits(width).ok()?;
     let mut block = ContentBlockHeader {
         is_actor: word & 2 != 0,
         has_rep_layout: word & 1 != 0,

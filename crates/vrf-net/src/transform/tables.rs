@@ -30,18 +30,39 @@ pub(super) enum Op {
 /// permutes byte positions, and two such permutations cancel. Compute all
 /// three tables at compile time so only one lookup per byte remains.
 pub(super) struct Table {
-    pub byte: Box256,
-    pub word: Box256,
-    pub wide: Box256,
+    byte: Box256,
+    word: Box256,
+    wide_pairs: [[u8; 2]; 256],
     pub permute: bool,
 }
 
 impl Table {
+    #[inline(always)]
+    pub(super) fn byte(&self, [x]: [u8; 1]) -> u8 {
+        self.byte[x as usize]
+    }
+
+    #[inline(always)]
+    pub(super) fn word(&self, bytes: [u8; 4]) -> u32 {
+        u32::from_le_bytes(bytes.map(|b| self.word[b as usize]))
+    }
+
+    // Assemble adjacent output bytes together. Each table entry supplies
+    // either a byte or that same byte already shifted to the high position.
+    #[inline(always)]
+    pub(super) fn wide(&self, [a, b, c, d, e, f, g, h]: [u8; 8]) -> u64 {
+        let pair = |lo: u8, hi: u8| {
+            u64::from(self.wide_pairs[lo as usize][1])
+                | u64::from(u16::from_le_bytes(self.wide_pairs[hi as usize]))
+        };
+        pair(a, b) | (pair(c, d) << 16) | (pair(e, f) << 32) | (pair(g, h) << 48)
+    }
+
     pub const fn new(steps: &[Op]) -> Self {
         let mut out = Self {
             byte: BYTE,
             word: WORD,
-            wide: WIDE,
+            wide_pairs: [[0; 2]; 256],
             permute: false,
         };
         let mut step = 0;
@@ -53,10 +74,21 @@ impl Table {
         while i < 256 {
             out.byte[i] = compose(i as u8, &BYTE, steps);
             out.word[i] = compose(i as u8, &WORD, steps);
-            out.wide[i] = compose(i as u8, &WIDE, steps);
+            out.wide_pairs[i][1] = compose(i as u8, &WIDE, steps);
             i += 1;
         }
         out
+    }
+}
+
+#[test]
+fn wide_pairs_match_individual_bytes_in_all_positions() {
+    let steps = [Op::Pairs, Op::Rev, Op::Map, Op::Flip];
+    let table = Table::new(&steps);
+    for start in 0..=u8::MAX {
+        let bytes = std::array::from_fn(|i| start.wrapping_add(23 * i as u8));
+        let expected = bytes.map(|byte| compose(byte, &WIDE, &steps));
+        assert_eq!(table.wide(bytes).to_le_bytes(), expected);
     }
 }
 

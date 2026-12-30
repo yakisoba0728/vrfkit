@@ -2,12 +2,13 @@
 
 //! Unreal variable-width integers, quantized vectors and compressed rotations.
 
+use crate::span::word;
 use crate::{Cursor, Fault};
 
 impl Cursor<'_> {
     /// SerializeInt encodes a value below an exclusive maximum. For a
     /// non-power of two only some prefixes have room for a final bit.
-    #[inline]
+    #[inline(always)]
     pub fn read_uint(&mut self, max: u32) -> Result<u32, Fault> {
         let Some(width) = max.checked_ilog2() else {
             return Err(Fault::InvalidSerializedIntMax { max });
@@ -15,15 +16,19 @@ impl Cursor<'_> {
         if width == 0 {
             return Ok(0);
         }
-        // The low part and optional high bit always fit in one lookahead.
-        // Commit the low part first, even on a truncated high bit.
-        self.require(width.into())?;
+        // Both parts fit in one lookahead. Commit them together except on
+        // truncation, where a complete low part must remain consumed.
         let raw = self.lookahead() as u32;
         let high = 1u32 << width;
         let low = raw & (high - 1);
-        self.at += u64::from(width);
         let more = u32::from(low < max - high);
-        self.skip_bits(more.into())?;
+        let bits = u64::from(width + more);
+        if self.remaining() < bits {
+            self.require(width.into())?;
+            self.at += u64::from(width);
+            return Err(self.eof(1));
+        }
+        self.at += bits;
         Ok(low | (raw & high & more.wrapping_neg()))
     }
 
@@ -34,42 +39,38 @@ impl Cursor<'_> {
 
     /// SerializeIntPacked stores a continuation flag in bit zero of each
     /// byte. All five possible groups fit in a single unaligned load.
-    #[inline]
+    #[inline(always)]
     pub fn packed(&mut self) -> Result<u32, Fault> {
         let raw = self.lookahead();
         let remaining = self.remaining();
-        // The sentinel stops the scan at the fifth byte. That byte has
-        // only four usable payload bits and is validated separately.
+        // A sentinel at bit 32 bounds the scan and keeps the mask nonzero.
+        // The fifth group has four payload bits and no continuation.
         let last = ((!raw & 0x0101_0101) | (1 << 32)).trailing_zeros();
-        let size = u64::from(last + 8);
-        if remaining < size {
+        let size = last + 8;
+        if remaining < u64::from(size) {
             self.at += remaining & !7;
-            return Err(Fault::Eof {
-                position: self.bit_pos(),
-                length: self.len_bits(),
-                requested: 8,
-            });
+            return Err(self.eof(8));
         }
-        self.at += size;
-        // Remove continuation bits in pairs, then join the two pairs.
-        let lanes = (raw as u32 >> 1) & 0x7f7f_7f7f;
-        let pairs = (lanes & 0x007f_007f) | ((lanes >> 1) & 0x3f80_3f80);
-        let four = (pairs & 0x3fff) | ((pairs >> 2) & 0x0fff_c000);
-        if last < 32 {
-            let unused = 32 - (last / 8 + 1) * 7;
-            return Ok(four & (u32::MAX >> unused));
+        self.at += u64::from(size);
+        let value = four_groups(raw as u32);
+        if last == 32 {
+            let fifth = (raw >> 32) as u8;
+            if fifth & 0xe1 != 0 {
+                return Err(self.fifth_error(fifth));
+            }
+            return Ok(value | u32::from(fifth) << 27);
         }
-        let final_byte = (raw >> 32) as u8;
-        if final_byte & 1 != 0 {
-            Err(Fault::MalformedIntPacked {
-                position: self.bit_pos() - 40,
-            })
-        } else if final_byte > 30 {
-            Err(Fault::IntPackedOverflow {
-                position: self.bit_pos() - 40,
-            })
+        let bits = size - size / 8;
+        Ok(value & ((1 << bits) - 1))
+    }
+
+    #[cold]
+    fn fifth_error(&self, fifth: u8) -> Fault {
+        let position = self.bit_pos() - 40;
+        if fifth & 1 != 0 {
+            Fault::MalformedIntPacked { position }
         } else {
-            Ok(four | (u32::from(final_byte) << 27))
+            Fault::IntPackedOverflow { position }
         }
     }
 
@@ -89,24 +90,36 @@ impl Cursor<'_> {
 
     /// Read a RepLayout handle (encoded as handle + 1) and its bit length.
     /// A zero terminator has no length. The payload remains unread.
-    #[inline]
+    #[inline(always)]
     pub fn read_packed_field_header(&mut self) -> Result<Option<(u32, u32)>, Fault> {
-        let raw = self.lookahead() as u32;
-        let handle_bits = 8 + (raw & 1) * 8;
-        let second = raw >> handle_bits;
-        let total = u64::from(handle_bits + 8 + (second & 1) * 8);
-        // Two groups each cover most handles and widths. Fall back for
-        // longer groups, a terminator or a partial header.
-        if raw & 0x101 == 0x101 || second & 0x101 == 0x101 || self.remaining() < total {
-            return self.long_header();
-        }
-        let handle = two_groups(raw);
-        if handle == 0 {
-            self.at += u64::from(handle_bits);
+        // Even at bit offset seven a four-byte load covers three groups.
+        // At the physical tail use the same padded load as packed().
+        let byte = (self.at >> 3) as usize;
+        let raw = match self.span.data.get(byte..byte + 4) {
+            Some(src) => u32::from_le_bytes(src.try_into().unwrap()) >> (self.at & 7),
+            None => self.lookahead() as u32,
+        };
+        if raw as u8 == 0 && self.remaining() >= 8 {
+            self.at += 8;
             return Ok(None);
         }
-        self.at += total;
-        Ok(Some((handle - 1, two_groups(second))))
+        if raw & 0x101 == 0 && self.remaining() >= 16 {
+            self.at += 16;
+            return Ok(Some((((raw >> 1) & 127) - 1, (raw >> 9) & 127)));
+        }
+        // Exactly one continuation, in the first or the second group.
+        // A redundant two-group zero still terminates before the width.
+        if matches!(raw & 0x1_0101, 1 | 0x100) && self.remaining() >= 24 {
+            let handle = two_groups(raw);
+            if handle == 0 {
+                self.at += 16;
+                return Ok(None);
+            }
+            let width = two_groups(raw >> (8 + (raw & 1) * 8));
+            self.at += 24;
+            return Ok(Some((handle - 1, width)));
+        }
+        self.long_header()
     }
 
     #[inline(never)]
@@ -152,11 +165,8 @@ impl Cursor<'_> {
             return Err(Fault::InvalidVectorScale { scale });
         }
         if let Some((values, scaled)) = self.short_vector() {
-            return Ok(if scaled {
-                values.map(|v| v as f64 / f64::from(scale))
-            } else {
-                values.map(|v| v as f64)
-            });
+            let divisor = f64::from(if scaled { scale } else { 1 });
+            return Ok(values.map(|v| f64::from(v) / divisor));
         }
         self.wide_vector::<FINITE>(scale)
     }
@@ -196,8 +206,9 @@ impl Cursor<'_> {
     }
 
     #[inline]
-    fn short_vector(&mut self) -> Option<([i64; 3], bool)> {
-        // Even an unaligned 21-bit triple and header fit in ten bytes.
+    fn short_vector(&mut self) -> Option<([i32; 3], bool)> {
+        // Two overlapping loads hold up to three 32-bit components even
+        // with the seven-bit header starting in the last bit of a byte.
         let start = (self.at >> 3) as usize;
         let bytes = self.span.data.get(start..start + 10)?;
         let lo = u64::from_le_bytes(*bytes.first_chunk()?);
@@ -205,13 +216,24 @@ impl Cursor<'_> {
         let header = (lo >> off) as u32;
         let width = header & 63;
         let total = u64::from(width * 3 + 7);
-        if width.wrapping_sub(1) >= 21 || total > self.remaining() {
+        if width.wrapping_sub(1) >= 32 || total > self.remaining() {
             return None;
         }
-        let hi = u16::from_le_bytes(*bytes.last_chunk()?);
-        let packed = (lo >> (off + 7)) | (u64::from(hi) << (57 - off));
+        let low = lo >> (off + 7);
+        let (packed, last) = if width <= 21 {
+            let hi = u16::from_le_bytes(*bytes.last_chunk()?);
+            let packed = low | (u64::from(hi) << (57 - off));
+            (packed, packed >> (2 * width))
+        } else {
+            let hi = word(self.span.data, start + 6);
+            (low | (hi << (41 - off)), hi >> (2 * width + off - 41))
+        };
         self.at += total;
-        Some((triple(packed, width), header & 64 != 0))
+        let sign = 1u32 << (width - 1);
+        let mask = (sign << 1).wrapping_sub(1);
+        let values = [packed, packed >> width, last]
+            .map(|v| ((v as u32 & mask) ^ sign).wrapping_sub(sign) as i32);
+        Some((values, header & 64 != 0))
     }
 
     /// Read pitch, yaw and roll in degrees. Each component has a separate
@@ -249,6 +271,14 @@ fn triple(raw: u64, width: u32) -> [i64; 3] {
 fn two_groups(raw: u32) -> u32 {
     let high = (raw >> 2) & 0x3f80;
     ((raw >> 1) & 0x7f) | (high & (raw & 1).wrapping_neg())
+}
+
+#[inline(always)]
+fn four_groups(raw: u32) -> u32 {
+    ((raw >> 1) & 0x7f)
+        | ((raw >> 2) & 0x3f80)
+        | ((raw >> 3) & 0x1f_c000)
+        | (raw >> 4 & 0x0fe0_0000)
 }
 
 #[cfg(test)]

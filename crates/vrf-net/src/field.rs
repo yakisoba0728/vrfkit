@@ -114,12 +114,6 @@ fn walk<'a, const LAYOUT: bool, E>(
     let end = loop {
         let at = input.bit_pos();
         let (handle, size) = if LAYOUT {
-            // The usual terminator has no second packed integer. Recognize
-            // it directly before the combined header reader's long path.
-            if input.remaining() == 8 && input.clone().read_u8() == Ok(0) {
-                input.skip_remaining();
-                break End::Complete;
-            }
             // Only a zero handle terminates this grammar. EOF between
             // properties is a failed handle read, even after a full field.
             match input.read_packed_field_header() {
@@ -133,10 +127,11 @@ fn walk<'a, const LAYOUT: bool, E>(
                     break End::Read { at, handle, error };
                 }
             }
+        } else if input.at_end() {
+            break End::Complete;
+        } else if let Some(pair) = short_rpc(input, functions) {
+            pair
         } else {
-            if input.at_end() {
-                break End::Complete;
-            }
             let handle = match input.read_uint(functions.max(2)) {
                 Ok(n) => n,
                 Err(error) => {
@@ -171,6 +166,36 @@ fn walk<'a, const LAYOUT: bool, E>(
         count += 1;
     };
     Ok((count, end))
+}
+
+// One unaligned load covers a SerializeInt handle (at most 32 bits) and
+// two packed size groups. The backing slice can extend beyond the block.
+// Commit only a complete logical header. A miss leaves the scalar parser
+// in charge of one-entry tables, long sizes and partial-read diagnostics.
+#[inline]
+fn short_rpc(input: &mut Cursor<'_>, functions: u32) -> Option<(u32, u32)> {
+    if functions < 2 {
+        return None;
+    }
+    let span = input.remaining_span();
+    let offset = (span.start_bit() >> 3) as usize;
+    let bytes = span.data().get(offset..offset + 8)?;
+    let word = u64::from_le_bytes(bytes.try_into().unwrap()) >> (span.start_bit() & 7);
+    let width = functions.ilog2();
+    let high = 1 << width;
+    let low = word as u32 & (high - 1);
+    let handle_bits = width + u32::from(low < functions - high);
+    let raw = (word >> handle_bits) as u32;
+    if raw & 0x101 == 0x101 {
+        return None;
+    }
+    let extra = raw & 1;
+    input
+        .skip_bits(u64::from(handle_bits + 8 + extra * 8))
+        .ok()?;
+    let handle = word & ((1 << handle_bits) - 1);
+    let size = ((raw >> 1) & 127) | (((raw >> 2) & 0x3f80) * extra);
+    Some((handle as u32, size))
 }
 
 #[cold]
@@ -291,4 +316,29 @@ fn report<S: BlockSink + ?Sized>(
     stats.skipped_bits += charge;
     stats.unresolved_rpc_payloads_preserved += u64::from(failure.payload_preserved);
     Ok(())
+}
+
+#[test]
+fn rpc_probe_checks_the_logical_window_before_committing() {
+    use vrf_testkit::{BitWrite, pack};
+
+    for functions in [2u32, 3, 31, 32, 57, 1 << 31, u32::MAX] {
+        for handle in [0, 1, functions / 2, functions - 1] {
+            for size in [0, 1, 127, 128, 16383, 16384, u32::MAX] {
+                for align in 0..8 {
+                    let mut bits = vec![true; align];
+                    bits.serialized_int(handle, functions).int_packed(size);
+                    let len = (bits.len() - align) as u64;
+                    bits.resize(bits.len() + 64, true);
+                    let data = pack(&bits);
+                    for cut in 0..=len {
+                        let mut input = BitSpan::new(&data, align as u64, cut).unwrap().cursor();
+                        let expected = (cut == len && size < 16384).then_some((handle, size));
+                        assert_eq!(short_rpc(&mut input, functions), expected);
+                        assert_eq!(input.bit_pos(), if expected.is_some() { len } else { 0 });
+                    }
+                }
+            }
+        }
+    }
 }

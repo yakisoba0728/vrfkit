@@ -159,7 +159,7 @@ impl<'a> BitSpan<'a> {
         }
         if !tail.is_empty() {
             let last = extract(self.data, end, shift, (len & 63) as u32).to_le_bytes();
-            tail.copy_from_slice(&last[..tail.len()]);
+            copy_tail(tail, &last);
         }
     }
 
@@ -193,6 +193,25 @@ impl<'a> BitSpan<'a> {
     }
 }
 
+// Keep the last one to eight bytes in registers. Matching head and tail
+// stores may overlap, but never touch a byte outside the destination.
+#[inline(always)]
+fn copy_tail(dst: &mut [u8], bytes: &[u8; 8]) {
+    let len = dst.len();
+    match len {
+        1 => dst[0] = bytes[0],
+        2..=3 => {
+            dst[..2].copy_from_slice(&bytes[..2]);
+            dst[len - 2..].copy_from_slice(&bytes[len - 2..len]);
+        }
+        4..=7 => {
+            dst[..4].copy_from_slice(&bytes[..4]);
+            dst[len - 4..].copy_from_slice(&bytes[len - 4..len]);
+        }
+        _ => dst.copy_from_slice(bytes),
+    }
+}
+
 #[inline]
 pub(crate) fn check_capacity(bytes: usize, requested: u64) -> Result<(), Fault> {
     if requested.div_ceil(8) > bytes as u64 {
@@ -221,21 +240,23 @@ fn shifted(src: &[u8], shift: u32) -> impl Iterator<Item = u64> {
 /// Width is in 1..=64 and the caller checked the bit extent.
 #[inline(always)]
 pub(crate) fn extract(data: &[u8], byte: usize, shift: u32, width: u32) -> u64 {
-    // An aligned byte needs no lookahead, even at the end of a span.
-    if width == 8 && shift == 0 {
-        return u64::from(data[byte]);
-    }
-    let mut value = word(data, byte) >> shift;
-    if width + shift > 64 {
-        let hi = u64::from(data.get(byte + 8).copied().unwrap_or_default());
-        value |= hi << (64 - shift);
-    }
-    value & (u64::MAX >> (64 - width))
+    let mask = u64::MAX >> (64 - width);
+    let value = if let Some(bytes) = data.get(byte..byte + 9) {
+        let lo = u64::from_le_bytes(*bytes.first_chunk().unwrap());
+        // Seven bits of alignment leave at least 57 bits of the low
+        // word. For narrower fields the high byte drops out entirely.
+        let hi = bytes[8] & u8::from(width > 57).wrapping_neg();
+        let wide = u128::from(lo) | (u128::from(hi) << 64);
+        (wide >> shift) as u64
+    } else {
+        tail_word(data, byte) >> shift
+    };
+    value & mask
 }
 
 /// Speculative loads can see bits after a subspan. No caller commits them
 /// until it has checked the logical window.
-#[inline]
+#[inline(always)]
 pub(crate) fn word(data: &[u8], byte: usize) -> u64 {
     match data.get(byte..byte + 8) {
         Some(bytes) => u64::from_le_bytes(bytes.try_into().unwrap()),
@@ -253,10 +274,17 @@ fn tail_word(data: &[u8], byte: usize) -> u64 {
     if let Some(last) = data.last_chunk() {
         return u64::from_le_bytes(*last) >> ((8 - remaining.len()) * 8);
     }
-    remaining
-        .iter()
-        .rev()
-        .fold(0, |word, &next| word << 8 | u64::from(next))
+    // On short packets the head and tail of the same range can overlap.
+    // Their common bytes line up at the same bit positions.
+    if let (Some(lo), Some(hi)) = (remaining.first_chunk(), remaining.last_chunk()) {
+        u64::from(u32::from_le_bytes(*lo))
+            | (u64::from(u32::from_le_bytes(*hi)) << (8 * (remaining.len() - 4)))
+    } else if let (Some(lo), Some(hi)) = (remaining.first_chunk(), remaining.last_chunk()) {
+        u64::from(u16::from_le_bytes(*lo))
+            | (u64::from(u16::from_le_bytes(*hi)) << (8 * (remaining.len() - 2)))
+    } else {
+        u64::from(remaining[0])
+    }
 }
 
 #[cfg(test)]

@@ -177,6 +177,48 @@ fn run(
 // interpreter or per-word dynamic dispatch is needed.
 struct Word<T>(T, u32);
 
+// Rotates only use the low log2(width) bits of the count. For d = width - 1
+// this makes 1 + x % d equivalent to 1 + x + x / d. Choose the first shift
+// above 32 for which d divides 2^shift - 1. With m = (2^shift - 1) / d,
+// (x + 1) * m = (x / d) * 2^shift + (x % d + 1) * m - x / d.
+// The last two terms together lie in [0, 2^shift) since x / d < m.
+#[inline(always)]
+fn rotation(x: u32, width: u32) -> u32 {
+    let shift = match width {
+        64 => 36,
+        32 => 35,
+        8 => 33,
+        _ => unreachable!(),
+    };
+    // Fold x + 1 into the same multiply. Only bits [shift, shift +
+    // log2(width)) of the product matter, so any overflow is discarded.
+    let m = ((1u64 << shift) - 1) / u64::from(width - 1);
+    let product = (u64::from(x) + 1).wrapping_mul(m + (1u64 << shift));
+    (product >> shift) as u32 & (width - 1)
+}
+
+#[test]
+fn rotation_counts_match_modulo_at_word_and_divisor_boundaries() {
+    for width in [8, 32, 64] {
+        let d = width - 1;
+        let check = |x| assert_eq!(rotation(x, width), 1 + x % d);
+        for bit in 0..32 {
+            let value = 1u32 << bit;
+            for base in [value, value - value % d, value.wrapping_mul(d)] {
+                for offset in 0..=d {
+                    check(base.wrapping_add(offset));
+                    check(base.wrapping_sub(offset));
+                }
+            }
+        }
+        for x in 0..=u16::MAX {
+            check(u32::from(x));
+            check(u32::MAX - u32::from(x));
+            check(u32::from(x).wrapping_mul(0x9e37_79b9));
+        }
+    }
+}
+
 macro_rules! width {
     ($ty:ty, $table:ident, $key:expr, $reverse:expr, $order:expr) => {
         impl Word<$ty> {
@@ -200,14 +242,14 @@ macro_rules! width {
             #[inline(always)]
             fn left(self, k: u32) -> Self {
                 Self(
-                    self.0.rotate_left(1 + self.operand(k) % (<$ty>::BITS - 1)),
+                    self.0.rotate_left(rotation(self.operand(k), <$ty>::BITS)),
                     self.1,
                 )
             }
             #[inline(always)]
             fn right(self, k: u32) -> Self {
                 Self(
-                    self.0.rotate_right(1 + self.operand(k) % (<$ty>::BITS - 1)),
+                    self.0.rotate_right(rotation(self.operand(k), <$ty>::BITS)),
                     self.1,
                 )
             }
@@ -232,8 +274,7 @@ macro_rules! width {
                 } else {
                     bytes
                 };
-                let result = bytes.map(|b| table.$table[b as usize]);
-                Self(<$ty>::from_le_bytes(result), self.1)
+                Self(table.$table(bytes), self.1)
             }
         }
     };

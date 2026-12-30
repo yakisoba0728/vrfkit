@@ -74,6 +74,23 @@ fn packed_headers_and_error_precedence_match_a_byte_loop() {
 }
 
 #[test]
+fn field_header_group_boundaries_preserve_the_width_and_cursor() {
+    for shift in 0..8 {
+        for flags in 0u8..16 {
+            for mut groups in [[0, 0, 0xfe, 0xaa], [0xfe, 0x80, 0x7e, 0x44], [2, 0, 2, 0]] {
+                for (i, byte) in groups.iter_mut().enumerate() {
+                    *byte |= (flags >> i) & 1;
+                }
+                // Exercise both the physical tail and a fourth byte beyond
+                // the logical header. check_packed tries every truncation.
+                check_packed(&groups[..3], shift);
+                check_packed(&groups, shift);
+            }
+        }
+    }
+}
+
+#[test]
 fn serialize_int_matches_the_incremental_ue_rule() {
     for max in (1u32..=259).chain([16384, 0x80000001, u32::MAX]) {
         for raw in (0u32..512).chain([u32::MAX, 0x80000000, u32::MAX - 1]) {

@@ -9,6 +9,40 @@ use vrf_container::{
 const BLOCK: usize = 256 * 1024;
 const FILL: [u8; 6] = [0x8c, 10, 7, 255, 255, 42];
 
+#[test]
+fn seekable_output_survives_alternating_large_and_small_archives() {
+    let mut out = Vec::new();
+    let sizes = [
+        8 * BLOCK,
+        4 * BLOCK + 1,
+        4 * BLOCK,
+        1,
+        9 * BLOCK,
+        2 * BLOCK,
+        8 * BLOCK,
+    ];
+    for (i, size) in sizes.into_iter().enumerate() {
+        let mut fill = FILL;
+        fill[5] = i as u8;
+        let body = archive_bytes(size as u32, &fill.repeat(size.div_ceil(BLOCK)));
+        let mut input = std::io::Cursor::new(&body);
+        let prior = out.capacity();
+        let context = InflateContext::checkpoint(true, false);
+        let info = inflate_seek(&mut input, body.len(), context, &mut out).unwrap();
+        assert_eq!(input.position(), body.len() as u64);
+        assert_eq!(info.decoded_bytes, size);
+        assert_eq!(out.len(), size);
+        assert!(out.iter().all(|&byte| byte == fill[5]));
+        // An allocator can retain spare capacity. Return at most one
+        // block when the next body fits in half of a large allocation.
+        if prior >= 8 * BLOCK && size <= prior / 2 {
+            assert!((prior - BLOCK..=prior).contains(&out.capacity()));
+        } else if size <= prior {
+            assert_eq!(out.capacity(), prior);
+        }
+    }
+}
+
 #[track_caller]
 fn check(input: &[u8], size: usize, expected: Result<&[u8], &str>) {
     check_as(input, size, None, expected);

@@ -42,16 +42,62 @@ fn fast_and_general_headers_match_at_each_alignment() {
                     .unwrap()
                     .cursor();
                 let mut slow = fast.clone();
-                let a = BunchHeader::read(&mut fast, 47).unwrap();
-                let mut b = BunchHeader {
+                let mut a = BunchHeader {
                     packet_id: 47,
                     ..Default::default()
                 };
+                let mut b = a;
+                a.read(&mut fast).unwrap();
                 b.general(&mut slow).unwrap();
                 b.payload_bit_offset = slow.bit_pos() as i64;
                 assert_eq!(a, b);
                 assert_eq!(fast.remaining(), 59);
                 assert_eq!(a.channel_index, channel);
+            }
+        }
+    }
+}
+
+#[test]
+fn short_unreliable_bunch_checks_the_entire_packet_extent() {
+    let mut raw = RawPacketReader::new();
+    for channel in [0, 71, 127] {
+        for flags in 0..16 {
+            for len in [0, 1, 2, 7, 8, 15, 16, 55, 16383] {
+                let mut bunch = Bunch::new(channel, vec![true; len]);
+                bunch.reliable = false;
+                bunch.paused = flags & 1 != 0;
+                bunch.package_map = flags & 2 != 0;
+                bunch.must_map = flags & 4 != 0;
+                bunch.valorant_bit = flags & 8 != 0;
+                let mut wire = BitBuf::new();
+                bunch.write_to(&mut wire);
+                let bytes = wire.terminated();
+                let mut expected = BunchHeader {
+                    packet_id: 19,
+                    ..Default::default()
+                };
+                let mut cursor = Cursor::with_bit_len(&bytes, wire.len() as u64).unwrap();
+                expected.general(&mut cursor).unwrap();
+                expected.payload_bit_offset = cursor.bit_pos() as i64;
+                assert_eq!(expected.payload_bit_offset, 29);
+                let report = raw.read_packet(&bytes, 19, |h, span| {
+                    assert_eq!(*h, expected);
+                    assert_eq!(span.start_bit(), 29);
+                    assert_eq!(span.bit_len(), len as u64);
+                    assert_eq!(span.to_vec(), pack(&bunch.payload));
+                });
+                assert_eq!(report.bunch_count, 1);
+                assert!(!report.is_malformed);
+
+                // One residual bit belongs to a new, truncated header.
+                wire.bit(true);
+                let report = raw.read_packet(&wire.terminated(), 19, |h, _| {
+                    assert_eq!(*h, expected);
+                });
+                assert_eq!(report.bunch_count, 1);
+                assert!(report.is_malformed);
+                assert_eq!(report.malformed_bits, 1);
             }
         }
     }

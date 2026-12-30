@@ -60,16 +60,21 @@ impl<'a> Cursor<'a> {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn require(&self, requested: u64) -> Result<(), Fault> {
         if self.remaining() < requested {
-            Err(Fault::Eof {
-                position: self.bit_pos(),
-                length: self.span.bit_len(),
-                requested,
-            })
+            Err(self.eof(requested))
         } else {
             Ok(())
+        }
+    }
+
+    #[cold]
+    pub(crate) fn eof(&self, requested: u64) -> Fault {
+        Fault::Eof {
+            position: self.bit_pos(),
+            length: self.span.bit_len(),
+            requested,
         }
     }
 
@@ -108,24 +113,17 @@ impl<'a> Cursor<'a> {
         self.skip_bits(self.at.wrapping_neg() & 7)
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn read_bit(&mut self) -> Result<bool, Fault> {
         self.require(1)?;
         let bit = self.at;
         self.at += 1;
-        // A valid span always contains this byte. A zero-padded load keeps
-        // the only failure edge at the explicit logical check above.
-        let byte = self
-            .span
-            .data
-            .get((bit >> 3) as usize)
-            .copied()
-            .unwrap_or_default();
+        let byte = self.span.data[(bit >> 3) as usize];
         Ok((u64::from(byte) >> (bit & 7)) & 1 != 0)
     }
 
     /// Up to 64 bits, little-endian. Width zero leaves the cursor in place.
-    #[inline]
+    #[inline(always)]
     pub fn read_bits(&mut self, count: u32) -> Result<u64, Fault> {
         if count.wrapping_sub(1) >= 64 {
             return if count == 0 {
@@ -136,18 +134,14 @@ impl<'a> Cursor<'a> {
         }
         self.require(count.into())?;
         let pos = self.at;
+        let value = extract(self.span.data, (pos >> 3) as usize, (pos & 7) as u32, count);
         self.at += u64::from(count);
-        Ok(extract(
-            self.span.data,
-            (pos >> 3) as usize,
-            (pos & 7) as u32,
-            count,
-        ))
+        Ok(value)
     }
 
     /// The next 57 or more physical bits. Used for variable-length reads that
     /// check the committed size separately against the logical window.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn lookahead(&self) -> u64 {
         word(self.span.data, (self.at >> 3) as usize) >> (self.at & 7)
     }
@@ -161,7 +155,16 @@ impl<'a> Cursor<'a> {
 
     #[inline]
     pub fn read_u8(&mut self) -> Result<u8, Fault> {
-        Ok(self.read_bits(8)? as u8)
+        self.require(8)?;
+        let pos = self.at;
+        self.at += 8;
+        let byte = (pos >> 3) as usize;
+        let bytes = &self.span.data[byte..];
+        // A final unaligned byte always spans two physical bytes.
+        Ok(match bytes.first_chunk() {
+            Some(pair) => (u16::from_le_bytes(*pair) >> (pos & 7)) as u8,
+            None => bytes[0],
+        })
     }
 
     #[inline]
@@ -171,7 +174,15 @@ impl<'a> Cursor<'a> {
 
     #[inline]
     pub fn read_u32(&mut self) -> Result<u32, Fault> {
-        Ok(self.read_bits(32)? as u32)
+        if self.at & 7 != 0 {
+            return Ok(self.read_bits(32)? as u32);
+        }
+        self.require(32)?;
+        let byte = (self.at >> 3) as usize;
+        self.at += 32;
+        Ok(u32::from_le_bytes(
+            self.span.data[byte..byte + 4].try_into().unwrap(),
+        ))
     }
 
     #[inline]
