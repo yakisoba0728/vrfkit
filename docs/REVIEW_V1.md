@@ -13,8 +13,8 @@ python3 -B -S -m vrfkit_tools review enriched.json --inspect
 
 ## Closed profiles
 
-The integer `review.revision` is 1 for both profiles. Choose the profile
-from **coverage keys**. A valid sparse document can have many unavailable
+The integer `review.revision` is 1 for both profiles. Strict validation
+selects the profile from **coverage keys**. A valid sparse document can have many unavailable
 families and no populated arrays.
 
 | Profile | Complete family vocabulary |
@@ -67,15 +67,22 @@ starts at its recorded time, advances strictly, stays in its segment and
 has no gap over 150 ms. Run ordinals follow the positions reserved for
 forecasts. Never fill holes by sorting or renumbering.
 
-Strict mode fails on malformed families, lost links or inconsistent
-coverage. `--round-trip` checks equivalent plain and gzip JSON transfers.
-It does not repair data. `--inspect` checks the core first, then admits
+`review.load_bundle` decodes a bounded JSON object, including gzip input.
+Call `review.validate_review` to check the core and extension. Strict mode
+fails on malformed families, lost links or inconsistent coverage.
+`--round-trip` verifies equivalent plain and gzip JSON transfers.
+
+`--inspect` checks the core first, then admits
 whole families in dependency order. When a family is malformed, inspection
 quarantines it and restores that family's tentative row and sample budget.
 Surviving indices remain stable. A missing linked family may cause a link
 to be dropped with a warning. An out-of-range ordinal cannot be redirected
-to a convenient neighbor. Coverage warnings may accompany retained data.
-Inspection cannot be combined with `--require-review` or `--round-trip`.
+to a convenient neighbor.
+
+In inspection mode an incomplete legacy key set uses the explicit profile
+or falls back to `V1_16` under `AUTO`. Payload names alone cannot select the
+20-family profile. An unsupported revision leaves only a warning and the
+core. Inspection warnings can accompany exit 0.
 
 ```python
 from vrfkit_tools import review
@@ -88,9 +95,14 @@ for family, reason in result.warnings:
 ```
 
 Use the detached `result.review` and warnings. Keep the original for
-independent verification. For a narrow text projection use
-`vrfkit-tools review gameplay.json --gameplay-text`. Do not publish
-untrusted labels or player strings.
+independent verification. For a gameplay report, use
+`vrfkit-tools review gameplay.json --gameplay-text` to return only
+allowlisted reward names and ceremonies. Unknown labels retain their
+positions as JSON nulls. Missing rewards yield a null `reward_names`.
+
+Both `--inspect` and `--gameplay-text` exclude `--require-review` and
+`--round-trip`. Choose one operation per call. Neither can be combined
+with the producer checks below.
 
 ## Proving origin
 
@@ -115,11 +127,20 @@ associated provenance must leave the same core. The independent redacted
 main result must agree on content, build, version, sample rate, roster,
 coverage, diagnostics and extractor witnesses, allowing only the defined
 manifest scope differences. The second route uses `review.check_exports`,
-checks the independent exports, makes a verified main-only control and
-runs the trusted packer. Use a trusted `--tools` directory supplied by the
-caller. Reject links and evidence-supplied executable paths.
+which verifies the exports and runs the trusted packer. Supply a trusted
+adapter directory using `--tools` or `--tools-dir`. By default the tools
+directory is next to the Python package. Reject links and never take
+executable paths from evidence.
 
-Install the Parquet extra and the Python bridge from
+The control compares all six main Parquet files byte for byte, including
+`partials`. If checkpoint rejections changed that table, this check fails.
+The temporary copy keeps the main manifest and both checkpoint declaration
+tables. It empties checkpoint actors, blocks, fields, GUID entries and net
+GUIDs while preserving their schemas. With `--round-trip` the export check
+verifies all three packed documents.
+
+Use the [bridge installation procedure](../CONTRIBUTING.md#bridge-installation)
+for the Parquet dependencies and the Python bridge from
 [vrfview at e1359b63](https://github.com/yakisoba0728/vrfview/tree/e1359b63d851858e70c50cac4d01bf58a23dbc8b).
 Its `python/vrfview_bridge` views, review receipts, adapter and packer are
 the consumer contract. A failed control is a failed producer check.
@@ -137,23 +158,23 @@ for analysis. The first 18 are subprocesses. File producers take
 | File under `tools/` | Output | Additional contract |
 | --- | --- | --- |
 | `extract_rounds.py` | Parquet | Round boundaries and results |
-| `extract_spike_carrier.py` | Parquet | Carrier evidence |
-| `extract_active_effects.py` | Parquet | Also supply `--tracks FILE` |
+| `extract_spike_carrier.py` | Parquet | Carrier evidence, optional `--strict` |
+| `extract_active_effects.py` | Parquet | Optional second table with `--tracks FILE` |
 | `extract_damage_events.py` | Parquet | Damage observations |
 | `extract_map_targeting.py` | JSON | `--recover-unresolved` only with checkpoints |
-| `extract_spike_interactions.py` | JSON | Interaction evidence |
+| `extract_spike_interactions.py` | JSON | Interaction evidence, optional `--with-beeps` |
 | `extract_engagements.py` | Directory | Engagement streams |
-| `extract_ability_resources.py` | Directory | Resource streams |
-| `extract_lives.py` | Directory | Life intervals |
+| `extract_ability_resources.py` | Directory | Resource streams, optional `--with-checkpoints` |
+| `extract_lives.py` | Directory | Life intervals, optional `--with-checkpoints` |
 | `extract_firing.py` | Directory | Shot evidence |
-| `extract_blinds.py` | Directory | Blind evidence |
+| `extract_blinds.py` | Directory | Blind evidence, optional `--with-checkpoints` |
 | `extract_armor.py` | Directory | Requires checkpoint fields |
 | `extract_patch_geometry.py` | Directory | Requires checkpoint fields |
 | `extract_ground_volumes.py` | Directory | Requires checkpoint fields |
 | `extract_cellular_patches.py` | Directory | Requires checkpoint fields |
-| `extract_wall_paths.py` | JSON | Review wall pieces |
-| `extract_match_observations.py` | JSON | Review match evidence and source map |
-| `extract_ultimate_balance.py` | Directory | Writes, balances, uses, spans, empty snapshots and source map |
+| `extract_wall_paths.py` | JSON | Review wall pieces, optional `--with-directions` |
+| `extract_match_observations.py` | JSON | Review match evidence and source map, optional `--with-checkpoints` |
+| `extract_ultimate_balance.py` | Directory | Writes, balances, uses, spans, snapshots and source map, optional `--with-checkpoints` |
 
 The other six expose `build(root: Path, ...)` with attribute-bearing
 objects to `python -I -B review_adapter.py NAME TOOLS ROOT DEST`. The
@@ -195,6 +216,6 @@ the template and check for drift. Coordinate the write with the bridge
 owner.
 
 ```sh
-python3 -B -m vrfkit_tools audit shims --write
-python3 -B -m vrfkit_tools audit shims --check
+python3 -B -S -m vrfkit_tools audit shims --write
+python3 -B -S -m vrfkit_tools audit shims --check
 ```

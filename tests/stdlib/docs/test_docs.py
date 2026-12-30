@@ -56,6 +56,15 @@ class Markup(unittest.TestCase):
             with self.subTest(kind=len(value)), self.assertRaises(docs.DocError):
                 docs._parse(value)
 
+    def test_public_index_links_to_every_guide_and_binding(self):
+        index = docs._parse((docs.ROOT / "llms.txt").read_text(encoding="utf-8"))
+        links = {url for _, url in index.links}
+        self.assertTrue(all(url.startswith(docs._MAIN) for url in links))
+        expected = {name for name in docs.INVENTORY if name.startswith("docs/")}
+        expected.update("docs/RUST_API.md#" + anchor for anchor in ("python-sdk", "browser-worker", "c-abi"))
+        self.assertLessEqual({docs._MAIN + path for path in expected}, links)
+        docs._links(docs.ROOT, {"llms.txt": index})
+
     def test_programming_language_delimiters(self):
         docs._balance("let msg = \"internal }\"; // )", "rust")
         docs._balance("if (ok) { call(')'); }", "js")
@@ -149,6 +158,12 @@ class Publication(Checkout):
         self.assertEqual((target / "NOTICE.md").read_bytes(), (self.root / "NOTICE.md").read_bytes())
         self.assertEqual((target / "LICENSE").read_bytes(), (self.root / "LICENSE").read_bytes())
         self.assertIn(docs._MAIN + "AGENTS.md", (target / "CLAUDE.md").read_text(encoding="utf-8"))
+        # A checkout can hide broken relative links to files omitted from the portable manual.
+        pages = {name: docs._parse((target / name).read_text(encoding="utf-8")) for name in docs.INVENTORY}
+        docs._links(self.root, pages)
+        for page in pages.values():
+            page.links[:] = [(line, url) for line, url in page.links if not url.startswith(docs._MAIN)]
+        docs._links(target.resolve(), pages)
         sentinel = target / "unrelated"
         sentinel.write_bytes(b"keep me")
         self.assertEqual(run("docs", "build", "--out", str(target))[0], 1)

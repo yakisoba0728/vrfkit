@@ -31,6 +31,7 @@ class Checkout(TestCase):
         origin = docs.ROOT
         inputs = set(docs.INVENTORY) | {
             "LICENSE", "Cargo.toml", "Cargo.lock", "dev/ci/oozextract.lock",
+            "crates/vrfkit-ffi/include/vrfkit.h", "crates/vrfkit-wasm/WASM_CONTRACT.md",
             "vendor/oozextract/LICENSE", "vendor/oozextract/Cargo.toml",
             "vendor/oozextract/README.md",
         }

@@ -19,9 +19,11 @@ For tables and tools, jump to [export](#export) or [Python commands](#python-com
 
 ## Native CLI
 
-The six commands below are the default binary. A build with
+The default binary provides six commands. A build with
 `--no-default-features` retains `inspect`, `validate`, `diag` and `gameplay`.
-Use `vrfkit --help`, `-h`, `--version` or `-V`, including after a subcommand.
+Use `vrfkit help`, `vrfkit --help` or `-h` for the complete command list.
+`--help`, `-h`, `--version` and `-V` also work after a subcommand, before
+the argument separator. Each command displays the same help.
 Supply one UTF-8 input path. Options may surround it, each at most once.
 Use `--key=value` or `--key value` for options taking a value. A standalone
 `--` ends option parsing, even when the filename begins with a dash.
@@ -50,13 +52,14 @@ checkpoints. `--diagnostics` provides private malformed or skipped event
 context and conflicts with `--redact-identifiers`. The latter suppresses
 paths, branch and detailed event text.
 
-With classified RepLayout or ClassNetCache content, malformed packets,
-unfinished partial chains, resource or bunch failures, unopened channels,
-unread content after package-map exports, lost blocks and ReplayData
-trailing bytes affect the verdict. Rejections before framing can still
-appear in the evidence. A pass covers the framing predicate only. Check
-unknowns and decoding errors separately. An empty classified population
-takes precedence and returns 2. See [exit codes](#exit-codes).
+If no block was classified as RepLayout or ClassNetCache, the verdict
+is `no_content_blocks` (exit 2), even with counted losses. Otherwise the
+verdict fails (exit 1) for lost blocks, malformed packets, unfinished
+partial chains, channel or partial resource limits, bunch header failures,
+bunches on unopened channels, package map exports or unread ReplayData
+bytes. A pass covers framing only. Rejected completed partials, preserved
+unresolved payloads and typed decoding errors may still appear in the
+evidence. See [exit codes](#exit-codes).
 
 ### diag
 
@@ -86,14 +89,14 @@ omitted. The build and timing remain. Treat an apparently anonymous
 sequence as potentially recognizable.
 
 1. Check `schema_version`, `replay_build` and `coverage.block_verdict`.
-2. Read `coverage.partial_rows`, `decode_errors`, `unknown_events` and
-   `skipped_checkpoints` alongside the result.
-3. Compare `kill_data_supported` and `kill_data_parents` before reasoning
-   about `counts.matched`. Unsupported, supported with no observations and
-   observed with no match are different outcomes.
-4. Use played rounds for round rates. Keep `awarded` separate. Preserve
-   unknown carriers and unmatched deaths. The CLI never opts into
-   [world doors](RUST_API.md#world-doors).
+2. Read `partial_rows`, `decode_errors`, `unknown_events` and
+   `skipped_checkpoints` under `coverage` alongside the result.
+3. Compare `coverage.kill_data_supported` and `coverage.kill_data_parents`
+   before reasoning about `counts.matched`. Unsupported, supported with no
+   observations and observed with no match are different outcomes.
+4. Use `counts.played` for played-round totals. Keep `counts.awarded`
+   separate. Preserve unknown carriers and unmatched deaths. The CLI
+   never opts into [world doors](RUST_API.md#world-doors).
 
 ### vrfview
 
@@ -138,8 +141,9 @@ five main tables unchanged. Any checkpoint rejections follow the main
 `partials` rows. Treat each snapshot as a separate population even when
 numeric actor or field references coincide.
 
-Use `--low-resource` for serial work, `--progress` for stderr progress and
+Use `--low-resource` for serial work, `--progress` for extra stderr progress and
 `--cancel-file PATH` to stop before publication when that file appears.
+Even without progress, stderr can include the source path and branch.
 The destination may be new, empty or contain only recognized export
 output. Foreign entries, links, aliases and redirected destinations are
 refused. Publication follows writer close, cancellation and destination
@@ -151,7 +155,9 @@ The `vrfkit-tools` distribution imports as `vrfkit_tools`. It is separate
 from the native [`vrfkit-py` SDK](RUST_API.md#python-sdk). Use Python 3.11+
 in a virtual environment. Run the first command directly from a checkout.
 For a console script install `.` or install the Parquet extra once for
-columnar readers, extraction, conversion and bridge checks.
+columnar readers, extraction and conversion. If this checkout also hosts
+the generated adapters, follow the [bridge installation](../CONTRIBUTING.md#bridge-installation)
+instead of building the package in place.
 
 ```sh
 python3 -B -S -m vrfkit_tools --help
@@ -159,11 +165,15 @@ python -m pip install ".[parquet]"
 vrfkit-tools --help
 ```
 
-Substitute `python -m vrfkit_tools` for `vrfkit-tools` throughout. Append
-`--help` to a route to see accepted values. Source maintenance commands
-use the checkout. Optional Arrow and NumPy imports occur when needed.
-Inputs are local files or report directories. Never pass an untrusted
-path as a native executable or bridge tools directory.
+From the checkout you can substitute `python -m vrfkit_tools` for the
+console script. Use this module form for maintenance, smoke tests and
+release packaging. These commands find repository files relative to the
+imported package. An installed wheel lacks the checkout's manifests.
+Append `-h` or `--help` to any route to see accepted values.
+The examples with `-S` run from the checkout without site-packages. Omit
+`-S` when you need installed packages. The tools import Arrow and NumPy
+only as needed. Inputs are local files or report directories. Never pass
+an untrusted path as a native executable or bridge tools directory.
 
 ### Analytics
 
@@ -179,13 +189,18 @@ vrfkit-tools session --gameplay-json gameplay.json --lang en --csv --ndjson --ou
 
 | Route | What to supply and how to interpret it |
 | --- | --- |
-| `aggregate` | Repeat `--gameplay-json FILE` or `--match-report DIR` within one source kind. Pool eligible evidence by exact build and role. Use `--team 1=Blue` and one assignment per input to select a perspective. Choose `--role attack`, `defense` or `both`. `--format compare` requires a single role. `--metrics` selects compatible keys among `win`, `plant`, `post_plant`, `retake` and `half`. Identical evidence collapses by default. `--duplicates error` rejects duplicates. Use a new `--output` file. |
-| `tactical` | Combine repeated source flags in input order. `--output` is required. Choose `json`, `markdown` or `both`. The last writes `.json` and `.md`. Read each denominator and withheld count before comparing rates. |
-| `card` | Supply one gameplay file, report directory or `-` for standard input, either positionally or via `--input`. Choose `--lang en` or `ko` and `--format markdown`, `html`, `ansi` or `json`. Omit `--output` for stdout. |
-| `export-formats` | Choose one source kind as for `aggregate`. Use `--format csv` or `ndjson` for a directory, or `sqlite` for a database. Equivalent tables cover matches, rounds, players, kills, assists, trades, economy and plants. SQLite adds `v_player_kda`, `v_site_outcomes` and `v_round_summary`. |
-| `diff` | Give baseline and candidate paths. Choose `--kind gameplay`, `vrfview` or `match-report`, or use detection. `--pos-tol-cm` and `--time-tol-ms` default to zero. Use `text`, `markdown` or `json` and optionally `--output`. A difference returns 1. |
-| `map` | Give spatial inputs for one level. `--map` declares a common level for unnamed inputs. Select `--side attack` or `defense` and `--round-phase buy`, `live`, `post`, `pre-plant` or `post-plant`. Bins use centimeters. `--format both` writes JSON and SVG to an output stem. |
-| `session` | Choose positional inputs or repeated source flags. `--baseline`, `--economy` and `--map` supply context. `--lang en` or `ko`, `--csv` and `--ndjson` control a fresh `--output` directory with cards, comparisons, tables and a manifest. |
+| `aggregate` | Repeat `--gameplay-json FILE` or `--match-report DIR` within one source kind. Use a new `--output` file. `--role` defaults to `both`. Choose `attack` or `defense` for `--format compare` (default format `aggregate`). Set `--team 1=Blue` or `1=Red` once per input index to select a perspective. `--duplicates` defaults to `collapse`, or use `error`. Select compatible `--metrics` as described below. |
+| `tactical` | Combine repeated `--gameplay-json FILE` and `--match-report DIR` in input order. `--output` is required. Choose `--format json` (default), `markdown` or `both`. The last writes `.json` and `.md`. |
+| `card` | Supply one gameplay file, report directory or `-` for stdin, either positionally or via `--input`. Choose `--lang en` (default) or `ko` and `--format markdown` (default), `html`, `ansi` or `json`. Omit `--output` for stdout. |
+| `export-formats` | Repeat either `--gameplay-json FILE` or `--match-report DIR`. Choose `--format csv` or `ndjson` with an `--output` directory, or `sqlite` with a database path. SQLite adds `v_player_kda`, `v_site_outcomes` and `v_round_summary`. |
+| `diff` | Give baseline and candidate paths. Choose `--kind gameplay`, `vrfview` or `match-report`, or use detection. `--pos-tol-cm` and `--time-tol-ms` default to zero. Use `--format text` (default), `markdown` or `json` and optionally `--output`. A difference returns 1. |
+| `map` | Give spatial inputs for one level. `--map` declares a common level for unnamed inputs. Select `--side attack` or `defense` and `--round-phase buy`, `live`, `post`, `pre-plant` or `post-plant`. Defaults are `--bin-cm 200`, `--top-k 5`, `--format json`. Choose `svg` or `both` for graphics. The latter requires an `--output` stem. |
+| `session` | Choose positional inputs or repeated `--gameplay-json` and `--match-report` flags. Repeat `--baseline` to supply prior evidence. If using `--economy` or `--map`, give one value per input. `--lang en` (default) or `ko`, `--csv` and `--ndjson` control a fresh `--output` (`-o`) directory with cards, comparisons, tables and a manifest. |
+
+`aggregate` pools by exact build and role. Pass a comma-separated list
+to `--metrics`. Attack supports `win`, `plant` and `post_plant`. Defense
+supports `win`, `retake` and `half`. Omit the flag for all applicable
+metrics. Check the denominator and withheld count before comparing rates.
 
 For example, two witnessed successful retakes out of three eligible attempts
 yield 2/3. A fourth round with an unresolved plant must be reported as
@@ -195,26 +210,44 @@ per document, 16 MiB per record and 8 GiB total input.
 
 ### Extraction, conversion and batch work
 
-Use a complete export directory for these operations. Inspect the view
-selector and destination options in the installed version before choosing
-a bridge output. A bridge directory, a single JSON file and a Parquet
-table have different contracts.
+Use a complete export directory. For `extract`, `match-report`, `jsonl`
+and `valplay`, supply the export positionally or with `--export` or
+`--export-dir`. Specify a destination with `--out`, `-o`, `--output` or
+`--out-dir`. Only `valplay` can omit it. Keep these outputs private.
 
 ```sh
-vrfkit-tools extract --help
-vrfkit-tools match-report --help
+vrfkit-tools extract rounds main --out rounds.parquet
+vrfkit-tools match-report main --out report --cancel-file stop.flag
 vrfkit-tools jsonl main --table events --out events.jsonl
-vrfkit-tools valplay --help
+vrfkit-tools valplay main --out valplay
+cargo +1.86.0 build --locked --release -p vrfkit
 vrfkit-tools export-replays --exe target/release/vrfkit --corpus inputs --out batch --checkpoints
 ```
 
 | Route | Use |
 | --- | --- |
-| `extract` | Select a named structured view of exported evidence. Examples include rounds, combat, the kill ledger, economy, ability statistics, round participants and round rewards. Check the view's [input and output contract](REVIEW_V1.md#bridge-adapters) before interpreting an empty result. |
-| `match-report` | Build a report directory with joined evidence and a receipt. Keep the complete directory intact for `--match-report DIR` consumers. Main and checkpoint witnesses retain their original scopes. |
-| `jsonl` | Convert an export table to reversible JSON Lines. The first object describes `vrfkit.parquet-jsonl` version 1, table, columns and row count. Each following object holds a row in `values`. Binary fields use hex. Keep schema, nulls and row order. These files are private. |
-| `valplay` | Convert the local export into a Valplay bundle. Treat packet, payload and shot evidence as sensitive. Keep the result distinct from native vrfview v1 JSON. |
-| `export-replays` | Supply `--exe`, a top-level `--corpus` directory and separate `--out` root. Build the executable first with `cargo +1.86.0 build --locked --release -p vrfkit`. `--checkpoints` and `--low-resource` forward native options. The batch verifies receipts before reusing unchanged results. `--watch SECONDS` rescans at intervals of at least five seconds. Interrupt to cancel. |
+| `extract` | Give a view name first or use `--view NAME`. Hyphens work in place of underscores. For `active_effects`, `--tracks PATH` adds a second Parquet table. Use `--strict` with `spike_carrier`, `--with-directions` with `wall_paths`, `--with-beeps` with `spike_interactions` or `--recover-unresolved` with `map_targeting`. The last needs checkpoint fields. Only the six views listed below accept `--with-checkpoints`. |
+| `match-report` | Build a directory with joined evidence and a receipt. Use `--cancel-file PATH` to stop before publication if that file exists. Check for success before using the result. Incomplete evidence can leave a receipt without `match.json`. |
+| `jsonl` | Convert a flat `--table` (default `fields`, optional `.parquet` suffix) to reversible JSON Lines. Supply exact `--columns` in output order and a positive `--batch-size` (default 4096 rows). The first object gives the `vrfkit.parquet-jsonl` version 1 descriptor. Subsequent objects contain row `values` with binary data in hex. |
+| `valplay` | Create a Valplay v2 bundle with `manifest.json`, `events.ndjson` and `movement.ndjson`. Pass `--verbose` (`-v`) for progress. The default folder under `out/valplay_bundle` beside the package can reveal a source filename. Only an existing bundle for the same source may be replaced. |
+| `export-replays` | Supply `--exe`, a top-level `--corpus` directory and separate `--out` root. `--checkpoints` and `--low-resource` forward native options. The batch verifies receipts before reusing unchanged results. `--watch SECONDS` rescans at intervals of at least five seconds. Interrupt to cancel. |
+
+Choose an output shape by view. See the [bridge contracts](REVIEW_V1.md#bridge-adapters)
+for the subset used by the viewer.
+
+| Output | View names |
+| --- | --- |
+| Parquet | `rounds`, `spike_carrier`, `active_effects`, `damage_events`, `round_rewards` |
+| JSON | `map_targeting`, `spike_interactions`, `wall_paths`, `match_observations`, `ability_stats`, `economy`, `kill_ledger` |
+| Directory | `engagements`, `ability_resources`, `lives`, `firing`, `blinds`, `ultimate_balance`, `combat`, `round_participants` |
+| Directory requiring checkpoint fields | `armor`, `patch_geometry`, `ground_volumes`, `cellular_patches` |
+
+Use an export built with `--checkpoints` for checkpoint evidence.
+`--with-checkpoints` opts in for `ability_resources`, `blinds`, `lives`,
+`match_observations`, `round_participants` and `ultimate_balance`.
+`kill_ledger` always needs checkpoint tables. It distinguishes checkpoint
+witnesses from main observations. Strict spike custody requires the build,
+actor, owner and inventory declarations to agree with the observed writes.
 
 The corresponding Python entry points are `vrfkit_tools.extract.write_view`,
 `extract.match_report`, `convert.export_jsonl`, `convert.valplay_bundle`
@@ -234,21 +267,22 @@ vrfkit-tools mode inspect saved --expect Bomb --require-checkpoints
 vrfkit-tools mode verify dossier.json
 ```
 
-- `review` validates the core and declared review families. `--profile`
-  accepts `AUTO`, `V1_16` or `V1_20_BRIDGE`. `--inspect` quarantines damaged
-  families. `--gameplay-text` projects supported text. Use `--core FILE` with
-  `--main-only FILE` for producer controls or `--check-exports DIR` with a
-  checkpoint-enriched export as the positional input. The latter needs
-  the pinned bridge and trusted adapters. See [Review v1](REVIEW_V1.md).
-- `patch onboard` compares explicit evidence snapshots, export directories
-  or replays. `patch drift` groups inputs by branch, with `--jobs` from
-  1 to 4, optional `--progress` and `--require-historical`. For replay
-  inputs set `--vrfkit EXE`. Choose `--format json`, `markdown` or `both`.
-  The last needs `--out STEM` and writes `STEM.json` and `STEM.md`.
-- `mode inspect` examines an export. `--expect` accepts `Bomb` or
-  `Swiftplay`. `mode verify` checks a separate evidence dossier including
-  discovery, holdout and control traces. A successful proposal remains
-  disabled. See [patch and mode intake](PATCH_ONBOARDING.md).
+| Route | Use |
+| --- | --- |
+| `review` | Supply a viewer bundle, or gameplay JSON for text projection. Choose `--profile AUTO` (default), `V1_16` or `V1_20_BRIDGE`. Use `--require-review` to reject an absent review or `--round-trip` to check serialization. `--inspect` quarantines damaged families. `--gameplay-text` projects supported text. For producer checks pair `--core FILE` with `--main-only FILE`. To rebuild controls, supply a checkpoint export as the input and `--check-exports MAIN_DIR` with optional trusted `--tools DIR` (`--tools-dir`). |
+| `patch onboard` | Compare `--baseline` and `--target` evidence snapshots, export directories or replays. Supply `--vrfkit EXE` for replays. Select `--format` and optional `--out` as described below. |
+| `patch drift` | Group inputs by branch. Set `--jobs` from 1 (default) to 4, `--progress` for stderr updates or `--require-historical` for the historical comparison. Replay inputs need `--vrfkit EXE`. Choose `--format` and `--out` as for onboarding. |
+| `mode inspect` | Examine an export. Use `--expect Bomb` or `--expect Swiftplay` to constrain the observed mode and `--require-checkpoints` to demand checkpoint evidence. |
+| `mode verify` | Check a dossier of discovery, holdout and control traces. Even a successful proposal stays disabled. |
+
+For [Review v1](REVIEW_V1.md), choose only one of inspection, text
+projection, paired producer controls or export checks. The first two
+exclude both `--require-review` and `--round-trip`. Only export checks
+accept a tools directory and require the pinned bridge.
+
+Both [patch commands](PATCH_ONBOARDING.md) support `--format json`
+(default) or `markdown` on stdout or in `--out FILE`. Use `--format both`
+with `--out STEM` to create `STEM.json` and `STEM.md`.
 
 ### Maintenance and delivery
 
@@ -273,31 +307,37 @@ python3 -B -S -m vrfkit_tools audit shims --check
 | `docs build` | Run the same checks, optionally with `--integrated`, and stage a portable Markdown copy in a new `--out DIR`. Default `build/docs`. |
 | `notices check` | Check review pins, lock identities, recorded target graphs and `NOTICE.md`. Add `--trees` for a locked Cargo comparison or `--artifact PATH` for packaged documents. |
 | `notices generate` | Refresh the recorded target graphs and root notice after review. `--bundle DIR` instead copies the current verified `LICENSE` and `NOTICE.md` into a new directory. See the [review ledger](../dev/licenses/README.md). |
-| `audit` | `ascii` checks Rust text. `privacy` scans indexed paths and content. `graph` audits crate edges, targets and the C boundary. `licenses` checks the five workspace resolutions, immutable inputs and native attribution. `shims --write` regenerates 24 adapters and `shims --check` detects drift. |
+| `audit ascii` | Check authored Rust source for non-ASCII bytes. |
+| `audit privacy` | Scan indexed paths and content for private data. |
+| `audit graph` | Audit crate dependencies, targets and the C boundary. |
+| `audit licenses` | Check the five Cargo resolutions, immutable inputs and native attribution. |
+| `audit shims` | Choose `--check` to detect drift or `--write` to regenerate the 24 adapters. |
 | `smoke cli` | Use `--exe EXE` to check a built CLI. |
-| `smoke public` | Use `--exe EXE` for the digest-pinned public fixture. `--all-builds` adds the other public cases, `--interop` checks columnar and review consumers, `--ci-output` supplies the native viewer hash to CI. This command downloads public test input. |
-| `smoke corpus` | Provide `--exe EXE --corpus INPUTS --work-dir SCRATCH --output REPORT`. Repeat `--corpus` if needed. Set `--jobs` and `--executor thread` or `process`. Keep generated evidence and reports private. |
+| `smoke public` | Use `--exe EXE` for the digest-pinned public fixture. `--all-builds` adds the other public cases, `--interop` checks columnar and review consumers, `--ci-output` appends the 12 Hz viewer hash to `GITHUB_OUTPUT`. This command downloads public test input. |
+| `smoke corpus` | Provide `--exe EXE --corpus INPUTS --work-dir SCRATCH --output REPORT`. Use new destinations. Repeat `--corpus` if needed. Set positive `--jobs` (default 4) and `--executor thread` (default) or `process` (at most 61 jobs on Windows). Optional `--parser-commit` takes 40 hex digits. `--strict-guid-case` tightens GUID checks and `--evidence FILE` supplies type evidence. Keep the work directory and report private. |
 
 ### Release packages
 
+From the checkout, set `TAG`, `COMMIT` and `EXE` for the Windows build.
+Before the verification command, set `DIGEST` to the archive SHA-256
+provided by the producer.
+
 ```sh
-vrfkit-tools release version
-vrfkit-tools release create --tag "$TAG" --commit "$COMMIT" --exe "$EXE" --directory dist/windows
-vrfkit-tools release verify --tag "$TAG" --commit "$COMMIT" --directory dist/windows --expected-sha256 "$DIGEST"
+python3 -B -S -m vrfkit_tools release version
+python3 -B -S -m vrfkit_tools release create --tag "$TAG" --commit "$COMMIT" --exe "$EXE" --directory dist/windows
+python3 -B -S -m vrfkit_tools release verify --tag "$TAG" --commit "$COMMIT" --directory dist/windows --expected-sha256 "$DIGEST"
 ```
 
-`release version` prints the workspace version. For creation set `TAG` to a
-matching v-prefixed version, `COMMIT` to the full lowercase Git revision
-and `EXE` to the built image. Use a fresh directory. `release create`
-produces a deterministic Windows x64 MSVC ZIP and SHA-256 sidecar by default.
-The ZIP contains only `vrfkit.exe`, `LICENSE`, `NOTICE.md` and `build-info.json`.
-For Linux use `--target x86_64-unknown-linux-gnu` and `--format tar.gz` or
-`zip` on both operations.
+| Route | Contract |
+| --- | --- |
+| `release version` | Print the workspace version. |
+| `release create` | Supply a matching v-prefixed `--tag`, full lowercase Git revision for `--commit`, built `--exe` and new `--directory`. Choose `--target` and `--format` as below. The command writes an archive and SHA-256 sidecar. |
+| `release verify` | Use the same `--tag`, `--commit`, `--directory`, `--target` and `--format`. Pass `--expected-sha256` from a trusted channel for independent verification. On a matching host, `--smoke` runs the verified CLI. Either `--public` (download pinned 12.10) or `--replay FILE` (a digest-checked public input) also runs the CLI. |
 
-Give `release verify` the producer digest from a trusted channel. Verify
-before extraction. On the matching host, `--smoke` runs the verified binary.
-`--public` or `--replay FILE` selects a public smoke input. Creating or
-verifying an archive does not publish it.
+The default `x86_64-pc-windows-msvc` target supports only `zip`, with
+`vrfkit.exe`, `LICENSE`, `NOTICE.md` and `build-info.json`. For Linux use
+`--target x86_64-unknown-linux-gnu` with `tar.gz` (default) or `zip`.
+Verify before extraction. Both operations keep the archive local.
 
 ## Exit codes
 
@@ -307,10 +347,10 @@ verifying an archive does not publish it.
 | Native CLI | 1 | Command, option, input or output error, or a counted validation failure. |
 | Native CLI | 2 | `validate` found no classified content blocks, or the process could not read an argument as UTF-8. |
 | Python tools | 0 | Success. Inspect warning lists, held proposals and coverage separately. |
-| Python tools | 1 | Failed check or refusal. `diff` found a change. A batch failed or had no top-level inputs. |
-| Python tools | 2 | Invalid arguments or input. `diff` maps invalid comparisons here. |
-| Python tools | 3 | Conflicting evidence, including `aggregate` input or duplicate conflicts. |
-| Python tools | 4 | Local I/O failure or a resource limit, including `aggregate` limits. |
+| Python tools | 1 | Failed check or refusal, changed `diff`, failed or empty batch, or an extraction or conversion failure. Some views report problems even after publishing output. |
+| Python tools | 2 | Invalid arguments, incompatible scope or invalid input or destination. `diff` maps comparison errors here, including unreadable inputs. |
+| Python tools | 3 | Invalid, changed or conflicting evidence. `aggregate` maps input and duplicate conflicts here while keeping usage errors at 2. |
+| Python tools | 4 | I/O failures and resource limits reaching the shared error handler, including `aggregate` limits. |
 | `export-replays` | 130 | Interrupted or cancelled batch. |
 
 A failed comparison, an unavailable observation and a measured zero carry

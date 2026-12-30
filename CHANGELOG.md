@@ -16,8 +16,9 @@ separate [verification gates](CONTRIBUTING.md#ci-and-release-evidence).
 - Preflight Oodle block and quantum extents for replay data and checkpoints,
   including bounded stored and fill writes, following
   [upstream PR #28](https://github.com/michel-giehl/ValorantReplayParser/pull/28).
-- Add opt-in 13.11 proximity-door observations on Bind, Breeze and
-  Fracture plus the Ascent A Heaven window, following
+- Add opt-in global 13.11 proximity-door observations on Bind, Breeze
+  and Fracture plus the Ascent A Heaven window through
+  [`gameplay::doors`](docs/RUST_API.md#world-doors), following
   [upstream PR #27](https://github.com/michel-giehl/ValorantReplayParser/pull/27).
   Default CLI routes remain unchanged.
 - Add `GameplayEventSink` and `stream`/`stream_path` for ordered, owned,
@@ -27,14 +28,16 @@ separate [verification gates](CONTRIBUTING.md#ci-and-release-evidence).
 
 ### Applications and tools
 
-- Expose synchronous typed callbacks through the native `vrfkit-py` ABI3
+- Expose synchronous typed callbacks through
+  [`vrfkit.stream_gameplay`](docs/RUST_API.md#python-sdk) in the native ABI3
   SDK. Keep the dedicated-worker browser ABI and eight-symbol C ABI at 1.
   Isolate pointer transfer in the standalone C library.
 - Consolidate Python analytics, extraction, conversion, review and
   operations in `vrfkit_tools`. Retain 24 generated `vrfview` bridge
   adapters with provenance checks. Use closed Review v1 profiles and
   family quarantine for inspection.
-- Share `routes.v1.json` across native and Python checks. Patch and mode
+- Generate [`routes.v1.json`](docs/PATCH_ONBOARDING.md#the-route-contract)
+  from the Rust catalog for Python consumers. Patch and mode
   reports keep new proposals disabled pending review.
 
 ### Delivery
@@ -43,4 +46,6 @@ separate [verification gates](CONTRIBUTING.md#ci-and-release-evidence).
   and release jobs. Verify the packaged Windows binary independently.
 - Rebuild [notices](NOTICE.md) from a reviewed package ledger, license
   texts and locked target inventories. Add offline documentation and
-  attribution checks plus a portable Markdown build.
+  attribution checks plus a portable Markdown build. Check command flags,
+  adapter contracts, binding signatures and the
+  [five quick starts](README.md#five-quick-starts) against their source.
