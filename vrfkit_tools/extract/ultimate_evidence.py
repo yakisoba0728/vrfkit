@@ -1,4 +1,4 @@
-"""Corroborate complete orb pickups with strictly subsequent, unambiguous counter evidence."""
+"""Corroborate ultimate point changes with native events and replication evidence."""
 from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
@@ -8,16 +8,17 @@ from operator import attrgetter
 from pathlib import Path
 from typing import NamedTuple
 
-from ..parquet import Export, phase_clocks, ultimate_orbs, ultimate_points
+from ..parquet import Export, phase_clocks, spike_calls, ultimate_orbs, ultimate_points
 from ..parquet.ability_classes import CHARACTER_CLASSES
-from ..parquet.events import event_rows, round_starts
+from ..parquet.events import event_candidate, event_issue, event_rows, round_starts
 from ..parquet.export_scan import RELEASE_PREFIX
 from ..parquet.hold_interactions import SPAWN
 from ..parquet.inventory_slots import BUILDS
+from ..parquet.movement_evidence import Position
 from ..parquet.player_identity import GAME
-from ..parquet.reader import FieldScan
+from ..parquet.reader import FieldScan, group_slots
 from ..parquet.roster import Roster
-from ..wire import WireError
+from ..wire import WireError, field_scope, require_field_keys
 from . import ultimate_balance
 
 COST = {agent: total for total, names in (
@@ -25,6 +26,7 @@ COST = {agent: total for total, names in (
     (8, "AggroBot BountyHunter Breach Clay Deadeye Grenadier Guide Hunter Iris Nox Paprika Sarge Smonk Sprinter "
         "Stealth Terra Wushu"),
     (7, "Cable Gumshoe Mage Phoenix Pine Rift Sequoia Thorne Vampire Wraith")) for agent in names.split()}
+OBJECTIVES = {spike_calls.PLANT: ("spikePlanted", "P"), spike_calls.DONE: ("spikeDefused", "F")}
 
 
 def modeled_cost(build, mode, stem):
@@ -104,6 +106,7 @@ class Action(NamedTuple):
     witness_ms: int
     first_row: int
     last_row: int
+    indirect: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -229,6 +232,52 @@ def _cost(roster, mode, player, ms, packet, ordinal):
     return modeled_cost(roster.build, mode, next(iter(agents))) if len(agents) == 1 else None
 
 
+def _objective_rows(roster, selected, refused):
+    for i, row in selected:
+        if row["group_path"] == spike_calls.BOT:
+            if row["field_name"] == "Instigator" and roster.observe(i, row)["status"] != "decoded":
+                refused.append(i)
+        else:
+            require_field_keys(i, row)
+            yield i, row
+
+
+def _objectives(roster, selected, events, refused):
+    decoder = spike_calls.Decoder(roster)
+    calls = defaultdict(list)
+    for run in spike_calls.grouped(_objective_rows(roster, selected, refused)):
+        i, first = run[0]
+        try:
+            call = decoder.decode(run)
+            if call.get("function") not in OBJECTIVES or any(not field_scope(r, None) for _, r in run):
+                raise WireError("objective_call")
+        except WireError:
+            refused.append(i)
+            continue
+        indirect = call["character_class"] == spike_calls.BOT
+        calls[call["function"]].append((Position.read(i, first), run[-1][0], call["character_net_guid"], indirect))
+
+    # Resolve identity only after both windows are unique. An unlinked pawn is still a rival.
+    for fn, (group, role) in OBJECTIVES.items():
+        native = sorted((row["time1"], i) for i, row in enumerate(events)
+                        if event_candidate(row, group) and not event_issue(row, group))
+        candidates = sorted(calls[fn], key=lambda x: x[0].time_ms)
+        times = [at.time_ms for at, *_ in candidates]
+        clocks = [ms for ms, _ in native]
+        for ms, event in native:
+            index = bisect_left(times, ms)
+            if bisect_right(times, ms + 50) != index + 1:
+                continue
+            at, last, pawn, indirect = candidates[index]
+            if bisect_right(clocks, at.time_ms) - bisect_left(clocks, at.time_ms - 50) != 1:
+                continue
+            if indirect:
+                pawn, _ = roster.prior(pawn, "Instigator", at.clock(), at.row)
+            body = roster.link(pawn, at.clock(), at.row) if pawn else None
+            if body:
+                yield Action(body.state, role, ms, event, at.time_ms, at.row, last, indirect)
+
+
 def _combat(directory):
     from .combat_evidence import build as read_combat
 
@@ -248,6 +297,9 @@ def build(root: Path, *, with_combat=True) -> History:
     roster = Roster.read(export)
     scan = FieldScan(export)
     selected = ultimate_orbs.candidates(scan.defer)
+    handles = [h for h, (fn, _) in spike_calls.ROUTES.items() if fn in OBJECTIVES]
+    objectives = scan.defer(prefixes=tuple(OBJECTIVES), groups=(spike_calls.BOT,),
+                            mask=group_slots([spike_calls.CACHE], handles))
     phases, writes = ultimate_balance.read_main(export, roster, scan=scan)
     events = event_rows(export)
     starts = round_starts(events)
@@ -267,7 +319,10 @@ def build(root: Path, *, with_combat=True) -> History:
     markers = tuple(ultimate_balance.uses(roster, events, history, timeline))
     ultimate_points.group_payloads(events, markers)
     spans = tuple(history.spans(markers))
-    actions = list(_combat(export.root)) if with_combat else []
+    refused = list(orbs.refused)
+    actions = list(_objectives(roster, objectives, events, refused))
+    if with_combat:
+        actions.extend(_combat(export.root))
     pickups = []
     for receipt in orbs.receipts:
         a, b = receipt.first, receipt.second
@@ -290,4 +345,5 @@ def build(root: Path, *, with_combat=True) -> History:
                        and (s["end_ms"] is None or ms <= s["end_ms"] + 50))
         cost = _cost(roster, mode, state, ms, item.packet_id, item.first_row)
         result.append(Step(item, step and step["phase"], number if number >= 0 else None, cost, recent, near, active))
-    return History(orbs, tuple(pickups), tuple(result), markers, spans, tuple(actions), with_combat, orbs.refused)
+    return History(orbs, tuple(pickups), tuple(result), markers, spans, tuple(actions), with_combat,
+                   tuple(sorted(refused)))
