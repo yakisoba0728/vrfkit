@@ -24,20 +24,32 @@ use args::{Command, Mode};
 /// Run one command including the executable name at `args[0]`. The caller
 /// prints [CommandError::terminal_message] on error. A successful dispatch
 /// of `validate` may return exit status 1 or 2 for the replay verdict.
+/// The caller controls the supplied writer, including whether it accepts
+/// binary output. Use [run_cli] for the process terminal check.
 pub fn run(
     args: &[String],
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> Result<ExitCode, CommandError> {
-    dispatch(args, stdout, stderr).map(ExitCode::from)
+    dispatch(args, stdout, stderr, false).map(ExitCode::from)
 }
 
 /// Run with the process streams, returning the numeric exit status.
 pub fn run_cli(args: &[String]) -> Result<u8, CommandError> {
-    dispatch(args, &mut io::stdout().lock(), &mut io::stderr().lock())
+    dispatch(
+        args,
+        &mut io::stdout().lock(),
+        &mut io::stderr().lock(),
+        true,
+    )
 }
 
-fn dispatch(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Result<u8, CommandError> {
+fn dispatch(
+    args: &[String],
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    _process_streams: bool,
+) -> Result<u8, CommandError> {
     match Command::parse(args)? {
         Command::Help => writeln!(out, "{}", help::usage())?,
         Command::Version => writeln!(out, "vrfkit {}", env!("CARGO_PKG_VERSION"))?,
@@ -59,7 +71,7 @@ fn dispatch(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Result
         #[cfg(feature = "export")]
         Command::Viewer(options) => {
             use std::io::IsTerminal;
-            hooks::viewer(options, out, io::stdout().is_terminal())?;
+            hooks::viewer(options, out, _process_streams && io::stdout().is_terminal())?;
         }
         #[cfg(feature = "export")]
         Command::Export(request) => {

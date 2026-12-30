@@ -18,15 +18,14 @@ fn main() -> std::process::ExitCode {
     }));
 
     let args: Result<Vec<_>, _> = std::env::args_os().map(|s| s.into_string()).collect();
-    let mut err = io::stderr().lock();
     let Ok(args) = args else {
-        let _ = writeln!(err, "error: argument is not valid UTF-8");
+        let _ = writeln!(io::stderr().lock(), "error: argument is not valid UTF-8");
         return ExitCode::from(2);
     };
-    match vrfkit::cli::run(&args, &mut io::stdout().lock(), &mut err) {
-        Ok(code) => code,
+    match vrfkit::cli::run_cli(&args) {
+        Ok(code) => ExitCode::from(code),
         Err(error) => {
-            let _ = writeln!(err, "error: {}", error.terminal_message());
+            let _ = writeln!(io::stderr().lock(), "error: {}", error.terminal_message());
             ExitCode::FAILURE
         }
     }
