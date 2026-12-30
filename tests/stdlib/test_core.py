@@ -496,6 +496,23 @@ assert not {"pyarrow", "numpy"}.intersection(sys.modules)
             self.assertEqual(cli.main(["card", "--lang", "SENSITIVE_TEST_LABEL"]), 2)
         self.assertNotIn("SENSITIVE_TEST_LABEL", stream.getvalue())
 
+    def test_documented_commands_show_help_and_keep_unrecognized_options_private(self):
+        from vrfkit_tools.ops.docs import _PYTHON
+
+        commands = _PYTHON | {command.split()[0] for command in _PYTHON} | {""}
+        for command in sorted(commands):
+            out, err = io.StringIO(), io.StringIO()
+            with self.subTest(command=command), redirect_stdout(out), redirect_stderr(err):
+                args = command.split()
+                self.assertEqual(cli.main([*args, "--help"]), 0)
+                self.assertTrue(out.getvalue())
+                self.assertFalse(err.getvalue())
+                out.seek(0)
+                out.truncate()
+                self.assertEqual(cli.main([*args, "--unknown-SENSITIVE_TEST_LABEL"]), 2)
+                self.assertTrue(err.getvalue())
+                self.assertNotIn("SENSITIVE_TEST_LABEL", out.getvalue() + err.getvalue())
+
     def test_audit_hook_runs_before_bridge_extension(self):
         audit = ModuleType("vrfkit_tools.ops.audit")
         bridge = ModuleType("vrfkit_tools.cli.bridge")
