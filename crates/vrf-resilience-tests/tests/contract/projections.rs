@@ -1,5 +1,10 @@
 #![forbid(unsafe_code)]
 
+#[path = "projections/gameplay.rs"]
+mod gameplay_parity;
+#[path = "projections/viewer.rs"]
+mod viewer_parity;
+
 use super::fixtures::{ShortWriter, bad_clock, check_gzip, replay, viewer};
 use std::{
     cell::Cell,
