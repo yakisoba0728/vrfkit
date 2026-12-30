@@ -10,7 +10,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from tests.support.evidence import export, field, write
-from vrfkit_tools.core.columnar import batch_records
+from vrfkit_tools.core.columnar import batch_records, column_values
 from vrfkit_tools.parquet import Export, discover_exports, match_labels, read_declarations, rows
 from vrfkit_tools.parquet import _io
 from vrfkit_tools.parquet._io import loads, staging
@@ -59,6 +59,17 @@ class ReaderTests(unittest.TestCase):
                 self.assertIsNone(actual[1]["value_i64"])
             if "value_f64" in order:
                 self.assertEqual(actual[2]["value_f64"].hex(), (-0.0).hex())
+
+    def test_integer_buffers_respect_offsets_nulls_and_signed_limits(self):
+        for kind in (pa.int8(), pa.int16(), pa.int32(), pa.int64(), pa.uint8(), pa.uint16(), pa.uint32(), pa.uint64()):
+            bits = kind.bit_width
+            low, high = (0, (1 << bits) - 1) if pa.types.is_unsigned_integer(kind) else (
+                -(1 << (bits - 1)), (1 << (bits - 1)) - 1)
+            values = pa.array([1, low, high, None, low, 0], type=kind)
+            for start, length in ((1, 2), (1, 4), (4, 1), (2, 0)):
+                view = values.slice(start, length)
+                with self.subTest(kind=kind, start=start, length=length):
+                    self.assertEqual(column_values(view), view.to_pylist())
 
     def test_schema_checks_run_on_empty_tables(self):
         path = self.root / "fields.parquet"

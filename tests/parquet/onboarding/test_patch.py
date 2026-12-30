@@ -56,6 +56,13 @@ class Checkpoints(unittest.TestCase):
     def report(self):
         return compare_patch(self.before, self.after, catalog=self.catalog)
 
+    def test_repeated_members_with_different_declared_bounds_are_checked(self):
+        def shrink(parents, members):
+            parents[len(groups())]["declared_slots"] = members[0]["handle"]
+
+        self.tables(self.after, [groups(), groups()], shrink)
+        self.assertIn("invalid_slot", self.report()["target"]["issues"])
+
     def test_disjoint_snapshots_are_not_joined_for_readiness(self):
         self.assertEqual(self.report()["routes"]["motion"]["verdict"], "READY")
         self.tables(self.after, [[g] for g in groups()])

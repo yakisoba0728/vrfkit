@@ -57,11 +57,11 @@ class Group:
     snapshot: int | None = None
 
 
-def _member(path, size, name, handle, crc, kind, slot, issues, *, create=Declaration) -> Declaration:
+def _member(path, size, name, handle, crc, kind, slot, issues) -> Declaration:
     handle, crc = uint(handle), uint(crc)
     if size is not None and handle >= size or not unsigned(slot) or slot != handle:
         issues.add("invalid_slot")
-    return create(path, word(name), handle, crc, "" if kind is None else word(kind))
+    return Declaration(path, word(name), handle, crc, "" if kind is None else word(kind))
 
 
 def snapshots(data: list, issues: set[str]) -> Iterator[Group]:
@@ -111,9 +111,13 @@ def checkpoint_groups(
                   "checkpoint_id", "path_name_index", "slot", "field_type")
     by_key, seen = {}, set()
     fields = defaultdict(list)
-    # Identical declarations recur across checkpoints. Only intern the immutable
-    # result after checking the coordinates and types of each physical row.
-    create = lru_cache(maxsize=8192)(Declaration)
+    # Physical scope, ordinal and parent indices are always checked below.
+    # A repeated member must agree on every value and its type, including the
+    # declared size and slot. All conflicts feed this scan's single issues set.
+    @lru_cache(maxsize=8192, typed=True)
+    def member(path, size, name, handle, crc, kind, slot):
+        return _member(path, size, name, handle, crc, kind, slot, issues)
+
     with table(left) as groups, table(right) as members:
         indexed = ["path_name_index" in f.schema_arrow.names for f in (groups, members)]
         if indexed[0] != indexed[1]:
@@ -142,8 +146,15 @@ def checkpoint_groups(
                 issues.add("checkpoint_index_conflict")
             if paths is not None and path not in paths:
                 continue
-            fields[key].append(_member(path, size, name, handle, crc, kind, slot if check_slots else handle,
-                                       issues, create=create))
+            if not check_slots:
+                slot = handle
+            try:
+                item = member(path, size, name, handle, crc, kind, slot)
+            except TypeError:
+                # An unhashable value (for instance a nested slot) is still
+                # handled by the same validation as a manifest declaration.
+                item = _member(path, size, name, handle, crc, kind, slot, issues)
+            fields[key].append(item)
     for key, (path, size, _) in by_key.items():
         if paths is None or path in paths:
             members = fields.pop(key, ())

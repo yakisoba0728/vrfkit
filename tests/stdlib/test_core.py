@@ -119,6 +119,15 @@ class CatalogTests(unittest.TestCase):
             with patch("vrfkit_tools.core.catalog.resources.files", return_value=root):
                 self.assertEqual(load_catalog(), catalog)
 
+    def test_repeated_declarations_still_validate_types_and_shape(self):
+        for change in ({"handle": True}, {"crc": 5.0}, {"name": []}, {"unused": 0}):
+            doc = snapshot()
+            route, = doc["routes"]
+            entry, = route["required"]
+            doc["routes"].append(dict(route, name="second", required=[dict(entry, **change)]))
+            with self.subTest(change=change), self.assertRaises(InvalidInput):
+                load_catalog(doc)
+
     def test_malformed_catalog_is_refused(self):
         for keys, value in [
             (("schema_version",), True),

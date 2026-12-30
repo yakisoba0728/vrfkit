@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from itertools import repeat
@@ -39,6 +40,9 @@ def table(source: PathArg, *, required: Sequence[str] = ()) -> Iterator[Any]:
         raise InvalidInput("unreadable columnar data") from None
 
 
+_INTEGER_FORMAT = {8: "b", 16: "h", 32: "i", 64: "q"}
+
+
 def column_values(column: Any) -> list:
     """Reuse immutable strings when the same dictionary entry occurs in many rows."""
     import pyarrow as pa
@@ -47,6 +51,16 @@ def column_values(column: Any) -> list:
     if column.null_count == size:
         return [None] * size
     kind = column.type
+    if not column.null_count and sys.byteorder == "little" and pa.types.is_integer(kind):
+        # Read only the visible range of the fixed-width buffer. Going via
+        # a floating array would round large uint64 values around nulls.
+        fmt = _INTEGER_FORMAT[kind.bit_width]
+        if pa.types.is_unsigned_integer(kind):
+            fmt = fmt.upper()
+        width = kind.bit_width // 8
+        start = width * column.offset
+        data = memoryview(column.buffers()[1])[start:start + width * size]
+        return data.cast(fmt).tolist()
     if pa.types.is_dictionary(kind):
         if size - column.null_count >= 64 and kind.value_type in (pa.string(), pa.large_string()):
             # A selection retains the whole source dictionary. Decode only the
@@ -57,7 +71,7 @@ def column_values(column: Any) -> list:
             if indices.null_count:
                 words.append(None)
                 indices = indices.fill_null(-1)
-            return list(map(words.__getitem__, indices.to_pylist()))
+            return list(map(words.__getitem__, column_values(indices)))
         return column.dictionary_decode().to_pylist()
     return column.to_pylist()
 
