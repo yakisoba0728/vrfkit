@@ -20,6 +20,23 @@ fn custom_writer_only_needs_bit_and_as_bits() {
     let mut writer = Writer(Vec::new());
     writer.repeat(true, 3).extend_bits(&[false, true, false]);
     assert_eq!(writer.terminated(), vec![0x57]);
+
+    // Keep the optimized bit vector identical to the bit-at-a-time
+    // defaults, including partial last bytes and discarded high bits.
+    let all: Vec<_> = (0..=u8::MAX).collect();
+    for offset in 0..8 {
+        let mut reference = Writer(vec![true; offset]);
+        let mut actual = reference.0.clone();
+        reference.bytes(&all);
+        actual.bytes(&all);
+        for width in 0..=64 {
+            let value = 0xa54f_91cc_aa13_e567_u64.rotate_left(width);
+            reference.bits(value, width);
+            actual.bits(value, width);
+            assert_eq!(actual, reference.0);
+        }
+        assert_eq!(pack(&actual[offset..offset + 2048]), all);
+    }
 }
 
 fn read(bits: &mut &[bool], width: u32) -> u64 {

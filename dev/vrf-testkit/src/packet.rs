@@ -137,7 +137,7 @@ impl Bunch {
     /// [Self::packets] to account for the transport limit automatically.
     pub fn fragments(mut self, max_bytes: usize) -> Vec<Self> {
         assert!(self.partial.is_none() && max_bytes > 0);
-        let limit = max_bytes.checked_mul(8).unwrap();
+        let limit = max_bytes.saturating_mul(8);
         if self.payload.len() <= limit {
             return vec![self];
         }

@@ -143,6 +143,18 @@ fn nested_package_exports_place_outer_paths_before_inner_paths() {
 }
 
 #[test]
+fn limits_larger_than_the_bunch_do_not_wrap_or_create_a_partial() {
+    let mut bunch = Bunch::new(5, [true; 9]);
+    bunch.open = true;
+    bunch.close = Some(1);
+    for max in [2, usize::MAX / 8, usize::MAX / 8 + 1, usize::MAX] {
+        let parts = bunch.clone().fragments(max);
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].packet(), bunch.packet());
+    }
+}
+
+#[test]
 fn partial_fragment_boundaries_preserve_open_and_final_close() {
     let mut bunch = Bunch::new(130, (0..43).map(|i| i % 3 == 0).collect::<Vec<_>>());
     bunch.open = true;

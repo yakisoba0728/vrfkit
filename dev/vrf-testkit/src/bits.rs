@@ -198,6 +198,22 @@ fn signed_width(value: i64) -> u32 {
     65 - magnitude.leading_zeros()
 }
 
+// Appending whole bytes is common in large synthetic replays, even at an
+// unaligned logical bit offset. Keep a direct expansion of each possible byte.
+const BYTE_BITS: [[bool; 8]; 256] = {
+    let mut table = [[false; 8]; 256];
+    let mut value = 0;
+    while value < table.len() {
+        let mut bit = 0;
+        while bit < 8 {
+            table[value][bit] = value & (1 << bit) != 0;
+            bit += 1;
+        }
+        value += 1;
+    }
+    table
+};
+
 impl BitWrite for BitBuf {
     fn as_bits(&self) -> &[bool] {
         self
@@ -205,6 +221,24 @@ impl BitWrite for BitBuf {
 
     fn bit(&mut self, value: bool) -> &mut Self {
         self.push(value);
+        self
+    }
+
+    fn bits(&mut self, mut value: u64, mut width: u32) -> &mut Self {
+        assert!(width <= 64);
+        while width >= 8 {
+            self.u8(value as u8);
+            value >>= 8;
+            width -= 8;
+        }
+        if width != 0 {
+            self.extend_from_slice(&BYTE_BITS[value as u8 as usize][..width as usize]);
+        }
+        self
+    }
+
+    fn u8(&mut self, value: u8) -> &mut Self {
+        self.extend_from_slice(&BYTE_BITS[value as usize]);
         self
     }
 
@@ -220,15 +254,29 @@ impl BitWrite for BitBuf {
 }
 
 /// Pack LSB first and leave unused high bits clear.
-pub fn pack(bits: &[bool]) -> Vec<u8> {
-    bits.chunks(8)
-        .map(|chunk| {
-            chunk
-                .iter()
+pub fn pack(mut bits: &[bool]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(bits.len().div_ceil(8));
+    while let Some((&[a, b, c, d, e, f, g, h], rest)) = bits.split_first_chunk() {
+        bytes.push(
+            u8::from(a)
+                | u8::from(b) << 1
+                | u8::from(c) << 2
+                | u8::from(d) << 3
+                | u8::from(e) << 4
+                | u8::from(f) << 5
+                | u8::from(g) << 6
+                | u8::from(h) << 7,
+        );
+        bits = rest;
+    }
+    if !bits.is_empty() {
+        bytes.push(
+            bits.iter()
                 .rev()
-                .fold(0, |acc, &bit| acc * 2 + u8::from(bit))
-        })
-        .collect()
+                .fold(0, |acc, &bit| acc * 2 + u8::from(bit)),
+        );
+    }
+    bytes
 }
 
 /// Expand all bits of every byte, including padding.
