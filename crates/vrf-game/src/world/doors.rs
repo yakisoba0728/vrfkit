@@ -223,14 +223,22 @@ impl Builder {
             (true, ReplayEvent::Records(rows)) => {
                 let offset = self.order.record(*rows).ok_or(Error::Incomplete)?;
                 if let Some((build, map)) = self.active {
-                    for row in rows.actors.iter().filter(|r| r.event == "open") {
-                        self.channels.remove(&row.channel_index);
-                        if row.actor_net_guid & 1 == 1 && row.class_path.is_none() {
-                            self.channels.insert(row.channel_index, row.actor_net_guid);
-                        }
-                    }
+                    // Fields already carry the actor resolved at their bunch.
+                    // A packet can close and reuse one channel several times.
+                    // Accept the incoming binding and any static open in this
+                    // packet, then carry only the final binding forward.
                     for (i, row) in rows.fields.iter().enumerate() {
-                        if self.channels.get(&row.channel_index) != Some(&row.actor_net_guid) {
+                        if row.actor_net_guid & 1 == 0 {
+                            continue;
+                        }
+                        if self.channels.get(&row.channel_index) != Some(&row.actor_net_guid)
+                            && !rows.actors.iter().any(|actor| {
+                                actor.channel_index == row.channel_index
+                                    && actor.actor_net_guid == row.actor_net_guid
+                                    && actor.event == "open"
+                                    && actor.class_path.is_none()
+                            })
+                        {
                             continue;
                         }
                         if let Some(kind) = decode(build, map, rows.schema, row) {
@@ -245,8 +253,15 @@ impl Builder {
                             });
                         }
                     }
-                    for row in rows.actors.iter().filter(|r| r.event != "open") {
-                        if self.channels.get(&row.channel_index) == Some(&row.actor_net_guid) {
+                    for row in rows.actors {
+                        if row.event == "open" {
+                            if row.actor_net_guid & 1 == 1 && row.class_path.is_none() {
+                                self.channels.insert(row.channel_index, row.actor_net_guid);
+                            } else {
+                                self.channels.remove(&row.channel_index);
+                            }
+                        } else if self.channels.get(&row.channel_index) == Some(&row.actor_net_guid)
+                        {
                             self.channels.remove(&row.channel_index);
                         }
                     }

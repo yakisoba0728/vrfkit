@@ -61,6 +61,65 @@ fn exact_classes_independent_functions_and_default_bytes() {
     }
 }
 
+#[test]
+fn packet_reuse_preserves_both_static_actors_and_the_last_open() {
+    use vrf_testkit::packet::{Bunch, packet};
+
+    let site = Site::Bind;
+    let a = Actor::new(Build::V1311, 2, 3);
+    let b = Actor::new(Build::V1311, 2, 5);
+    let mut declarations = site.schema(1, a.guid);
+    declarations.guids.push(Guid::new(b.guid, 0, site.class()));
+    let frame = Frame::new(1.0)
+        .schema(&declarations)
+        .bunch(a.open(None, &[]))
+        .packet(packet(&[
+            a.update(a.properties(&timed_fields(1, 0))),
+            a.destroy(),
+            b.open(None, &b.properties(&timed_fields(2, 1))),
+        ]))
+        .packet(packet(&[
+            Bunch::close(b.channel, 1),
+            b.open(None, &b.properties(&timed_fields(3, 2))),
+        ]))
+        .bunch(b.update(b.properties(&timed_fields(4, 3))))
+        .encode();
+    let mut replay = Replay::from_parts(
+        &Info::default(),
+        &Header {
+            levels: vec![("Duality", 0)],
+            ..Header::for_build(a.build)
+        },
+    );
+    replay.data(1000, 1000, &frame);
+    let data = replay.finish();
+    let output = doors::read(&data).unwrap();
+    assert_eq!(output.summary.field_rows, 8);
+    let observed: Vec<_> = output
+        .value
+        .events
+        .iter()
+        .map(|e| (e.field_row_ordinal, e.actor_net_guid, e.kind))
+        .collect();
+    assert_eq!(
+        observed,
+        [
+            (0, 3, DoorState(1)),
+            (1, 3, Transition(0)),
+            (2, 5, DoorState(2)),
+            (3, 5, Transition(1)),
+            (4, 5, DoorState(3)),
+            (5, 5, Transition(2)),
+            (6, 5, DoorState(4)),
+            (7, 5, Transition(3)),
+        ]
+    );
+    assert_eq!(
+        vrf_game::stream(&data, &mut |_| Err(())).unwrap().emitted,
+        0
+    );
+}
+
 fn placed(site: Site, level: &str, build: Build, change: impl FnOnce(&mut Snapshot)) -> Vec<u8> {
     let mut schema = site.placed_schema(1, 3);
     change(&mut schema);
