@@ -75,12 +75,23 @@ class Evidence:
         return ((i, row) for i, row in enumerate(self.intervals) if row.first.actor == actor)
 
 
-def evidence(source, *, roster=None) -> Evidence:
+def select(scan):
+    manager = scan.defer([blind_manager.LONGEST], prefixes=[blind_manager.ARRAY], groups=[blind_manager.GROUP])
+    return manager, blind_effects.select(scan)
+
+
+def evidence(source, *, roster=None, selected=None) -> Evidence:
     if not isinstance(source, Export):
         source = Export.open(source)
     roster = roster or Roster.read(source)
-    population = blind_manager.population(source, roster)
-    effects = Effects(source, roster, population.entries)
+    if selected is None:
+        scan = FieldScan(source)
+        marks = blind_effects.select(scan)
+        manager = scan.fields([blind_manager.LONGEST], prefixes=[blind_manager.ARRAY], groups=[blind_manager.GROUP])
+    else:
+        manager, marks = selected
+    population = blind_manager.population(source, roster, rows=manager)
+    effects = Effects(source, roster, population.entries, selected=marks)
     lookup = {call["first_row_ordinal"]: call for call in effects.calls}
     positions, failures, intervals = {}, [], []
     for row in population.writes:
@@ -178,9 +189,9 @@ def build(source: Export, *, with_checkpoints=False, _sinks=None):
         raise InputError("unvalidated build")
     ledger, stream = Ledger(STREAMS, METRICS, sinks=_sinks), Stream(roster, teams=True)
     scan = FieldScan(source)
-    manager = scan.defer([blind_manager.LONGEST], prefixes=[blind_manager.ARRAY], groups=[blind_manager.GROUP])
+    manager, effect_marks = select(scan)
     references = blind_sources.select(scan, roster)
-    effect_marks, cue_marks = blind_effects.select(scan), blind_cues.select(scan)
+    cue_marks = blind_cues.select(scan)
     holds = scan.defer(mask=blind_motion.hold_probe())
     timeline, signals, stats = _context(source, stream, ledger, scan)
     population = blind_manager.population(source, roster, rows=manager)

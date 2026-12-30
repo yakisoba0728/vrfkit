@@ -15,7 +15,7 @@ class BlindTests(unittest.TestCase):
     def setUp(self):
         temporary = TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name) / "export"
+        self.root = Path(temporary.name).resolve() / "export"
 
     def test_directory_with_checkpoint_and_projection(self):
         output = invoke("blinds", blind_export(self.root), "--with-checkpoints")

@@ -9,9 +9,10 @@ from typing import NamedTuple
 
 from ..parquet import Export, continuous_effects as effects, effect_signals as fields
 from ..parquet.effect_signals import Levitation, Reading, Reference, Refusal, TrailWindow, before
-from ..parquet.gameplay_effects import Change, Effect, Effects, effect_changes
+from ..parquet.gameplay_effects import CHANGE_NAMES, Change, Effect, Effects, effect_changes
 from ..parquet.inventory_slots import BUILDS
 from ..parquet.movement_evidence import Lifetime, Position
+from ..parquet.reader import FieldScan
 from ..parquet.roster import Roster
 from ..wire import WireError
 
@@ -188,21 +189,25 @@ def build(root: Path, *, with_blinds=True, with_effects=True, with_programs=True
     roster = Roster.read(source)
     if roster.build not in BUILDS:
         raise WireError("phase_build")
+    scan = FieldScan(source)
+    targets, commands = effects.select(scan, roster)
+    if with_blinds:
+        from . import blinds as recipients
+        blind_rows = recipients.select(scan)
+    if with_effects:
+        changes = scan.defer(CHANGE_NAMES)
+    if with_programs:
+        from ..parquet import effect_programs
+        program_rows = effect_programs.select(scan)
     reader = fields.Reader(roster)
-    for index, row in source.fields(fields.NAMES | {"Owner", "CurrentState"}):
+    for index, row in scan.fields(fields.NAMES | {"Owner", "CurrentState"}):
         reader.observe(index, row)
-    loops = effects.loops(source, roster)
+    loops = effects.loops(roster, targets, commands)
     transitions = _edges(reader, loops)
     spans = _spans(roster.actors, transitions, reader.refused)
-    blinds = variants = programs = None
-    if with_blinds:
-        from .blinds import evidence
-        blinds = evidence(source, roster=roster)
-    if with_effects:
-        variants = effect_changes(source, roster=roster)
-    if with_programs:
-        from ..parquet.effect_programs import read
-        programs = read(source, roster)
+    blinds = recipients.evidence(source, roster=roster, selected=blind_rows) if with_blinds else None
+    variants = effect_changes(source, roster=roster, rows=changes) if with_effects else None
+    programs = effect_programs.read(source, roster, program_rows) if with_programs else None
     return History(tuple(reader.readings), tuple(map(reader.bind, reader.references)), tuple(reader.levitations),
                    tuple(reader.trail_windows), transitions, spans, loops,
                    tuple(sorted(reader.refused, key=attrgetter("first.row"))), blinds, variants, programs)

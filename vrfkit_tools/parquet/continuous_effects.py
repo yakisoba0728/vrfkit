@@ -408,14 +408,18 @@ def _count(row, starts, stops):
         stops.update(numbers)
 
 
-def loops(source, roster):
+def select(scan, roster):
     targets = {actor: op["class_path"] for actor, op in roster.actors.opens.items() if op["class_path"] in LOOPS}
+    return targets, scan.defer(mask=_mask(targets)) if targets else ()
+
+
+def loops(roster, targets, rows):
     if not targets:
         return ()
     reader = Decoder(roster)
     starts, stops = Counter(), Counter()
     anchors, ends = [], defaultdict(list)
-    for run in groups(source.fields(mask=_mask(targets)), roster.build):
+    for run in groups(rows, roster.build):
         for _, row in run:
             _count(row, starts, stops)
         _, row = run[0]

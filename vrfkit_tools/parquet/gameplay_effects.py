@@ -32,6 +32,7 @@ ROUTES = {
     (TRAP, "__vrfkit_unresolved_class_net_cache_payload__"): (TRAP, 0xffffffff, TRAP_BUILDS),
     (TRAP, TAIL): (TRAP, 0, release_builds("13.05")),
 }
+CHANGE_NAMES = frozenset(name for _, name in ROUTES)
 ATTRIBUTES = (28, 29, 30, 31)
 MEMBERS = {
     26: ("Def", 570893483), 27: ("ModifiedAttributes", 3258848653), 28: ("AttributeName", 790947287),
@@ -370,12 +371,14 @@ class History:
         return Effects(tuple(self.lifetimes), tuple(self.changes), tuple(self.refused))
 
 
-def effect_changes(export, *, roster=None) -> Effects:
+def effect_changes(export, *, roster=None, rows=None) -> Effects:
     source = export if isinstance(export, Export) else Export.open(export)
     roster = roster or Roster.read(source)
     schema = Schema.read(source)
     history = History(roster.registry)
-    for i, row in source.fields({name for _, name in ROUTES}):
+    if rows is None:
+        rows = source.fields(CHANGE_NAMES)
+    for i, row in rows:
         route = ROUTES.get((row["group_path"], row["field_name"]))
         if route:
             at = Position.read(i, row)
