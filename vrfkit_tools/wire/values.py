@@ -31,7 +31,8 @@ _FORMATS = {("float", 32): "<f", ("float", 64): "<d", ("int", 32): "<i", ("i64",
 
 def require_u32_keys(ordinal: int, row: Row, source: str, *keys: str) -> None:
     for key in keys:
-        if not is_u32(row.get(key)):
+        value = row.get(key)
+        if type(value) is not int or not 0 <= value < 2**32:
             raise InputError(f"{source} row {ordinal} has invalid {key}")
 
 
@@ -48,21 +49,21 @@ def require_field_keys(ordinal: int, row: Row, *, optional_clocks: bool = False)
 
 
 def same_coordinates(row: Row, first: Row, *, same_handle: bool = True) -> bool:
-    try:
-        require_field_keys(0, row)
-    except InputError:
+    time, packet = row.get("time_ms"), row.get("packet_id")
+    actor, obj = row.get("actor_net_guid"), row.get("object_net_guid")
+    handle, channel = row.get("handle"), row.get("channel_index")
+    group, crc = row.get("group_path"), row.get("compatible_checksum")
+    if (not is_u32(time) or not is_u32(packet) or not is_u32(actor)
+            or obj is not None and (not is_u32(obj) or obj and obj == actor)
+            or not is_u32(handle) or not is_u32(channel) or not isinstance(group, str)
+            or crc is not None and not is_u32(crc)):
         return False
-    crc = row.get("compatible_checksum")
-    if (not is_u32(row.get("handle")) or not is_u32(row.get("channel_index"))
-            or not isinstance(row.get("group_path"), str) or crc is not None and not is_u32(crc)):
-        return False
-    if row is first:
-        return True
-    keys = COORDINATE_COLUMNS if same_handle else GROUP_COORDINATES
-    for key in keys:
-        if row.get(key) != first.get(key):
-            return False
-    return True
+    return row is first or (
+        time == first.get("time_ms") and packet == first.get("packet_id")
+        and actor == first.get("actor_net_guid") and obj == first.get("object_net_guid")
+        and channel == first.get("channel_index") and group == first.get("group_path")
+        and (not same_handle or handle == first.get("handle"))
+    )
 
 
 def field_scope(row: Row, scope: int | None) -> bool:
@@ -104,16 +105,22 @@ def empty_payload(row: Row) -> bool:
 
 
 def check_typed_column(row: Row, column: str | None, reason: str, *, expected: Any = None) -> None:
-    for key, kind in VALUE_TYPES.items():
-        value = row.get(key)
-        if value is not None and (column != key or type(value) is not kind
-                                  or (expected is not None and expected != value)):
+    integer, number = row.get("value_i64"), row.get("value_f64")
+    flag, text = row.get("value_bool"), row.get("value_str")
+    if (integer is not None and (column != "value_i64" or type(integer) is not int)
+            or number is not None and (column != "value_f64" or type(number) is not float)
+            or flag is not None and (column != "value_bool" or type(flag) is not bool)
+            or text is not None and (column != "value_str" or type(text) is not str)):
+        raise WireError(reason)
+    if expected is not None and column in VALUE_TYPES:
+        value = row.get(column)
+        if value is not None and expected != value:
             raise WireError(reason)
 
 
 def has_other_typed(row: Row) -> bool:
-    return (row.get("other_typed", False) is not False or
-            any(row.get(k) is not None for k in VALUE_COLUMNS[1:]))
+    return (row.get("other_typed", False) is not False or row.get("value_f64") is not None
+            or row.get("value_bool") is not None or row.get("value_str") is not None)
 
 
 def same_number(left: float, right: float) -> bool:

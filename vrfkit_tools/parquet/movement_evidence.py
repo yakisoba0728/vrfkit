@@ -177,14 +177,14 @@ class Actors:
 
     def at(self, actor, row):
         t, p = row.get("time_ms"), row.get("packet_id")
-        if not all(map(is_u32, (actor, t, p))) or actor in self.conflicts:
+        if not is_u32(actor) or not is_u32(t) or not is_u32(p) or actor in self.conflicts:
             return None
         start, end = self.opens.get(actor), self.closes.get(actor)
         if (not start or start["time_ms"] > t or start["packet_id"] > p
                 or (not actor & 1 and not start["class_path"])
                 or (end and (end["time_ms"] < t or end["packet_id"] < p))):
             return None
-        if self.woken(actor):
+        if actor in self._wakes:
             for edge in reversed(self._channels[actor]):
                 if edge["event"] == "open" and edge["time_ms"] <= t and edge["packet_id"] <= p:
                     return dict(start, channel_index=edge.get("channel_index"))
@@ -197,7 +197,10 @@ class Actors:
             return None
         if first.get("channel_index") != channel and not (self._optional and first.get("channel_index") is None):
             return None
-        for edge in reversed(self._channels[actor]):
+        history = self._channels[actor]
+        if len(history) == 1:
+            return first
+        for edge in reversed(history):
             if edge["event"] == "close":
                 continue
             if edge["time_ms"] <= row["time_ms"] and edge["packet_id"] <= row["packet_id"]:

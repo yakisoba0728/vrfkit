@@ -11,7 +11,6 @@ from ..wire import WireError, same_coordinates
 from .inventory_slots import BUILDS
 from .parameters import scalar, witness
 from .player_identity import GAME
-from .respawns import typed
 
 ELAPSED = "GamePhaseElapsedTime"
 WORLD = "ReplicatedWorldTimeSecondsDouble"
@@ -64,11 +63,11 @@ class Samples:
             if ((name, crc) != (row["field_name"], row["compatible_checksum"])
                     or (name, crc) != self.roster.declared[path][h]):
                 raise WireError("game_clock_declaration")
-            typed(row, "value_f64")
-            value, status = scalar(row, fmt), "decoded"
+            value, status = scalar(row, fmt, require_typed=True), "decoded"
         except WireError as exc:
             value, status = None, str(exc)
-        entry = dict(witness(i, row, value), status=status)
+        entry = witness(i, row, value)
+        entry["status"] = status
         history = self.by_field[row["actor_net_guid"], name or row["field_name"]]
         if history and history[-1].time_ms > entry["time_ms"]:
             raise WireError("game_clock_order")

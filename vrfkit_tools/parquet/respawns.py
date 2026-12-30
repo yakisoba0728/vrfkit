@@ -59,8 +59,7 @@ class BodySignals:
                 or LIFE != (row["field_name"], row["compatible_checksum"])
                 or self.roster.declared.get(INVENTORY, {}).get(self.handle) != LIFE):
             raise WireError("resource_life_declaration")
-        typed(row, "value_i64")
-        count = scalar(row, "i")
+        count = scalar(row, "i", require_typed=True)
         if count < 0:
             raise WireError("resource_life_number")
         return count

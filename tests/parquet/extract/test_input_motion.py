@@ -1,4 +1,5 @@
 """Timed button variants and equivalence of sparse and complete movement scans."""
+import math
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -36,6 +37,21 @@ class InputTests(unittest.TestCase):
         self.assertEqual(event(item(8, 160))["item_net_guid"], 160)
         self.assertEqual(event(item(4, 33000))["item_net_guid"], 33000)
 
+    def test_timed_button_bits_and_reserved_input_padding(self):
+        for code in range(15):
+            for pressed in (True, False):
+                for seconds in (-1., -0., 0.5, 1024.25):
+                    row = event(button(code, pressed, seconds))
+                    self.assertEqual((row["code"], row["pressed"], row["movement_time_seconds"]),
+                                     (code, pressed, seconds))
+                    self.assertEqual(math.copysign(1, row["movement_time_seconds"]), math.copysign(1, seconds))
+        for seconds in (math.inf, -math.inf, math.nan):
+            with self.assertRaisesRegex(WireError, "movement_time"):
+                event(button(seconds=seconds))
+        for data, size in (button(), selection(14), item(4, 0), item(8, 140), item(4, 33000)):
+            with self.assertRaisesRegex(WireError, "input_padding"):
+                event((data[:-1] + bytes([data[-1] | 128]), size))
+
     def test_variant_dependent_refusals(self):
         for reason, body in (("movement_time", button(seconds=-2.)), ("button_code", button(15)),
                              ("slot_range", selection(300)), ("reference_range", item(8, 161)),
@@ -53,7 +69,7 @@ class SparseMotionTests(unittest.TestCase):
     def setUp(self):
         d = TemporaryDirectory()
         self.addCleanup(d.cleanup)
-        self.root = Path(d.name)
+        self.root = Path(d.name).resolve()
         self.track = [dict(row, time_ms=ms, packet_id=ms, timestamp=ms // 5)
                       for ms in range(0, 2000, 5) for row in samples()[:2]]
         self.queries = [(8, 501), (8, 898), (14, 900), (14, 1023), (8, 1408)]

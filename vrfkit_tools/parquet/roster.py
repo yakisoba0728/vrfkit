@@ -109,7 +109,8 @@ class Roster:
             status = "decoded"
         except WireError as exc:
             value, status = None, str(exc)
-        sample = dict(witness(ordinal, row, value), status=status)
+        sample = witness(ordinal, row, value)
+        sample["status"] = status
         if key in COUNTERS:
             if value is not None:
                 self.counters[actor, key, row["time_ms"]].append(sample)
@@ -126,12 +127,13 @@ class Roster:
                 self.observe(i, row, role=key)
         return self
 
-    def prior(self, actor, name, row, index):
+    def prior(self, actor, name, row, index, *, expected=None):
         history = self.history.get((actor, name), ())
         end = bisect_left(history, (index,))
         if end:
             ordinal, t, packet, value = history[end - 1]
-            if (value is not None and t <= row["time_ms"] and packet <= row["packet_id"]
+            if (value is not None and (expected is None or value == expected)
+                    and t <= row["time_ms"] and packet <= row["packet_id"]
                     and self.actors.at(actor, row)):
                 return value, ordinal
         return None, None
@@ -139,12 +141,14 @@ class Roster:
     def single(self, target, key, row, index):
         if not target:
             return None, None
-        claims = []
+        claim = None
         for state in self.states:
-            value, ordinal = self.prior(state, key, row, index)
-            if value == target:
-                claims.append((state, ordinal))
-        return claims[0] if len(claims) == 1 else (None, None)
+            value, ordinal = self.prior(state, key, row, index, expected=target)
+            if value is not None:
+                if claim is not None:
+                    return None, None
+                claim = state, ordinal
+        return claim or (None, None)
 
     def resolve(self, subject, row, i):
         state, ordinal = self.single(subject, UNIQUE, row, i)

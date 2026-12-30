@@ -26,7 +26,7 @@ def is_i64(value: object) -> bool:
 
 def valid_window(raw: object, bit_count: object, width: int | None = None) -> bool:
     return (type(bit_count) is int and bit_count >= 0 and isinstance(raw, bytes)
-            and len(raw) == (bit_count + 7) // 8 and width in (None, bit_count))
+            and len(raw) == (bit_count + 7) // 8 and (width is None or type(width) is int and width == bit_count))
 
 
 def packed_guid(value: int) -> bytes:
@@ -88,6 +88,8 @@ class Bits:
         start = self._reserve(width)
         if start % 8 == self.pos % 8 == 0:
             return self.raw[start // 8:self.pos // 8]
+        if width <= 1 << 17:
+            return self._value(start, width).to_bytes((width + 7) // 8, "little")
         out = bytearray()
         for offset in range(start, self.pos, 1 << 17):
             size = min(self.pos - offset, 1 << 17)
@@ -98,7 +100,8 @@ class Bits:
         return self._value(self._reserve(width), width)
 
     def i32(self) -> int:
-        return int.from_bytes(self.read(32).to_bytes(4, "little"), "little", signed=True)
+        value = self.read(32)
+        return value - (1 << 32) if value & (1 << 31) else value
 
     def fstring(self, *, terminator: str = "FString lacks its terminator",
                 max_bytes: int | None = None) -> str:
@@ -265,6 +268,15 @@ def fastarray_header(bits: Bits, *, max_items: int | None = None) -> tuple[int, 
 
 
 def exact_ref(raw: bytes, width: int) -> int:
+    # Complete, minimally encoded short references need no cursor. Delegate
+    # every malformed or longer window to the checked reader for exact errors.
+    if type(raw) is bytes and type(width) is int and width == 8 * len(raw):
+        if width == 8 and not raw[0] & 1:
+            return raw[0] >> 1
+        if width == 16 and raw[0] & 1 and raw[1] and not raw[1] & 1:
+            return (raw[0] >> 1) | (raw[1] << 6)
+        if width == 24 and raw[0] & raw[1] & 1 and raw[2] and not raw[2] & 1:
+            return (raw[0] >> 1) | ((raw[1] >> 1) << 7) | (raw[2] << 13)
     reader = ExactBits(raw, width)
     ref = reader.packed()
     if reader.remaining():

@@ -80,10 +80,12 @@ def fname(row, *, numbered=False):
     return result
 
 
-def scalar(row, layout, *, reason="effect_scalar_value"):
+def scalar(row, layout, *, reason="effect_scalar_value", require_typed=False):
     fmt = "<" + layout.lstrip("<")
     column = "value_f64" if fmt[-1] in "fd" else "value_i64"
-    check_typed_column(row, column, reason)
+    if require_typed and row.get(column) is None:
+        raise WireError("report_columns")
+    check_typed_column(row, column, "report_columns" if require_typed else reason)
     if not valid_window(row["raw_bits"], row["bit_count"], 8 * struct.calcsize(fmt)):
         raise WireError("effect_scalar_width")
     value, = struct.unpack(fmt, row["raw_bits"])
@@ -130,8 +132,12 @@ def witness(i, row, value):
             or (group.endswith("PlayerState_C") and h in (20, 23))
             or (group.endswith(".Comp_AbilityStatisticsReplicator_C") and h in (2, 3))
             or (group.endswith(".Bomb_CombatReportComponent_C") and h in (2, 4, 10, 11))):
-        return dict(result, value=None, raw_bits_hex=None, redacted=True)
-    return dict(result, value=value, raw_bits_hex=raw_hex(row.get("raw_bits")))
+        result.update(value=None, raw_bits_hex=None, redacted=True)
+    else:
+        result["value"] = value
+        result["raw_bits_hex"] = raw_hex(row.get("raw_bits"))
+    return result
+
 
 def value_probe(names, crc, numbers, encode):
     """Use both the wire and its projection as independent evidence selectors."""
