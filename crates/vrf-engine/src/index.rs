@@ -154,7 +154,7 @@ impl CheckpointReader {
         }
         let info = &self.metadata.info;
         let context = InflateContext::checkpoint(info.compressed, info.encrypted);
-        let metadata = input.checkpoint(size, index, context, &mut self.scratch)?;
+        let (metadata, archive) = input.checkpoint(size, index, context, &mut self.scratch)?;
         if (metadata.time1, metadata.time2, metadata.archive_size_bytes)
             != (
                 entry.time1,
@@ -172,7 +172,7 @@ impl CheckpointReader {
             field_offset: 0,
         };
         let mut target = Target::Indexed(&mut visit);
-        let (tables, stream) = snapshot.decode(&self.scratch, &mut target, Default::default())?;
+        let (tables, stream) = snapshot.decode(archive, &mut target, Default::default())?;
         snapshot.complete(tables, stream, &mut target)
     }
 }

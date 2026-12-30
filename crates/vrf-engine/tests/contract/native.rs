@@ -8,6 +8,89 @@ use vrf_engine::{
 use vrf_testkit::TestDir;
 
 #[test]
+fn independent_cursors_keep_the_original_input_across_a_directory_change() {
+    // Change the process-wide working directory only inside this test's child.
+    const CHILD: &str = "VRFKIT_CURSOR_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let root = TestDir::temp();
+        for (dir, seconds) in [("first", 1), ("second", 2)] {
+            let actor = Actor::new(BUILD, 3, 5);
+            let frame = Frame::new(seconds as f32)
+                .schema(&declarations(MAIN, "MainValue"))
+                .bunch(actor.open(None, &actor.properties(&[(1, vec![true])])))
+                .encode();
+            let mut replay = Replay::new(BUILD);
+            replay
+                .data(0, 2000, &frame)
+                .checkpoint(0, seconds * 1000, &saved());
+            fs::create_dir(root.join(dir)).unwrap();
+            fs::write(root.join(dir).join("input"), replay.finish()).unwrap();
+        }
+        assert_eq!(
+            fs::metadata(root.join("first/input")).unwrap().len(),
+            fs::metadata(root.join("second/input")).unwrap().len()
+        );
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("native::independent_cursors_keep_the_original_input_across_a_directory_change")
+            .current_dir(root.join("first"))
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+
+    let input = ReplayFile::open("input").unwrap();
+    let serial = ReplayFile::open("input").unwrap();
+    let mut index = CheckpointReader::open("input").unwrap();
+    std::env::set_current_dir("../second").unwrap();
+    let reopened = input.reopen().unwrap();
+    for (file, serial) in [(serial, true), (input, false)] {
+        let mut times = Vec::new();
+        file.read(
+            ReadOptions::default().with_serial(serial),
+            &mut |event: ReplayEvent<'_>| {
+                if let ReplayEvent::Records(rows) = event {
+                    times.extend(rows.fields.iter().map(|f| f.time_ms));
+                }
+                Ok::<_, ()>(())
+            },
+            |_, _| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(times, [1000]);
+    }
+    let options = ReadOptions::default();
+    let mut times = Vec::new();
+    reopened
+        .write_checkpoints(
+            options,
+            |event| {
+                if let TableEvent::CheckpointEnd { checkpoint, .. } = event {
+                    times.push(checkpoint.time1);
+                }
+                Ok::<_, ()>(())
+            },
+            |_, _| Ok(()),
+        )
+        .unwrap();
+    assert_eq!(times, [1000]);
+    let first = index.read(0, options, |_| Ok::<_, ()>(())).unwrap();
+    assert_eq!(first.metadata.time1, 1000);
+}
+
+#[test]
+fn reopening_rejects_a_length_change() {
+    let root = TestDir::temp();
+    let path = root.join("input");
+    fs::write(&path, timeline()).unwrap();
+    let file = ReplayFile::open(&path).unwrap();
+    fs::write(&path, []).unwrap();
+    assert!(matches!(file.reopen(), Err(Fault::Io(_))));
+}
+
+#[test]
 fn checkpoint_ties_original_ordinals_retries_and_local_offsets() {
     let dir = TestDir::temp();
     let path = dir.join("synthetic.vrf");

@@ -155,8 +155,8 @@ pub(crate) struct Job<'a> {
     pub metadata: Arc<Preamble>,
     pub source: Source<'a>,
     pub options: ReadOptions,
-    #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
-    pub path: Option<std::path::PathBuf>,
+    #[cfg(all(feature = "native", not(target_arch = "wasm32"), not(unix)))]
+    pub origin: Option<crate::native::Origin>,
 }
 
 pub(crate) struct Outcome {
@@ -211,8 +211,8 @@ impl<'a> Job<'a> {
             metadata: metadata.into(),
             source,
             options,
-            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
-            path: None,
+            #[cfg(all(feature = "native", not(target_arch = "wasm32"), not(unix)))]
+            origin: None,
         }
     }
 
@@ -406,11 +406,12 @@ impl SnapshotPass {
     ) -> Result<(), ReadError<E>> {
         let index = u32::try_from(self.totals.chunks)
             .map_err(|_| io::Error::other("too many checkpoint chunks to index"))?;
+        let (metadata, archive) = source.checkpoint(size, index, self.context, scratch)?;
         let mut snapshot = Snapshot {
             build: self.build,
             flags: self.flags,
             options: self.options,
-            metadata: source.checkpoint(size, index, self.context, scratch)?,
+            metadata,
             field_offset: self.totals.field_rows,
         };
         // Aggregate passes admit overlay keys in wire order. Folding a set
@@ -418,7 +419,7 @@ impl SnapshotPass {
         // The reader never fills aggregate, so each visible summary starts
         // with an empty report.
         let errors = std::mem::take(&mut self.aggregate.sink.overlay.error_report);
-        let (tables, stream) = snapshot.decode(scratch, target, errors)?;
+        let (tables, stream) = snapshot.decode(archive, target, errors)?;
         self.totals.add(&snapshot.metadata, &stream);
         if target.mode() == Mode::Records {
             snapshot.complete(tables, stream, target)?;

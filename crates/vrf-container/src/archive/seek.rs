@@ -4,7 +4,7 @@
 //! control words, then fetch bounded bodies while decoding.
 
 use super::{
-    InflateContext, Inflated, MermaidPolicy, ReadError, check_body_size, prepare, read_frame,
+    InflateContext, Inflated, MermaidPolicy, ReadError, check_body_size, read_frame, read_plain,
 };
 use std::io::{self, Read, Seek, SeekFrom};
 
@@ -62,9 +62,7 @@ fn read_seek_body(
                 out,
             )?
         } else {
-            prepare(out, frame.output)?;
-            out.resize(frame.output, 0);
-            reader.read_exact(out)?;
+            read_plain(reader, out, frame.output)?;
             0
         };
         Ok(frame.finish(size, unread, out.len())?)

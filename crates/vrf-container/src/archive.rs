@@ -155,6 +155,17 @@ impl Frame {
                     "oodle compressed data",
                 )
             }
+            // The caller already owns this plaintext extent. I/O readers
+            // enforce their encoded body limit separately, before parsing.
+            InflateContext::Checkpoint {
+                compressed: false, ..
+            } => {
+                return Ok(Self {
+                    input: 0..total,
+                    output: total,
+                    compressed: false,
+                });
+            }
             InflateContext::Checkpoint { .. } => {
                 let n = i32::try_from(total).map_err(|_| Error::Truncated {
                     context: "checkpoint archive length",
@@ -261,6 +272,15 @@ fn prepare(out: &mut Vec<u8>, size: usize) -> Result<(), Error> {
     out.clear();
     trim_retained(out);
     reserve_until(out, size)
+}
+
+fn read_plain(reader: &mut impl Read, out: &mut Vec<u8>, size: usize) -> io::Result<()> {
+    out.clear();
+    trim_retained(out);
+    out.try_reserve_exact(size)
+        .map_err(|_| io::ErrorKind::OutOfMemory)?;
+    out.resize(size, 0);
+    reader.read_exact(out)
 }
 
 fn reserve_until(out: &mut Vec<u8>, size: usize) -> Result<(), Error> {
@@ -409,9 +429,7 @@ fn read_body(
             .into());
         }
     } else {
-        prepare(out, frame.output)?;
-        out.resize(frame.output, 0);
-        reader.read_exact(out)?;
+        read_plain(reader, out, frame.output)?;
         0
     };
     Ok(frame.finish(size, unread, out.len())?)
@@ -524,4 +542,37 @@ pub fn read_checkpoint_into(
         out,
     )
     .map(|done| done.trailing_bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plaintext_io_reservation_is_a_budget_error_and_clears_old_output() {
+        let mut out = vec![42];
+        let error = read_plain(&mut io::empty(), &mut out, usize::MAX).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::OutOfMemory);
+        assert!(out.is_empty());
+        assert!(matches!(
+            reserve_until(&mut out, usize::MAX),
+            Err(Error::OodleDecompression(_))
+        ));
+    }
+
+    #[test]
+    fn plaintext_checkpoint_slices_are_limited_by_the_supplied_extent() {
+        let cap = MAX_CHUNK_SIZE as usize;
+        for size in [cap, cap + 1] {
+            let plain = InflateContext::checkpoint(false, false);
+            let frame = Frame::parse(&[], size, plain).unwrap();
+            assert_eq!(frame.input, 0..size);
+            assert_eq!(frame.output, size);
+            assert_eq!(check_body_size(size).is_ok(), size <= cap);
+            assert!(matches!(
+                Frame::parse(&[], size, InflateContext::checkpoint(false, true)),
+                Err(Error::EncryptedNotSupported)
+            ));
+        }
+    }
 }

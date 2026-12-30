@@ -138,6 +138,14 @@ impl<'a> Source<'a> {
         Self::new(Input::File(input), len, pos)
     }
 
+    #[cfg(all(feature = "native", not(target_arch = "wasm32"), unix))]
+    pub fn file_handle(&self) -> Option<&File> {
+        match &self.inner {
+            Input::File(cursor) => Some(cursor.file()),
+            _ => None,
+        }
+    }
+
     /// Both slice and file inputs use the checked physical header parser.
     pub fn next(&mut self) -> Result<Option<(ChunkType, usize)>, Fault> {
         let remaining = self
@@ -242,29 +250,24 @@ impl<'a> Source<'a> {
         Ok(info.trailing_bytes)
     }
 
-    pub fn checkpoint(
-        &mut self,
+    pub fn checkpoint<'s>(
+        &'s mut self,
         size: usize,
         index: u32,
         context: InflateContext,
-        buf: &mut Vec<u8>,
-    ) -> Result<CheckpointMetadata, Fault> {
+        buf: &'s mut Vec<u8>,
+    ) -> Result<(CheckpointMetadata, &'s [u8]), Fault> {
         let input: &mut dyn ReadSeek = match &mut self.inner {
             Input::Slice(data) => {
                 let end = self.pos as usize;
-                let cp = parse_checkpoint_chunk_with_id(&data[end - size..end])
-                    .map_err(|(id, err)| at_checkpoint(index, id.as_deref(), err))?;
-                let info = inflate(cp.archive, context, buf)
-                    .map_err(|err| at_checkpoint(index, Some(&cp.id), err))?;
-                return Ok(CheckpointMetadata {
-                    identity: CheckpointIdentity::new(index, cp.id),
-                    group: cp.group,
-                    metadata: cp.metadata,
-                    time1: cp.time1,
-                    time2: cp.time2,
-                    archive_size_bytes: cp.archive.len() as u64,
-                    trailing_bytes: (cp.trailing_bytes + info.trailing_bytes) as u64,
-                });
+                let (mut meta, archive) = checkpoint_slice(&data[end - size..end], index)?;
+                if context == InflateContext::checkpoint(false, false) {
+                    return Ok((meta, archive));
+                }
+                let info = inflate(archive, context, buf)
+                    .map_err(|err| at_checkpoint(index, Some(&meta.identity.checkpoint_id), err))?;
+                meta.trailing_bytes += info.trailing_bytes as u64;
+                return Ok((meta, buf));
             }
             Input::Seek(input) => *input,
             #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
@@ -278,7 +281,7 @@ impl<'a> Source<'a> {
         if cp.trailing_bytes != 0 {
             seek_to(input, self.pos)?;
         }
-        Ok(CheckpointMetadata {
+        let meta = CheckpointMetadata {
             identity: CheckpointIdentity::new(index, cp.id),
             group: cp.group,
             metadata: cp.metadata,
@@ -286,8 +289,24 @@ impl<'a> Source<'a> {
             time2: cp.time2,
             archive_size_bytes: cp.archive.len() as u64,
             trailing_bytes: (cp.trailing_bytes + info.trailing_bytes) as u64,
-        })
+        };
+        Ok((meta, buf))
     }
+}
+
+fn checkpoint_slice(body: &[u8], index: u32) -> Result<(CheckpointMetadata, &[u8]), Fault> {
+    let cp = parse_checkpoint_chunk_with_id(body)
+        .map_err(|(id, err)| at_checkpoint(index, id.as_deref(), err))?;
+    let meta = CheckpointMetadata {
+        identity: CheckpointIdentity::new(index, cp.id),
+        group: cp.group,
+        metadata: cp.metadata,
+        time1: cp.time1,
+        time2: cp.time2,
+        archive_size_bytes: cp.archive.len() as u64,
+        trailing_bytes: cp.trailing_bytes as u64,
+    };
+    Ok((meta, cp.archive))
 }
 
 /// Guard custom readers before passing them to the standard library's
@@ -320,6 +339,49 @@ impl<R: Seek> Seek for Checked<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plaintext_checkpoint_borrows_only_the_archive_and_refuses_encryption() {
+        let body = vrf_testkit::container::checkpoint(2, b"plain", 7);
+        let mut input = Source::slice(&body, body.len() as u64);
+        let mut scratch = Vec::new();
+        let (meta, bytes) = input
+            .checkpoint(
+                body.len(),
+                2,
+                InflateContext::checkpoint(false, false),
+                &mut scratch,
+            )
+            .unwrap();
+        assert_eq!(meta.trailing_bytes, 7);
+        assert_eq!(bytes, b"plain");
+        assert!(body.as_ptr_range().contains(&bytes.as_ptr()));
+        assert_eq!(scratch.capacity(), 0);
+        let error = input
+            .checkpoint(
+                body.len(),
+                2,
+                InflateContext::checkpoint(false, true),
+                &mut scratch,
+            )
+            .unwrap_err();
+        let Fault::Checkpoint {
+            checkpoint_index,
+            error,
+            ..
+        } = error
+        else {
+            panic!()
+        };
+        assert_eq!(checkpoint_index, 2);
+        let Fault::Container(cause) = *error else {
+            panic!()
+        };
+        assert!(matches!(
+            cause.downcast_ref::<ContainerError>(),
+            Some(ContainerError::EncryptedNotSupported)
+        ));
+    }
 
     #[test]
     fn failed_reservations_name_the_request_and_preserve_the_cause() {
