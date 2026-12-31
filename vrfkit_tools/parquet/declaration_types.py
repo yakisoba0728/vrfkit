@@ -50,7 +50,8 @@ class Chain(NamedTuple):
 
 
 _TOP = (
-    ("Transform", "FTransform"), ("SpawnTransform", "FTransform"), ("AttachmentReplication", "FRepAttachment"),
+    ("Transform", "FTransform"), ("SpawnTransform", "FTransform"), ("ValveSetTransform", "FTransform"),
+    ("AttachmentReplication", "FRepAttachment"),
     ("Handle", "FForceModuleHandle"), ("TimeStamp", "FNetworkedMovementTimestamp"),
     ("AuthServerCorrectRepVariables", "FInventoryServerCorrectRepVariables"), ("EffectID", "FEffectID"),
     ("CurrentEffectID", "FEffectID"),

@@ -5,6 +5,7 @@ from ..wire import InputError, WireError, parse_array
 from .inventory_slots import reference
 from .parameters import TAGS, class_package, ref, scalar, small
 from .player_identity import PLAYER_STATE_GROUPS
+from .table_delta import check_delta
 
 LIFE = "LifeChangeEvents"
 ASSISTS = "AssistsList"
@@ -23,14 +24,17 @@ def members(version):
     return base if version <= "12.07" else (*base, (TAG, 2025165489))
 
 
-def _items(row, parent, keys):
+def _items(row, parent, keys, *, member=None):
     try:
-        n, size, leaves = parse_array(row["raw_bits"], row["bit_count"], canonical=True)
+        delta = parse_array(row["raw_bits"], row["bit_count"], canonical=True)
+        n, size, leaves = delta
     except InputError as exc:
         raise WireError("damage_array") from exc
     if (not 1 <= n <= 4 or size != n or len(leaves) != n * len(keys)
             or row["bit_count"] != 16 * (1 + n + len(leaves)) + sum(x.width for x in leaves)):
         raise WireError("damage_array_size")
+    if member is not None:
+        check_delta(row, delta, member, "damage_typed_column")
     stream = iter(leaves)
     for index in range(n):
         record = {}
@@ -75,8 +79,18 @@ def assists(row, fn, version, parent, declared, registry, actors):
     if fn.endswith("_Base") and version in {"11.09", "12.05", "13.08", "13.09"}:
         raise WireError("assist_scope")
     keys = [key for key, _ in members(version)]
+
+    def member(leaf):
+        offset = leaf.handle - parent
+        if not 1 <= offset <= len(keys):
+            raise WireError("damage_array_slots")
+        name = keys[offset - 1]
+        if name == "AssistType":
+            return name, int.from_bytes(leaf.payload, "little")
+        return name, reference(leaf.payload, leaf.width)
+
     unique, output = set(), []
-    for raw in _items(row, parent, keys):
+    for raw in _items(row, parent, keys, member=member):
         code, width = raw.pop("AssistType")
         if width != 5 or not 1 <= code[0] <= 15:
             raise WireError("assist_type")

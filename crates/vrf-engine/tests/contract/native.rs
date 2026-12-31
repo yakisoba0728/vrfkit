@@ -399,6 +399,64 @@ fn diagnostic_prefetch_keeps_physical_order_for_checkpoint_errors() {
     }
 }
 
+#[test]
+fn armor_projection_only_enriches_the_table_value_and_preserves_raw_markers() {
+    use vrf_testkit::{actor::Spawn, replication::layout};
+    let class = "/Game/Gear/HeavyArmorItem.HeavyArmorItem_C";
+    let schema = Snapshot {
+        groups: vec![Group::cache(1, class, 2).field(0, "OnArmorBreak", 2036006895)],
+        guids: vec![
+            Guid::new(5, 7, "Default__HeavyArmorItem_C"),
+            Guid::new(7, 0, "/Game/Gear/HeavyArmorItem"),
+        ],
+    };
+    let actor = Actor::new(BUILD, 3, 4);
+    let spawn = Spawn {
+        archetype: 5,
+        ..Spawn::default()
+    };
+    let mut invalid = layout(&[]);
+    invalid[0] = true;
+    let calls = actor.calls(2, &[(0, layout(&[])), (0, invalid), (0, vec![])]);
+    let frame = Frame::new(1.)
+        .schema(&schema)
+        .bunch(actor.open(Some(spawn), &calls))
+        .encode();
+    let data = data_replay(&frame);
+    let mut fields = Vec::new();
+    let summary = reader()
+        .read(&data, &mut |event: ReplayEvent<'_>| {
+            if let ReplayEvent::Records(rows) = event {
+                fields.extend_from_slice(rows.fields);
+            }
+            Ok::<_, ()>(())
+        })
+        .unwrap();
+    assert_eq!(fields.len(), 3);
+    assert!(fields.iter().all(|r| r.value.is_none()));
+    let dir = TestDir::temp();
+    let path = dir.join("synthetic.vrf");
+    fs::write(&path, data).unwrap();
+    let mut actual = Vec::new();
+    let stats = ReplayFile::open(&path)
+        .unwrap()
+        .write_main(
+            ReadOptions::default(),
+            |event| {
+                if let TableEvent::Records(rows) = event {
+                    actual.append(rows.fields);
+                }
+                Ok::<_, ()>(())
+            },
+            |_, _| Ok(()),
+        )
+        .unwrap();
+    assert_eq!(stats.sink, summary.decode);
+    assert_eq!(actual[0].value_bool(), Some(true));
+    actual[0].value = Default::default();
+    assert_eq!(actual, fields);
+}
+
 const LARGE_PARAMETER_BITS: usize = 64 * 1024 * 8 + 5;
 
 fn movement_stream() -> Vec<u8> {
@@ -657,4 +715,94 @@ fn checkpoint_writer_defers_only_record_errors_and_labels_structural_faults() {
             .unwrap()
             .write_checkpoints(options, |_| Err(35), |_, _| Ok(()));
     assert!(matches!(declaration_error, Err(ReadError::Consumer(35))));
+}
+
+#[test]
+fn table_companions_keep_raw_arguments_and_never_join_across_blocks() {
+    use vrf_records::FieldValue;
+    use vrf_testkit::{
+        actor::Spawn,
+        movement::{CONTROLLER, SLOTS, opening},
+        replication::{layout, uint},
+    };
+    const CLASS: &str = "/Game/Equippables/Guns/Sidearms/BasePistol/BasePistol.BasePistol_C";
+    const RPC: &str = "ClientReplayReceiveInputEventProcessingCapture";
+    let schema = Snapshot {
+        groups: vec![
+            Group::new(1, CLASS, 60)
+                .field(25, "A", 2532819111)
+                .field(26, "B", 2485766016)
+                .field(27, "C", 2510043805)
+                .field(28, "D", 2442512846),
+            Group::cache(2, CONTROLLER, SLOTS).field(0, RPC, 1158893449),
+            Group::new(
+                3,
+                format!("/Script/ShooterGame.ReplayPlayerController:{RPC}"),
+                2,
+            )
+            .field(0, "PlayerID", 2396673102)
+            .field(1, "InputEventData", 2690731358),
+        ],
+        guids: vec![Guid::new(5, 0, CLASS), Guid::new(7, 0, CONTROLLER)],
+    };
+    let actor = Actor::new(BUILD, 2, 4);
+    let words = [25, 26, 27, 28].map(|h| (h, uint(h.into(), 32)));
+    let blocks = [
+        actor.properties(&words[..2]),
+        actor.properties(&words[2..]),
+        actor.properties(&words),
+    ]
+    .concat();
+    let controller = Actor::new(BUILD, 3, 6);
+    let input = |jump: u64| layout(&[(0, uint(9, 32)), (1, uint(12 | (jump << 8), 24))]);
+    let frame = Frame::new(1.)
+        .schema(&schema)
+        .bunch(actor.open(
+            Some(Spawn {
+                archetype: 5,
+                ..Spawn::default()
+            }),
+            &blocks,
+        ))
+        .bunch(opening(controller, 7, input(19)))
+        .bunch(controller.update(controller.calls(SLOTS, &[(0, input(147))])))
+        .encode();
+    let replay = data_replay(&frame);
+    let mut expected = vec![];
+    let stats = reader()
+        .read(&replay, &mut |event: ReplayEvent<'_>| {
+            if let ReplayEvent::Records(rows) = event {
+                expected.extend_from_slice(rows.fields);
+            }
+            Ok::<_, ()>(())
+        })
+        .unwrap();
+    assert_eq!(expected.len(), 12);
+    assert!(expected[..8].iter().all(|r| r.value.is_none()));
+    assert_eq!(expected[8].value, FieldValue::I64(9));
+    assert!(expected[9].value.is_none() && expected[11].value.is_none());
+    for row in &mut expected[4..8] {
+        row.value = FieldValue::I64(row.handle.into());
+    }
+    expected[9].value =
+        FieldValue::Str(r#"{"tag":3,"bit_length":6,"kind":"jump","pressed":true}"#.into());
+    let dir = TestDir::temp();
+    let path = dir.join("synthetic.vrf");
+    fs::write(&path, replay).unwrap();
+    let mut emitted = vec![];
+    let written = ReplayFile::open(path)
+        .unwrap()
+        .write_main(
+            ReadOptions::default(),
+            |event| {
+                if let TableEvent::Records(rows) = event {
+                    emitted.append(rows.fields);
+                }
+                Ok::<_, ()>(())
+            },
+            |_, _| Ok(()),
+        )
+        .unwrap();
+    assert_eq!(written.sink, stats.decode);
+    assert_eq!(emitted, expected);
 }

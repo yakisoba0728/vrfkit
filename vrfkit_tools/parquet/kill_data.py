@@ -12,6 +12,7 @@ from ..wire import (OBJECT_COORDINATES, InputError, WireError, check_typed_colum
                     field_scope, is_u32, parse_array, same_coordinates, same_number, weapon_theme)
 from .export_scan import SAMPLED_26
 from .replication_schema import checkpoint_groups, declaration_index, main_declarations, snapshot_index
+from .table_delta import Float32, check_delta, delta_value
 
 GROUP = "/Script/ShooterGame.PlayerMatchStatsComponent"
 PARENT = "KillData", 1493759848
@@ -76,18 +77,34 @@ def _origin(row, saved):
     return {key: row.get(key) for key in ORIGIN}
 
 
-def _flatten(row):
+def _edits(row):
     change = parse_array(row["raw_bits"], row["bit_count"], KEYS.keys() | {6}, canonical=True)
     if change.elements != len({x.index for x in change.leaves}):
         raise InputError("empty KillData element")
+    nested = {}
     for leaf in change.leaves:
-        prefix = f"KillData[{leaf.index}].{DECL[leaf.handle][0]}"
-        yield leaf.index, prefix, leaf
         if leaf.handle == 6:
             assistants = parse_array(leaf.payload, leaf.width, {7}, canonical=True)
             if [part.index for part in assistants.leaves] != list(range(assistants.capacity)):
                 raise InputError("invalid assistant list")
-            for part in assistants.leaves:
+            nested[leaf.index] = assistants
+
+    def member(leaf):
+        value = delta_value(nested[leaf.index], member) if leaf.handle == 6 else _direct(leaf)
+        if leaf.handle in (10, 12, 13):
+            value = Float32(value)
+        return DECL[leaf.handle][0], value
+
+    check_delta(row, change, member, "typed KillData parent")
+    return change, nested
+
+
+def _flatten(change, nested):
+    for leaf in change.leaves:
+        prefix = f"KillData[{leaf.index}].{DECL[leaf.handle][0]}"
+        yield leaf.index, prefix, leaf
+        if leaf.handle == 6:
+            for part in nested[leaf.index].leaves:
                 yield leaf.index, f"{prefix}[{part.index}].AssistingPlayers", part
 
 
@@ -129,10 +146,10 @@ def _decode(parent, children, declaration, refs, table, counts):
     if (declaration.get(row["handle"]) != PARENT or row["compatible_checksum"] != PARENT[1]
             or row["field_name"] != PARENT[0]):
         raise InputError("invalid KillData declaration")
-    check_typed_column(row, None, "typed KillData parent")
+    change, nested = _edits(row)
     changes = {}
     stream = iter(children)
-    for offset, (element, label, leaf) in enumerate(_flatten(row)):
+    for offset, (element, label, leaf) in enumerate(_flatten(change, nested)):
         h = leaf.handle
         ordinal, child = next(stream, (None, None))
         if (declaration.get(h) != DECL[h] or h == 6 and declaration.get(7) != DECL[7]
@@ -142,7 +159,11 @@ def _decode(parent, children, declaration, refs, table, counts):
             raise InputError("KillData child, declaration or physical coordinates differ")
         value = _direct(leaf)
         column = COLUMNS.get(type(value))
-        check_typed_column(child, column, "invalid KillData typed projection", expected=value)
+        if h == 6:
+            check_delta(child, nested[element], lambda part: (DECL[7][0], _direct(part)),
+                        "invalid KillData typed projection")
+        else:
+            check_typed_column(child, column, "invalid KillData typed projection", expected=value)
         if column and (child[column] is None or isinstance(value, float) and not same_number(child[column], value)):
             raise InputError("missing or inconsistent KillData value")
         if element not in changes:

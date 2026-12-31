@@ -7,6 +7,7 @@ from .export_scan import RELEASE_PREFIX, SAMPLED_26
 from .inventory_slots import actor_ref, row_reference
 from .parameters import CACHE, scalar, small
 from .recovered_rpcs import Function, SHOOTER, Schema, UNRESOLVED, call, number
+from .table_delta import check_call, check_json
 
 SECTION = "AttachedDamageSection"
 PREVENT = "PreventDeathDamageSection"
@@ -62,11 +63,16 @@ def _identity(row, label, crc=None):
 
 
 def _marker(row, label, terminated=False):
-    typed(row, None)
     _identity(row, label)
     layout = (9, b"\0\0") if terminated else (0, None)
     if type(row["bit_count"]) is not int or (row["bit_count"], row["raw_bits"]) != layout:
         raise WireError("armor_marker")
+    if label == "OnArmorBreak":
+        check_typed_column(row, "value_bool", "armor_typed_value", expected=True)
+    elif terminated and label == "ForceRegenPoolUpdate":
+        check_json(row, lambda: dict(method=label, body="omitted", arguments=[]), "armor_typed_value")
+    else:
+        typed(row, None)
 
 
 def _alive(row):
@@ -132,9 +138,9 @@ class Decoder:
         if h == 2:
             return dict(data, kind="alive", value=_alive(row))
         if h == 3:
-            typed(row, None if hidden else float)
+            typed(row, float)
             return dict(data, kind="life", value=scalar(row, "f"))
-        typed(row, None if hidden else int)
+        typed(row, int)
         guid = row_reference(row)
         return dict(data, kind="last_owner", value=guid, character_net_guid=self._handler(guid) if guid else 0)
 
@@ -198,11 +204,14 @@ class Decoder:
 
     def _preserved(self, row):
         _identity(row, UNRESOLVED)
-        typed(row, None)
         if row["group_path"] != SECTION or row["handle"] != 0xFFFFFFFF:
             raise WireError("armor_envelope_identity")
         data = call(row, self.schema, BASIC, 3, FUNCTIONS, self._value)
         h = data["function_handle"]
+        if h in (0, 1):
+            check_call(row, data, "armor_typed_value")
+        else:
+            typed(row, None)
         if not h:
             return h, 0, None
         self.slots(data["parameter_group"], h + 1)

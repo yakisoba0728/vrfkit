@@ -8,10 +8,12 @@ from ..wire import (InputError, WireError, check_typed_column, is_u32, parse_arr
                     require_vector_double, same_coordinates, valid_window)
 from .ability_classes import ABILITY_CLASSES
 from .export_scan import RELEASE_PREFIX, release_builds
+from .field_projection import check_json
 from .ground_cells import COMPONENT
 from .inventory_slots import reference
 from .movement_evidence import Actors
 from .parameters import witness
+from .table_delta import check_delta
 
 BOX = "Patch_Pandemic_X_Circular_C"
 SLOW = "Patch_Thorne_4_SlowField_Production_C"
@@ -159,7 +161,7 @@ def _value(patch, row, key, registry, declared):
             raise WireError("component_parent")
         return parent, "value_i64"
     if key == SHAPE:
-        return _shape(patch, registry, raw, width), None
+        return _shape(patch, registry, raw, width), "value_i64"
     if h == 4:
         if declared.get(5) != CHILD:
             raise WireError("component_child_declaration")
@@ -170,7 +172,11 @@ def _value(patch, row, key, registry, declared):
         if width != 64 or array[:2] != (1, 1) or len(array.leaves) != 1 or array.leaves[0][:2] != (0, 5):
             raise WireError("component_child_count")
         child = array.leaves[0]
-        return [_shape(patch, registry, child.payload, child.width)], None
+        value = _shape(patch, registry, child.payload, child.width)
+        if row["group_path"] == COMPONENT:
+            check_delta(row, array, lambda _: (CHILD[0], value), "component_overlay")
+            return [value], "value_str"
+        return [value], None
     return list(require_vector_double(raw, width, "component_vector_width", "component_vector_nonfinite")), None
 
 
@@ -186,7 +192,10 @@ def prefix(patch, ordinal, row, build, registry, declared):
     if key is None or key != declared.get(handle) or expected != (row["field_name"], row["compatible_checksum"]):
         raise WireError("component_declaration")
     value, projection = _value(patch, row, key, registry, declared)
-    check_typed_column(row, projection, "component_overlay", expected=value)
+    if row["group_path"] == "PatchVolume" and projection is None:
+        check_json(row, value, "component_overlay")
+    else:
+        check_typed_column(row, projection, "component_overlay", expected=None if projection == "value_str" else value)
     name = key[0]
     if name in patch.prefix:
         raise WireError("component_duplicate_member")

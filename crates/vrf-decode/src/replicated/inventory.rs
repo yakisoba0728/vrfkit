@@ -190,6 +190,28 @@ fn asset(r: &mut Cursor<'_>, h: u32, nullable: bool) -> Result<u32> {
         .ok_or(Error::Value)
 }
 
+fn selection_pairs(input: Cursor<'_>, h: u32) -> Result<Vec<SelectionAttachment>> {
+    dense(input, 1..=2, |v, _| {
+        Ok(SelectionAttachment {
+            socket: asset(v, h + 1, false)?,
+            attachment: asset(v, h + 2, false)?,
+        })
+    })
+}
+
+/// A standalone SelectedV2 attachment member. Both references are static,
+/// minimally packed assets. The old layout has no projected child rows.
+pub fn selection_attachments(
+    raw: &[u8],
+    bits: u32,
+    layout: SelectionLayout,
+) -> Result<Vec<SelectionAttachment>> {
+    if layout != SelectionLayout::Standard {
+        return Err(Error::Scope);
+    }
+    selection_pairs(window(raw, bits)?, layout.attachments())
+}
+
 pub fn selected(raw: &[u8], bits: u32, layout: SelectionLayout) -> Result<Vec<Selection>> {
     dense(window(raw, bits)?, 1..=21, |r, _| {
         let equippable = asset(r, 3, false)?;
@@ -210,12 +232,7 @@ pub fn selected(raw: &[u8], bits: u32, layout: SelectionLayout) -> Result<Vec<Se
         let attachments = if r.clone().read_u8()? == 0 {
             Vec::new()
         } else {
-            dense(field(r, h)?, 1..=2, |v, _| {
-                Ok(SelectionAttachment {
-                    socket: asset(v, h + 1, false)?,
-                    attachment: asset(v, h + 2, false)?,
-                })
-            })?
+            selection_pairs(field(r, h)?, h)?
         };
         Ok(Selection {
             equippable,

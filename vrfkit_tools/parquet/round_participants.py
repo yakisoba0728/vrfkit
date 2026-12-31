@@ -3,11 +3,12 @@ from __future__ import annotations
 
 from collections import Counter
 
-from ..wire import InputError, WireError, check_typed_column, parse_array, require_u32_keys
+from ..wire import InputError, WireError, parse_array, require_u32_keys
 from .export_scan import release_builds
 from .inventory_slots import reference
 from .player_identity import GAME, manifest_subjects
 from .reader import group_slots
+from .table_delta import check_delta, delta_value
 
 MEMBERS = (("RoundParticipantsInfos", 200612341), ("RoundNumber", 2135048269),
            ("PenalizedPlayers", 2079537864), ("PenalizedPlayers", 955739231))
@@ -45,7 +46,8 @@ def _read(data, width, slots):
 
 
 def _players(leaf, slot, population):
-    size, count, edits = _read(leaf.payload, leaf.width, {slot})
+    delta = _read(leaf.payload, leaf.width, {slot})
+    size, count, edits = delta
     if not size == count == len(edits):
         raise WireError("incomplete_penalties")
     result = [None] * size
@@ -56,7 +58,7 @@ def _players(leaf, slot, population):
         result[entry.index] = player
     if len(set(result)) < size:
         raise WireError("repeated_player")
-    return result
+    return result, delta
 
 
 class Participants:
@@ -102,7 +104,6 @@ class Participants:
         if (not witness or actor & 1 or self.game not in (None, actor) or witness["class_path"] != group
                 or witness["channel_index"] != row["channel_index"]):
             raise WireError("game_actor")
-        check_typed_column(row, None, "typed_parent")
         schema = self.declared.get(scope, {}).get(group, {})
 
         def check(index):
@@ -110,10 +111,11 @@ class Participants:
                 raise WireError("declaration")
 
         check(0)
-        size, count, leaves = _read(row["raw_bits"], row["bit_count"], {slot + 1, slot + 2})
+        delta = _read(row["raw_bits"], row["bit_count"], {slot + 1, slot + 2})
+        size, count, leaves = delta
         if not count or size > len(self.starts) or scope is not None and count != size:
             raise WireError("round_array")
-        edits = {}
+        edits, penalties = {}, {}
         for leaf in leaves:
             n = leaf.index
             change = edits.setdefault(n, dict(round=n, event_row_ordinal=self.starts[n]["event_row_ordinal"],
@@ -125,9 +127,17 @@ class Participants:
                 change["round_number_written"] = True
             else:
                 check(3)
-                change["penalized_players"] = _players(leaf, slot + 3, self.states)
+                change["penalized_players"], penalties[n] = _players(leaf, slot + 3, self.states)
         if len(edits) != count:
             raise WireError("empty_member")
+
+        def member(leaf):
+            if leaf.handle == slot + 1:
+                return MEMBERS[1][0], leaf.index
+            players = edits[leaf.index]["penalized_players"]
+            return MEMBERS[2][0], delta_value(penalties[leaf.index], lambda part: (MEMBERS[3][0], players[part.index]))
+
+        check_delta(row, delta, member, "typed_parent")
         for item in edits.values():
             self._validate(item, row["time_ms"], scope is not None)
         return size, list(edits.values())

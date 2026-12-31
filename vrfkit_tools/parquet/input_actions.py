@@ -5,6 +5,7 @@ from collections import Counter, defaultdict
 
 from ..wire import (ACTOR_COORDINATES, GROUP_COORDINATES, WireError,
                     has_other_typed, is_u32, raw_hex, require_u32_keys, valid_window)
+from .field_projection import check_json
 from .hold_interactions import SPAWN
 from .input_event import BUILDS, decode
 from .inventory_slots import SLOT_FIELDS, InventoryState, row_reference
@@ -127,10 +128,9 @@ class Inputs:
                 or obj and obj == player["actor_net_guid"]):
             raise WireError("capture_coordinates")
         number = _player(player)
-        if (data["value_i64"] is not None or data["value_f64"] is not None
-                or data["value_bool"] is not None or data["value_str"] is not None):
-            raise WireError("input_data_overlay")
-        return number, decode(data["raw_bits"], data["bit_count"], self.source.build)
+        action = decode(data["raw_bits"], data["bit_count"], self.source.build)
+        check_json(data, action, "input_data_overlay")
+        return number, action
 
     def _associate(self, player, number, action):
         link = self.actors.lookup(number, player)

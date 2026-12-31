@@ -2,6 +2,7 @@
 //! check the complete live group, slot count, owner and transmitted payload.
 //! Grouped calls use [crate::Catalog::functions] and the reflection tables.
 
+mod assets;
 mod codes;
 mod facts;
 mod packed;

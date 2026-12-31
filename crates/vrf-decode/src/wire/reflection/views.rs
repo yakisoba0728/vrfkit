@@ -25,6 +25,7 @@ pub enum AbilityReference {
     SpawnedBlast(u32),
     ProxyManager(u32),
     TrailManager(u32),
+    Subequippable(u32),
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Channel {
@@ -91,6 +92,9 @@ impl ScalarUpdate {
                 (1702104533, _) => A::SpawnedBlast(id),
                 (570240597, _) => A::ProxyManager(id),
                 (1902105441, _) => A::TrailManager(id),
+                (3069725431, "/Script/ShooterGame.AbilitySubequippableComponent") => {
+                    A::Subequippable(id)
+                }
                 _ => return None,
             },
         )
@@ -340,6 +344,48 @@ impl ArrayUpdate {
                 },
             ))
         }))
+    }
+    fn reference_edits(
+        &self,
+        root: u32,
+        member: u32,
+    ) -> Option<impl ExactSizeIterator<Item = (u32, Option<u32>)> + '_> {
+        Some(
+            self.edits(root)?
+                .map(move |e| (e.index, e.guid_crc(member))),
+        )
+    }
+
+    /// Sparse roster edits. An explicitly cleared reference is Some(0).
+    pub fn team_player_states(
+        &self,
+    ) -> Option<impl ExactSizeIterator<Item = (u32, Option<u32>)> + '_> {
+        self.reference_edits(980191012, 3871860030)
+    }
+
+    /// Authorized playspace class references, indexed by array position.
+    pub fn auth_playspaces(
+        &self,
+    ) -> Option<impl ExactSizeIterator<Item = (u32, Option<u32>)> + '_> {
+        self.reference_edits(3019321445, 2423962200)
+    }
+
+    /// Team numbers, indexed by array position. The method parameter and
+    /// checkpoint property have distinct parent and member checksums.
+    pub fn teams_on_match_point(
+        &self,
+    ) -> Option<impl ExactSizeIterator<Item = (u32, Option<i32>)> + '_> {
+        let member = match self.binding.compatible_checksum {
+            3749552011 => 3383395063,
+            2574452279 => 872622565,
+            _ => return None,
+        };
+        Some(
+            self.delta
+                .edits
+                .iter()
+                .map(move |e| (e.index, e.int_crc(member))),
+        )
     }
     pub fn slot_modifiers(&self) -> Option<impl ExactSizeIterator<Item = SlotModifierWrite> + '_> {
         Some(self.edits(94312920)?.map(|e| SlotModifierWrite {

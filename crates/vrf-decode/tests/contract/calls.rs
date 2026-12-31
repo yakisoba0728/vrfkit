@@ -199,6 +199,11 @@ fn effect_stop_matches_optional_type_and_clock_to_the_wire() {
         invoke(&plan, &fields, &payload, None).unwrap().dimensions(),
         (1, 6)
     );
+    fields[4].value = F::I64(1);
+    assert!(invoke(&plan, &fields, &payload, None).is_ok());
+    fields[4].value = F::I64(2);
+    assert!(invoke(&plan, &fields, &payload, None).is_err());
+    fields[4].value = F::I64(1);
     fields[5].value = F::F64(1.);
     assert!(matches!(
         invoke(&plan, &fields, &payload, None),

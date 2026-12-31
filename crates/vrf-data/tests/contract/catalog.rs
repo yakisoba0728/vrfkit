@@ -54,8 +54,11 @@ fn checksums_keep_parent_index_width_and_rendered_name_distinct() {
 }
 
 #[test]
-fn all_overlay_facts_resolve_in_frozen_order() {
+fn all_overlay_facts_resolve_in_catalog_order() {
     let mut rows = String::new();
+    // Checked projections can replace a direct raw descriptor. Restore it
+    // in its original order when checking the frozen diagnostic digest.
+    let mut direct = std::collections::BTreeMap::new();
     for e in ENTRIES {
         assert_eq!(lookup(e.group_path, e.field_name), Some(e.field_type));
         assert!(FIELD_TYPES.contains(&e.field_type));
@@ -69,6 +72,24 @@ fn all_overlay_facts_resolve_in_frozen_order() {
             e.group_path, e.field_name, e.field_type
         )
         .unwrap();
+        assert!(
+            direct
+                .insert((e.group_path, e.field_name), e.field_type)
+                .is_none()
+        );
+    }
+    for e in SCOPED {
+        if e.projection_base == Some(ProjectionBase::Raw) {
+            assert!(
+                direct
+                    .insert((e.group_path, e.field_name), FieldType::Raw)
+                    .is_none()
+            );
+        }
+    }
+    let mut diagnostic = String::new();
+    for ((group, name), ty) in direct {
+        writeln!(diagnostic, "e\t{group}\t{name}\t{ty:?}").unwrap();
     }
     for e in HANDLES {
         let group = e.group_path;
@@ -81,6 +102,7 @@ fn all_overlay_facts_resolve_in_frozen_order() {
             assert!(!hit.handle_conflict);
         }
         writeln!(rows, "h\t{group}\t{name}\t{}", e.handle).unwrap();
+        writeln!(diagnostic, "h\t{group}\t{name}\t{}", e.handle).unwrap();
     }
     for e in SCOPED {
         assert_eq!(
@@ -88,12 +110,14 @@ fn all_overlay_facts_resolve_in_frozen_order() {
             Some(e.field_type)
         );
         assert!(FIELD_TYPES.contains(&e.field_type));
-        writeln!(
-            rows,
-            "s\t{}\t{}\t{}\t{:?}",
+        let line = format!(
+            "s\t{}\t{}\t{}\t{:?}\n",
             e.group_path, e.field_name, e.compatible_checksum, e.field_type
-        )
-        .unwrap();
+        );
+        rows.push_str(&line);
+        if !e.records_only && e.projection_base.is_none() {
+            diagnostic.push_str(&line);
+        }
     }
     for &(crc, ty) in CHECKSUMS {
         assert_eq!(lookup_checksum(crc), Some(ty));
@@ -102,15 +126,20 @@ fn all_overlay_facts_resolve_in_frozen_order() {
         assert_eq!(hit.entry, Some((ty, Origin::Checksum)));
         assert_eq!(hit.is_typed(), ty.is_typed());
         writeln!(rows, "c\t{crc}\t{ty:?}").unwrap();
+        writeln!(diagnostic, "c\t{crc}\t{ty:?}").unwrap();
     }
     assert_eq!(
         [ENTRIES.len(), HANDLES.len(), SCOPED.len(), CHECKSUMS.len()],
-        [1219, 96, 237, 720]
+        [1218, 96, 264, 720]
     );
-    // Ordered direct, handle, scoped and global table values from the frozen catalog.
+    // The v4 validation profile retains the frozen catalog in full.
+    assert_eq!(
+        digest::hex(diagnostic.as_bytes()),
+        "f96a94d6cf32289983392a08ff8dd2ba3ba592d250c11758fc6a8a991b05e6a9"
+    );
     assert_eq!(
         digest::hex(rows.as_bytes()),
-        "f96a94d6cf32289983392a08ff8dd2ba3ba592d250c11758fc6a8a991b05e6a9"
+        "d1ab38a8ea63e11d2330fb1c807cc5d3370c308c5e4c44dc37a1e9c43f4f17b1"
     );
 }
 
@@ -138,8 +167,19 @@ fn prepared_groups_keep_handle_ranges_and_scoped_only_paths_distinct() {
             continue;
         }
         let group = Group::new(e.group_path);
-        let hit = group.resolve(Some(e.field_name), None, Some(e.compatible_checksum));
-        assert_eq!(hit.entry, Some((e.field_type, Origin::Scoped)));
+        let hit = group.resolve(Some(e.field_name), e.slot, Some(e.compatible_checksum));
+        let origin = if e.records_only {
+            Origin::RecordProjection
+        } else {
+            Origin::Scoped
+        };
+        assert_eq!(hit.entry, Some((e.field_type, origin)));
+        assert_eq!(hit.projection_base, e.projection_base);
+        assert_eq!(
+            scoped_entry(e.group_path, e.field_name, e.compatible_checksum),
+            hit.entry
+        );
+        assert_eq!(hit.for_diagnostics().entry.is_none(), e.records_only);
         assert_eq!(group.lookup_handle(0), None);
         scoped_only += 1;
     }

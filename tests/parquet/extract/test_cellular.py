@@ -1,5 +1,6 @@
 """Cellular grid, debuff and footstep references remain independent evidence."""
 from hashlib import sha256
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -102,6 +103,25 @@ class CellularTests(unittest.TestCase):
         nodes = [node(), node(1., 2), node(MAX_FLOAT, 4), node(0., 0, 0., 0., (32768,) * 3)]
         self.assertEqual(self.read(fields=grid(nodes=nodes, distance=0.)).metadata["node_states"],
                          {"0": 1, "2": 1, "3": 1, "4": 1})
+
+    def test_optional_grid_values_must_match_each_wire_member(self):
+        fields = grid()
+        expected = self.read(fields=fields)
+        edits = []
+        for index in range(4):
+            values = (3, 10, index % 2 + index // 2, [0, 0, 1], False, 3)
+            members = [dict(handle=h, name=LAYOUT[h][0], value=v) for h, v in enumerate(values, 8)]
+            edits.append(dict(index=index, members=members))
+        text = json.dumps(dict(capacity=4, edits=edits))
+        for row, value in zip(fields, (0, 0, 1, 1, 3., 10., 2., text, True, 2), strict=True):
+            row[{bool: "value_bool", float: "value_f64", int: "value_i64", str: "value_str"}[type(value)]] = value
+        self.assertEqual(self.read(fields=fields).streams, expected.streams)
+        for i, column, wrong in ((0, "value_i64", 1), (5, "value_f64", 12.), (8, "value_bool", False),
+                                 (7, "value_str", text.replace("false", "0")), (7, "value_i64", 1)):
+            with self.subTest(index=i, column=column):
+                changed = fields.copy()
+                changed[i] = {**fields[i], column: wrong}
+                self.assertEqual(self.read(fields=changed).problems, ("cellular_parameter",))
 
     def test_grid_bounds_declarations_and_payload_checks(self):
         bad = {**LAYOUT, 2: LAYOUT[0]}

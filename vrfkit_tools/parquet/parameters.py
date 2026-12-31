@@ -139,7 +139,9 @@ def witness(i, row, value):
     except KeyError:
         result = {k: row.get(k) for k in FIELD_IDENTITY}
     result["physical_row_ordinal"] = i
-    if (name in {"Subject", "UniqueId", "Rounds", "AbilityCastsThisRound"}
+    if (name in {"Subject", "UniqueId", "Rounds", "AbilityCastsThisRound", "BloomlineFlourishID"}
+            or row.get("compatible_checksum") == 4121379640
+            or (group.endswith("PlayerState_C") and h == 27 and row.get("bit_count") == 328)
             or (group.endswith("PlayerState_C") and h in (20, 23))
             or (group.endswith(".Comp_AbilityStatisticsReplicator_C") and h in (2, 3))
             or (group.endswith(".Bomb_CombatReportComponent_C") and h in (2, 4, 10, 11))):

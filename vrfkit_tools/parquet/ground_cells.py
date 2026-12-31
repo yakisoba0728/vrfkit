@@ -6,7 +6,7 @@ from dataclasses import dataclass
 import math
 import struct
 
-from ..wire import Bits, InputError, MAX_ELEMENTS, WireError, fastarray_header
+from ..wire import Bits, ExactBits, InputError, MAX_ELEMENTS, WireError, fastarray_header
 from .replication_schema import (MemberMap, declaration_groups, declaration_members,
                                  selected_declarations)
 
@@ -139,11 +139,15 @@ def _members(bits, schema, allowed, counts):
     return values
 
 
-def decode(raw: bytes, width: int, schema: Schema) -> tuple[list, list, Counter]:
+def decode(raw: bytes, width: int, schema: Schema, *, canonical=False) -> tuple[list, list, Counter]:
     """Return evidence only after every entry and member consumed its full width."""
     if schema.error or schema.slots is None:
         raise WireError(schema.error or "cnc_slots_undeclared")
-    bits = Bits(raw, width)
+    if canonical:
+        bits = ExactBits(raw, width)
+        bits.check_padding()
+    else:
+        bits = Bits(raw, width)
     if not width:
         raise WireError("empty_window")
     entries, updates, counts = [], [], Counter()

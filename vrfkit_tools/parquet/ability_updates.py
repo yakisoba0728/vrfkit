@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from ..wire import ExactBits, InputError, WireError, array_window, parse_array
 from .combat_reports import Write, child, projected
 from .export_scan import RELEASE_PREFIX, release_builds
+from .field_projection import check_array
 from .inventory_slots import BUILDS, row_reference
 from .parameters import scalar, small, transform
 from .respawns import typed
@@ -154,7 +155,7 @@ class Decoder:
                     member += "." + self.fields[h][0]
                 i, row = child(children, member, leaf, "cast")
                 if h == 9:
-                    typed(row, None)
+                    check_array(row, self.fields, "cast member projection", parent=9)
                     value = self._array(h, member, leaf.payload, leaf.width, children, ordinal=i)
                 else:
                     value = Write(i, _decode_value(h, i, row, self.roster.resolve))
@@ -170,7 +171,7 @@ class Decoder:
         if (parent["group_path"] != GROUP or parent["handle"] != 2
                 or (parent["field_name"], parent["compatible_checksum"]) != DECLARED[2]):
             raise WireError("cast_parent")
-        children = projected(rows, "cast_position", scope=self.scope)
+        children = projected(rows, "cast_position", scope=self.scope, declared=self.fields)
         actor, obj = parent["actor_net_guid"], parent["object_net_guid"]
         opened = self.roster.actors.on_channel(parent)
         if (not opened or actor & 1 or not opened["class_path"].endswith("_PC_C") or not obj or obj & 1

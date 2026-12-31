@@ -13,7 +13,7 @@ use crate::{
         delta::{self, Field, Layout},
         value::{self, Kind},
     },
-    wire::enums,
+    wire::{aliases, enums},
 };
 use vrf_data::{
     client::ROLE_FIELDS,
@@ -66,12 +66,19 @@ impl InstanceProperty {
         Some(enums::Code { signature, value })
     }
 
-    fn valid(&self, schema: PacketSchema<'_>, row: &FieldRecord) -> bool {
+    fn valid(&self, schema: PacketSchema<'_>, row: &FieldRecord, scope: Scope) -> bool {
         let crc = self.binding.value.compatible_checksum;
         if let Some(code) = self.enum_code() {
             return code.observed() && (crc != 4109980037 || code.value == 1);
         }
-        let patch = self.binding.group.instance.name == "PatchVolume";
+        let patch = match self.binding.group.instance.name {
+            "Usable_FakeRift" => return self.scalar() == Some(&Value::Flag(true)),
+            "Comp_Equippable_Subequippable" => {
+                return matches!(self.scalar(), Some(Value::NetGuid(id))
+                    if aliases::check_subequippable(schema, row, scope, *id).is_ok());
+            }
+            name => name == "PatchVolume",
+        };
         let capsule = |id: u32| {
             id & 1 != 0 && schema.guid(id) == Some(("CapsuleComponent_0", row.object_net_guid))
         };
@@ -128,6 +135,7 @@ fn read(
     schema: PacketSchema<'_>,
     row: &FieldRecord,
     binding: &'static InstanceBinding,
+    scope: Scope,
 ) -> Result<InstanceProperty> {
     if !verify(schema, binding) {
         return Err(Error::Declaration);
@@ -163,7 +171,7 @@ fn read(
         _ => return Err(Error::Declaration),
     };
     let property = InstanceProperty { binding, value };
-    if !property.valid(schema, row) {
+    if !property.valid(schema, row, scope) {
         return Err(replicated::Error::Value.into());
     }
     Ok(property)
@@ -186,20 +194,61 @@ impl Decoder {
         scope: Scope,
         open: Option<&ActorRecord>,
     ) -> Option<Result<InstanceProperty>> {
+        self.resolve_property(
+            schema,
+            row,
+            scope,
+            |instance| open.is_some_and(|a| registered(instance, schema, row, a)),
+            open.is_some(),
+        )
+    }
+
+    /// The packet walker already owns the active channel and actor binding.
+    /// Use its class while the physical block is still live.
+    pub(in crate::wire) fn component_property(
+        self,
+        schema: PacketSchema<'_>,
+        row: &FieldRecord,
+        scope: Scope,
+        class: &str,
+    ) -> Option<Result<InstanceProperty>> {
+        self.resolve_property(
+            schema,
+            row,
+            scope,
+            |instance| {
+                instance.source == InstanceSource::Component
+                    && instance.registered(
+                        &row.group_path,
+                        row.actor_net_guid,
+                        row.object_net_guid,
+                        Some(class),
+                        |id| schema.guid(id),
+                    )
+            },
+            true,
+        )
+    }
+
+    fn resolve_property(
+        self,
+        schema: PacketSchema<'_>,
+        row: &FieldRecord,
+        scope: Scope,
+        owns: impl Fn(super::Instance) -> bool,
+        opened: bool,
+    ) -> Option<Result<InstanceProperty>> {
         if row.field_name.is_some() || row.compatible_checksum.is_some() {
             return None;
         }
         let group = &row.group_path;
         let mut all = candidates(group, row.handle).peekable();
         all.peek()?;
-        let Some(open) = open else {
+        if !opened {
             return Some(Err(Error::Declaration));
-        };
+        }
         let mut measured = all
-            .filter(|b| {
-                b.group.coverage.contains(self.build(), scope)
-                    && registered(b.group.instance, schema, row, open)
-            })
+            .filter(|b| b.group.coverage.contains(self.build(), scope) && owns(b.group.instance))
             .peekable();
         if measured.peek().is_none() {
             return Some(Err(Error::Scope));
@@ -215,6 +264,6 @@ impl Decoder {
         if !row.value.is_none() {
             return Some(Err(Error::Projection));
         }
-        Some(read(schema, row, binding))
+        Some(read(schema, row, binding, scope))
     }
 }

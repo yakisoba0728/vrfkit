@@ -7,6 +7,8 @@
 2250887200	200	code3	/Game/Characters/Smonk/S0/Ability_E/MapTargetSmoke/GameObject_Smonk_NewSmoke.GameObject_Smonk_NewSmoke_C	actor	15	17	-	-	-	-	--------------------------MMM
 2250887200	200	code3	/Game/Characters/Smonk/S0/Ability_E/MapTargetSmoke/GameObject_Smonk_NewSmoke_PDS.GameObject_Smonk_NewSmoke_PDS_C	actor	15	17	-	-	-	-	--------------------------MMM
 2250887200	200	code3	/Game/Characters/Wraith/S0/Ability_4/Zone_Wraith_4_Smoke.Zone_Wraith_4_Smoke_C	actor	15	17	-	-	-	-	--------------------------MMM
+965928656	241	code8	/Script/ShooterGame.BombTeamComponent	component	2	4	-	-	-	-	BBBBBBBBBBBBBBBB--BBBBBBBBBBB
+965928656	241	code8	/Script/ShooterGame.BombTeamComponent	component	3	5	-	-	-	-	----------------BB-----------
 578101997	A	f32	/Game/Environment/Breakables/Rockman/BP_Breakable_Simple_Rockman.BP_Breakable_Simple_Rockman_C	actor	18	20	-	-	-	-	-----------------B-BBBBB--BBB
 578101997	A	f32	/Game/Environment/Rook/VFX/Breakables/BP_Breakable_Simple_Saltman_Helmet.BP_Breakable_Simple_Saltman_Helmet_C	actor	18	20	-	-	-	-	--B-----B-B--------BBBB---BB-
 237478091	A	code8	/Game/GameModes/Bomb/BombPlayerState.BombPlayerState_C	actor	46	215	-	-	-	-	---------------------------B-
@@ -54,6 +56,7 @@
 743176695	Attack.AttackTarget	ref	/Game/Characters/AggroBot/S0/Ability_Q/Pawn_Aggrobot_SeekerNade.Pawn_Aggrobot_SeekerNade_C_ClassNetCache	actor	1	23	895409544	/Game/Characters/AggroBot/S0/Ability_Q/Pawn_Aggrobot_SeekerNade.Pawn_Aggrobot_SeekerNade_C:Attack	0	2	-------M---------------------
 743176695	Attack.AttackTarget	ref	/Game/Characters/AggroBot/S0/Ability_Q/Pawn_Aggrobot_SeekerNade.Pawn_Aggrobot_SeekerNade_C_ClassNetCache	actor	1	24	895409544	/Game/Characters/AggroBot/S0/Ability_Q/Pawn_Aggrobot_SeekerNade.Pawn_Aggrobot_SeekerNade_C:Attack	0	2	--------MM--M---------M---MMM
 743176695	Attack.AttackTarget	ref	/Game/Characters/AggroBot/S0/Ability_Q/Pawn_Aggrobot_SeekerNade.Pawn_Aggrobot_SeekerNade_C_ClassNetCache	actor	1	25	895409544	/Game/Characters/AggroBot/S0/Ability_Q/Pawn_Aggrobot_SeekerNade.Pawn_Aggrobot_SeekerNade_C:Attack	0	2	-------------------MMM-------
+419838340	AuthCurrentState	code3	/Script/ShooterGame.TrapComponent	component	2	4	-	-	-	-	--------------M--------------
 537137458	AuthOnRecalled.RecalledActor	ref	/Game/Characters/Nox/S0/Ability_4/Ability_Nox_BarbedWire.Ability_Nox_BarbedWire_C_ClassNetCache	actor	0	5	2626937403	/Game/Characters/Nox/S0/Ability_4/Ability_Nox_BarbedWire.Ability_Nox_BarbedWire_C:AuthOnRecalled	0	2	-------M--M---M----MMMM----M-
 548087242	B	f32	/Game/Environment/Breakables/Rockman/BP_Breakable_Simple_Rockman.BP_Breakable_Simple_Rockman_C	actor	17	20	-	-	-	-	-----------------B-BBBBB--BBB
 548087242	B	f32	/Game/Environment/Rook/VFX/Breakables/BP_Breakable_Simple_Saltman_Helmet.BP_Breakable_Simple_Saltman_Helmet_C	actor	17	20	-	-	-	-	--B-----B-B--------BBBB---BB-
@@ -356,6 +359,8 @@
 1863385026	CurrentLossStreak	i32	/Game/GameModes/Bomb/BombGameState.BombGameState_C	actor	153	158	-	-	-	-	-BBBBBBBBBBB-----------------
 1863385026	CurrentLossStreak	i32	/Game/GameModes/Bomb/BombGameState.BombGameState_C	actor	156	161	-	-	-	-	------------BBB---BB---------
 1863385026	CurrentLossStreak	i32	/Game/GameModes/Bomb/BombGameState.BombGameState_C	actor	159	164	-	-	-	-	---------------BBB-----------
+299573704	CurrentState	code3	/Game/Voting/Remake/RemakeVoteNew.RemakeVoteNew_C	actor	15	25	-	-	-	-	---B-------------------------
+299573704	CurrentState	code3	/Game/Voting/Surrender/SurrenderVote.SurrenderVote_C	actor	15	25	-	-	-	-	MB-BB-B--B-BB--BMMMB---BB-MB-
 3139130368	CurrentUsableTarget	ref	/Game/Characters/Pine/S0/Ability_4/Ability_Pine_4_UsableTP.Ability_Pine_4_UsableTP_C	actor	60	62	-	-	-	-	-B-------B---------BBBB---BBB
 3139130368	CurrentUsableTarget	ref	/Game/Characters/Pine/S0/Ability_4/Ability_Pine_4_UsableTP.Ability_Pine_4_UsableTP_C	actor	61	63	-	-	-	-	-----B-----------------------
 3280594315	CursorWorldLocation	vector	/Game/Characters/States/ChooseMapLocationOnNavMesh_StateComponent.ChooseMapLocationOnNavMesh_StateComponent_C	component	2	5	-	-	-	-	-----------B-B-----BBBBBB-BBB
@@ -377,6 +382,8 @@
 223210880	End Particle Effect Lifetime	f64	/Game/Equippables/Finishers/Gachapon/Functions/FXC_Gachapon_Finisher_Destructible.FXC_Gachapon_Finisher_Destructible_C	actor	199	211	-	-	-	-	---------------------------B-
 223210880	End Particle Effect Lifetime	f64	/Game/Equippables/Finishers/Rogue/Desturctible/FXC_Rogue_Finisher_Destructible.FXC_Rogue_Finisher_Destructible_C	actor	171	188	-	-	-	-	-------------------BBBBB--BBB
 1641873608	EndingStrikeLocation	vector	/Game/Characters/Cashew/S0/Ability_E/AIPawn_Cashew_E_SeekingTargetMissile.AIPawn_Cashew_E_SeekingTargetMissile_C	actor	61	68	-	-	-	-	-----------M--M----MMMM---MM-
+3720275287	EquipSpeed	code3	/Game/Characters/States/Contexts/EquipRequestTransitionContext.EquipRequestTransitionContext_C	component	1	5	-	-	-	-	-BBBB--B-BBBBB-----B---------
+2657460252	EquipSpeedOverride	code3	/Script/ShooterGame.ReadyingStateComponent	component	4	6	-	-	-	-	----------BBBB------MM-MB---M
 4096927958	ExternalSlot	code8	/Script/ShooterGame.ExternalResourceComponent	component	3	5	-	-	-	-	--------------------BBBBBBBBB
 2642881703	FinalCount	i32	/Script/DynamicVolume.GroundVolumeComponent	component	21	46	-	-	-	-	---------------M---MMMM---MMM
 466248290	Finisher Class	tagged	/Game/Equippables/Finishers/Rogue/Desturctible/FXC_Rogue_Finisher_Destructible.FXC_Rogue_Finisher_Destructible_C	actor	183	188	-	-	-	-	-------------------BBBBB--BBB
@@ -481,6 +488,8 @@
 6924581	Hidden in Game	flag	/Game/Equippables/Finishers/_Core/FXC_Finisher_Destructible.FXC_Finisher_Destructible_C	actor	113	122	-	-	-	-	-------------------BBBBB--BB-
 615243487	HideSatchelStuckToLocalPawn.108	packed	/Game/Characters/Clay/S0/Ability_Q/Projectile_Clay_Q_Satchel_Arming.Projectile_Clay_Q_Satchel_Arming_C_ClassNetCache	actor	0	5	247259586	/Game/Characters/Clay/S0/Ability_Q/Projectile_Clay_Q_Satchel_Arming.Projectile_Clay_Q_Satchel_Arming_C:HideSatchelStuckToLocalPawn	0	2	-------------------M--M------
 1107676705	Hook Speed	f64	/Game/Characters/Cable/S0/Ability_X/GameObject_FishingHook_BouncingTrajectoryWarning.GameObject_FishingHook_BouncingTrajectoryWarning_C	actor	15	18	-	-	-	-	--M----M-------M---MMMM---MM-
+17080206	InitialRole	code3	/Script/ShooterGame.BaseTeamState	actor	18	26	-	-	-	-	--------------------BB-------
+17080206	InitialRole	code3	/Script/ShooterGame.BaseTeamState	actor	18	27	-	-	-	-	----------------------BBBBBBB
 4279546795	InitialSeed	i32	/Game/Equippables/Melee/Winter/Levels/Melee_Winter_Lv1_Skin.Melee_Winter_Lv1_Skin_C	component	2	5	-	-	-	-	--------------------BBB------
 794079279	Initialize Tracking Target.InputPin	ref	/Game/Characters/AggroBot/S0/Ability_Q/Pawn_Aggrobot_SeekerNade.Pawn_Aggrobot_SeekerNade_C_ClassNetCache	actor	3	21	3084876591	/Game/Characters/AggroBot/S0/Ability_Q/Pawn_Aggrobot_SeekerNade.Pawn_Aggrobot_SeekerNade_C:Initialize Tracking Target	0	2	-M---------------------------
 794079279	Initialize Tracking Target.InputPin	ref	/Game/Characters/AggroBot/S0/Ability_Q/Pawn_Aggrobot_SeekerNade.Pawn_Aggrobot_SeekerNade_C_ClassNetCache	actor	3	22	3084876591	/Game/Characters/AggroBot/S0/Ability_Q/Pawn_Aggrobot_SeekerNade.Pawn_Aggrobot_SeekerNade_C:Initialize Tracking Target	0	2	---MMM-----------------------
@@ -564,6 +573,8 @@
 2504012730	ModifierManager	ref	/Game/GameModes/_Development/Swiftplay_EndOfRoundCredits/Swiftplay_EoRCredits_GameState.Swiftplay_EoRCredits_GameState_C	actor	124	156	-	-	-	-	B----------------------------
 2504012730	ModifierManager	ref	/Game/GameModes/_Development/Swiftplay_EndOfRoundCredits/Swiftplay_EoRCredits_GameState.Swiftplay_EoRCredits_GameState_C	actor	128	161	-	-	-	-	-------------------B---------
 3104092199	Mother Node	ref	/Game/Characters/Cable/S0/Ability_X/Actor_FishingHook.Actor_FishingHook_C	actor	14	21	-	-	-	-	--M----M-----------MMMM---MM-
+3019889415	MultiCastStartTimer.NewRefeshTime	f64	/Game/Characters/Rift/Global/Comp_Rift_X_RiftTracker.Comp_Rift_X_RiftTracker_C_ClassNetCache	component	1	2	2854659980	/Game/Characters/Rift/Global/Comp_Rift_X_RiftTracker.Comp_Rift_X_RiftTracker_C:MultiCastStartTimer	0	3	----------MM--------M--------
+4007466311	MultiCastStartTimer.TotalRefreshTime	f64	/Game/Characters/Rift/Global/Comp_Rift_X_RiftTracker.Comp_Rift_X_RiftTracker_C_ClassNetCache	component	1	2	2854659980	/Game/Characters/Rift/Global/Comp_Rift_X_RiftTracker.Comp_Rift_X_RiftTracker_C:MultiCastStartTimer	1	3	----------MM--------M--------
 1072855582	Multicast Event Usable Teleporter Spawned.bWasTemporaryCharge	flag	/Game/Characters/Pine/S0/Ability_4/Ability_Pine_4_UsableTP.Ability_Pine_4_UsableTP_C_ClassNetCache	actor	0	5	3318046273	/Game/Characters/Pine/S0/Ability_4/Ability_Pine_4_UsableTP.Ability_Pine_4_UsableTP_C:Multicast Event Usable Teleporter Spawned	1	3	-----M-------------MMMM----MM
 3372400248	Multicast Initialize End Segment.Forward Direction	vector	/Game/Characters/Cable/S0/Ability_X/GameObject_FishingHook_EndOfTrajectoryWarning.GameObject_FishingHook_EndOfTrajectoryWarning_C_ClassNetCache	actor	1	4	372480985	/Game/Characters/Cable/S0/Ability_X/GameObject_FishingHook_EndOfTrajectoryWarning.GameObject_FishingHook_EndOfTrajectoryWarning_C:Multicast Initialize End Segment	1	3	--M----M-------M---MMMM---MM-
 1477280378	Multicast Initialize Segment.IsBounce_22_*	flag	/Game/Characters/Cable/S0/Ability_X/GameObject_FishingHook_BouncingTrajectoryWarning.GameObject_FishingHook_BouncingTrajectoryWarning_C_ClassNetCache	actor	0	4	4102054705	/Game/Characters/Cable/S0/Ability_X/GameObject_FishingHook_BouncingTrajectoryWarning.GameObject_FishingHook_BouncingTrajectoryWarning_C:Multicast Initialize Segment	6	9	--M----M-------M---MMMM---MM-
@@ -997,6 +1008,10 @@
 2019867100	MulticastReceivePlayerTemporaryDeathEvent_Base.NetTimestamp	f32	/Game/GameModes/Bomb/BombGameState.BombGameState_C_ClassNetCache	actor	21	36	3867273617	/Script/ShooterGame.ShooterGameState:MulticastReceivePlayerTemporaryDeathEvent_Base	21	30	----MMMMMMMM--MM-------------
 2019867100	MulticastReceivePlayerTemporaryDeathEvent_Base.NetTimestamp	f32	/Game/GameModes/_Development/Swiftplay_EndOfRoundCredits/Swiftplay_EoRCredits_GameState.Swiftplay_EoRCredits_GameState_C_ClassNetCache	actor	21	36	3867273617	/Script/ShooterGame.ShooterGameState:MulticastReceivePlayerTemporaryDeathEvent_Base	23	32	--------------------------MMM
 2019867100	MulticastReceivePlayerTemporaryDeathEvent_Base.NetTimestamp	f32	/Game/GameModes/_Development/Swiftplay_EndOfRoundCredits/Swiftplay_EoRCredits_GameState.Swiftplay_EoRCredits_GameState_C_ClassNetCache	actor	21	36	3867273617	/Script/ShooterGame.ShooterGameState:MulticastReceivePlayerTemporaryDeathEvent_Base	22	31	-------------------MMMM--M---
+1114084337	MulticastReceivePlayerTemporaryDeathEvent_Base.RegionalDamage	code8	/Game/GameModes/Bomb/BombGameState.BombGameState_C_ClassNetCache	actor	21	36	3867273617	/Script/ShooterGame.ShooterGameState:MulticastReceivePlayerTemporaryDeathEvent_Base	21	32	---------------------------MM
+1114084337	MulticastReceivePlayerTemporaryDeathEvent_Base.RegionalDamage	code8	/Game/GameModes/Bomb/BombGameState.BombGameState_C_ClassNetCache	actor	21	36	3867273617	/Script/ShooterGame.ShooterGameState:MulticastReceivePlayerTemporaryDeathEvent_Base	20	31	-------------------MMMM-M----
+1114084337	MulticastReceivePlayerTemporaryDeathEvent_Base.RegionalDamage	code8	/Game/GameModes/Bomb/BombGameState.BombGameState_C_ClassNetCache	actor	21	36	3867273617	/Script/ShooterGame.ShooterGameState:MulticastReceivePlayerTemporaryDeathEvent_Base	19	30	-----M-MMMMM---M-------------
+1114084337	MulticastReceivePlayerTemporaryDeathEvent_Base.RegionalDamage	code8	/Game/GameModes/_Development/Swiftplay_EndOfRoundCredits/Swiftplay_EoRCredits_GameState.Swiftplay_EoRCredits_GameState_C_ClassNetCache	actor	21	36	3867273617	/Script/ShooterGame.ShooterGameState:MulticastReceivePlayerTemporaryDeathEvent_Base	20	31	-------------------------M---
 1148305278	MulticastReceivePlayerTemporaryDeathEvent_Base.RespawnNumber	i32	/Game/GameModes/Bomb/BombGameState.BombGameState_C_ClassNetCache	actor	21	36	3867273617	/Script/ShooterGame.ShooterGameState:MulticastReceivePlayerTemporaryDeathEvent_Base	24	32	--------------------------MMM
 1148305278	MulticastReceivePlayerTemporaryDeathEvent_Base.RespawnNumber	i32	/Game/GameModes/Bomb/BombGameState.BombGameState_C_ClassNetCache	actor	21	36	3867273617	/Script/ShooterGame.ShooterGameState:MulticastReceivePlayerTemporaryDeathEvent_Base	23	31	-------------------MMMMMM----
 1148305278	MulticastReceivePlayerTemporaryDeathEvent_Base.RespawnNumber	i32	/Game/GameModes/Bomb/BombGameState.BombGameState_C_ClassNetCache	actor	21	36	3867273617	/Script/ShooterGame.ShooterGameState:MulticastReceivePlayerTemporaryDeathEvent_Base	22	30	----MMMMMMMM--MM-------------
@@ -1123,6 +1138,9 @@
 3162899581	MulticastReceivePlayerTemporaryDeathEvent_Point.NetTimestamp	f32	/Game/GameModes/Bomb/BombGameState.BombGameState_C_ClassNetCache	actor	22	36	2563080754	/Script/ShooterGame.ShooterGameState:MulticastReceivePlayerTemporaryDeathEvent_Point	21	38	----MMMMMMMM-MMM-------------
 3162899581	MulticastReceivePlayerTemporaryDeathEvent_Point.NetTimestamp	f32	/Game/GameModes/_Development/Swiftplay_EndOfRoundCredits/Swiftplay_EoRCredits_GameState.Swiftplay_EoRCredits_GameState_C_ClassNetCache	actor	22	36	2563080754	/Script/ShooterGame.ShooterGameState:MulticastReceivePlayerTemporaryDeathEvent_Point	23	40	--------------------------MM-
 3162899581	MulticastReceivePlayerTemporaryDeathEvent_Point.NetTimestamp	f32	/Game/GameModes/_Development/Swiftplay_EndOfRoundCredits/Swiftplay_EoRCredits_GameState.Swiftplay_EoRCredits_GameState_C_ClassNetCache	actor	22	36	2563080754	/Script/ShooterGame.ShooterGameState:MulticastReceivePlayerTemporaryDeathEvent_Point	22	39	-------------------MMMM------
+603356211	MulticastReceivePlayerTemporaryDeathEvent_Point.RegionalDamage	code8	/Game/GameModes/Bomb/BombGameState.BombGameState_C_ClassNetCache	actor	22	36	2563080754	/Script/ShooterGame.ShooterGameState:MulticastReceivePlayerTemporaryDeathEvent_Point	21	40	---------------------------MM
+603356211	MulticastReceivePlayerTemporaryDeathEvent_Point.RegionalDamage	code8	/Game/GameModes/Bomb/BombGameState.BombGameState_C_ClassNetCache	actor	22	36	2563080754	/Script/ShooterGame.ShooterGameState:MulticastReceivePlayerTemporaryDeathEvent_Point	20	39	-------------------MMMM-M----
+603356211	MulticastReceivePlayerTemporaryDeathEvent_Point.RegionalDamage	code8	/Game/GameModes/Bomb/BombGameState.BombGameState_C_ClassNetCache	actor	22	36	2563080754	/Script/ShooterGame.ShooterGameState:MulticastReceivePlayerTemporaryDeathEvent_Point	19	38	-----M--MMMM-M-M-------------
 2355182490	MulticastReceivePlayerTemporaryDeathEvent_Point.RespawnNumber	i32	/Game/GameModes/Bomb/BombGameState.BombGameState_C_ClassNetCache	actor	22	36	2563080754	/Script/ShooterGame.ShooterGameState:MulticastReceivePlayerTemporaryDeathEvent_Point	24	40	--------------------------MMM
 2355182490	MulticastReceivePlayerTemporaryDeathEvent_Point.RespawnNumber	i32	/Game/GameModes/Bomb/BombGameState.BombGameState_C_ClassNetCache	actor	22	36	2563080754	/Script/ShooterGame.ShooterGameState:MulticastReceivePlayerTemporaryDeathEvent_Point	23	39	-------------------MMMMMM----
 2355182490	MulticastReceivePlayerTemporaryDeathEvent_Point.RespawnNumber	i32	/Game/GameModes/Bomb/BombGameState.BombGameState_C_ClassNetCache	actor	22	36	2563080754	/Script/ShooterGame.ShooterGameState:MulticastReceivePlayerTemporaryDeathEvent_Point	22	38	----MMMMMMMM-MMM-------------
@@ -1202,6 +1220,7 @@
 2039689165	NetMulticastUpdateNodeGrid.Y	i32	/Game/Characters/Thorne/S0/Ability_4/Patch_Thorne_4_SlowField_Production.Patch_Thorne_4_SlowField_Production_C_ClassNetCache	actor	3	4	29324730	/Script/ShooterGame.CellularPatch:NetMulticastUpdateNodeGrid	1	18	M-MMMMMMMMMMMMMM---MMMM--MMMM
 87046630	NetMulticastUpdateNodeGrid.bPatchIsValid	flag	/Game/Characters/Pandemic/S0/Ability_X/Patch_Pandemic_X_Circular.Patch_Pandemic_X_Circular_C_ClassNetCache	actor	1	2	29324730	/Script/ShooterGame.CellularPatch:NetMulticastUpdateNodeGrid	15	18	---M--M----------------------
 87046630	NetMulticastUpdateNodeGrid.bPatchIsValid	flag	/Game/Characters/Thorne/S0/Ability_4/Patch_Thorne_4_SlowField_Production.Patch_Thorne_4_SlowField_Production_C_ClassNetCache	actor	3	4	29324730	/Script/ShooterGame.CellularPatch:NetMulticastUpdateNodeGrid	15	18	M-MMMMMMMMMMMMMM---MMMM--MMMM
+3610393292	NewGamePhase	code8	/Game/Blueprint/SoundBarrier.SoundBarrier_C	actor	15	17	-	-	-	-	----------B------------------
 4158096383	NumCollisions	u32	/Script/ShooterGame.FiniteSpeedMovementComponent	component	7	13	-	-	-	-	MMMMMMMMMMMMMMMM---MMMMMMMMMM
 4158096383	NumCollisions	u32	/Script/ShooterGame.PrecalculatedProjectileMovementComponent	component	7	18	-	-	-	-	-MMMMMMMMMMM--MM---MMMMM--MMM
 1094152307	NumResetsForRespawn	i32	/Game/Characters/AggroBot/AggroBot_PC.AggroBot_PC_C	actor	51	62	-	-	-	-	------------CC-----CCCC-C-CCC
@@ -1513,6 +1532,7 @@
 4260609379	SpectatorClass	ref	/Game/GameModes/_Development/Swiftplay_EndOfRoundCredits/Swiftplay_EoRCredits_GameState.Swiftplay_EoRCredits_GameState_C	actor	15	154	-	-	-	-	----------------------B------
 4260609379	SpectatorClass	ref	/Game/GameModes/_Development/Swiftplay_EndOfRoundCredits/Swiftplay_EoRCredits_GameState.Swiftplay_EoRCredits_GameState_C	actor	15	156	-	-	-	-	B----------------------------
 4260609379	SpectatorClass	ref	/Game/GameModes/_Development/Swiftplay_EndOfRoundCredits/Swiftplay_EoRCredits_GameState.Swiftplay_EoRCredits_GameState_C	actor	15	161	-	-	-	-	-------------------B---------
+1264531017	SpeedUnit	code2	/Script/ShooterGame.SplineMovementComponent	component	6	11	-	-	-	-	------M--M-----M----------M-M
 2002445610	Spline Object	ref	/Game/Characters/Cable/S0/Ability_X/GameObject_FishingHook_CageSphere.GameObject_FishingHook_CageSphere_C	actor	15	17	-	-	-	-	--M----M-----------MMMM---MM-
 1129879613	StartRescueMission.CagedPlayer	ref	/Game/Characters/Cable/S0/Ability_X/GameObject_FishingHook_CageSphere.GameObject_FishingHook_CageSphere_C_ClassNetCache	actor	2	3	938229146	/Game/Characters/Cable/S0/Ability_X/GameObject_FishingHook_CageSphere.GameObject_FishingHook_CageSphere_C:StartRescueMission	0	2	--M----M-----------MMMM---MM-
 1629969259	StartTimeStamp	f64	/Game/Characters/Components/Comp_Ability_CooldownComponent.Comp_Ability_CooldownComponent_C	component	3	7	-	-	-	-	------BBBBBBBBBB---BBBBBBBBBB
@@ -1733,13 +1753,20 @@
 4028634209	TargetEquippable	ref	/Game/Characters/States/Contexts/EquipRequestTransitionContext.EquipRequestTransitionContext_C	component	3	5	-	-	-	-	-BBBB-BBBBBBBB-B---BBBBMM-BBB
 2097128563	TargetID	code8	/Script/InputTooling.AimToolingPointsTargetComponent	component	19	21	-	-	-	-	MMMMMMMMMMMMMMMM---MMMMMMMMMM
 2097128563	TargetID	code8	/Script/InputTooling.AimToolingSkeletalTargetComponent	component	19	21	-	-	-	-	BBBBBBBBBBBBBBBBBBBBBBBBBBBBB
+1595458491	TargetSlot	code8	/Game/Characters/States/Contexts/EquipRequestTransitionContext.EquipRequestTransitionContext_C	component	2	5	-	-	-	-	-BBBB--B-BBBBB-----B----M----
+1595458491	TargetSlot	code8	/Script/ShooterGame.SlotModifierComponent	component	2	6	-	-	-	-	BBBBBBBBBB-------------------
 2617938597	TeamComponent	ref	/Script/ShooterGame.BaseTeamState	actor	17	26	-	-	-	-	--------------------BB-------
 2617938597	TeamComponent	ref	/Script/ShooterGame.BaseTeamState	actor	17	27	-	-	-	-	----------------------BBBBBBB
+3396208747	TeamRole	code3	/Script/ShooterGame.BaseTeamState	actor	19	26	-	-	-	-	--------------------BB-------
+3396208747	TeamRole	code3	/Script/ShooterGame.BaseTeamState	actor	19	27	-	-	-	-	----------------------BBBBBBB
+620092719	TeamRole	code3	/Script/ShooterGame.TeamRoleComponent	component	2	4	-	-	-	-	MMMMMMMMMMMMMMMM--MMMMMMMMMMM
+620092719	TeamRole	code3	/Script/ShooterGame.TeamRoleComponent	component	3	5	-	-	-	-	----------------MM-----------
 2506333514	ThrownProjectile	ref	/Game/Characters/Pandemic/S0/Ability_4/Ability_Pandemic_4_SmokeGrenade.Ability_Pandemic_4_SmokeGrenade_C	actor	60	62	-	-	-	-	------C-----C------CCCC---CCC
 2506333514	ThrownProjectile	ref	/Game/Characters/Pandemic/S0/Ability_4/Ability_Pandemic_4_SmokeGrenade.Ability_Pandemic_4_SmokeGrenade_C	actor	61	63	-	-	-	-	---C-------------------------
 513457490	TimeRemainingToExplode	f64	/Game/GameModes/Bomb/TimedBomb.TimedBomb_C	actor	15	25	-	-	-	-	MMMMMMMMMMMMMMMM---MMMMMMMMMM
 3065223203	Timer Control Enabled	flag	/Game/Equippables/Finishers/Gachapon/Functions/FXC_Gachapon_Finisher_Destructible.FXC_Gachapon_Finisher_Destructible_C	actor	195	211	-	-	-	-	---------------------------B-
 1418206952	TimerDuration	f32	/Script/ShooterGame.SyncedTimerComponent	component	2	5	-	-	-	-	-------------------------CCCC
+43859490	TraceChannel	code6	/Script/ShooterGame.FiniteSpeedMovementComponent	component	3	13	-	-	-	-	MMMMMMMMMMMMMMMM---MMMMMMMMMM
 1902105441	TrailManager	ref	/Game/Characters/BountyHunter/S0/Ability_4/State_ActorTrailTargeting_BountyHunter.State_ActorTrailTargeting_BountyHunter_C	component	2	4	-	-	-	-	---BB-B--BBBBBB----BBBBB-BBBB
 3110715024	TrailPosition	vector	/Game/Characters/Hunter/S0/Ability_4/AnimationUpdatePrototype/Projectile_Hunter_4_ExplosiveBolt_PrototypeBalance.Projectile_Hunter_4_ExplosiveBolt_PrototypeBalance_C	actor	14	16	-	-	-	-	MM--M------------------------
 3110715024	TrailPosition	vector	/Game/Characters/Hunter/S0/Ability_4/AnimationUpdatePrototype/Projectile_Hunter_4_ExplosiveBolt_PrototypeBalance.Projectile_Hunter_4_ExplosiveBolt_PrototypeBalance_C	actor	15	17	-	-	-	-	------MMMMMM-----------------
@@ -1784,6 +1811,8 @@
 1088825813	TriggerVOLineToTeam.WaitOnCharacter	ref	/Game/Characters/_Prototypes/SherryPrototypes/Paprika/AudPaprikaVOComponent.AudPaprikaVOComponent_C_ClassNetCache	component	2	3	2373596187	/Game/Audio/VOComponent/BaseVOComponent.BaseVOComponent_C:TriggerVOLineToTeam	15	21	--------------------------M--
 997460380	TurnOffFXC.EnteredState	ref	/Game/Characters/Iris/S0/Ability_X/Ability_Iris_X_SonicWave.Ability_Iris_X_SonicWave_C_ClassNetCache	actor	0	5	4228159265	/Game/Characters/Iris/S0/Ability_X/Ability_Iris_X_SonicWave.Ability_Iris_X_SonicWave_C:TurnOffFXC	0	4	-------------MMM---MMMMM-----
 997460380	TurnOffFXC.EnteredState	ref	/Game/Characters/Iris/S0/Ability_X/SonicWave/Ability_Iris_X_SonicWave.Ability_Iris_X_SonicWave_C_ClassNetCache	actor	0	5	4228159265	/Game/Characters/Iris/S0/Ability_X/SonicWave/Ability_Iris_X_SonicWave.Ability_Iris_X_SonicWave_C:TurnOffFXC	0	4	--------------------------MMM
+3444119641	UpdateNavLinks.NewState	code3	/Game/Interactable/WindowShield.WindowShield_C_ClassNetCache	actor	4	5	492391491	/Game/Interactable/WindowShield.WindowShield_C:UpdateNavLinks	0	3	-----M---------------M----M--
+3282858577	UpdateNavLinks.OldState	code3	/Game/Interactable/WindowShield.WindowShield_C_ClassNetCache	actor	4	5	492391491	/Game/Interactable/WindowShield.WindowShield_C:UpdateNavLinks	1	3	-----M---------------M----M--
 723755191	UpdatePosition.NewZLocation	f64	/Game/Characters/Sarge/S0/Ability_OrbitalStrike/GameObject_Sarge_X_OrbitalStrike_Production.GameObject_Sarge_X_OrbitalStrike_Production_C_ClassNetCache	actor	3	4	3326032723	/Game/Characters/Sarge/S0/Ability_OrbitalStrike/GameObject_Sarge_X_OrbitalStrike_Production.GameObject_Sarge_X_OrbitalStrike_Production_C:UpdatePosition	0	2	M-M-M----MMM-MM----MMMM---MM-
 3870250942	UsableTarget	ref	/Game/Characters/Paprika/Paprika_RangedUsableComponent.Paprika_RangedUsableComponent_C	component	2	5	-	-	-	-	--------------------------BB-
 3870250942	UsableTarget	ref	/Game/Characters/Paprika/S0/Passive/Ability_Paprika_Passive_Telekinesis.Ability_Paprika_Passive_Telekinesis_C	actor	59	63	-	-	-	-	-------------------------MBBB

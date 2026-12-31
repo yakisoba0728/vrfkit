@@ -8,6 +8,7 @@ from typing import NamedTuple
 
 from ..parquet import Export
 from ..parquet.ability_classes import ABILITY_CLASSES
+from ..parquet.combat_abilities import check_array
 from ..parquet.property_ids import chain_checksum
 from ..parquet.export_scan import RELEASE_PREFIX, character_asset, release_builds
 from ..parquet.inventory_slots import BUILDS, row_reference
@@ -15,6 +16,7 @@ from ..parquet.movement_evidence import Actors, Lifetime, Position
 from ..parquet.parameters import CACHE, scalar, split_calls, transform
 from ..parquet.reader import group_slots, match_labels, union
 from ..parquet.replication_schema import main_declarations
+from ..parquet.table_delta import check_delta
 from ..wire import (ACTOR_COORDINATES, InputError, Vector, WireError, array_window, check_typed_column, exact_ref,
                     field_scope, require_field_keys, require_vector_double, same_coordinates)
 
@@ -295,13 +297,15 @@ def _path(i, row, build, actors, declarations, previous):
             or row["compatible_checksum"] != crc or members.get(slot) != (name, crc)
             or members.get(slot + 1) != (name, child)):
         raise WireError("path_identity")
-    check_typed_column(row, None, "path_projection")
+    check_typed_column(row, "value_str", "path_projection")
     at, life = Position.read(i, row), Lifetime.read(actors, actor)
     if previous and (not at.follows(previous.at) or previous.at.row == i or life != previous.lifetime):
         raise WireError("path_clock")
     delta, trailer = array_window(row["raw_bits"], row["bit_count"], {slot + 1}, canonical=True)
     if trailer or len(delta.leaves) != delta.elements:
         raise WireError("path_window")
+    if path == MISSILE:
+        check_array(row, "path_projection", delta=delta)
     slots = list(previous.slots[:delta.capacity]) if previous else []
     slots.extend([None] * (delta.capacity - len(slots)))
     edits = []
@@ -316,6 +320,12 @@ def _path(i, row, build, actors, declarations, previous):
             sample = Sample(index, at, xyz, None, None)
         edits.append(sample)
         slots[index] = sample
+    if path != MISSILE:
+        def member(leaf):
+            sample = slots[leaf.index]
+            return name, sample.reference if path == WAVE else sample.location
+
+        check_delta(row, delta, member, "path_projection")
     refs = [p.reference for p in slots if p and p.reference]
     if len(refs) != len(set(refs)):
         raise WireError("chunk_duplicate")

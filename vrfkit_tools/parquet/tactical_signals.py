@@ -4,6 +4,7 @@ from __future__ import annotations
 import struct
 from collections.abc import Iterable, Iterator
 
+from ..core.economy_projection import check_array
 from ..wire import (PROPERTY_SUFFIX, InputError, WireError, check_typed_column, parse_array,
                     require_u32_keys, same_coordinates)
 from .ability_classes import CHARACTER_CLASSES
@@ -13,6 +14,7 @@ from .inventory_slots import BUILDS
 from .parameters import CACHE, Run, parameters, ref, scalar, small, split_calls, transform
 from .player_identity import GAME, PLAYER_STATE_GROUPS
 from .roster import Roster
+from .table_delta import check_delta
 
 OBSERVED = BUILDS - SAMPLED_12_10_TO_13_00
 DIRECT = frozenset(CHARACTER_CLASSES)
@@ -138,14 +140,13 @@ def _property(roster, row):
 
 
 def _full_delta(row, allowed):
-    typed(row, None)
     try:
-        size, count, leaves = parse_array(row["raw_bits"], row["bit_count"], allowed, canonical=True)
+        delta = parse_array(row["raw_bits"], row["bit_count"], allowed, canonical=True)
     except InputError as exc:
         raise WireError("array") from exc
-    if count != size or len(leaves) != size * len(allowed):
+    if delta.elements != delta.capacity or len(delta.leaves) != delta.capacity * len(allowed):
         raise WireError("array_size")
-    return leaves
+    return delta
 
 
 def _sightings(roster, declared, parent, children):
@@ -153,7 +154,8 @@ def _sightings(roster, declared, parent, children):
         label, actual = declared.get(h, ("", None))
         if crc != actual or not label.startswith(name) or not PROPERTY_SUFFIX.fullmatch(label[len(name):]):
             raise WireError("sighting_declaration")
-    leaves = _full_delta(parent, SPOTTED)
+    window = _full_delta(parent, SPOTTED)
+    leaves = window.leaves
     if len(children) != len(leaves):
         raise WireError("sighting_rows")
     found, values = set(), []
@@ -173,6 +175,12 @@ def _sightings(roster, declared, parent, children):
                 raise WireError("repeated_sighting")
             found.add(target)
             values.append(dict(character_net_guid=target, character_row_ordinal=ordinal))
+
+    def member(leaf):
+        key = "character_net_guid" if leaf.handle == 1 else "position"
+        return declared[leaf.handle][0], values[leaf.index][key]
+
+    check_delta(parent, window, member, "report_columns")
     return values
 
 
@@ -191,13 +199,14 @@ def _rpc(roster, name, run):
     if name == END:
         route(roster, first, END, 14, 838897005)
         values = args("NewRoundNumber")
-        kind = small(typed(values["Type"], None), 3) if "Type" in values else None
+        kind = small(values["Type"], 3) if "Type" in values else None
         teams = None
         if "TeamsOnMatchPoint" in values:
             if declared.get(3) != ("TeamsOnMatchPoint", 3383395063):
                 raise WireError("match_point_declaration")
             teams = []
-            for leaf in _full_delta(values["TeamsOnMatchPoint"], {3}):
+            check_array(values["TeamsOnMatchPoint"], "report_columns")
+            for leaf in _full_delta(values["TeamsOnMatchPoint"], {3}).leaves:
                 if leaf.index != len(teams) or leaf.width != 32:
                     raise WireError("match_point_member")
                 teams.append(struct.unpack("<i", leaf.payload)[0])

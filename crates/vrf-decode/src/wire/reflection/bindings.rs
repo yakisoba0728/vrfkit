@@ -56,6 +56,7 @@ pub(super) fn consistent(field: &FieldValue, value: &Value) -> bool {
         (F::F64(x), Value::F32(v)) => x.to_bits() == f64::from(*v).to_bits(),
         (F::Str(x), Value::String(v)) => x == v,
         (F::Str(x), Value::Vector(v)) => projected(x, v),
+        (F::Str(x), Value::Triple(v)) => projected(x, crate::FVector::from(*v)),
         (F::Str(x), Value::Rotation(v)) => projected(x, v),
         (F::Str(x), Value::Text(v)) => projected(x, v),
         (F::Str(x), Value::Name(name)) => match name {

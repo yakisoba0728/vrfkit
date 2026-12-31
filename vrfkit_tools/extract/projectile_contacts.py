@@ -218,7 +218,7 @@ def _children(parent, at, children, points):
 def _prediction(roster, row, path, at, children):
     _route(roster, row, PRECALC, 0, "MulticastSetPath", 2336552129, rpc=True)
     _owner(roster, at, "PrecalculatedProjectileMovement")
-    check_typed_column(row, None, "projection")
+    check_typed_column(row, "value_str", "projection")
     declared = roster.declared.get(arrays.PATH_GROUP, {})
     if path not in CURVES or any(declared.get(i) != slot for i, slot in arrays.PATH_FIELDS.items()):
         raise WireError("path_declaration")
@@ -332,7 +332,7 @@ class _Flights:
             self.trails.append(Trail(at, transform(row)))
         elif key == WARNINGS and path == HOOK:
             _owner(roster, at)
-            _route(roster, row, path, 16, key, 2680460988)
+            _route(roster, row, path, 16, key, 2680460988, column="value_str")
             self.forecasts.references(at, row, roster.declared[path])
         elif key == SEGMENTS and path == HOOK:
             _owner(roster, at)

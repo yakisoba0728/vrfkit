@@ -5,6 +5,7 @@ use super::*;
 
 pub(super) fn register(db: &mut Overlay) {
     states(db);
+    round_events(db);
     movement(db);
     characters(db);
     effects(db);
@@ -135,6 +136,54 @@ pub(super) fn register(db: &mut Overlay) {
     }
 }
 
+fn round_events(db: &mut Overlay) {
+    // Power-of-two bounds consume exactly the declared number of bits.
+    // Omitted RPC arguments have no scalar row and acquire no default.
+    const CODE3: FieldType = SerializedInt { max: 8 };
+    db.project(
+        &game("GameModes/Bomb/PlantedBomb:MulticastBeep"),
+        "BombTickState",
+        1266963872,
+        CODE3,
+        None,
+    );
+    db.project(
+        &native("ShooterGameState:MulticastEndRound"),
+        "Type",
+        3239582843,
+        CODE3,
+        None,
+    );
+    db.project(
+        &native("ShooterGameState:MulticastEnterPlayspace"),
+        "NewPlayspace",
+        2470654279,
+        ObjectNetGuid,
+        None,
+    );
+    let window = game("Interactable/WindowShield:PlayDoorSounds");
+    db.project(&window, "New State", 330103867, CODE3, None);
+    db.project(&window, "Old State", 1474932876, CODE3, None);
+    db.project(&window, "isMoveTo", 323528737, Bool, None);
+    let team = native("BaseTeamState");
+    db.project(&team, "Wins", 1645329855, Int32, None);
+    db.project(&team, "Points", 438473869, Int32, None);
+    db.project(
+        &game("GameModes/Bomb/BombGameState"),
+        "LocalDisplayRemainingTime",
+        1539086331,
+        Float,
+        None,
+    );
+    db.project(
+        &game("GameModes/Bomb/BombPlayerState"),
+        "B",
+        2260609057,
+        SerializedInt { max: 256 },
+        Some(59),
+    );
+}
+
 fn states(db: &mut Overlay) {
     const PREFIX: &str = "GameModes/_Development/Swiftplay_EndOfRoundCredits/Swiftplay_EoRCredits";
     for player in [
@@ -161,6 +210,8 @@ fn states(db: &mut Overlay) {
         game(&format!("{PREFIX}_GameState")),
     ] {
         db.scope(&path, "ActiveSlowTimeEffects", 1807371052, Bool);
+        db.project(&path, "bIsStoreEnabled", 2088896265, Bool, None);
+        db.project(&path, "GameStateHUDConfig", 1566030155, ObjectNetGuid, None);
         db.scope(&path, "LossStreakTeam", 22256526, ObjectNetGuid);
         db.scope(&path, "OverrideMatchTimerText", 4004484071, FTextTree);
         db.scope(&path, "ShouldOverrideMatchTimer", 2889152318, Bool);

@@ -9,10 +9,14 @@ use crate::{
     CheckpointMetadata, Counts, DecodeStats, FailureAggregate, Fault, FrameSkips, FrameTimeRange,
     NetStats, PlayerIdentity, ReadError, ReadOptions,
 };
-use vrf_data::BuildId;
+use vrf_data::{BuildId, Catalog, Scope};
 use vrf_decode::OverlayErrorReport;
+use vrf_decode::wire::{
+    corpus_downed_combat, corpus_masks, corpus_match_cosmetics, corpus_world_instances,
+    final_combat_abilities, final_economy, final_tail, tables,
+};
 use vrf_net::{FrameError, ReplicationReader, walk_demo_frames};
-use vrf_records::Registry;
+use vrf_records::{ActorRecord, FieldRecord, Registry};
 
 pub(crate) struct Completed {
     pub registry: Registry,
@@ -31,11 +35,55 @@ pub(crate) struct Completed {
     pub players: Vec<(u32, PlayerIdentity)>,
 }
 
+// These readers share one stream lifetime. A checkpoint must never inherit
+// actor bindings or packet ordering from the main stream or another snapshot.
+struct TableProjectors {
+    fields: tables::Projector,
+    economy: final_economy::Projector,
+    combat_abilities: final_combat_abilities::Projector,
+    world_instances: corpus_world_instances::Projector,
+    catalog: Catalog,
+}
+
+impl TableProjectors {
+    fn new(build: BuildId, scope: Scope) -> Self {
+        Self {
+            fields: tables::Projector::new(build, scope),
+            economy: final_economy::Projector::new(build, scope),
+            combat_abilities: final_combat_abilities::Projector::new(build, scope),
+            world_instances: corpus_world_instances::Projector::new(build, scope),
+            catalog: Catalog::new(build, scope),
+        }
+    }
+
+    fn packet(&mut self, registry: &Registry, actors: &[ActorRecord], fields: &mut [FieldRecord]) {
+        // Actor opens and closes must reach every stateful reader, even
+        // when there is no raw payload left to project in this packet.
+        if actors.is_empty()
+            && !fields
+                .iter()
+                .any(|r| r.value.is_none() && r.raw_bits.is_some())
+        {
+            return;
+        }
+        self.fields.packet(registry, actors, fields);
+        self.economy.packet(registry, actors, fields);
+        self.combat_abilities.packet(registry, actors, fields);
+        let schema = registry.packet_schema();
+        final_tail::project(self.catalog, schema, actors, fields);
+        corpus_masks::project(self.catalog, schema, actors, fields);
+        self.world_instances.packet(schema, actors, fields);
+        corpus_match_cosmetics::project(self.catalog, registry, fields);
+        corpus_downed_combat::project(self.catalog, schema, fields);
+    }
+}
+
 pub(crate) struct Stream<'a> {
     flags: u32,
     registry: Registry,
     network: ReplicationReader,
     decoder: Decoder<'a>,
+    tables: Option<TableProjectors>,
     packets: u32,
     frames: u32,
     times: Option<FrameTimeRange>,
@@ -58,6 +106,14 @@ impl<'a> Stream<'a> {
             registry,
             network: ReplicationReader::from_build(build),
             decoder: Decoder::new(build, options, mode, checkpoint, field_offset),
+            tables: (mode == Mode::Tables).then(|| {
+                let scope = if checkpoint.is_some() {
+                    Scope::Checkpoint
+                } else {
+                    Scope::Main
+                };
+                TableProjectors::new(build, scope)
+            }),
             packets: 0,
             frames: 0,
             times: None,
@@ -119,6 +175,15 @@ impl<'a> Stream<'a> {
             self.packets += 1;
             if !FRAMING && decoder.mode.rows() {
                 decoder.buffers.end_block(registry);
+                // Contextual and combat projections have run on the live
+                // block. Complete-packet readers fill only remaining cells.
+                if let Some(tables) = &mut self.tables {
+                    tables.packet(
+                        registry,
+                        &decoder.buffers.actors,
+                        &mut decoder.buffers.fields,
+                    );
+                }
                 delivery = target
                     .packet(&mut decoder.buffers, registry, decoder.checkpoint)
                     .map_err(ReadError::Consumer);
@@ -199,3 +264,6 @@ fn packet_error<E>(error: ReadError<Limit>) -> ReadError<E> {
         ReadError::InputLimit { limit } => ReadError::InputLimit { limit },
     }
 }
+
+#[cfg(test)]
+mod tests;

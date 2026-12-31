@@ -6,6 +6,7 @@
 use crate::{DecodeError, FTextTreeError, FieldType, decode_field, validate_field_reader};
 use std::{cmp::Reverse, collections::HashMap, fmt};
 use vrf_base::{BitSpan, Cursor, Fault};
+use vrf_data::overlay::ProjectionBase;
 pub use vrf_data::overlay::{
     CHECKSUMS as CHECKSUM_TYPES, ENTRIES, HANDLES as OVERLAY_HANDLE_TABLE, Origin, OverlayEntry,
     OverlayHandleEntry, Resolution as OverlayResolution, canonical_group, lookup, lookup_checksum,
@@ -247,7 +248,7 @@ impl OverlayStats {
         self.handle_conflicts_refused += other.handle_conflicts_refused;
     }
 
-    fn attempt<T: Default>(
+    fn attempt<const ROW: bool, T: Default>(
         &mut self,
         decision: OverlayResolution,
         group: &str,
@@ -270,7 +271,13 @@ impl OverlayStats {
         } else {
             match decode(ty) {
                 Some(Ok(value)) => {
-                    self.decoded_ok += 1;
+                    // Checked projections retain their underlying v4 coverage
+                    // in diagnostics. Failures are reported by both passes.
+                    match (ROW, decision.projection_base) {
+                        (false, Some(ProjectionBase::Unlisted)) => self.not_in_table += 1,
+                        (false, Some(ProjectionBase::Raw)) => self.raw_or_skip += 1,
+                        _ => self.decoded_ok += 1,
+                    }
                     return Some(value);
                 }
                 Some(Err(err)) => DecodeErrorKind::from_decode_error(&err),
@@ -308,7 +315,7 @@ impl OverlayStats {
         span: BitSpan<'_>,
         take: impl FnOnce(usize) -> String,
     ) -> Option<FieldValue> {
-        self.attempt(
+        self.attempt::<true, _>(
             decision,
             group,
             name,
@@ -329,12 +336,13 @@ pub fn apply_overlay_resolved(
     stats: &mut OverlayStats,
 ) -> Option<FieldValue> {
     let data = if bits == 0 { Some(&[][..]) } else { data };
-    stats.attempt(decision, group, name, bits, |ty| {
+    stats.attempt::<true, _>(decision, group, name, bits, |ty| {
         Some(decode_field(ty, data?, bits).map(Into::into))
     })
 }
 
-/// Check the next field without copying bytes or rendering strings.
+/// Check the next field against the v4 diagnostic catalog without copying
+/// bytes or rendering strings. Record-only projections run in [OverlayStats::apply].
 pub fn validate_overlay_resolved(
     decision: OverlayResolution,
     group: &str,
@@ -343,7 +351,7 @@ pub fn validate_overlay_resolved(
     bits: u32,
     stats: &mut OverlayStats,
 ) {
-    stats.attempt(decision, group, name, bits, |ty| {
+    stats.attempt::<false, _>(decision.for_diagnostics(), group, name, bits, |ty| {
         Some(validate_field_reader(
             ty,
             input.sub_reader(bits.into()).ok()?,

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from typing import NamedTuple
 
+from ..core.economy_projection import check_array
 from ..wire import InputError, WireError, exact_ref, has_other_typed, is_u32, parse_array, same_coordinates
 from .export_scan import SAMPLED_29, release_builds
 
@@ -75,7 +76,9 @@ def slot_value(row, build, previous_count=0):
         raise WireError("unvalidated_build")
     group, name = row["group_path"], row["field_name"]
     handle, crc = row["handle"], row["compatible_checksum"]
-    if has_other_typed(row) or (group == MULTI and row.get("value_i64") is not None):
+    if group == MULTI:
+        check_array(row, "slot_overlay")
+    elif has_other_typed(row):
         raise WireError("slot_overlay")
     if not is_u32(handle) or not is_u32(crc):
         raise WireError("slot_identity")
@@ -95,8 +98,7 @@ def slot_modifiers(row, build):
     if build not in BUILDS:
         raise WireError("unvalidated_build")
     h = 25 + (build in SHIFTED)
-    if has_other_typed(row) or row.get("value_i64") is not None:
-        raise WireError("modifier_overlay")
+    check_array(row, "modifier_overlay")
     if (not is_u32(row["handle"]) or not is_u32(row["compatible_checksum"])
             or (row["group_path"], row["field_name"], row["handle"], row["compatible_checksum"])
             != (INVENTORY, "SlotModifiers", h, 94312920)):

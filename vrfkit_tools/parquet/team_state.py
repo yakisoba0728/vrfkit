@@ -5,11 +5,13 @@ from bisect import bisect_left
 from collections import defaultdict
 from operator import itemgetter
 
+from ..core.economy_projection import check_array
 from ..wire import InputError, WireError, check_typed_column, is_u32, parse_array, same_coordinates
 from .export_scan import RELEASE_PREFIX, release_builds
 from .inventory_slots import BUILDS, LEGACY
 from .parameters import ref, scalar, small, witness
 from .player_identity import GAME, PLAYER_STATE_GROUPS
+from .table_delta import check_delta
 
 BASE = "/Script/ShooterGame.BaseTeamState"
 INFO = "/Script/ShooterGame.TeamExclusiveTeamInfo"
@@ -117,9 +119,10 @@ class Decoder:
         label = row["field_name"]
         layout = dict(enumerate(ARRAYS[label], row["handle"] + 1))
         try:
-            length, n, values = parse_array(row["raw_bits"], row["bit_count"], layout, canonical=True)
+            delta = parse_array(row["raw_bits"], row["bit_count"], layout, canonical=True)
         except InputError as exc:
             raise WireError("team_array") from exc
+        length, n, values = delta
         allowed = length == 2
         if label == "TeamPlayerStates":
             allowed = 1 <= length <= 10 or self.build == TRANSITION and _extended(length, values)
@@ -132,10 +135,16 @@ class Decoder:
             if item[:2] <= prior or slots.get(item.handle) != (name, checksum):
                 raise WireError("team_member")
             prior = item[:2]
-            leaf = dict(row, bit_count=item.width, raw_bits=item.payload)
+            leaf = dict(row, bit_count=item.width, raw_bits=item.payload, value_str=None)
             result.setdefault(item.index, {"index": item.index})[key] = self._read(leaf, key, item.index)
         if n != len(result):
             raise WireError("team_empty_member")
+        if label != "TeamPlayerStates":
+            def member(item):
+                name, _, key = layout[item.handle]
+                return name, result[item.index][key]
+
+            check_delta(row, delta, member, "team_columns")
         if label == "TeamStates" and len({entry["TeamState"] for entry in result.values()} - {0}) != 2:
             raise WireError("team_states")
         return dict(length=length, items=list(result.values()))
@@ -154,10 +163,14 @@ class Decoder:
                 raise WireError("team_player")
         elif component is not None or group != origin["class_path"]:
             raise WireError("team_origin")
+        if key == "TeamPlayerStates":
+            check_array(row, "team_columns")
+            row = dict(row, value_str=None)
         declared = self.declared.get(group, {})
         if not (self.slots.get(group, {}).get(slot) == (key, row["compatible_checksum"]) == declared.get(slot)):
             raise WireError("team_declaration")
-        check_typed_column(row, "value_i64", "team_columns")
+        if key not in ARRAYS or key == "TeamPlayerStates":
+            check_typed_column(row, "value_i64", "team_columns")
         return self._array(row, declared) if key in ARRAYS else self._read(row, key)
 
 

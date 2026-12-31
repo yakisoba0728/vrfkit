@@ -5,10 +5,11 @@ from dataclasses import dataclass
 from functools import lru_cache
 from types import MappingProxyType
 
-from ..wire import InputError, WireError, check_typed_column, is_u32, parse_array, same_coordinates
+from ..wire import InputError, WireError, exact_ref, is_u32, parse_array, same_coordinates
 from .export_scan import RELEASE_PREFIX, SAMPLED_12_10_TO_13_00
 from .inventory_slots import BUILDS
 from .parameters import ref, scalar, small
+from .table_delta import check_delta
 
 USER = "/Script/ShooterGame.InteractableUserComponent"
 USABLE = "/Script/ShooterGame.UsableComponent"
@@ -100,11 +101,12 @@ def target_user(rows, declared, guids, build):
     _check(rows, guids, build, USABLE)
     parent = rows[-1][1]
     _declared(parent, declared, 5, AUTH, 2354322982)
-    check_typed_column(parent, None, "typed_disagreement")
     try:
-        delta = parse_array(parent["raw_bits"], parent["bit_count"], {6})
+        delta = parse_array(parent["raw_bits"], parent["bit_count"], {6},
+                            canonical=parent.get("value_str") is not None)
     except InputError as exc:
         raise WireError("auth_array") from exc
+    check_delta(parent, delta, lambda leaf: ("User", exact_ref(leaf.payload, leaf.width)), "typed_disagreement")
     if delta.capacity == 0 and parent["bit_count"] == 16 and len(rows) == 1:
         return 0
     if delta.capacity != 1 or len(delta.leaves) != 1 or len(rows) != 2:

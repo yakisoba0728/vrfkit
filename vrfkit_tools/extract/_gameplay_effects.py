@@ -72,8 +72,6 @@ def _observe(source, i, row, stream, scope, schema, registry, classes):
                   raw_bits_hex=raw_hex(row["raw_bits"]), target_class=None, delta=None)
     actor, component = row["actor_net_guid"], row["object_net_guid"]
     try:
-        if any(row.get(k) is not None for k in VALUE_COLUMNS):
-            raise WireError("effect_projection")
         if not all(is_u32(row[k]) for k in ACTOR_COORDINATES) or component is not None and not is_u32(component):
             raise WireError("window_coordinates")
         if not is_u32(row["handle"]):

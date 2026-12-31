@@ -4,12 +4,14 @@ from __future__ import annotations
 from operator import attrgetter
 from typing import NamedTuple
 
+from ..core.economy_projection import check_array
 from ..parquet.property_ids import repeated_array_element
 from ..parquet.export_scan import character_asset
 from ..parquet.inventory_slots import SHIFTED
 from ..parquet.movement_evidence import Position
 from ..parquet.parameters import ref
 from ..parquet.player_identity import GAME
+from ..parquet.table_delta import check_delta
 from ..wire import InputError, WireError, check_typed_column, exact_ref, parse_array, same_coordinates
 
 MANAGER = character_asset("Paprika/S0/Ability_X/GameObject_Paprika_X_ForceProxyManager")
@@ -46,19 +48,20 @@ class World:
         return declared
 
     def _pool(self, row):
-        declared = self._check(row, 14, POOL, 3196290948)
+        declared = self._check(row, 14, POOL, 3196290948, "value_str")
         if (self.roster.build not in SHIFTED or row["group_path"] != MANAGER or row["object_net_guid"] is not None
                 or not repeated_array_element(declared, 14, "AActor_Paprika_X_ForceModuleProxy_C*")):
             raise WireError("ability_proxy_allocator")
-        size, count, leaves = parse_array(row["raw_bits"], row["bit_count"], {15}, canonical=True)
-        if size != 20 or count != 20 or len(leaves) != 20:
+        delta = parse_array(row["raw_bits"], row["bit_count"], {15}, canonical=True)
+        if delta.capacity != 20 or delta.elements != 20 or len(delta.leaves) != 20:
             raise WireError("array_count")
         values = []
-        for i, leaf in enumerate(leaves):
+        for i, leaf in enumerate(delta.leaves):
             value = exact_ref(leaf.payload, leaf.width)
             if leaf.index != i or not value or value & 1 or value in values:
                 raise WireError("array_reference")
             values.append(value)
+        check_delta(row, delta, lambda leaf: (POOL, values[leaf.index]), "ability_column")
         return tuple(values)
 
     def _assigned(self, row):
@@ -71,7 +74,8 @@ class World:
         return key
 
     def _space(self, i, row):
-        members = self._check(row, 2, SPACE_FIELD, 3019321445)
+        members = self._check(row, 2, SPACE_FIELD, 3019321445, "value_str")
+        check_array(row, "ability_column")
         obj = row["object_net_guid"]
         if (not obj or obj & 1 or not self.last or members.get(3) != (SPACE_FIELD, 2423962200)
                 or self.roster.registry.get(obj) != ("Playspace", row["actor_net_guid"])):

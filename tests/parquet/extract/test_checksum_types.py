@@ -111,6 +111,31 @@ class DeclarationAudit(unittest.TestCase):
         self.assertEqual(audit.check(self.root, resolver=resolver({"Translation": "VectorDouble"})).reason,
                          "stale expected difference")
 
+    def test_smoke_rotation_requires_the_scoped_argument_and_named_parent(self):
+        smoke = CLASS + ":MulticastAddSmokeScreenPoint"
+        anchor = CLASS + ":MulticastAddAnchor"
+        parent = signature("ValveSetTransform", "FTransform")
+        rotation = signature("Rotation", "FQuat", parent=parent)
+        self.assertEqual(rotation, 177696787)
+        slots = {0: ("249", rotation), 1: ("Translation", 2794273677), 2: ("Scale3D", 1639439377)}
+        self.groups = {smoke: slots, anchor: slots}
+        self.saved = snapshot(self.groups, [], [])
+        rules = resolver({}, checksums={slots[i][1]: "VectorDouble" for i in (1, 2)})
+        rules.scoped["249", smoke, rotation] = "VectorDouble"
+        report = audit.check(self.make(), resolver=rules, require_complete=True)
+        self.assertEqual(report.status, 0)
+        self.assertEqual(report.report.by_verdict, {"match": 4, "mismatch": 1})
+        self.assertEqual(report.report.mismatches[0]["seed"], "ValveSetTransform:FTransform")
+        self.assertEqual(report.document["expected_items"][-1]["state"], "matched")
+        custom = self.base / "empty"
+        custom.write_text('{"expected":[]}', encoding="ascii")
+        self.assertEqual(audit.check(self.root, resolver=rules, expected=custom).status, 1)
+        rules.scoped["249", anchor, rotation] = "VectorDouble"
+        self.assertEqual(audit.check(self.root, resolver=rules).status, 1)
+        del rules.scoped["249", anchor, rotation]
+        rules.scoped["249", smoke, rotation] = "Float"
+        self.assertEqual(audit.check(self.root, resolver=rules).status, 1)
+
     def test_exception_shape_and_duplicate_keys(self):
         path = self.base / "expected"
         one = audit.EXPECTED[0]._asdict()

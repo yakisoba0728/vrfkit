@@ -5,8 +5,10 @@ from collections import Counter, defaultdict
 
 from ..parquet import Export, match_labels
 from ..parquet.export_scan import SAMPLED_26, release_builds
+from ..parquet.field_projection import check_json as check_patch
 from ..parquet.ground_cells import COMPONENT, FIELDS, STATUS, Schema, decode
-from ..wire import (OBJECT_COORDINATES, RAW_FIELDS, VALUE_COLUMNS, WireError, raw_hex,
+from ..parquet.table_delta import Float32, check_json as check_component
+from ..wire import (OBJECT_COORDINATES, RAW_FIELDS, VALUE_COLUMNS, WireError, check_typed_column, raw_hex,
                     require_u32_keys, same_coordinates)
 from ._model import Report
 
@@ -24,6 +26,64 @@ status_named status_unnamed_declaration status_unnamed_value owner_class_resolve
 owner_class_ambiguous object_outer_is_actor object_outer_not_actor object_guid_unresolved""".split()
 
 
+_PROPERTIES = {"253": "id", "bIsActive": "active", "Status": "status", "X": "grid_x", "Y": "grid_y",
+               "TravelDistance": "travel_distance", "Ceiling": "ceiling", "Floor": "floor",
+               "ConvexHullPoints": "points", "ConvexHullCeilings": "ceilings",
+               "ConvexHullTravelDistances": "distances"}
+
+
+def _projection(entries, changes):
+    windows = []
+    for entry in entries:
+        delta = dict(array_replication_key=entry["array_replication_key"],
+                     base_replication_key=entry["base_replication_key"],
+                     deleted_replication_ids=entry["deleted_item_ids"], changed_items=[])
+        windows.append(dict(handle=entry["cnc_handle"], bit_offset=entry["bit_offset"],
+                            bit_count=entry["bit_count"], delta=delta))
+    for change in changes:
+        item = dict(replication_id=change["item_id"])
+        for name, value in change["fields"].items():
+            if name == "ExteriorSegments":
+                item["segments"] = [[pair["Begin"], pair["End"]] for pair in value]
+            elif name == "TJunctions":
+                if value != dict(untyped_bits=16, value_hex="0"):
+                    raise WireError("route_identity")
+                item["junctions_cleared"] = True
+            else:
+                item[_PROPERTIES[name]] = value
+        windows[change["entry_index"]]["delta"]["changed_items"].append(item)
+    return windows
+
+
+def _fragment(change):
+    fields = change["fields"]
+    if "TJunctions" in fields and fields["TJunctions"] != dict(untyped_bits=16, value_hex="0"):
+        raise WireError("route_identity")
+
+    def number(key):
+        return Float32(fields[key]) if key in fields else None
+
+    def numbers(key):
+        return list(map(Float32, fields[key])) if key in fields else None
+
+    segments = fields.get("ExteriorSegments")
+    if segments is not None:
+        segments = [[part["Begin"], part["End"]] for part in segments]
+    return dict(replication_id=change["item_id"], id=fields.get("253"), active=fields.get("bIsActive"),
+                status=fields.get("Status"), segments=segments, points=fields.get("ConvexHullPoints"),
+                ceilings=numbers("ConvexHullCeilings"), distances=numbers("ConvexHullTravelDistances"),
+                junctions_cleared="TJunctions" in fields, grid_x=fields.get("X"), grid_y=fields.get("Y"),
+                travel_distance=number("TravelDistance"), ceiling=number("Ceiling"), floor=number("Floor"))
+
+
+def _companion(entries, changes):
+    groups = [dict(array_replication_key=e["array_replication_key"], base_replication_key=e["base_replication_key"],
+                   deleted=e["deleted_item_ids"], changes=[]) for e in entries]
+    for item in changes:
+        groups[item["entry_index"]]["changes"].append(_fragment(item))
+    return groups
+
+
 def _window(row, ordinal, population, schema, build):
     identity = {key: value for key, value in row.items() if key not in (*VALUE_COLUMNS, "raw_bits")}
     key = row["field_name"]
@@ -36,9 +96,18 @@ def _window(row, ordinal, population, schema, build):
         if build not in BUILDS[route]:
             raise WireError("unvalidated_build")
         if (row["handle"] != (0 if key == TAIL else 0xFFFFFFFF) or not same_coordinates(row, row)
-                or row["compatible_checksum"] is not None or any(row.get(k) is not None for k in VALUE_COLUMNS)):
+                or row["compatible_checksum"] is not None):
             raise WireError("route_identity")
-        entries, changes, counts = decode(row["raw_bits"], row["bit_count"], schema)
+        patch = row["group_path"] == "PatchVolume"
+        declared = row["group_path"] == COMPONENT and key == TAIL
+        check_typed_column(row, "value_str" if patch or declared else None, "route_identity")
+        entries, changes, counts = decode(row["raw_bits"], row["bit_count"], schema,
+                                          canonical=row.get("value_str") is not None)
+        if row.get("value_str") is not None:
+            if patch:
+                check_patch(row, _projection(entries, changes), "route_identity")
+            elif declared:
+                check_component(row, lambda: _companion(entries, changes), "route_identity")
     except WireError as exc:
         return dict(base, status=str(exc), entries=None), [], Counter()
     counts.update(windows_exact=1, entries=len(entries), changed_items=len(changes),

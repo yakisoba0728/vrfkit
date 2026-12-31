@@ -45,6 +45,7 @@
 660776451	SplineArrayIndex_4_*	1615845148	i32	-	-	32
 1629969259	StartTimeStamp	-	f64	-	-	64
 490596029	StopInteractionGameObjects	-	resize	3499056887	AGameObject_StopLoreItem_C*	16,24,64,72,128
+3069725431	Subequippable	-	ref	-	-	8,16,24
 3431642597	Transition	-	code2	-	-	2
 475238650	Translation	-	vector	-	-	192
 3308540791	VolumeMaxExtentShape	-	ref	-	-	16

@@ -26,6 +26,12 @@ pub struct ScopedType {
     pub field_name: &'static str,
     pub compatible_checksum: u32,
     pub field_type: FieldType,
+    /// Some legacy names are unambiguous only at a specific handle.
+    pub slot: Option<u32>,
+    /// Count-only classification for a checked scalar projection.
+    pub projection_base: Option<ProjectionBase>,
+    /// Included in materialized records and excluded from v4 diagnostics.
+    pub records_only: bool,
 }
 
 packed!(PackedEntry => OverlayEntry {
@@ -43,6 +49,9 @@ packed!(PackedScoped => ScopedType {
     field_name: StrRef => StrRef::get,
     compatible_checksum: u32,
     field_type: FieldType,
+    slot: Option<u32>,
+    projection_base: Option<ProjectionBase>,
+    records_only: bool,
 });
 
 struct PackedGroup {
@@ -117,7 +126,18 @@ impl PackedGroup {
     }
 }
 
-pub fn lookup_scoped(group: &str, name: &str, crc: u32) -> Option<FieldType> {
+impl PackedScoped {
+    fn entry(self) -> (FieldType, Origin) {
+        let origin = if self.records_only {
+            Origin::RecordProjection
+        } else {
+            Origin::Scoped
+        };
+        (self.field_type, origin)
+    }
+}
+
+fn scoped(group: &str, name: &str, crc: u32) -> Option<PackedScoped> {
     let i = SCOPED_DATA
         .binary_search_by(|e| {
             e.field_name
@@ -126,7 +146,24 @@ pub fn lookup_scoped(group: &str, name: &str, crc: u32) -> Option<FieldType> {
                 .then_with(|| e.compatible_checksum.cmp(&crc))
         })
         .ok()?;
-    Some(SCOPED_DATA[i].field_type)
+    Some(SCOPED_DATA[i])
+}
+
+pub fn lookup_scoped(group: &str, name: &str, crc: u32) -> Option<FieldType> {
+    Some(scoped(group, name, crc)?.field_type)
+}
+
+/// Look up the registered descriptor and origin. Use [resolve] to also
+/// enforce the handle of a slot-restricted descriptor on a live record.
+pub fn scoped_entry(group: &str, name: &str, crc: u32) -> Option<(FieldType, Origin)> {
+    Some(scoped(group, name, crc)?.entry())
+}
+
+/// Coverage of the underlying field when a row projection is not materialized.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProjectionBase {
+    Unlisted,
+    Raw,
 }
 
 pub fn lookup_checksum(crc: u32) -> Option<FieldType> {
@@ -141,6 +178,8 @@ pub enum Origin {
     BooleanPrefix,
     Handle(&'static str),
     Scoped,
+    /// Exact owner, name and checksum in the materialized record catalog.
+    RecordProjection,
     EngineReference,
     Checksum,
 }
@@ -149,12 +188,55 @@ pub enum Origin {
 pub struct Resolution {
     pub entry: Option<(FieldType, Origin)>,
     pub aliased: bool,
+    /// Only projected columns have a separate count-only classification.
+    pub projection_base: Option<ProjectionBase>,
     /// A conflicting live name prevented a handle fallback. A weaker rule
     /// can still supply a descriptor. Count a refusal only on a final miss.
     pub handle_conflict: bool,
 }
 
 impl Resolution {
+    /// Apply the same fallback order to prepared groups and hashed indexes.
+    /// An inherited direct name never grants a scoped checksum on the alias.
+    pub fn with_fallback(
+        mut self,
+        group: Option<&str>,
+        name: Option<&str>,
+        handle: Option<u32>,
+        crc: Option<u32>,
+    ) -> Self {
+        let Some(name) = name else { return self };
+        if self.entry.is_some() {
+            return self;
+        }
+        if let Some(row) = crc.and_then(|c| scoped(group?, name, c)) {
+            if row.slot.is_none() || row.slot == handle {
+                self.entry = Some(row.entry());
+                self.projection_base = row.projection_base;
+                return self;
+            }
+        }
+        self.entry = if ENGINE_OBJECT_REFS.contains(&name) {
+            Some((FieldType::ObjectNetGuid, Origin::EngineReference))
+        } else {
+            crc.and_then(lookup_checksum)
+                .map(|ty| (ty, Origin::Checksum))
+        };
+        self
+    }
+
+    /// Record-only projections do not participate in v4 validation.
+    /// Checked projections retain their original coverage classification.
+    pub fn for_diagnostics(self) -> Self {
+        match self.entry {
+            Some((_, Origin::RecordProjection)) => Self {
+                entry: None,
+                ..self
+            },
+            _ => self,
+        }
+    }
+
     pub fn field_type(self) -> Option<FieldType> {
         self.entry.map(|(ty, _)| ty)
     }
@@ -228,20 +310,7 @@ impl Group {
                 result.aliased = result.entry.is_some();
             }
         }
-        if result.entry.is_none() {
-            if let Some(name) = name {
-                let scoped = crc.and_then(|c| lookup_scoped(self.exact?.path.get(), name, c));
-                result.entry = if let Some(ty) = scoped {
-                    Some((ty, Origin::Scoped))
-                } else if ENGINE_OBJECT_REFS.contains(&name) {
-                    Some((FieldType::ObjectNetGuid, Origin::EngineReference))
-                } else {
-                    crc.and_then(lookup_checksum)
-                        .map(|ty| (ty, Origin::Checksum))
-                };
-            }
-        }
-        result
+        result.with_fallback(self.exact.map(|g| g.path.get()), name, handle, crc)
     }
 }
 

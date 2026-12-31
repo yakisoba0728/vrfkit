@@ -14,8 +14,9 @@ from .equippable_table import ARMOR_BY_PATH
 from .export_scan import RELEASE_PREFIX
 from .inventory_slots import reference, row_reference
 from .life_stream import DOWN, GAME_BASE, player, route
-from .parameters import small
+from .parameters import checked_vector, small
 from .respawns import typed
+from .table_delta import check_json, edits_value
 
 DIRECT, POINT = DOWN + "_Base", DOWN + "_Point"
 ROUTES = {DOWN: (21, 2571340157), DIRECT: (21, 3867273617), POINT: (22, 2563080754)}
@@ -99,6 +100,15 @@ def _changes(row, fn, h, version, children):
             raise WireError("down_section_value")
     if result[-1]["LifeResult"] not in (0, 100) or result[-1]["DeltaLife"] >= 0:
         raise WireError("down_health")
+
+    # Both call shapes can carry a parent companion. Compare it with the
+    # decoded sections, including the physical member handles and float signs.
+    def companion():
+        cells = ((index, slot, name, section[name]) for index, section in enumerate(result)
+                 for slot, name in enumerate(arrays.LIFE_KEYS, h + 1))
+        return edits_value(len(result), cells)
+
+    check_json(row, companion, "report_columns")
     return result
 
 
@@ -139,7 +149,6 @@ def _arguments(roster, run, fn, version):
         if slot <= last or pending and key != arrays.LIFE:
             raise WireError("down_parameter")
         if key == arrays.LIFE:
-            typed(row, None)
             args[key] = _changes(row, fn, slot, version, pending)
             pending.clear()
         else:
@@ -161,6 +170,7 @@ def _placeholder(row):
         raise WireError("down_origin")
     reader.finish()
     reader.check_padding("down_padding")
+    checked_vector(row, (0., y / 100, 0.))
     return width
 
 
@@ -171,7 +181,10 @@ def _inner(roster, first, args, result):
         if name == arrays.LIFE:
             values[name] = row
             continue
-        typed(row, "value_i64" if name == "EquippableUsed" else None)
+        # The original weapon column is required. The per-type readers below
+        # compare any other populated column with its exact wire value.
+        if name == "EquippableUsed":
+            typed(row, "value_i64")
         if name == "DamageOrigin" and not dealer:
             result["unlocated_origin_bits_per_axis"] = _placeholder(row)
             values[name] = None
@@ -228,8 +241,7 @@ def read(roster, run, fn):
         if not recovery or bool(dealer) != bool(response) or bool(response) != bool(item):
             raise WireError("down_legacy")
         if response:
-            typed(response, None)
-            if response["bit_count"] != 8 or response["raw_bits"] != b"\0":
+            if response["bit_count"] != 8 or response["raw_bits"] != b"\0" or small(response, 8):
                 raise WireError("down_response")
             result["legacy_response_byte"] = 0
     else:

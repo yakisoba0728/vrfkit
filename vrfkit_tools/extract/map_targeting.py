@@ -6,6 +6,7 @@ from collections import Counter, defaultdict
 from operator import itemgetter
 
 from ..parquet import Export, targeting as model
+from ..parquet.combat_abilities import check_array, check_cursor
 from ..parquet.export_scan import read_round_starts
 from ..parquet.player_identity import PendingBodies, manifest_players, owner_history
 from ..parquet.reader import match_labels, owner_or_group, selected_names, union
@@ -176,7 +177,11 @@ class Records:
             self.counts["map targeting unrecognised rows"] += 1
 
     def _cursor(self, row, base, named):
-        check_typed_column(row, "value_str" if named else None, "invalid cursor projection")
+        if named:
+            check_typed_column(row, "value_str", "invalid cursor projection")
+        else:
+            # Keep the unnamed cursor's raw-source counter after checking its companion.
+            check_cursor(row)
         point = _vector(self.counts, row["value_str"] if named else None, row["raw_bits"], row["bit_count"])
         self.counts["cursor rows"] += 1
         self.counts["cursor rows without a usable vector"] += point is None
@@ -214,7 +219,10 @@ class Records:
             if leaf != "WorldLocation":
                 self.counts["map targeting unrecognised rows"] += 1
                 return
-        check_typed_column(row, "value_str" if index is not None else None, "invalid multi click projection")
+        if index is None:
+            check_array(row, "invalid multi click projection")
+        else:
+            check_typed_column(row, "value_str", "invalid multi click projection")
         call = self.multi.get(key)
         if call is None or call["window"] is not None or index in call["children"]:
             self.counts["multi click calls sharing a packet"] += call is not None

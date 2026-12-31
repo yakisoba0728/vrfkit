@@ -7,6 +7,7 @@ from ..wire import (WireError, check_typed_column, is_u32, packed_guid, require_
                     same_coordinates, valid_window)
 from . import continuous_effects as fx
 from .cellular_grid import BUILDS, GRID, PIT, SLOTS, ZERO, opening
+from .combat_abilities import check_omission
 from .effect_signals import SLOW
 from .export_scan import character_asset
 from .parameters import CACHE, TAGS, ref, scalar, small, transform
@@ -33,7 +34,10 @@ def pulse(row, build, declared, actors):
     source = opening(build, row, actors, declared, {SLOW: 0}, (PULSE, 3422081457))
     slots = declared.get(SLOW + ":" + PULSE)
     label = row["field_name"]
-    check_typed_column(row, None if label == PULSE else "value_bool", "cellular_pulse_overlay", expected=True)
+    if label == PULSE:
+        check_omission(row, PULSE, "cellular_pulse_overlay")
+    else:
+        check_typed_column(row, "value_bool", "cellular_pulse_overlay", expected=True)
     payload, width = row["raw_bits"], row["bit_count"]
     if not valid_window(payload, width):
         raise WireError("cellular_pulse_body")

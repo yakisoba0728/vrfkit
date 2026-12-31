@@ -122,6 +122,7 @@ impl Decoder<'_> {
             }
             self.stamp.channel = ctx.channel_index;
             self.stamp.actor = ctx.actor_net_guid.0;
+            self.stamp.block_start = self.buffers.fields.len();
         }
         let mut hit = false;
         if !h.is_deleted {

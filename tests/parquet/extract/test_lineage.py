@@ -1,9 +1,11 @@
 """A binding starts at its last required witness. A clear closes it immediately."""
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 
-from tests.support.evidence import actor
+from tests.support.evidence import actor, delta, field, ref
 from tests.support.isolated import typed
 from tests.support.lineage import BINDINGS, CHILD, CONTROL, NESTED, PATHS, lineage_export
 from vrfkit_tools.extract import ability_lineage
@@ -18,6 +20,27 @@ class LineageTests(unittest.TestCase):
 
     def child(self, *rows, **kwargs):
         return build(lineage_export(self.root, rows, **kwargs)).for_actor(12)
+
+    def test_proxy_pool_preserves_and_checks_optional_array_values(self):
+        from vrfkit_tools.extract._infrastructure import MANAGER, POOL, SHIFTED, World
+        from vrfkit_tools.parquet.check_checksum_types import chain_checksum
+        from vrfkit_tools.wire import WireError
+
+        child = chain_checksum([(POOL, "TArray"), (POOL, "AActor_Paprika_X_ForceModuleProxy_C*")])
+        declared = {MANAGER: {14: (POOL, 3196290948), 15: (POOL, child)}}
+        world = World(SimpleNamespace(declared=declared, build=min(SHIFTED),
+                                      actors=SimpleNamespace(on_channel=lambda row: True)))
+        values = tuple(range(4, 44, 2))
+        bits = delta(*((i, [(15, ref(value))]) for i, value in enumerate(values)))
+        row = field(POOL, group=MANAGER, handle=14, checksum=3196290948, object_net_guid=None, bits=bits)
+        self.assertEqual(world._pool(row), values)
+        edits = [dict(index=i, members=[dict(handle=15, name=POOL, value=v)]) for i, v in enumerate(values)]
+        row["value_str"] = json.dumps(dict(capacity=20, edits=edits))
+        self.assertEqual(world._pool(row), values)
+        edits[-1]["members"][0]["value"] = 44
+        row["value_str"] = json.dumps(dict(capacity=20, edits=edits))
+        with self.assertRaisesRegex(WireError, "ability_column"):
+            world._pool(row)
 
     def test_spawn_slots_are_local_and_handles_take_precedence_over_names(self):
         for slot, other in ((198, 199), (199, 198)):

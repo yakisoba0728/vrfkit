@@ -35,6 +35,11 @@ __all__ = [
 ]
 
 
+# The v1 scoped keys carry no slot. Only this early Bomb player-state
+# byte needs the additional handle guard used by the Rust resolver.
+_BOMB_PLAYER_BYTE = ("B", "/Game/GameModes/Bomb/BombPlayerState.BombPlayerState_C", 2260609057)
+
+
 class CatalogUnavailable(InvalidInput):
     public_message = "route catalog is not installed"
 
@@ -122,8 +127,9 @@ class Catalog:
                 ):
                     return self.entries[key, expected], prefix + "handle"
         if name is not None:
-            if checksum is not None and (name, group, checksum) in self.scoped:
-                return self.scoped[name, group, checksum], "scoped"
+            key = name, group, checksum
+            if checksum is not None and key in self.scoped and (key != _BOMB_PLAYER_BYTE or handle == 59):
+                return self.scoped[key], "scoped"
             if name in self.engine_refs:
                 return "ObjectNetGuid", "engine reference"
             if checksum is not None and checksum in self.checksums:

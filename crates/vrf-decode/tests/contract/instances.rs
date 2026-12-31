@@ -21,14 +21,14 @@ fn decoder() -> Decoder {
     Decoder::for_branch(RELEASE).unwrap()
 }
 
-fn opaque(path: &str, h: u32, raw: &BitBuf) -> FieldRecord {
+pub(super) fn opaque(path: &str, h: u32, raw: &BitBuf) -> FieldRecord {
     let mut field = row(path, h, "", 0, raw);
     field.field_name = (h == u32::MAX).then(|| WHOLE.into());
     field.compatible_checksum = None;
     field
 }
 
-fn opening(row: &FieldRecord, class: Option<&str>) -> ActorRecord {
+pub(super) fn opening(row: &FieldRecord, class: Option<&str>) -> ActorRecord {
     ActorRecord {
         time_ms: row.time_ms,
         packet_id: row.packet_id,
@@ -224,6 +224,7 @@ fn native_hole_carries_the_body_and_demands_dense_verified_vectors() {
     let click = |n| layout(&[(0, array(n, &[(0, vec![(1, point.clone())])]))]);
     let accepted = read(3, Some(click(1))).unwrap();
     assert_eq!(accepted.body_bit_offset, 0);
+    assert_eq!(accepted.body_bit_count, 281);
     assert_eq!(
         accepted.map_locations().unwrap()[0].to_array(),
         [1., 2., 3.]
