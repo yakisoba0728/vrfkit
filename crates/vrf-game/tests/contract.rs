@@ -24,6 +24,8 @@ mod custody;
 mod doors;
 #[path = "contract/evidence.rs"]
 mod evidence;
+#[path = "contract/footsteps.rs"]
+mod footsteps;
 #[path = "contract/grouping.rs"]
 mod grouping;
 #[path = "contract/lineage.rs"]
