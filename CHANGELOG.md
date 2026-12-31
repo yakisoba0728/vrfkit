@@ -1,6 +1,6 @@
 # Change log
 
-## Unreleased · architecture rewrite
+## v0.10.0 · architecture rewrite & 100% lossless corpus coverage
 
 This entry describes the integration scope against v0.9.0. The CLI and
 manifest producer keep the 0.9.0 contract. See the

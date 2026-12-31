@@ -676,14 +676,14 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vrf-base"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "thiserror",
 ]
 
 [[package]]
 name = "vrf-container"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "oozextract",
  "thiserror",
@@ -692,11 +692,11 @@ dependencies = [
 
 [[package]]
 name = "vrf-data"
-version = "0.9.0"
+version = "0.10.0"
 
 [[package]]
 name = "vrf-decode"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "smallvec",
  "thiserror",
@@ -707,7 +707,7 @@ dependencies = [
 
 [[package]]
 name = "vrf-engine"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "smallvec",
  "thiserror",
@@ -721,7 +721,7 @@ dependencies = [
 
 [[package]]
 name = "vrf-export"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -740,7 +740,7 @@ dependencies = [
 
 [[package]]
 name = "vrf-game"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "smallvec",
  "thiserror",
@@ -753,7 +753,7 @@ dependencies = [
 
 [[package]]
 name = "vrf-net"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "smallvec",
  "thiserror",
@@ -764,7 +764,7 @@ dependencies = [
 
 [[package]]
 name = "vrf-records"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "smallvec",
  "thiserror",
@@ -793,11 +793,11 @@ dependencies = [
 
 [[package]]
 name = "vrf-testkit"
-version = "0.9.0"
+version = "0.10.0"
 
 [[package]]
 name = "vrf-view"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "flate2",
  "serde",
@@ -814,7 +814,7 @@ dependencies = [
 
 [[package]]
 name = "vrfkit"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "smallvec",
  "thiserror",

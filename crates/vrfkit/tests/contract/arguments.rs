@@ -32,7 +32,7 @@ fn program_name_is_required_and_information_requests_obey_option_boundaries() {
             continue;
         }
         let version = invoke(&[command, "missing", "-V", "-h"]);
-        assert_eq!(version.code(0).out, "vrfkit 0.9.0\n");
+        assert_eq!(version.code(0).out, "vrfkit 0.10.0\n");
         assert_eq!(
             invoke(&[command, "--help", "--version"]).code(0).out,
             help.out
@@ -54,7 +54,7 @@ fn program_name_is_required_and_information_requests_obey_option_boundaries() {
             .contains("absent")
     );
     assert_eq!(invoke(&["diag", "--json", "-V", "--help"]).out, help.out);
-    assert_eq!(invoke(&["diag", "--json=-h", "-V"]).out, "vrfkit 0.9.0\n");
+    assert_eq!(invoke(&["diag", "--json=-h", "-V"]).out, "vrfkit 0.10.0\n");
 }
 
 #[test]
