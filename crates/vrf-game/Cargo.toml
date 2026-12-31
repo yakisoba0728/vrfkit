@@ -1,0 +1,26 @@
+[package]
+name = "vrf-game"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Match summary, gameplay event stream, tactical evidence, abilities, and world state builders"
+
+[lints]
+workspace = true
+
+[features]
+default = []
+
+[dependencies]
+vrf-base = { workspace = true }
+vrf-data = { workspace = true }
+vrf-records = { workspace = true }
+vrf-decode = { workspace = true }
+vrf-engine = { workspace = true }
+smallvec = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+vrf-testkit = { workspace = true }

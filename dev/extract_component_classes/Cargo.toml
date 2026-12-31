@@ -1,0 +1,20 @@
+[package]
+name = "extract-component-classes"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Component class extraction utility for vrfkit development"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+vrf-base = { workspace = true }
+oozextract = { workspace = true }
+cityhasher = { workspace = true }
+
+[dev-dependencies]
+vrf-testkit = { workspace = true }

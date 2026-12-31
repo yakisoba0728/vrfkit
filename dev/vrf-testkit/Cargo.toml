@@ -1,7 +1,12 @@
 [package]
 name = "vrf-testkit"
+version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+description = "Dependency-free synthetic .vrf fixture builders for vrfkit test suites"
 publish = false
-description = "Test-only encoders for the wire formats vrfkit reads"
+
+[lints]
+workspace = true

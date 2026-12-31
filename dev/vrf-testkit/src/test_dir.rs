@@ -1,61 +1,71 @@
+//! Scoped scratch directories for CLI, export and binding tests.
+#![forbid(unsafe_code)]
+
 use std::fs;
-use std::io;
+use std::io::ErrorKind;
 use std::ops::Deref;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// A unique scratch directory removed when the guard goes out of scope.
-#[must_use]
-pub struct TestDir(PathBuf);
+#[derive(Debug)]
+#[must_use = "the guard removes the directory on drop"]
+pub struct TestDir {
+    path: PathBuf,
+}
 
 impl TestDir {
-    /// Create a directory under the system temporary directory.
     pub fn temp() -> Self {
         Self::under(&std::env::temp_dir(), "vrfkit-test")
     }
 
-    /// Create a new child of `parent`. The label must be a single file name.
+    /// Create a fresh child. Atomic creation also guards against stale names
+    /// from a previous run, even when the process identifier was reused.
     pub fn under(parent: &Path, label: &str) -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
-        assert_eq!(Path::new(label).file_name(), Some(label.as_ref()));
-        fs::create_dir_all(parent).expect("create scratch parent");
+        let mut parts = Path::new(label).components();
+        assert!(matches!(parts.next(), Some(Component::Normal(name)) if name == label));
+        assert!(parts.next().is_none());
+        // Keep cleanup anchored if a CLI test changes its working directory.
+        let parent = std::path::absolute(parent).expect("resolve test directory parent");
+        fs::create_dir_all(&parent).expect("create test directory parent");
+        let pid = std::process::id();
         loop {
-            let id = NEXT.fetch_add(1, Ordering::Relaxed);
-            let path = parent.join(format!("{label}-{}-{id}", std::process::id()));
+            let ticket = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = parent.join(format!("{label}-{pid}-{ticket}"));
             match fs::create_dir(&path) {
-                Ok(()) => return Self(path),
-                // A previous process with the same PID may have left files.
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(error) => panic!("create {}: {error}", path.display()),
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                other => other.expect("create fresh test directory"),
             }
+            return Self { path };
         }
     }
 
     pub fn path(&self) -> &Path {
-        &self.0
+        &self.path
     }
 }
 
 impl Deref for TestDir {
     type Target = Path;
 
-    fn deref(&self) -> &Path {
-        self.path()
+    fn deref(&self) -> &Self::Target {
+        &self.path
     }
 }
 
 impl AsRef<Path> for TestDir {
     fn as_ref(&self) -> &Path {
-        self.path()
+        &self.path
     }
 }
 
 impl Drop for TestDir {
     fn drop(&mut self) {
-        if let Err(error) = fs::remove_dir_all(self.path()) {
-            if error.kind() != io::ErrorKind::NotFound && !std::thread::panicking() {
-                panic!("remove {}: {error}", self.display());
-            }
+        if let Err(e) = fs::remove_dir_all(&self.path) {
+            assert!(
+                std::thread::panicking() || e.kind() == ErrorKind::NotFound,
+                "test directory cleanup failed: {e}"
+            );
         }
     }
 }

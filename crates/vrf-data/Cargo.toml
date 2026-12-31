@@ -1,0 +1,11 @@
+[package]
+name = "vrf-data"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Build IDs, version masks, and compile-time reflection and class tables for vrfkit"
+
+[lints]
+workspace = true

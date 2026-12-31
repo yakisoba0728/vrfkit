@@ -1,5 +1,4 @@
-#!/usr/bin/env python3
-"""Build, audit and package a locked local browser producer. Python 3.11+."""
+"""Verify the complete browser binding, optionally retaining a private npm archive."""
 
 import argparse
 import gzip
@@ -12,192 +11,214 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
-import sys
 import tarfile
 import tempfile
 import tomllib
 
-sys.dont_write_bytecode = True
 from policy import browser_policy
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-RUST = "1.86.0"
 TARGET = "wasm32-unknown-unknown"
+RUST = "1.86.0"
+CARGO = ("cargo", "+" + RUST)
 BINDGEN = "0.2.126"
-BINARYEN = "123"
-CARGO = ["cargo", "+" + RUST]
-WASM = "vrfkit_wasm_bg.wasm"
-FILES = {
-    "package.json", "browser-policy.json", "build.json", "vrfkit_wasm.js", WASM,
-    "vrfkit_wasm.d.ts", WASM + ".d.ts", "LICENSE", "NOTICE.md",
-    "vendor/oozextract/LICENSE", "THIRD-PARTY-NOTICES.md",
-}
+OPT = "123"
+MODULE = "vrfkit_wasm_bg.wasm"
+LEGAL = ("LICENSE", "NOTICE.md", "vendor/oozextract/LICENSE")
+CONTENTS = sorted((*LEGAL, "package.json", "browser-policy.json", "build.json",
+                   "THIRD-PARTY-NOTICES.md", MODULE, MODULE + ".d.ts",
+                   "vrfkit_wasm.js", "vrfkit_wasm.d.ts"))
 
 
 def capture(*args):
-    return subprocess.check_output(args, text=True, cwd=ROOT).strip()
+    return subprocess.check_output(args, cwd=ROOT, encoding="utf-8").strip()
 
 
-def run(*args, env=None):
-    subprocess.run(args, cwd=ROOT, check=True, env=env)
+def run(*args, **environment):
+    subprocess.run(args, check=True, cwd=ROOT, env={**os.environ, **environment})
 
 
-def sha(path):
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+def digest(path):
+    with path.open("rb") as source:
+        return hashlib.file_digest(source, "sha256").hexdigest()
 
 
-def write_json(path, obj):
-    path.write_text(json.dumps(obj, sort_keys=True, indent=2) + "\n", encoding="utf-8", newline="\n")
+def document(path, data):
+    path.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="ascii", newline="\n")
 
 
-def dependencies():
-    """Use the wrapper's own target graph. The workspace also has native writers."""
+def graph():
     tree = capture(*CARGO, "tree", "--locked", "-p", "vrfkit-wasm", "--target", TARGET,
                    "-e", "normal,build", "--prefix", "none", "--format", "{p}")
     selected = {tuple(line.split()[:2]) for line in tree.splitlines()}
-    banned = ("arrow", "parquet", "zstd", "wasi", "flate2", "miniz_oxide", "libz", "cc", "pkg-config")
-    if any(name.startswith(banned) for name, _ in selected):
-        raise ValueError("Unexpected native dependency on browser route")
-    if ("wasm-bindgen", "v" + BINDGEN) not in selected:
-        raise ValueError("Wrong wasm-bindgen library version")
-    metadata = json.loads(capture(*CARGO, "metadata", "--locked", "--format-version", "1",
-                                  "--filter-platform", TARGET))
-    packages = {(p["name"], "v" + p["version"]): p for p in metadata["packages"]}
-    # A newly selected package must supply its license and pass the graph audit.
-    return [packages[key] for key in sorted(selected)], Path(metadata["target_directory"])
+    forbidden = ("vrf-export", "zstd", "parquet", "arrow", "wasi", "flate2", "miniz_oxide",
+                 "libz", "cc", "pkg-config", "getrandom")
+    if any(name.startswith(forbidden) for name, _ in selected):
+        raise ValueError("Unexpected browser dependency")
+    if not {("js-sys", "v0.3.103"), ("wasm-bindgen", "v" + BINDGEN)} <= selected:
+        raise ValueError("Review browser binding versions")
+    meta = json.loads(capture(*CARGO, "metadata", "--format-version", "1", "--locked",
+                              "--filter-platform", TARGET))
+    packages = {(item["name"], "v" + item["version"]): item for item in meta["packages"]}
+    return Path(meta["target_directory"]), [packages[key] for key in sorted(selected)]
 
 
 def notices(packages):
-    text = ["# Third-party notices", "",
-            "The browser dependency graph includes build tools and transitive crates.",
-            "Workspace notices and the vendored decoder license are supplied separately.", ""]
-    for p in packages:
-        if p["source"] is None:
+    lines = ["# Browser dependencies", "", "Includes build dependencies. See also NOTICE.md.", ""]
+    for item in packages:
+        if item["source"] is None:
             continue
-        directory = Path(p["manifest_path"]).parent
-        text += [f"## {p['name']} {p['version']}", "", p["license"], ""]
-        licenses = sorted(f for f in directory.iterdir()
-                          if f.name.upper().startswith(("LICENSE", "UNLICENSE", "COPYING", "NOTICE")))
-        if not licenses or any(not f.is_file() for f in licenses):
-            raise ValueError("Review required for third-party notices in " + p["name"])
-        for f in licenses:
-            text += ["### " + f.name, "", "~~~~text", f.read_text(encoding="utf-8").rstrip(), "~~~~", ""]
+        folder = Path(item["manifest_path"]).parent
+        licenses = sorted(path for path in folder.iterdir()
+                          if path.name.upper().startswith(("LICENSE", "NOTICE", "COPYING", "UNLICENSE")))
+        if not licenses or not item["license"]:
+            raise ValueError("Missing license for " + item["name"])
+        lines.extend([f"## {item['name']} {item['version']}", "", item["license"], ""])
+        for path in licenses:
+            lines.extend(["### " + path.name, "", "~~~~text", path.read_text(encoding="utf-8").rstrip(),
+                          "~~~~", ""])
     sysroot = Path(capture("rustc", "+" + RUST, "--print", "sysroot"))
-    library = (sysroot / "share/doc/rust/COPYRIGHT-library.html").read_text(encoding="utf-8")
-    body = library.split("<body>", 1)[1].split("</body>", 1)[0]
-    # Keep even target-specific notices from rustc's standard library inventory.
-    text += ["## Rust " + RUST + " standard library", "", "~~~~text",
-             html.unescape(re.sub(r"<[^>]*>", "", body)).strip(), "~~~~", ""]
-    return "\n".join(text)
+    rust = (sysroot / "share/doc/rust/COPYRIGHT-library.html").read_text(encoding="utf-8")
+    body = rust.split("<body>", 1)[1].split("</body>", 1)[0]
+    lines.extend(["## Rust standard library " + RUST, "", "~~~~text",
+                  html.unescape(re.sub("<[^>]*>", "", body)).strip(), "~~~~", ""])
+    return "\n".join(lines)
 
 
-def compile_module(pkg, target):
-    flags = [
-        "--remap-path-prefix=" + str(Path.home()) + "=local",
-        "--remap-path-prefix=" + str(ROOT) + "=vrfkit",
-        "--remap-path-prefix=" + str(Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo"))
-                                     / "registry/src") + "=registry",
-        "-C", "link-arg=--max-memory=268435456",
-    ]
-    env = dict(os.environ, CARGO_ENCODED_RUSTFLAGS="\x1f".join(flags),
-               CARGO_PROFILE_RELEASE_OPT_LEVEL="3", CARGO_PROFILE_RELEASE_LTO="fat",
-               CARGO_PROFILE_RELEASE_CODEGEN_UNITS="1", CARGO_PROFILE_RELEASE_PANIC="abort",
-               CARGO_PROFILE_RELEASE_INCREMENTAL="false", CARGO_PROFILE_RELEASE_DEBUG="0",
-               CARGO_PROFILE_RELEASE_STRIP="debuginfo")
-    run(*CARGO, "build", "--locked", "--release", "--lib", "-p", "vrfkit-wasm",
-        "--target", TARGET, env=env)
-    raw = target / TARGET / "release/vrfkit_wasm.wasm"
-    run("wasm-bindgen", "--target", "web", "--out-dir", pkg, raw)
-    post = pkg.parent / "post.wasm"
-    (pkg / WASM).rename(post)
-    run("wasm-opt", post, "-O3", "--strip-debug", "--strip-producers", "-o", pkg / WASM)
-    print("Wasm bytes (linked, bound, optimized)", *(p.stat().st_size for p in [raw, post, pkg / WASM]))
+def compile_web(folder, target):
+    if capture("wasm-bindgen", "--version") != "wasm-bindgen " + BINDGEN:
+        raise ValueError("Expected wasm-bindgen-cli " + BINDGEN)
+    if capture("wasm-opt", "--version").split()[:3] != ["wasm-opt", "version", OPT]:
+        raise ValueError("Expected Binaryen " + OPT)
+    config = tomllib.loads((ROOT / ".cargo/config.toml").read_text(encoding="utf-8"))
+    flags = config["target"][TARGET]["rustflags"]
+    if flags != ["-C", "link-arg=--max-memory=268435456"]:
+        raise ValueError("Unexpected linear memory configuration")
+    cargo_home = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo"))
+    for path, token in [(Path.home(), "home"), (cargo_home, "cargo"),
+                        (tempfile.gettempdir(), "temp"), (ROOT, "vrfkit")]:
+        flags.append(f"--remap-path-prefix={path}={token}")
+    run(*CARGO, "build", "--release", "--locked", "--target", TARGET, "-p", "vrfkit-wasm",
+        CARGO_ENCODED_RUSTFLAGS="\x1f".join(flags), CARGO_PROFILE_RELEASE_PANIC="abort",
+        CARGO_PROFILE_RELEASE_STRIP="debuginfo", CARGO_PROFILE_RELEASE_DEBUG="0",
+        CARGO_PROFILE_RELEASE_LTO="fat", CARGO_PROFILE_RELEASE_CODEGEN_UNITS="1",
+        CARGO_PROFILE_RELEASE_OPT_LEVEL="3", CARGO_PROFILE_RELEASE_INCREMENTAL="false")
+    linked = target / TARGET / "release/vrfkit_wasm.wasm"
+    run("wasm-bindgen", "--target", "web", "--out-dir", folder, linked)
+    intermediate = (folder / MODULE).rename(folder.parent / "intermediate.wasm")
+    run("wasm-opt", intermediate, "-O3", "--strip-debug", "--strip-producers", "-o", folder / MODULE)
 
 
-def archive(pkg, dest):
-    with dest.open("wb") as f, gzip.GzipFile(filename="", mode="wb", fileobj=f, mtime=0) as gz:
-        with tarfile.open(mode="w", fileobj=gz, format=tarfile.USTAR_FORMAT) as tar:
-            for name in sorted(FILES):
-                body = (pkg / name).read_bytes()
-                info = tarfile.TarInfo("package/" + name)
-                info.mode, info.size = 0o644, len(body)
-                tar.addfile(info, io.BytesIO(body))
-    with tarfile.open(dest, "r:gz") as tar:
-        if tar.getnames() != ["package/" + s for s in sorted(FILES)]:
-            raise ValueError("Unexpected package members")
-        for entry in tar:
-            if not entry.isfile() or tar.extractfile(entry).read() != (pkg / entry.name[8:]).read_bytes():
-                raise ValueError("Package verification failed")
+def describe(folder, packages, version, revision):
+    for name in LEGAL:
+        path = folder / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ROOT / name, path)
+    (folder / "THIRD-PARTY-NOTICES.md").write_text(notices(packages), encoding="utf-8", newline="\n")
+    document(folder / "browser-policy.json", browser_policy(version))
+    document(folder / "package.json", dict(
+        name="@vrfkit/browser", type="module", version=version, private=True,
+        main="./vrfkit_wasm.js", types="./vrfkit_wasm.d.ts", license="Apache-2.0",
+    ))
+    files = {name: dict(sha256=digest(folder / name), bytes=(folder / name).stat().st_size)
+             for name in CONTENTS if name != "build.json"}
+    tag = capture("git", "tag", "--points-at", revision, "--list", "v" + version)
+    document(folder / "build.json", dict(
+        commit=revision, tag=tag or None, version=version, files=files, schema=1, policyVersion=1,
+        abi=1, sampleHz=12, redaction="strict", bundleVersion=1, memoryMaxPages=4096,
+        toolchain=RUST, target=TARGET, profile="release", lto="fat", optLevel=3, panic="abort",
+        cargoLockSha256=digest(ROOT / "Cargo.lock"), wasmBindgen=BINDGEN, wasmBindgenCli=BINDGEN,
+        binaryen=OPT, wasmOpt="-O3",
+    ))
+
+
+def verify(folder):
+    run("node", HERE / "tests/module.mjs", folder)
+    fixtures = folder.parent / "fixtures"
+    fixtures.mkdir(mode=0o700)
+    run(*CARGO, "test", "--locked", "-p", "vrfkit-wasm", "--test", "contract",
+        VRFKIT_SYNTH_DIR=str(fixtures))
+    # Build the native comparison producer separately. Its export features
+    # never enter the wasm32 graph. Only strip the CLI's one final LF.
+    for label in ("plain", "stored", "at-limit"):
+        cli = subprocess.check_output(
+            [*CARGO, "run", "--locked", "-p", "vrfkit", "--bin", "vrfkit", "--",
+             "vrfview", "--sample-hz", "12", "--", fixtures / (label + ".bin")],
+            cwd=ROOT,
+        )
+        if not cli.endswith(b"\n") or cli[:-1].endswith((b"\n", b"\r")):
+            raise ValueError("Invalid native document terminator")
+        (fixtures / (label + ".json")).write_bytes(cli[:-1])
+    run("node", HERE / "tests/abi.mjs", folder, fixtures)
+
+
+def archive(folder, dest):
+    with dest.open("xb") as raw, gzip.GzipFile(filename="", fileobj=raw, mode="wb", mtime=0) as stream:
+        with tarfile.open(fileobj=stream, mode="w|", format=tarfile.USTAR_FORMAT) as bundle:
+            for name in CONTENTS:
+                entry = tarfile.TarInfo("package/" + name)
+                data = (folder / name).read_bytes()
+                entry.size = len(data)
+                entry.mode = 0o644
+                bundle.addfile(entry, io.BytesIO(data))
+    with tarfile.open(dest, "r:gz") as bundle:
+        for member, name in zip(bundle, CONTENTS, strict=True):
+            if not member.isfile() or member.name != "package/" + name:
+                raise ValueError("Unexpected archive member")
+            if bundle.extractfile(member).read() != (folder / name).read_bytes():
+                raise ValueError("Archived bytes differ from tested bytes")
+
+
+def clean():
+    if capture("git", "status", "--porcelain", "--untracked-files=normal"):
+        raise ValueError("A distribution requires a clean checkout")
+    return capture("git", "rev-parse", "HEAD")
 
 
 def build(out):
-    if capture("git", "status", "--porcelain", "--untracked-files=normal"):
-        raise ValueError("Build from a clean tree to bind the manifest to a single revision")
-    if out.resolve().is_relative_to(ROOT):
-        raise ValueError("Choose a package destination outside the source tree")
-    if capture("wasm-bindgen", "--version") != "wasm-bindgen " + BINDGEN:
-        raise ValueError("Use wasm-bindgen-cli " + BINDGEN)
-    if capture("wasm-opt", "--version").split()[:3] != ["wasm-opt", "version", BINARYEN]:
-        raise ValueError("Use Binaryen " + BINARYEN)
-    commit = capture("git", "rev-parse", "HEAD")
-    version = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"]
-    tag = capture("git", "tag", "--points-at", "HEAD", "--list", "v" + version) or None
-    packages, target = dependencies()
-    out.parent.mkdir(parents=True, exist_ok=True)
-    tarname = "vrfkit-browser-" + version + ".tgz"
-    digest = tarname + ".sha256"
-    for path in [out, out.parent / tarname, out.parent / digest]:
-        if path.exists() or path.is_symlink():
-            raise FileExistsError("Choose a new package destination")
-    with tempfile.TemporaryDirectory(dir=out.parent) as tmp:
-        stage = Path(tmp)
-        pkg = stage / "pkg"
-        pkg.mkdir()
-        compile_module(pkg, target)
-        for name in ["LICENSE", "NOTICE.md", "vendor/oozextract/LICENSE"]:
-            (pkg / name).parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(ROOT / name, pkg / name)
-        (pkg / "THIRD-PARTY-NOTICES.md").write_text(notices(packages), encoding="utf-8", newline="\n")
-        write_json(pkg / "browser-policy.json", browser_policy(version))
-        write_json(pkg / "package.json", {
-            "name": "@vrfkit/browser", "version": version, "type": "module", "private": True,
-            "license": "Apache-2.0", "main": "./vrfkit_wasm.js", "types": "./vrfkit_wasm.d.ts",
-        })
-        manifest = {
-            "schema": 1, "abi": 1, "bundleVersion": 1, "sampleHz": 12, "redaction": "strict",
-            "tag": tag, "commit": commit, "version": version, "cargoLockSha256": sha(ROOT / "Cargo.lock"),
-            "toolchain": RUST, "target": TARGET, "wasmBindgen": BINDGEN, "wasmBindgenCli": BINDGEN,
-            "binaryen": BINARYEN, "profile": "release", "optLevel": 3, "wasmOpt": "-O3",
-            "lto": "fat", "panic": "abort", "policyVersion": 1, "memoryMaxPages": 4096,
-            "files": {name: {"sha256": sha(pkg / name), "bytes": (pkg / name).stat().st_size}
-                      for name in sorted(FILES - {"build.json"})},
-        }
-        write_json(pkg / "build.json", manifest)
-        if {p.relative_to(pkg).as_posix() for p in pkg.rglob("*") if p.is_file()} != FILES:
-            raise ValueError("Unexpected binding output")
-        run("node", HERE / "tests/module.mjs", pkg)
-        # Compare the shipping binding against freshly generated native bytes.
-        # No test input or golden belongs in the package or the checkout.
-        fixtures = stage / "fixtures"
-        fixtures.mkdir(mode=0o700)
-        run(*CARGO, "test", "--locked", "-p", "vrfkit-wasm", "--test", "fixture",
-            env=dict(os.environ, VRFKIT_SYNTH_DIR=str(fixtures)))
-        run("node", HERE / "tests/abi.mjs", pkg, fixtures)
-        archive(pkg, stage / tarname)
-        if capture("git", "rev-parse", "HEAD") != commit or capture("git", "status", "--porcelain"):
-            raise ValueError("Source changed during the build")
-        lines = [sha(stage / tarname) + "  " + tarname]
-        lines += [sha(pkg / name) + "  " + out.name + "/" + name for name in sorted(FILES)]
-        (stage / digest).write_text("\n".join(lines) + "\n", encoding="ascii", newline="\n")
-        pkg.rename(out)
-        for name in [tarname, digest]:
+    boundary = out is None
+    revision = capture("git", "rev-parse", "HEAD") if boundary else clean()
+    version = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
+    tarname = f"vrfkit-browser-{version}.tgz"
+    checksum = tarname + ".sha256"
+    if out:
+        if out.resolve().is_relative_to(ROOT) or not re.fullmatch(r"[a-zA-Z0-9._-]+", out.name):
+            raise ValueError("Choose a simple package directory name outside the checkout")
+        out.parent.mkdir(parents=True, exist_ok=True)
+        for destination in [out, out.parent / tarname, out.parent / checksum]:
+            if destination.exists() or destination.is_symlink():
+                raise FileExistsError("The package and both sidecars must be new")
+    target, packages = graph()
+    with tempfile.TemporaryDirectory(dir=out.parent if out else None) as workspace:
+        stage = Path(workspace)
+        folder = stage / "package"
+        folder.mkdir()
+        compile_web(folder, target)
+        describe(folder, packages, version, revision)
+        verify(folder)
+        archive(folder, stage / tarname)
+        if boundary:
+            archive(folder, stage / "repeat.tgz")
+            if digest(stage / tarname) != digest(stage / "repeat.tgz"):
+                raise ValueError("Inconsistent archive bytes")
+            print("Boundary verification complete. No distribution created.")
+            return
+        lines = [digest(stage / tarname) + "  " + tarname]
+        lines.extend(f"{digest(folder / name)}  {out.name}/{name}" for name in CONTENTS)
+        (stage / checksum).write_text("\n".join(lines) + "\n", encoding="ascii", newline="\n")
+        if clean() != revision:
+            raise ValueError("Source revision changed during verification")
+        folder.rename(out)
+        for name in [tarname, checksum]:
             (stage / name).rename(out.parent / name)
         print(lines[0])
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--out-dir", type=Path, required=True, help="New package directory outside Git")
-    args = parser.parse_args()
-    build(args.out_dir.absolute())
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument("--out-dir", type=Path, help="new directory outside the checkout")
+    group.add_argument("--boundary-only", action="store_true", help="temporary checks without publication")
+    options = parser.parse_args()
+    build(None if options.boundary_only else options.out_dir.absolute())

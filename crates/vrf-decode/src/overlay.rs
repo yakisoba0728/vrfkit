@@ -1,553 +1,352 @@
-//! Map replicated properties to field types with a lazy hash index.
-//! Use [`resolve_overlay`] once per declaration and [`apply_overlay_resolved`] per value.
+#![forbid(unsafe_code)]
 
-mod index;
-mod stats;
+//! Evaluate a cached declaration decision and account for each attempted
+//! field once. Name and checksum precedence belongs to the static catalog.
 
-use std::sync::OnceLock;
-
-use crate::decode::{DecodeError, DecodedValue, FieldType, decode_field, validate_field_reader};
-use index::{OverlayIndex, handle_hash, handle_hash_from_group, name_hash, name_hash_from_group};
-use vrf_bitio::BitReader;
-
-pub use index::{GroupHashState, group_hash_state};
-pub use stats::{
-    DecodeErrorKind, MAX_OVERLAY_ERROR_BUCKETS, OverlayErrorReport, OverlayErrorRow, OverlayStats,
+use crate::{DecodeError, FTextTreeError, FieldType, decode_field, validate_field_reader};
+use std::{cmp::Reverse, collections::HashMap, fmt};
+use vrf_base::{BitSpan, Cursor, Fault};
+pub use vrf_data::overlay::{
+    CHECKSUMS as CHECKSUM_TYPES, ENTRIES, HANDLES as OVERLAY_HANDLE_TABLE, Origin, OverlayEntry,
+    OverlayHandleEntry, Resolution as OverlayResolution, canonical_group, lookup, lookup_checksum,
+    lookup_handle, lookup_scoped, resolve as resolve_overlay,
+};
+use vrf_records::FieldValue;
+pub use vrf_records::FieldValue as OverlayResult;
+mod table;
+pub use table::{
+    GroupHashState, OVERLAY_TABLE, OverlayTable, group_hash_state,
+    resolve_field_type_with_checksum_hashed,
 };
 
-/// An entry in the table sorted by `(group_path, field_name)`.
-#[derive(Debug, Clone, Copy)]
-pub struct OverlayEntry {
-    pub group_path: &'static str,
-    pub field_name: &'static str,
-    pub field_type: FieldType,
-}
-
-/// An explicit property handle whose name indexes [`OverlayEntry`].
-#[derive(Debug, Clone, Copy)]
-pub struct OverlayHandleEntry {
-    pub group_path: &'static str,
-    pub handle: u32,
-    pub field_name: &'static str,
-}
-
-/// Static overlay entries indexed on first lookup.
-#[derive(Debug, Clone)]
-pub struct OverlayTable {
-    entries: &'static [OverlayEntry],
-    handle_entries: &'static [OverlayHandleEntry],
-    index: OnceLock<OverlayIndex>,
-}
-
-impl OverlayTable {
-    /// Create a table from a static slice.
-    #[must_use]
-    pub const fn new(entries: &'static [OverlayEntry]) -> Self {
-        Self::with_handles(entries, &[])
-    }
-
-    /// Create a table with explicit-handle fallback metadata.
-    #[must_use]
-    pub const fn with_handles(
-        entries: &'static [OverlayEntry],
-        handle_entries: &'static [OverlayHandleEntry],
-    ) -> Self {
-        Self {
-            entries,
-            handle_entries,
-            index: OnceLock::new(),
-        }
-    }
-
-    #[inline]
-    fn index(&self) -> &OverlayIndex {
-        self.index
-            .get_or_init(|| OverlayIndex::build(self.entries, self.handle_entries))
-    }
-
-    /// Look up the field type for a `(group_path, field_name)` pair.
-    #[must_use]
-    pub fn lookup(&self, group_path: &str, field_name: &str) -> Option<FieldType> {
-        self.lookup_hashed(name_hash(group_path, field_name), group_path, field_name)
-    }
-
-    /// Compare names before paths, which often have long common prefixes.
-    #[inline]
-    fn lookup_hashed(&self, hash: u64, group_path: &str, field_name: &str) -> Option<FieldType> {
-        let e = self.entries;
-        let hit = |i: usize| e[i].field_name == field_name && e[i].group_path == group_path;
-        let i = self.index().by_name.find(hash, hit)?;
-        Some(e[i].field_type)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn lookup_b_prefixed(
-        &self,
-        group_path: &str,
-        field_name: &str,
-    ) -> Option<FieldType> {
-        self.lookup_b_prefixed_hashed(name_hash(group_path, field_name), group_path, field_name)
-    }
-
-    #[inline]
-    fn lookup_b_prefixed_hashed(
-        &self,
-        hash: u64,
-        group_path: &str,
-        field_name: &str,
-    ) -> Option<FieldType> {
-        let e = self.entries;
-        let hit = |i: usize| {
-            e[i].field_name.strip_prefix('b') == Some(field_name) && e[i].group_path == group_path
-        };
-        let i = self.index().by_stripped_name.find(hash, hit)?;
-        Some(e[i].field_type)
-    }
-
-    /// Look up the descriptor field name for an explicit property handle.
-    #[must_use]
-    pub fn lookup_handle(&self, group_path: &str, handle: u32) -> Option<&'static str> {
-        self.lookup_handle_hashed(handle_hash(group_path, handle), group_path, handle)
-    }
-
-    #[inline]
-    fn lookup_handle_hashed(
-        &self,
-        hash: u64,
-        group_path: &str,
-        handle: u32,
-    ) -> Option<&'static str> {
-        let e = self.handle_entries;
-        let hit = |i: usize| e[i].handle == handle && e[i].group_path == group_path;
-        let i = self.index().by_handle.find(hash, hit)?;
-        Some(e[i].field_name)
-    }
-
-    /// Number of entries.
-    #[must_use]
-    pub const fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    /// Whether the table is empty.
-    #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    /// Reference lookup over strictly sorted entries.
-    #[cfg(test)]
-    pub(crate) fn lookup_by_binary_search(
-        &self,
-        group_path: &str,
-        field_name: &str,
-    ) -> Option<FieldType> {
-        let idx = self
-            .entries
-            .binary_search_by(|entry| {
-                entry
-                    .group_path
-                    .cmp(group_path)
-                    .then_with(|| entry.field_name.cmp(field_name))
-            })
-            .ok()?;
-        Some(self.entries[idx].field_type)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn lookup_handle_by_binary_search(
-        &self,
-        group_path: &str,
-        handle: u32,
-    ) -> Option<&'static str> {
-        let idx = self
-            .handle_entries
-            .binary_search_by(|entry| {
-                entry
-                    .group_path
-                    .cmp(group_path)
-                    .then_with(|| entry.handle.cmp(&handle))
-            })
-            .ok()?;
-        Some(self.handle_entries[idx].field_name)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn lookup_b_prefixed_by_binary_search(
-        &self,
-        group_path: &str,
-        field_name: &str,
-    ) -> Option<FieldType> {
-        self.lookup_by_binary_search(group_path, &format!("b{field_name}"))
-    }
-}
-
-/// Result of applying the overlay to a single field. The default is the
-/// all-null row used when a decode was attempted but failed.
-#[derive(Default)]
-pub struct OverlayResult {
-    pub value_i64: Option<i64>,
-    pub value_f64: Option<f64>,
-    pub value_bool: Option<bool>,
-    pub value_str: Option<String>,
-}
-
-impl OverlayResult {
-    fn from_decoded(value: DecodedValue) -> Self {
-        let (value_i64, value_f64, value_bool, value_str) = value.into_columns();
-        Self {
-            value_i64,
-            value_f64,
-            value_bool,
-            value_str,
-        }
-    }
-
-    /// The `(value_i64, value_f64, value_bool, value_str)` columns.
-    #[must_use]
-    pub fn into_columns(self) -> (Option<i64>, Option<f64>, Option<bool>, Option<String>) {
-        (
-            self.value_i64,
-            self.value_f64,
-            self.value_bool,
-            self.value_str,
-        )
-    }
-}
-
-/// Resolve a property or array member with the same precedence as [`resolve_overlay`].
-/// A checksum can supply a type only after direct and aliased table lookups miss.
-#[must_use]
 pub fn resolve_field_type_with_checksum(
-    table: &OverlayTable,
-    group_path: &str,
-    field_name: Option<&str>,
+    group: &str,
+    name: Option<&str>,
     handle: Option<u32>,
-    checksum: Option<u32>,
+    crc: Option<u32>,
 ) -> Option<FieldType> {
-    resolve_field_type_with_checksum_hashed(
-        table,
-        group_path,
-        group_hash_state(group_path),
-        field_name,
-        handle,
-        checksum,
-    )
+    resolve_overlay(group, name, handle, crc).field_type()
 }
 
-/// [`resolve_field_type_with_checksum`] with the [`group_hash_state`] of the exact path.
-/// The caller supplies this state unchecked. Use [`resolve_overlay`] to tally conflicts.
-#[must_use]
-pub fn resolve_field_type_with_checksum_hashed(
-    table: &OverlayTable,
-    group_path: &str,
-    group_state: GroupHashState,
-    field_name: Option<&str>,
-    handle: Option<u32>,
-    checksum: Option<u32>,
-) -> Option<FieldType> {
-    let mut refused = false;
-    resolve_entry(
-        table,
-        group_path,
-        group_state,
-        field_name,
-        handle,
-        checksum,
-        &mut refused,
-    )
-    .map(|(field_type, _)| field_type)
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, PartialOrd, Ord)]
+pub enum DecodeErrorKind {
+    Eof,
+    Residual,
+    ZeroBits,
+    Malformed,
+    Rejected,
+    Unclassified,
 }
 
-/// Swiftplay uses the corresponding Bomb class layout. ClassNetCache and RPC paths
-/// have separate declarations, so aliases match only these exact paths.
-const GROUP_ALIASES: &[(&str, &str)] = &[
-    (
-        "/Game/GameModes/_Development/Swiftplay_EndOfRoundCredits\
-/Swiftplay_EoRCredits_GameState.Swiftplay_EoRCredits_GameState_C",
-        "/Game/GameModes/Bomb/BombGameState.BombGameState_C",
-    ),
-    (
-        "/Game/GameModes/_Development/Swiftplay_EndOfRoundCredits\
-/Swiftplay_EoRCredits_PlayerState.Swiftplay_EoRCredits_PlayerState_C",
-        "/Game/GameModes/Bomb/BombPlayerState.BombPlayerState_C",
-    ),
-];
-
-#[must_use]
-fn alias_group(group_path: &str) -> Option<&'static str> {
-    GROUP_ALIASES
-        .iter()
-        .find(|(from, _)| *from == group_path)
-        .map(|(_, to)| *to)
-}
-
-/// Return the class used for overlay and struct lookup, preserving unaliased paths.
-#[must_use]
-pub fn canonical_group(group_path: &str) -> &str {
-    alias_group(group_path).unwrap_or(group_path)
-}
-
-/// Inherited NetGUID properties used only when class-specific lookups miss.
-const ENGINE_OBJECT_REFS: [&str; 4] = ["Owner", "Instigator", "AttachParent", "Controller"];
-
-/// Type shared by every known donor of this compatible checksum.
-/// Unknown or conflicting checksums have no entry.
-#[must_use]
-pub fn lookup_checksum(checksum: u32) -> Option<FieldType> {
-    let index = crate::checksum_table::CHECKSUM_TYPES
-        .binary_search_by_key(&checksum, |(key, _)| *key)
-        .ok()?;
-    Some(crate::checksum_table::CHECKSUM_TYPES[index].1)
-}
-
-/// Probe the group, its alias, exact scoped types, engine references and checksum.
-fn resolve_entry(
-    table: &OverlayTable,
-    group_path: &str,
-    group_state: GroupHashState,
-    field_name: Option<&str>,
-    handle: Option<u32>,
-    checksum: Option<u32>,
-    refused: &mut bool,
-) -> Option<(FieldType, DiagnosticName)> {
-    if let Some(hit) = resolve_in_group(table, group_path, group_state, field_name, handle, refused)
-    {
-        return Some(hit);
+impl fmt::Display for DecodeErrorKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.pad(match self {
+            Self::Eof => "EOF",
+            Self::Residual => "Residual",
+            Self::ZeroBits => "ZeroBits",
+            Self::Malformed => "Malformed",
+            Self::Rejected => "Rejected",
+            Self::Unclassified => "Unclassified",
+        })
     }
-    let aliased_hit = alias_group(group_path).and_then(|aliased| {
-        resolve_in_group(
-            table,
-            aliased,
-            group_hash_state(aliased),
-            field_name,
-            handle,
-            refused,
-        )
-    });
-    if let Some(hit) = aliased_hit {
-        return Some(hit);
-    }
-    let name = field_name?;
-    // Same-name properties can have different widths. Scoped types never alias.
-    if let Some(checksum) = checksum {
-        let scoped = &crate::scoped_types::SCOPED_TYPES;
-        if let Ok(index) = scoped.binary_search_by_key(&(name, group_path, checksum), |entry| {
-            (entry.0, entry.1, entry.2)
-        }) {
-            return Some((scoped[index].3, DiagnosticName::Wire));
-        }
-    }
-    if ENGINE_OBJECT_REFS.contains(&name) {
-        return Some((FieldType::ObjectNetGuid, DiagnosticName::Wire));
-    }
-    lookup_checksum(checksum?).map(|field_type| (field_type, DiagnosticName::Wire))
 }
 
-/// Probe direct and b-prefixed names before the explicit handle.
-fn resolve_in_group(
-    table: &OverlayTable,
-    group_path: &str,
-    group_state: GroupHashState,
-    field_name: Option<&str>,
-    handle: Option<u32>,
-    refused: &mut bool,
-) -> Option<(FieldType, DiagnosticName)> {
-    if let Some(name) = field_name {
-        let hash = name_hash_from_group(group_state, name);
-        if let Some(field_type) = table
-            .lookup_hashed(hash, group_path, name)
-            .or_else(|| table.lookup_b_prefixed_hashed(hash, group_path, name))
-        {
-            return Some((field_type, DiagnosticName::Wire));
+impl DecodeErrorKind {
+    pub fn from_bit_error(err: &Fault) -> Self {
+        use Fault::*;
+        match err {
+            Eof { .. } => Self::Eof,
+            MalformedIntPacked { .. }
+            | IntPackedOverflow { .. }
+            | InvalidVectorComponent { .. }
+            | InvalidLength { .. }
+            | InvalidBitLength { .. }
+            | InvalidString { .. } => Self::Malformed,
+            InvalidSerializedIntMax { .. }
+            | InvalidReadWidth { .. }
+            | InvalidRotatorWidth { .. }
+            | InvalidVectorScale { .. } => Self::Rejected,
+            _ => Self::Unclassified,
         }
     }
 
-    let handle = handle?;
-    let descriptor_name = table.lookup_handle_hashed(
-        handle_hash_from_group(group_state, handle),
-        group_path,
-        handle,
-    )?;
-    // A new property can fit a stale handle's width. Only an unresolved FName
-    // index may differ from the descriptor without contradicting it.
-    if let Some(name) = field_name {
-        if name != descriptor_name && !is_unresolved_fname_index(name) {
-            *refused = true;
+    pub fn from_decode_error(err: &DecodeError) -> Self {
+        use DecodeError::*;
+        use FTextTreeError as Text;
+        match err {
+            BitIo(bit) | FTextTree(Text::BitIo(bit)) => Self::from_bit_error(bit),
+            NotFullyConsumed { .. } | FTextTree(Text::TrailingBits { .. }) => Self::Residual,
+            RawOrSkip => Self::ZeroBits,
+            FTextTree(
+                Text::InvalidArgumentCount { .. }
+                | Text::InvalidEmptyForm
+                | Text::InvalidBool { .. }
+                | Text::StringTooLong { .. }
+                | Text::MissingStringTerminator
+                | Text::DepthLimit { .. }
+                | Text::NodeLimit { .. },
+            ) => Self::Malformed,
+            _ => Self::Rejected,
+        }
+    }
+}
+
+pub const MAX_OVERLAY_ERROR_BUCKETS: usize = 4096;
+type Key = (FieldType, u32, DecodeErrorKind);
+type Buckets = HashMap<Key, u64>;
+type Ranking<'a> = (Reverse<u64>, &'a str, &'a str, String, u32, DecodeErrorKind);
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OverlayErrorReport {
+    groups: HashMap<Box<str>, HashMap<Box<str>, Buckets>>,
+    size: usize,
+    overflow: u64,
+    total: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OverlayErrorRow {
+    pub count: u64,
+    pub group_path: String,
+    pub field_name: String,
+    pub declared_type: String,
+    pub bit_count: u32,
+    pub error_kind: DecodeErrorKind,
+}
+
+impl OverlayErrorReport {
+    pub fn bucket_count(&self) -> usize {
+        self.size
+    }
+    pub fn overflow_errors(&self) -> u64 {
+        self.overflow
+    }
+    pub fn total_errors(&self) -> u64 {
+        self.total
+    }
+
+    pub fn record(
+        &mut self,
+        group: &str,
+        name: &str,
+        ty: FieldType,
+        bits: u32,
+        cause: DecodeErrorKind,
+    ) {
+        self.add(group, name, (ty, bits, cause), 1);
+    }
+
+    fn add(&mut self, group: &str, name: &str, key: Key, n: u64) {
+        self.total += n;
+        // Once full, a miss must not create even an empty group or field.
+        if self.size == MAX_OVERLAY_ERROR_BUCKETS {
+            let count = self
+                .groups
+                .get_mut(group)
+                .and_then(|fields| fields.get_mut(name))
+                .and_then(|buckets| buckets.get_mut(&key));
+            *count.unwrap_or(&mut self.overflow) += n;
+            return;
+        }
+        // New widths and causes on a known field need no fresh strings.
+        let fields = match self.groups.get_mut(group) {
+            Some(fields) => fields,
+            None => self.groups.entry(group.into()).or_default(),
+        };
+        let buckets = match fields.get_mut(name) {
+            Some(buckets) => buckets,
+            None => fields.entry(name.into()).or_default(),
+        };
+        *buckets.entry(key).or_insert_with(|| {
+            self.size += 1;
+            0
+        }) += n;
+    }
+
+    fn buckets(&self) -> impl Iterator<Item = (&str, &str, Key, u64)> {
+        self.groups.iter().flat_map(|(group, fields)| {
+            fields.iter().flat_map(move |(name, counts)| {
+                counts
+                    .iter()
+                    .map(move |(&k, &n)| (group.as_ref(), name.as_ref(), k, n))
+            })
+        })
+    }
+
+    /// Borrow names until after ranking so a repeated long path is only
+    /// copied for rows that actually appear in the report.
+    fn ranked(&self, n: usize) -> Vec<(Ranking<'_>, FieldType)> {
+        if n == 0 {
+            return Vec::new();
+        }
+        let mut rows = Vec::with_capacity(self.size);
+        rows.extend(self.buckets().map(|(g, f, (ty, bits, cause), count)| {
+            ((Reverse(count), g, f, format!("{ty:?}"), bits, cause), ty)
+        }));
+        if n < rows.len() {
+            rows.select_nth_unstable_by(n, |x, y| x.0.cmp(&y.0));
+            rows.truncate(n);
+        }
+        rows.sort_unstable_by(|x, y| x.0.cmp(&y.0));
+        rows
+    }
+
+    pub fn top_n(&self, n: usize) -> Vec<OverlayErrorRow> {
+        self.ranked(n)
+            .into_iter()
+            .map(
+                |((Reverse(count), group, name, declared_type, bit_count, error_kind), _)| {
+                    OverlayErrorRow {
+                        count,
+                        group_path: group.into(),
+                        field_name: name.into(),
+                        declared_type,
+                        bit_count,
+                        error_kind,
+                    }
+                },
+            )
+            .collect()
+    }
+
+    pub fn merge_from(&mut self, other: &Self) {
+        let remaining = MAX_OVERLAY_ERROR_BUCKETS - self.size;
+        if remaining > 0 && other.size > remaining {
+            for ((Reverse(n), g, f, _, bits, cause), ty) in other.ranked(other.size) {
+                self.add(g, f, (ty, bits, cause), n);
+            }
+        } else {
+            for (g, f, k, n) in other.buckets() {
+                self.add(g, f, k, n);
+            }
+        }
+        self.total += other.overflow;
+        self.overflow += other.overflow;
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OverlayStats {
+    pub decoded_ok: u64,
+    pub decoded_err: u64,
+    pub raw_or_skip: u64,
+    pub not_in_table: u64,
+    pub no_field_name: u64,
+    pub handle_conflicts_refused: u64,
+    pub error_report: OverlayErrorReport,
+}
+
+impl OverlayStats {
+    /// Allow a shared report to be merged separately by the stream owner.
+    pub fn merge_counts_from(&mut self, other: &Self) {
+        self.decoded_ok += other.decoded_ok;
+        self.decoded_err += other.decoded_err;
+        self.raw_or_skip += other.raw_or_skip;
+        self.not_in_table += other.not_in_table;
+        self.no_field_name += other.no_field_name;
+        self.handle_conflicts_refused += other.handle_conflicts_refused;
+    }
+
+    fn attempt<T: Default>(
+        &mut self,
+        decision: OverlayResolution,
+        group: &str,
+        name: Option<&str>,
+        width: u32,
+        decode: impl FnOnce(FieldType) -> Option<Result<T, DecodeError>>,
+    ) -> Option<T> {
+        let Some((ty, origin)) = decision.entry else {
+            self.handle_conflicts_refused += u64::from(decision.handle_conflict);
+            self.no_field_name += u64::from(name.is_none());
+            self.not_in_table += u64::from(name.is_some());
+            return None;
+        };
+        if !ty.is_typed() {
+            self.raw_or_skip += 1;
             return None;
         }
+        let cause = if width == 0 && ty != FieldType::EnumRemainingBits {
+            DecodeErrorKind::ZeroBits
+        } else {
+            match decode(ty) {
+                Some(Ok(value)) => {
+                    self.decoded_ok += 1;
+                    return Some(value);
+                }
+                Some(Err(err)) => DecodeErrorKind::from_decode_error(&err),
+                None => DecodeErrorKind::ZeroBits,
+            }
+        };
+        let field = match origin {
+            Origin::Handle(label) => label,
+            _ => name.unwrap_or_default(),
+        };
+        self.decoded_err += 1;
+        self.error_report.record(group, field, ty, width, cause);
+        Some(T::default())
     }
-    let field_type = table.lookup_hashed(
-        name_hash_from_group(group_state, descriptor_name),
-        group_path,
-        descriptor_name,
-    )?;
-    Some((field_type, DiagnosticName::Descriptor(descriptor_name)))
-}
 
-/// Choose the name that supplied the type for diagnostics.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DiagnosticName {
-    Wire,
-    Descriptor(&'static str),
-}
+    /// A missing outer option means no attempt. An inner null value means
+    /// that decoding was attempted and the caller should retain the raw field.
+    pub fn apply(
+        &mut self,
+        decision: OverlayResolution,
+        group: &str,
+        name: Option<&str>,
+        span: BitSpan<'_>,
+    ) -> Option<FieldValue> {
+        self.apply_with_buffer(decision, group, name, span, String::with_capacity)
+    }
 
-/// A decision cached for the exact table, path, field name, handle and checksum.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct OverlayResolution {
-    entry: Option<(FieldType, DiagnosticName)>,
-    refused: bool,
-}
-
-impl OverlayResolution {
-    /// Whether this field will attempt a typed decode. Raw and Skip return false.
-    #[must_use]
-    pub fn is_typed(self) -> bool {
-        self.entry
-            .is_some_and(|(ty, _)| !matches!(ty, FieldType::Raw | FieldType::Skip))
+    /// As [Self::apply], with a reusable string for geometry projections.
+    /// The callback receives a capacity hint. Existing content is discarded.
+    pub fn apply_with_buffer(
+        &mut self,
+        decision: OverlayResolution,
+        group: &str,
+        name: Option<&str>,
+        span: BitSpan<'_>,
+        take: impl FnOnce(usize) -> String,
+    ) -> Option<FieldValue> {
+        self.attempt(
+            decision,
+            group,
+            name,
+            span.bit_len().try_into().unwrap_or(u32::MAX),
+            |ty| Some(crate::scalar::read::<true>(ty, span.cursor(), take).map(Into::into)),
+        )
     }
 }
 
-/// Resolve direct and b-prefixed names before the explicit handle. Repeat for the
-/// alias on a miss, then try scoped types, inherited references and the checksum.
-/// Use [`group_hash_state`] for the exact input path, even if it has an alias.
-#[must_use]
-pub fn resolve_overlay(
-    table: &OverlayTable,
-    group_path: &str,
-    group_state: GroupHashState,
-    field_name: Option<&str>,
-    handle: u32,
-    checksum: Option<u32>,
-) -> OverlayResolution {
-    let mut refused = false;
-    let entry = resolve_entry(
-        table,
-        group_path,
-        group_state,
-        field_name,
-        Some(handle),
-        checksum,
-        &mut refused,
-    );
-    OverlayResolution { entry, refused }
-}
-
-/// A bare decimal FName index supplies no declaration.
-fn is_unresolved_fname_index(name: &str) -> bool {
-    !name.is_empty() && name.bytes().all(|b| b.is_ascii_digit())
-}
-
-/// Decode and record a [`resolve_overlay`] decision for the same path and field.
-/// An untyped, Raw or Skip field returns `None`. A failed attempt returns a row
-/// with all four columns null. A successful row contains one value.
+/// Decode a detached field with nullable raw bytes. Zero-width enums have
+/// the value zero regardless of whether an empty buffer was retained.
 pub fn apply_overlay_resolved(
-    resolution: OverlayResolution,
-    group_path: &str,
-    field_name: Option<&str>,
-    raw_bits: Option<&[u8]>,
-    bit_count: u32,
+    decision: OverlayResolution,
+    group: &str,
+    name: Option<&str>,
+    data: Option<&[u8]>,
+    bits: u32,
     stats: &mut OverlayStats,
-) -> Option<OverlayResult> {
-    // Even absent bytes represent zero for a zero-bit EnumRemainingBits.
-    let data = if bit_count == 0 {
-        Some(&[][..])
-    } else {
-        raw_bits
-    };
-    apply_resolved(
-        resolution,
-        group_path,
-        field_name,
-        data,
-        bit_count,
-        stats,
-        |ft, bytes| decode_field(ft, bytes, bit_count).map(OverlayResult::from_decoded),
-    )
+) -> Option<FieldValue> {
+    let data = if bits == 0 { Some(&[][..]) } else { data };
+    stats.attempt(decision, group, name, bits, |ty| {
+        Some(decode_field(ty, data?, bits).map(Into::into))
+    })
 }
 
-/// Check a field in place, recording the same tallies and diagnostics as
-/// [`apply_overlay_resolved`] after copying the next `bit_count` bits. A short
-/// reader is a missing payload. Use only where no decoded value is needed.
+/// Check the next field without copying bytes or rendering strings.
 pub fn validate_overlay_resolved(
-    resolution: OverlayResolution,
-    group_path: &str,
-    field_name: Option<&str>,
-    mut reader: BitReader<'_>,
-    bit_count: u32,
+    decision: OverlayResolution,
+    group: &str,
+    name: Option<&str>,
+    mut input: Cursor<'_>,
+    bits: u32,
     stats: &mut OverlayStats,
 ) {
-    let data = reader.sub_reader(u64::from(bit_count)).ok();
-    apply_resolved(
-        resolution,
-        group_path,
-        field_name,
-        data,
-        bit_count,
-        stats,
-        validate_field_reader,
-    );
-}
-
-fn apply_resolved<I, O: Default>(
-    resolution: OverlayResolution,
-    group_path: &str,
-    field_name: Option<&str>,
-    data: Option<I>,
-    bit_count: u32,
-    stats: &mut OverlayStats,
-    decode: impl FnOnce(FieldType, I) -> Result<O, DecodeError>,
-) -> Option<O> {
-    let OverlayResolution { entry, refused } = resolution;
-    let (field_type, diagnostic_name) = match entry {
-        Some((field_type, DiagnosticName::Wire)) => (field_type, field_name.unwrap_or_default()),
-        Some((field_type, DiagnosticName::Descriptor(name))) => (field_type, name),
-        None => {
-            if field_name.is_none() {
-                stats.no_field_name += 1;
-            } else {
-                stats.not_in_table += 1;
-            }
-            // A conflict is also an ordinary unresolved field.
-            if refused {
-                stats.handle_conflicts_refused += 1;
-            }
-            return None;
-        }
-    };
-
-    if !resolution.is_typed() {
-        stats.raw_or_skip += 1;
-        return None;
-    }
-
-    let data = match data {
-        Some(d) if bit_count > 0 || field_type == FieldType::EnumRemainingBits => d,
-        _ => {
-            stats.decoded_err += 1;
-            stats.error_report.record(
-                group_path,
-                diagnostic_name,
-                field_type,
-                bit_count,
-                DecodeErrorKind::ZeroBits,
-            );
-            return Some(O::default());
-        }
-    };
-
-    match decode(field_type, data) {
-        Ok(value) => {
-            stats.decoded_ok += 1;
-            Some(value)
-        }
-        Err(e) => {
-            stats.decoded_err += 1;
-            let kind = DecodeErrorKind::from_decode_error(&e);
-            stats
-                .error_report
-                .record(group_path, diagnostic_name, field_type, bit_count, kind);
-            Some(O::default())
-        }
-    }
+    stats.attempt(decision, group, name, bits, |ty| {
+        Some(validate_field_reader(
+            ty,
+            input.sub_reader(bits.into()).ok()?,
+        ))
+    });
 }

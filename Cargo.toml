@@ -1,13 +1,28 @@
 [workspace]
 resolver = "3"
+members = [
+    "crates/vrf-base",
+    "crates/vrf-data",
+    "crates/vrf-container",
+    "crates/vrf-records",
+    "crates/vrf-net",
+    "crates/vrf-decode",
+    "crates/vrf-engine",
+    "crates/vrf-game",
+    "crates/vrf-view",
+    "crates/vrf-export",
+    "crates/vrfkit",
+    "crates/vrfkit-wasm",
+    "dev/vrf-testkit",
+    "dev/extract_component_classes",
+]
 exclude = [
     "vendor/oozextract",
-    "crates/vrf-synth-suite",
-    "crates/vrfkit-py",
     "crates/vrfkit-ffi",
+    "crates/vrfkit-py",
+    "crates/vrf-synth-suite",
     "crates/vrf-resilience-tests",
 ]
-members = ["crates/*", "dev/vrf-testkit", "tools/extract_component_classes"]
 
 [workspace.package]
 version = "0.9.0"
@@ -16,30 +31,42 @@ rust-version = "1.86"
 license = "Apache-2.0"
 repository = "https://github.com/yakisoba0728/vrfkit"
 
-[workspace.dependencies]
-vrf-bitio = { path = "crates/vrf-bitio" }
-vrf-transform = { path = "crates/vrf-transform" }
-vrf-container = { path = "crates/vrf-container" }
-vrf-schema = { path = "crates/vrf-schema" }
-vrf-net = { path = "crates/vrf-net" }
-# Off here: a member cannot turn off a workspace dependency's default features.
-vrf-export = { path = "crates/vrf-export", default-features = false }
-vrf-frame = { path = "crates/vrf-frame" }
-vrf-movement = { path = "crates/vrf-movement" }
-vrf-decode = { path = "crates/vrf-decode" }
-vrf-testkit = { path = "dev/vrf-testkit" }
-thiserror = "2"
-oozextract = { path = "vendor/oozextract", version = "=0.5.4" }
-# Payloads <=16 bytes stay inline; `union`'s unsafe is smallvec's, not ours.
-smallvec = { version = "1", features = ["union"] }
+[workspace.lints.rust]
+unsafe_code = "forbid"
 
-# Fat LTO and one codegen unit let the bit reader inline into the transform loops.
+[workspace.dependencies]
+vrf-base = { path = "crates/vrf-base", default-features = false }
+vrf-data = { path = "crates/vrf-data", default-features = false }
+vrf-container = { path = "crates/vrf-container", default-features = false }
+vrf-records = { path = "crates/vrf-records", default-features = false }
+vrf-net = { path = "crates/vrf-net", default-features = false }
+vrf-decode = { path = "crates/vrf-decode", default-features = false }
+vrf-engine = { path = "crates/vrf-engine", default-features = false }
+vrf-game = { path = "crates/vrf-game", default-features = false }
+vrf-view = { path = "crates/vrf-view", default-features = false }
+vrf-export = { path = "crates/vrf-export", default-features = false }
+vrfkit = { path = "crates/vrfkit", default-features = false }
+vrf-testkit = { path = "dev/vrf-testkit", default-features = false }
+
+oozextract = { path = "vendor/oozextract", version = "=0.5.4" }
+thiserror = "2"
+smallvec = { version = "1", features = ["union"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+arrow-array = "59"
+arrow-buffer = "59"
+arrow-schema = "59"
+parquet = { version = "59", default-features = false, features = ["arrow", "zstd"] }
+cityhasher = { version = "0.1", default-features = false }
+wasm-bindgen = "=0.2.126"
+js-sys = { version = "=0.3.103", default-features = false }
+
 [profile.release]
 opt-level = 3
 lto = "fat"
 codegen-units = 1
 debug = 1
 
-# Corpus tests decode whole replays; debug assertions stay on for the bit reader.
 [profile.test]
 opt-level = 2

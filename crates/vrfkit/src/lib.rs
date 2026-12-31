@@ -1,92 +1,96 @@
-//! Read VALORANT replay metadata and stream decoded records without writing files.
+#![forbid(unsafe_code)]
+
+//! Read a completed match with [gameplay::read] or subscribe in source
+//! order with [gameplay::stream]. Match summaries retain private evidence.
+//! Use [gameplay::MatchSummary::write_json] to publish gameplay v1.
 //!
-//! [`ReplayReader`] drives the same ordered decode pass as the CLI. Record
-//! batches borrow reusable parser buffers; clone only the rows you need to
-//! retain. A returned [`ReplaySummary`] reports the work and its limitations,
-//! including skipped checkpoints or the counts of explicitly enabled snapshots.
+//! For a redacted 2D bundle, enable `vrfview` and call
+//! `vrfview::read(bytes, vrfview::Options::default())`. The `vrfview-gzip`
+//! and `vrfview-browser` features select the native gzip writer and the
+//! bounded, two-pass browser projection independently.
 //!
-//! ```no_run
+//! A [ReplayReader] is reusable. Each call creates new decoding state. Packet
+//! slices and schema views last for one callback. Consumers that finalize a
+//! result after a successful read can implement [RecordSink].
+//!
+//! ```
+//! #![forbid(unsafe_code)]
 //! use std::convert::Infallible;
-//! use vrfkit::{ReplayEvent, ReplayReader};
+//! use vrfkit::{ReadOptions, ReplayEvent, ReplayReader, Routes};
 //!
-//! let mut fields = 0_u64;
-//! let summary = ReplayReader::new().read_path("match.vrf", |event| {
-//!     if let ReplayEvent::Records(batch) = event {
-//!         fields += batch.fields.len() as u64;
+//! # let bytes = vrf_testkit::replay_preamble();
+//! let reader = ReplayReader::new(ReadOptions::default().with_routes(Routes::GAMEPLAY));
+//! let mut seen = 0;
+//! let summary = reader.read(&bytes, &mut |event: ReplayEvent<'_>| {
+//!     if let ReplayEvent::Records(packet) = event {
+//!         seen += packet.fields.len() as u64;
 //!     }
-//!     Ok::<(), Infallible>(())
+//!     Ok::<_, Infallible>(())
 //! })?;
-//! assert_eq!(fields, summary.field_rows);
-//! println!("{:?}", summary.block_verdict());
+//! assert_eq!(seen, summary.field_rows);
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
-//! [`gameplay::read_path`] assembles main-stream players, rounds, spike
-//! observations and deaths. [`CheckpointReader`] can index and read a single
-//! independent checkpoint. [`ReadOptions::with_wire_values`] attaches selected
-//! wire observations to the original field batches.
-//!
-//! Disable default features to omit Arrow, Parquet and Zstd. The reader still
-//! performs the complete main-stream and optional checkpoint decode. The
-//! optional `export` feature enables the CLI's Parquet writers and the
-//! `vrfview` v1 JSON exporter.
+//! Keep summaries, raw events, diagnostics and exports private. Native
+//! commands select fields individually when producing public reports.
+//! Disable default features to omit Parquet and its compression libraries.
 
-#![forbid(unsafe_code)]
-
-mod checkpoints;
-mod cli;
-mod diagnose;
-#[cfg(feature = "export")]
-mod driver;
-mod error;
-pub mod gameplay;
-mod gameplay_cli;
-mod groups;
-mod inspect;
-mod json;
-#[cfg(feature = "export")]
-mod manifest;
-mod oracle;
-mod pass;
-mod reader;
-mod reader_input;
-mod report;
-mod sink;
-mod terminal;
-#[cfg(feature = "vrfview")]
-pub mod vrfview;
-pub mod wire;
-
-pub use checkpoints::{
+pub use vrf_base::{ByteLimit, Fault, ReadError};
+pub use vrf_container::{
+    ChunkHeader, ChunkType, ContainerError, ContainerReadError, EventChunk, EventKind,
+    EventObservation, EventObservationError, MAX_HEADER_CHUNK_BYTES, Preamble, ReplayHeader,
+    ReplayInfo, ReplayVersion, preamble, read_preamble_seek,
+};
+pub use vrf_decode::{
+    BuildId, Counts, MovementMode, Observation, OverlayErrorRow, Route, Routes, wire,
+};
+pub use vrf_engine::{
     ActorListComparator, ActorListComparison, ActorListHistory, ActorListState,
     CheckpointComparator, CheckpointComparison, CheckpointEvent, CheckpointMetadata,
-    CheckpointSummary, CheckpointTotals, ComparisonError,
+    CheckpointMode, CheckpointStats, CheckpointSummary, CheckpointTotals, ComparisonError,
+    DecodeStats, Decoded, DiagnosticSummary, PlayerIdentity, ReadOptions, RecordOrder, RecordSink,
+    ReplayEvent, ReplayReader, ReplayRecords, ReplaySummary, ReplayVisitor, SchemaStats,
+    ValidationSummary, Verdict as ValidationVerdict, may_follow_rpc_params,
 };
-pub use error::CliError as ReplayError;
-pub use oracle::Verdict as ValidationVerdict;
-pub use reader::{
-    FieldDeclaration, PacketSchema, ReadError, ReadOptions, ReplayEvent, ReplayReader,
-    ReplayRecords, ReplaySummary,
+pub use vrf_net::{FrameSkips, FrameTimeRange, FramingResiduals, NetStats};
+pub use vrf_records::{
+    CheckpointDeclaration, CheckpointTables, FieldDeclaration, PacketSchema, SchemaError,
+    SchemaLimits, record::*,
 };
-pub use reader_input::index::{CheckpointLocation, CheckpointReader};
-pub use vrf_container::{EventChunk, Preamble};
-pub use vrf_decode::OverlayErrorRow;
-pub use vrf_export::{
-    ActorRecord, CheckpointBlockRecord, CheckpointExportFieldRecord, CheckpointExportGroupRecord,
-    CheckpointGuidEntryRecord, CheckpointIdentity, FieldRecord, FieldValue, MovementProvenance,
-    MovementRecord, MovementSource, NetGuidRecord, PartialRecord,
-    UNRESOLVED_CLASS_NET_CACHE_PAYLOAD_FIELD_NAME,
-};
-pub use vrf_frame::{FrameSkips, FrameTimeRange};
-pub use vrf_movement::MovementWire;
-pub use vrf_net::stats::{FramingResiduals, NetStats};
-pub use vrf_schema::{CheckpointTables, SchemaError, SchemaLimits};
 
-/// Run the existing command-line dispatcher, including its stdout/stderr output.
-///
-/// `args[0]` is the program name. The result is the command's exit code; a
-/// successful dispatch can return a failed validation verdict. Library users
-/// wanting records without terminal output should use [`ReplayReader`].
-pub fn run_cli(args: &[String]) -> Result<u8, ReplayError> {
-    cli::run(args)
+/// The error returned by the replay layer of a [ReadError].
+pub use vrf_base::Fault as ReplayError;
+#[cfg(feature = "vrfview-browser")]
+pub use vrf_engine::browser;
+/// Completed matches, event subscriptions and opt-in evidence histories.
+pub use vrf_game as gameplay;
+/// Redacted 2D projection and serialization.
+#[cfg(feature = "vrfview")]
+pub use vrf_view as vrfview;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub use vrf_engine::{CheckpointLocation, CheckpointReader, ReplayFile};
+
+#[cfg(not(target_arch = "wasm32"))]
+mod command;
+#[cfg(not(target_arch = "wasm32"))]
+pub use command::CommandError;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod cli;
+#[cfg(not(target_arch = "wasm32"))]
+mod report;
+#[cfg(not(target_arch = "wasm32"))]
+pub use cli::run_cli;
+
+#[cfg(all(feature = "export", not(target_arch = "wasm32")))]
+pub mod native;
+#[cfg(all(feature = "export", not(target_arch = "wasm32")))]
+pub use native::{ExportReceipt, ExportRequest};
+
+/// Table writers and schemas for applications supplying their own sinks.
+/// Use [native::publish] to replace a complete export on disk.
+#[cfg(all(feature = "export", not(target_arch = "wasm32")))]
+pub mod export {
+    pub use crate::native::{ExportReceipt, ExportRequest, publish};
+    pub use vrf_export::*;
 }

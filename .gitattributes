@@ -1,0 +1,7 @@
+# Preserve immutable anchors verbatim
+LICENSE -text
+vendor/oozextract/** -text
+crates/vrf-data/data/**/*.tsv -text
+
+# Standardize all authored text files to LF
+* text=auto eol=lf

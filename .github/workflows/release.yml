@@ -1,74 +1,106 @@
 name: Release
 
-on:
+"on":
   push:
-    tags:
-      - 'v*'
+    tags: ["v*"]
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ github.ref }}-${{ github.run_id }}
   cancel-in-progress: false
 
 jobs:
   verify:
-    if: startsWith(github.ref, 'refs/tags/v')
     name: Verify tagged commit
     uses: ./.github/workflows/ci.yml
 
-  release:
-    if: startsWith(github.ref, 'refs/tags/v')
-    name: Publish verified Windows release
+  policy:
     needs: verify
-    environment: release
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      contents: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    outputs:
+      remote_object: ${{ steps.identity.outputs.remote_object }}
+      prerelease: ${{ steps.identity.outputs.prerelease }}
     steps:
-      # Full history, so the tagged commit can be compared with origin/main.
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
           persist-credentials: false
-      # A tag pushed from an unmerged branch passes CI like any other commit;
-      # only a commit already on main may be published.
-      - name: require the tagged commit to be on main
-        shell: bash
-        run: |
-          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
-            echo "::error::tag commit $GITHUB_SHA is not an ancestor of origin/main; merge it before tagging"
-            exit 1
-          fi
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: windows-release
-          path: release-dist
-      - name: verify the downloaded assets against the packaging runner's digest
-        shell: bash
-        env:
-          EXPECTED_SHA256: ${{ needs.verify.outputs.windows_zip_sha256 }}
-        run: |
-          python3 -W error tools/package_release.py verify --directory release-dist --tag "$GITHUB_REF_NAME" --commit "$GITHUB_SHA" --expected-sha256 "$EXPECTED_SHA256"
-      - name: check the remote tag and publish without rebuilding
+          fetch-depth: 0
+      - name: Require a current tag on main and classify its SemVer prerelease suffix
+        id: identity
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          RELEASE_TAG: ${{ github.ref_name }}
+          PACKAGE_TAG: ${{ needs.verify.outputs.package_tag }}
         run: |
-          archive="release-dist/vrfkit-$RELEASE_TAG-windows-x64.zip"
-          flags=()
-          version="${RELEASE_TAG%%+*}"
-          if [[ "$version" == *-* ]]; then flags+=(--prerelease); fi
-          # Resolve the exact remote ref, then peel annotated and lightweight
-          # tags using the fetched objects. A missing or unfamiliar ref fails.
-          remote=$(gh api "repos/$GH_REPO/git/ref/tags/$RELEASE_TAG" --jq '.object.sha')
-          commit=$(git rev-parse --verify --end-of-options "$remote^{commit}")
-          if [[ "$commit" != "$GITHUB_SHA" ]]; then
-            echo "::error::remote release tag no longer points at the verified commit"
-            exit 1
-          fi
-          gh release create "$RELEASE_TAG" "$archive" "$archive.sha256" --verify-tag --generate-notes --title "$RELEASE_TAG" "${flags[@]}"
+          test "$GITHUB_REF_TYPE" = tag
+          test "$PACKAGE_TAG" = "$GITHUB_REF_NAME"
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+          remote=$(gh api "repos/$GH_REPO/git/ref/tags/$PACKAGE_TAG" --jq '.object.sha')
+          test "$(git rev-parse --verify --end-of-options "$remote^{commit}")" = "$GITHUB_SHA"
+          echo "remote_object=$remote" >> "$GITHUB_OUTPUT"
+          python3 -B -S -c '
+          import os
+          from vrfkit_tools.ops.release import require_workspace_version, validate_identity
+          tag = os.environ["PACKAGE_TAG"]
+          prerelease = validate_identity(tag, os.environ["GITHUB_SHA"])
+          require_workspace_version(tag)
+          print("prerelease=" + str(prerelease).lower())
+          ' >> "$GITHUB_OUTPUT"
+      - &assets
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-release
+          path: release-dist
+      - name: Recheck archive contents, provenance and sidecar without rebuilding
+        env:
+          EXPECTED_SHA256: ${{ needs.verify.outputs.windows_zip_sha256 }}
+        run: >-
+          python3 -B -S -W error -m vrfkit_tools release verify
+          --directory release-dist --tag "$GITHUB_REF_NAME" --commit "$GITHUB_SHA"
+          --expected-sha256 "$EXPECTED_SHA256"
+
+  publish:
+    needs: ["verify", "policy"]
+    if: github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      # No checkout or repository code runs with the publication token.
+      - *assets
+      - name: Recheck producer digest, remote ref and main ancestry after approval
+        shell: bash
+        working-directory: release-dist
+        env:
+          EXPECTED_SHA256: ${{ needs.verify.outputs.windows_zip_sha256 }}
+          TAG: ${{ needs.verify.outputs.package_tag }}
+          REMOTE_OBJECT: ${{ needs.policy.outputs.remote_object }}
+          PRERELEASE: ${{ needs.policy.outputs.prerelease }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          test "$TAG" = "$GITHUB_REF_NAME"
+          archive="vrfkit-$TAG-windows-x64.zip"
+          test -f "$archive"
+          test ! -L "$archive"
+          test -f "$archive.sha256"
+          test ! -L "$archive.sha256"
+          printf '%s  %s\n' "$EXPECTED_SHA256" "$archive" | cmp - "$archive.sha256"
+          sha256sum --strict --check "$archive.sha256"
+          case "$PRERELEASE" in
+            true) flags=(--prerelease) ;;
+            false) flags=() ;;
+            *) exit 1 ;;
+          esac
+          status=$(gh api "repos/$GH_REPO/compare/$GITHUB_SHA...main" --jq '.status')
+          [[ "$status" == ahead || "$status" == identical ]]
+          remote=$(gh api "repos/$GH_REPO/git/ref/tags/$TAG" --jq '.object.sha')
+          test -n "$REMOTE_OBJECT"
+          test "$remote" = "$REMOTE_OBJECT"
+          gh release create "$TAG" "$archive" "$archive.sha256" --verify-tag --generate-notes --title "$TAG" "${flags[@]}"

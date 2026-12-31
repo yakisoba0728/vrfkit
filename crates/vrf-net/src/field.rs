@@ -1,466 +1,342 @@
-//! Field stream parsing -- self-describing property and RPC iteration: every
-//! field and RPC reaches the [`FieldSink`], none is skipped (see the crate docs).
-//!
-//! # RepLayout field stream bit layout
-//!
-//! ```text
-//! propertyChecksum: 1 bit (ignored)
-//! loop:
-//!   encodedHandle: IntPacked
-//!   if encodedHandle == 0 -> break
-//!   handle = encodedHandle - 1
-//!   payloadBitCount: IntPacked
-//!   fieldPayload: sub-reader of payloadBitCount
-//!   emit (handle, payloadBitCount, fieldPayload)
-//! ```
-//!
-//! # ClassNetCache (RPC) stream bit layout
-//!
-//! ```text
-//! loop:
-//!   handle: SerializedInt(max(function_count, 2))
-//!   payloadBitCount: IntPacked
-//!   rpcPayload: sub-reader of payloadBitCount
-//!   emit (handle, payloadBitCount, rpcPayload)
-//! ```
+#![forbid(unsafe_code)]
 
-use vrf_bitio::BitReader;
+//! Property and RPC record framing. The same checked record walker drives
+//! standalone inspection and the replication pipeline. A malformed record
+//! never retracts earlier deliveries.
 
-use crate::error::{NetError, Result};
+use crate::blocks::Decoded;
+use crate::packet::header_word;
+use crate::replication::Packet;
+use crate::{
+    BlockDecision, BlockEvent, BlockSink, NetStats, StreamFailure, StreamFailureCause as Cause,
+    StreamKind,
+};
+use std::convert::Infallible;
+use vrf_base::{BitSpan, Cursor, Fault};
+use vrf_records::NetGuid;
 
-/// Sink that receives every field/RPC payload without exception; it decodes
-/// what it cares about and may ignore the rest.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum FieldError {
+    #[error("bit read error: {0}")]
+    Bit(#[from] Fault),
+    #[error("ClassNetCache block for an unresolved group: function count unknown")]
+    UnresolvedFunctionCount,
+}
+
+/// Low-level inspection of a decoded field or RPC stream.
 pub trait FieldSink {
-    /// A RepLayout property field; `reader` holds exactly its `bit_count` bits.
-    fn on_field(&mut self, handle: u32, bit_count: u32, reader: BitReader<'_>);
-
-    /// A ClassNetCache RPC; `reader` holds exactly its `bit_count` bits.
-    fn on_rpc(&mut self, handle: u32, bit_count: u32, reader: BitReader<'_>);
+    fn on_field(&mut self, handle: u32, bit_count: u32, reader: Cursor<'_>);
+    fn on_rpc(&mut self, handle: u32, bit_count: u32, reader: Cursor<'_>);
 }
 
-/// The record a walk is inside, so the caller can name the failing record in a
-/// `StreamFailure`. Diagnostics only: the pipeline's content-block walks fill
-/// one in when the sink's `wants_stream_failure_details` asks;
-/// [`parse_rep_layout`] and [`parse_class_net_cache`] never do.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct WalkContext {
-    /// Bit offset inside the block where the current record begins, set
-    /// before any of its reads: exact even when the handle read fails.
-    pub record_offset: u64,
-    /// Handle of the current non-terminator record once its handle read
-    /// succeeds. Cleared at every record boundary, so a failed handle read or
-    /// an early zero terminator never inherits the previous successful field.
-    pub last_handle: Option<u32>,
+/// Walk properties, consuming any trailing bytes after the terminator.
+/// Returns (field count, unparsed bits), including a post-terminator tail.
+pub fn parse_rep_layout<S: FieldSink + ?Sized>(
+    input: &mut Cursor<'_>,
+    sink: &mut S,
+) -> Result<(u32, u64), FieldError> {
+    let Ok((count, end)) = walk::<true, Infallible>(input.span(), input, 0, |handle, span| {
+        sink.on_field(handle, span.bit_len() as u32, span.cursor());
+        Ok(())
+    });
+    Ok((count, end.remainder(input)?))
 }
 
-/// What remains after a RepLayout walk.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RepLayoutRemainder {
-    /// The stream ended exactly at its zero terminator.
-    None,
-    /// A valid zero terminator was followed by the ClassNetCache portion of
-    /// the same `FObjectReplicator::ReceivedBunch` payload.
-    ClassNetCache(u64),
-    /// A field header or declared payload overran the block.
-    Malformed(u64),
+/// Walk RPCs with a known function table size. The handle uses a minimum
+/// capacity of two. Zero signifies an unknown table and is an error.
+pub fn parse_class_net_cache<S: FieldSink + ?Sized>(
+    input: &mut Cursor<'_>,
+    function_count: u32,
+    sink: &mut S,
+) -> Result<(u32, u64), FieldError> {
+    let Ok((count, end)) =
+        walk::<false, Infallible>(input.span(), input, function_count, |handle, span| {
+            sink.on_rpc(handle, span.bit_len() as u32, span.cursor());
+            Ok(())
+        });
+    Ok((count, end.remainder(input)?))
 }
 
-impl RepLayoutRemainder {
-    pub(crate) fn bit_count(self) -> u64 {
-        match self {
-            Self::None => 0,
-            Self::ClassNetCache(bits) | Self::Malformed(bits) => bits,
-        }
+enum End {
+    Complete,
+    Tail,
+    Unresolved,
+    Abandon {
+        at: u64,
+        handle: u32,
+    },
+    Read {
+        at: u64,
+        handle: Option<u32>,
+        error: Fault,
+    },
+}
+
+impl End {
+    fn remainder(self, input: &mut Cursor<'_>) -> Result<u64, FieldError> {
+        let bits = match self {
+            Self::Complete => 0,
+            Self::Tail => input.remaining(),
+            Self::Abandon { at, .. } => input.len_bits() - at,
+            Self::Read { error, .. } => return Err(error.into()),
+            Self::Unresolved => return Err(FieldError::UnresolvedFunctionCount),
+        };
+        input.skip_remaining();
+        Ok(bits)
     }
 }
 
-/// A walk's outcome and the count of records it emitted, before any error.
-pub(crate) type Walk<R> = (u32, Result<R>);
+/// Return the prefix count even on malformed input. Only a consumer error
+/// aborts the packet. An overrun charges from the start of the record,
+/// whereas a packed integer read error charges the whole block.
+#[inline]
+fn walk<'a, const LAYOUT: bool, E>(
+    window: BitSpan<'a>,
+    input: &mut Cursor<'_>,
+    functions: u32,
+    mut record: impl FnMut(u32, BitSpan<'a>) -> Result<(), E>,
+) -> Result<(u32, End), E> {
+    if LAYOUT {
+        if let Err(error) = input.read_bit() {
+            return Ok((
+                0,
+                End::Read {
+                    at: 0,
+                    handle: None,
+                    error,
+                },
+            ));
+        }
+    } else if functions == 0 {
+        return Ok((0, End::Unresolved));
+    }
 
-/// Run a record walk written with `?`, keeping the count of records it
-/// emitted before any error.
-fn walk<R>(body: impl FnOnce(&mut u32) -> Result<R>) -> Walk<R> {
     let mut count = 0;
-    let outcome = body(&mut count);
-    (count, outcome)
-}
-
-/// Parse a RepLayout property stream, emitting every field to the sink.
-///
-/// Returns the fields emitted and the bits left unwalked, which the caller adds
-/// to `skipped_bits`: the rest after a declared payload that overran, or after
-/// a zero terminator.
-pub fn parse_rep_layout<S: FieldSink + ?Sized>(
-    reader: &mut BitReader<'_>,
-    sink: &mut S,
-) -> Result<(u32, u64)> {
-    let (count, outcome) = parse_rep_layout_impl(reader, sink, None, false);
-    Ok((count, outcome?.bit_count()))
-}
-
-/// Parse the RepLayout prefix of a content block without consuming a valid
-/// post-terminator ClassNetCache tail.
-pub(crate) fn parse_rep_layout_content_block<S: FieldSink + ?Sized>(
-    reader: &mut BitReader<'_>,
-    sink: &mut S,
-    ctx: Option<&mut WalkContext>,
-) -> Walk<RepLayoutRemainder> {
-    parse_rep_layout_impl(reader, sink, ctx, true)
-}
-
-fn parse_rep_layout_impl<S: FieldSink + ?Sized>(
-    reader: &mut BitReader<'_>,
-    sink: &mut S,
-    mut ctx: Option<&mut WalkContext>,
-    retain_class_net_cache_tail: bool,
-) -> Walk<RepLayoutRemainder> {
-    walk(|field_count| {
-        // Property checksum bit -- always present, always ignored.
-        reader.read_bit()?;
-
-        let mut remainder = RepLayoutRemainder::None;
-        // Only a consumed zero handle terminates the stream; EOF at a record
-        // boundary must fail the next handle read, retaining emitted fields.
-        loop {
-            // The handle and length bits die with an overrunning record, so an
-            // abandon is charged from here, not from `bits_remaining`.
-            let record_start = reader.position();
-            let header = if let Some(ctx) = ctx.as_deref_mut() {
-                // Diagnostics need a successfully read handle even if only
-                // the length is malformed. Record the two reads separately.
-                ctx.record_offset = record_start;
-                ctx.last_handle = None;
-                ctx.last_handle = reader.read_int_packed()?.checked_sub(1);
-                match ctx.last_handle {
-                    Some(handle) => Some((handle, reader.read_int_packed()?)),
-                    None => None,
+    let end = loop {
+        let at = input.bit_pos();
+        let (handle, size) = if LAYOUT {
+            // Only a zero handle terminates this grammar. EOF between
+            // properties is a failed handle read, even after a full field.
+            match input.read_packed_field_header() {
+                Ok(Some(pair)) => pair,
+                Ok(None) if input.at_end() => break End::Complete,
+                Ok(None) => break End::Tail,
+                Err(error) => {
+                    // On the rare failed fused read, recover the handle
+                    // when it was the length word that failed.
+                    let handle = failed_handle(input.span(), at);
+                    break End::Read { at, handle, error };
                 }
-            } else {
-                reader.read_packed_field_header()?
+            }
+        } else if input.at_end() {
+            break End::Complete;
+        } else if let Some(pair) = short_rpc(input, functions) {
+            pair
+        } else {
+            let handle = match input.read_uint(functions.max(2)) {
+                Ok(n) => n,
+                Err(error) => {
+                    break End::Read {
+                        at,
+                        handle: None,
+                        error,
+                    };
+                }
             };
-            let Some((handle, payload_bits)) = header else {
-                // `FObjectReplicator::ReceivedBunch` may place a ClassNetCache
-                // stream after the RepLayout terminator in this same window.
-                let leftover = reader.bits_remaining();
-                if leftover != 0 {
-                    remainder = RepLayoutRemainder::ClassNetCache(leftover);
-                    if !retain_class_net_cache_tail {
-                        reader.skip_remaining();
+            if handle >= functions || input.remaining() < 8 {
+                break End::Abandon { at, handle };
+            }
+            match input.packed() {
+                Ok(n) => (handle, n),
+                Err(error) => {
+                    break End::Read {
+                        at,
+                        handle: Some(handle),
+                        error,
+                    };
+                }
+            }
+        };
+        // Only window borrows are published. The header cursor may use a
+        // larger backing buffer for private lookahead at the end of a block.
+        let Ok(body) = window.slice(input.bit_pos(), size.into()) else {
+            break End::Abandon { at, handle };
+        };
+        input.skip_bits(size.into()).expect("same logical window");
+        record(handle, body)?;
+        count += 1;
+    };
+    Ok((count, end))
+}
+
+// One unaligned load covers a SerializeInt handle (at most 32 bits) and
+// two packed size groups. The backing slice can extend beyond the block.
+// Commit only a complete logical header. A miss leaves the scalar parser
+// in charge of one-entry tables, long sizes and partial-read diagnostics.
+#[inline]
+fn short_rpc(input: &mut Cursor<'_>, functions: u32) -> Option<(u32, u32)> {
+    if functions < 2 {
+        return None;
+    }
+    let word = header_word(input)?;
+    let width = functions.ilog2();
+    let high = 1 << width;
+    let low = word as u32 & (high - 1);
+    let handle_bits = width + u32::from(low < functions - high);
+    let raw = (word >> handle_bits) as u32;
+    if raw & 0x101 == 0x101 {
+        return None;
+    }
+    let extra = raw & 1;
+    input
+        .skip_bits(u64::from(handle_bits + 8 + extra * 8))
+        .ok()?;
+    let handle = word & ((1 << handle_bits) - 1);
+    let size = ((raw >> 1) & 127) | (((raw >> 2) & 0x3f80) * extra);
+    Some((handle as u32, size))
+}
+
+#[cold]
+fn failed_handle(window: BitSpan<'_>, at: u64) -> Option<u32> {
+    let mut probe = window.cursor();
+    probe.skip_bits(at).ok()?;
+    probe.packed().ok()?.checked_sub(1)
+}
+
+pub(crate) fn dispatch<S: BlockSink + ?Sized>(
+    decoded: Decoded<'_>,
+    actor: NetGuid,
+    functions: Option<u32>,
+    stats: &mut NetStats,
+    packet: &mut Packet<'_, S>,
+) -> Result<(), S::Error> {
+    let mut input = decoded.cursor;
+    let window = decoded.visible;
+    let (kind, end) = match functions {
+        None => {
+            let (count, end) = walk::<true, _>(window, &mut input, 0, |handle, payload| {
+                packet.emit(BlockEvent::Field { handle, payload }).map(drop)
+            })?;
+            stats.fields += u64::from(count);
+            (StreamKind::RepLayout, end)
+        }
+        Some(functions) => {
+            let (count, end) =
+                walk::<false, _>(window, &mut input, functions, |handle, payload| {
+                    packet.emit(BlockEvent::Rpc { handle, payload }).map(drop)
+                })?;
+            stats.rpcs += u64::from(count);
+            (StreamKind::Rpc, end)
+        }
+    };
+    let length = window.bit_len();
+    let (cause, remaining, offset, handle) = match end {
+        End::Complete => return Ok(()),
+        End::Tail => {
+            let remainder = window
+                .slice(input.bit_pos(), input.remaining())
+                .expect("tail fits");
+            return tail(remainder, actor, stats, packet);
+        }
+        End::Read { at, handle, .. } => (Cause::ReadError, input.remaining(), at, handle),
+        End::Abandon { at, handle } => (Cause::AbandonedTail, length - at, at, Some(handle)),
+        End::Unresolved => (Cause::UnresolvedFunctionCount, length, 0, None),
+    };
+    let failure = StreamFailure {
+        kind,
+        actor_net_guid: actor,
+        bit_count: length as u32,
+        function_count: functions.unwrap_or(0),
+        consumed_bits: length - remaining,
+        remaining_bits: remaining,
+        cause,
+        record_handle: handle,
+        record_offset: Some(offset),
+        payload_preserved: cause == Cause::UnresolvedFunctionCount,
+    };
+    let charge = if cause == Cause::AbandonedTail {
+        remaining
+    } else {
+        length
+    };
+    report(failure, window, charge, stats, packet)
+}
+
+fn tail<S: BlockSink + ?Sized>(
+    payload: BitSpan<'_>,
+    actor_net_guid: NetGuid,
+    stats: &mut NetStats,
+    packet: &mut Packet<'_, S>,
+) -> Result<(), S::Error> {
+    let decision = packet.emit(BlockEvent::RepLayoutTail {
+        actor_net_guid,
+        payload,
+    })?;
+    let (cause, payload_preserved) = match decision {
+        BlockDecision::TailDecoded { rpc_count } => {
+            stats.rpcs += u64::from(rpc_count);
+            return Ok(());
+        }
+        BlockDecision::TailPreserved { cause } => (cause, true),
+        BlockDecision::TailUnpreserved { cause } => (cause, false),
+        _ => (Cause::UnverifiedRepLayoutTail, false),
+    };
+    let failure = StreamFailure {
+        kind: StreamKind::Rpc,
+        actor_net_guid,
+        bit_count: payload.bit_len() as u32,
+        function_count: 0,
+        consumed_bits: 0,
+        remaining_bits: payload.bit_len(),
+        cause,
+        record_handle: None,
+        record_offset: None,
+        payload_preserved,
+    };
+    report(failure, payload, payload.bit_len(), stats, packet)
+}
+
+fn report<S: BlockSink + ?Sized>(
+    failure: StreamFailure,
+    payload: BitSpan<'_>,
+    charge: u64,
+    stats: &mut NetStats,
+    packet: &mut Packet<'_, S>,
+) -> Result<(), S::Error> {
+    packet.emit(BlockEvent::StreamFailure {
+        failure: &failure,
+        payload,
+    })?;
+    match failure.kind {
+        StreamKind::RepLayout => stats.field_stream_failures += 1,
+        StreamKind::Rpc => stats.rpc_stream_failures += 1,
+    }
+    stats.skipped_bits += charge;
+    stats.unresolved_rpc_payloads_preserved += u64::from(failure.payload_preserved);
+    Ok(())
+}
+
+#[test]
+fn rpc_probe_checks_the_logical_window_before_committing() {
+    use vrf_testkit::{BitWrite, pack};
+
+    for functions in [2u32, 3, 31, 32, 57, 1 << 31, u32::MAX] {
+        for handle in [0, 1, functions / 2, functions - 1] {
+            for size in [0, 1, 127, 128, 16383, 16384, u32::MAX] {
+                for align in 0..8 {
+                    let mut bits = vec![true; align];
+                    bits.serialized_int(handle, functions).int_packed(size);
+                    let len = (bits.len() - align) as u64;
+                    bits.resize(bits.len() + 64, true);
+                    let data = pack(&bits);
+                    for cut in 0..=len {
+                        let mut input = BitSpan::new(&data, align as u64, cut).unwrap().cursor();
+                        let expected = (cut == len && size < 16384).then_some((handle, size));
+                        assert_eq!(short_rpc(&mut input, functions), expected);
+                        assert_eq!(input.bit_pos(), if expected.is_some() { len } else { 0 });
                     }
                 }
-                break;
-            };
-
-            // A zero-bit payload is a valid empty field and needs no special
-            // case: `sub_reader(0)` is an empty window that cannot overrun.
-            let Ok(sub) = reader.sub_reader(payload_bits as u64) else {
-                remainder = RepLayoutRemainder::Malformed(abandon(reader, record_start));
-                break;
-            };
-            sink.on_field(handle, payload_bits, sub);
-            *field_count += 1;
-        }
-        Ok(remainder)
-    })
-}
-
-/// Parse a ClassNetCache RPC stream, emitting every invocation to the sink.
-///
-/// `function_count` (the caller's to know: this layer has no descriptors)
-/// bounds the handle read. Returns the RPCs emitted and the bits abandoned
-/// mid-block, as [`parse_rep_layout`] does.
-///
-/// The handle is read as `UActorChannel::ReadFieldHeaderAndPayload` reads it,
-/// `ReadInt(Max(NetFieldExports.Num(), 2))`: without the minimum of two a
-/// capacity-1 group reads a 0-bit handle where the server wrote one bit, and
-/// the stream desyncs. A count of 0 is an unresolved group: it fails, unclamped.
-pub fn parse_class_net_cache<S: FieldSink + ?Sized>(
-    reader: &mut BitReader<'_>,
-    function_count: u32,
-    sink: &mut S,
-) -> Result<(u32, u64)> {
-    let (count, outcome) = parse_class_net_cache_content_block(reader, function_count, sink, None);
-    Ok((count, outcome?))
-}
-
-pub(crate) fn parse_class_net_cache_content_block<S: FieldSink + ?Sized>(
-    reader: &mut BitReader<'_>,
-    function_count: u32,
-    sink: &mut S,
-    mut ctx: Option<&mut WalkContext>,
-) -> Walk<u64> {
-    walk(|rpc_count| {
-        if function_count == 0 {
-            // An unresolved group, not a class with no functions: the handle
-            // width is unknown. `Ok` would drop the payload from every counter;
-            // failing lets the caller count the bits and name the group.
-            return Err(NetError::UnresolvedFunctionCount);
-        }
-
-        // The minimum-of-two clamp; see `parse_class_net_cache`.
-        let handle_max = function_count.max(2);
-
-        let mut abandoned_bits = 0u64;
-        while !reader.at_end() {
-            // The abandon paths charge from here, the consumed handle included,
-            // so a one-bit block (just a handle) never reads as a clean empty one.
-            let record_start = reader.position();
-            if let Some(ctx) = ctx.as_deref_mut() {
-                ctx.record_offset = record_start;
-                ctx.last_handle = None;
-            }
-            let handle = reader.read_serialized_int(handle_max)?;
-            if let Some(ctx) = ctx.as_deref_mut() {
-                ctx.last_handle = Some(handle);
-            }
-
-            // Too few bits for a payload length is a malformed tail, charged
-            // together with its handle, as is a payload that overruns, and as
-            // is the handle past a capacity-1 table that the clamp lets in.
-            if reader.bits_remaining() < 8 || handle >= function_count {
-                abandoned_bits = abandon(reader, record_start);
-                break;
-            }
-            let payload_bits = reader.read_int_packed()?;
-            let Ok(sub) = reader.sub_reader(payload_bits as u64) else {
-                abandoned_bits = abandon(reader, record_start);
-                break;
-            };
-            sink.on_rpc(handle, payload_bits, sub);
-            *rpc_count += 1;
-        }
-        Ok(abandoned_bits)
-    })
-}
-
-/// Skip the rest of the block and return the bits abandoned from the start
-/// of the failing record: its handle and length bits die with it.
-fn abandon(reader: &mut BitReader<'_>, record_start: u64) -> u64 {
-    reader.skip_remaining();
-    reader.len_bits() - record_start
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::test_bits::{BitWrite, pack};
-
-    /// A sink that records all fields/RPCs.
-    #[derive(Default)]
-    struct RecordingSink {
-        fields: Vec<(u32, u32)>,
-        rpcs: Vec<(u32, u32)>,
-    }
-
-    impl FieldSink for RecordingSink {
-        fn on_field(&mut self, handle: u32, bit_count: u32, _reader: BitReader<'_>) {
-            self.fields.push((handle, bit_count));
-        }
-        fn on_rpc(&mut self, handle: u32, bit_count: u32, _reader: BitReader<'_>) {
-            self.rpcs.push((handle, bit_count));
-        }
-    }
-
-    /// Walk `bits`, bound exactly as framing binds a block: RepLayout for
-    /// `None`, ClassNetCache with that function count otherwise.
-    fn walk_bits(
-        bits: &[bool],
-        function_count: Option<u32>,
-    ) -> (Result<(u32, u64)>, RecordingSink) {
-        let data = pack(bits);
-        let mut reader = BitReader::with_bit_len(&data, bits.len() as u64).unwrap();
-        let mut sink = RecordingSink::default();
-        let result = match function_count {
-            None => parse_rep_layout(&mut reader, &mut sink),
-            Some(count) => parse_class_net_cache(&mut reader, count, &mut sink),
-        };
-        (result, sink)
-    }
-
-    #[test]
-    fn diagnostic_and_ordinary_headers_agree_at_every_cut() {
-        let mut bits = vec![false];
-        bits.int_packed(1).int_packed(0);
-        let start = bits.len() as u64;
-        bits.int_packed(19).int_packed(137).repeat(true, 137);
-        bits.int_packed(257).int_packed(3).repeat(true, 3);
-        bits.int_packed(0).repeat(false, 9);
-        let data = pack(&bits);
-        for cut in 0..=bits.len() as u64 {
-            let mut normal = BitReader::with_bit_len(&data, cut).unwrap();
-            let mut diagnostic = normal.clone();
-            let mut first = RecordingSink::default();
-            let mut second = RecordingSink::default();
-            let mut context = WalkContext::default();
-            assert_eq!(
-                parse_rep_layout_content_block(&mut normal, &mut first, None),
-                parse_rep_layout_content_block(&mut diagnostic, &mut second, Some(&mut context)),
-                "cut at {cut}"
-            );
-            assert_eq!(first.fields, second.fields);
-            assert_eq!(normal.position(), diagnostic.position());
-            if (start..start + 24).contains(&cut) {
-                assert_eq!(context.record_offset, start);
-                assert_eq!(context.last_handle, (cut >= start + 8).then_some(18));
             }
         }
-    }
-
-    #[test]
-    fn rep_layout_multiple_fields() {
-        let mut bits = vec![true]; // checksum bit
-        bits.int_packed(1).int_packed(8).repeat(false, 8); // handle 0, 8 bits
-        bits.int_packed(5).int_packed(16).repeat(true, 16); // handle 4, 16 bits
-        bits.int_packed(0); // terminator
-
-        let (result, sink) = walk_bits(&bits, None);
-        assert_eq!(result.unwrap(), (2, 0));
-        assert_eq!(sink.fields, vec![(0, 8), (4, 16)]);
-    }
-
-    #[test]
-    fn rep_layout_empty_stream() {
-        let mut bits = vec![false]; // checksum
-        bits.int_packed(0); // immediate terminator
-        assert_eq!(walk_bits(&bits, None).0.unwrap(), (0, 0));
-    }
-
-    #[test]
-    fn rep_layout_checksum_only_requires_a_terminator() {
-        // The checksum alone cannot end the stream. Even an empty layout needs a terminator.
-        let bits = [false];
-
-        let (result, sink) = walk_bits(&bits, None);
-
-        assert!(matches!(result, Err(NetError::Bit(_))));
-        assert!(sink.fields.is_empty());
-    }
-
-    #[test]
-    fn class_net_cache_single_rpc() {
-        let mut bits = Vec::new();
-        bits.serialized_int(2, 10).int_packed(16).repeat(false, 16);
-
-        let (result, sink) = walk_bits(&bits, Some(10));
-        assert_eq!(result.unwrap(), (1, 0));
-        assert_eq!(sink.rpcs, vec![(2, 16)]);
-    }
-
-    /// A capacity-1 group reads a one-bit handle (the minimum-of-two clamp):
-    /// 1 handle bit + 8 length bits end exactly at the block end.
-    #[test]
-    fn class_net_cache_capacity_one_consumes_one_bit() {
-        let mut bits = Vec::new();
-        bits.serialized_int(0, 2).int_packed(0); // written with max 2: one bit
-
-        let (result, sink) = walk_bits(&bits, Some(1));
-        assert_eq!(result.unwrap(), (1, 0), "one RPC, nothing abandoned");
-        assert_eq!(sink.rpcs, vec![(0, 0)]);
-    }
-
-    /// The clamp widens the read, not the table: handle 1 of a capacity-1 group
-    /// names no function, and the bits after it cannot be framed.
-    #[test]
-    fn class_net_cache_capacity_one_refuses_handle_one() {
-        let mut bits = Vec::new();
-        bits.serialized_int(0, 2).int_packed(0);
-        bits.serialized_int(1, 2).int_packed(8).repeat(true, 8);
-
-        let (result, sink) = walk_bits(&bits, Some(1));
-        assert_eq!(result.unwrap(), (1, 1 + 8 + 8));
-        assert_eq!(sink.rpcs, vec![(0, 0)]);
-    }
-
-    /// The clamp leaves larger capacities alone: max(3, 2) == 3.
-    #[test]
-    fn class_net_cache_capacity_three_unchanged() {
-        let mut bits = Vec::new();
-        bits.serialized_int(1, 3).int_packed(8).repeat(true, 8);
-
-        let (result, sink) = walk_bits(&bits, Some(3));
-        assert_eq!(result.unwrap(), (1, 0));
-        assert_eq!(sink.rpcs, vec![(1, 8)]);
-    }
-
-    /// An unresolved group (function count 0) fails instead of being clamped
-    /// to a one-bit handle and emitting plausible garbage.
-    #[test]
-    fn class_net_cache_unresolved_group_still_fails() {
-        let mut bits = Vec::new();
-        bits.int_packed(8).repeat(true, 8);
-
-        let (result, sink) = walk_bits(&bits, Some(0));
-        assert!(result.is_err());
-        assert!(sink.rpcs.is_empty());
-    }
-
-    /// An overrunning RepLayout record abandons its handle and length bits as
-    /// well as the bits left over.
-    #[test]
-    fn rep_layout_overrun_returns_abandoned_bits() {
-        let mut bits = vec![false]; // checksum
-        bits.int_packed(1).int_packed(32).repeat(false, 8); // 32 declared, 8 left
-
-        let (result, sink) = walk_bits(&bits, None);
-        assert_eq!(result.unwrap(), (0, 8 + 8 + 8));
-        assert!(sink.fields.is_empty());
-    }
-
-    /// A field before an early terminator must not be named as the failed
-    /// record (the CachedAttributeSet shape), and the tail after the
-    /// terminator stays in the reader for the chained ClassNetCache walk.
-    #[test]
-    fn content_block_walk_leaves_the_tail_after_the_terminator() {
-        let mut bits = vec![false]; // checksum
-        bits.int_packed(62).int_packed(16).repeat(false, 16); // handle 61
-        let terminator_offset = bits.len() as u64;
-        bits.int_packed(0);
-        let tail_offset = bits.len() as u64;
-        bits.repeat(true, 13);
-
-        let data = pack(&bits);
-        let mut reader = BitReader::with_bit_len(&data, bits.len() as u64).unwrap();
-        let mut sink = RecordingSink::default();
-        let mut context = WalkContext::default();
-        let (count, Ok(remainder)) =
-            parse_rep_layout_content_block(&mut reader, &mut sink, Some(&mut context))
-        else {
-            panic!("valid prefix and tail must complete")
-        };
-
-        assert_eq!(count, 1);
-        assert_eq!(sink.fields, vec![(61, 16)]);
-        assert_eq!(remainder, RepLayoutRemainder::ClassNetCache(13));
-        assert_eq!(context.record_offset, terminator_offset);
-        assert_eq!(context.last_handle, None);
-        assert_eq!(reader.position(), tail_offset);
-        assert_eq!(reader.bits_remaining(), 13);
-    }
-
-    /// A terminator before the window ends reports the leftover as abandoned:
-    /// the grammar-drift shape, where a build moves it earlier.
-    #[test]
-    fn rep_layout_terminator_before_window_end_returns_abandoned_bits() {
-        let mut bits = vec![false]; // checksum
-        bits.int_packed(0).repeat(false, 600);
-        assert_eq!(walk_bits(&bits, None).0.unwrap(), (0, 600));
-    }
-
-    /// Too few bits for a payload length abandons the tail with the handle
-    /// already read from that record: 1 + 3 bits.
-    #[test]
-    fn class_net_cache_short_tail_returns_abandoned_bits() {
-        let mut bits = Vec::new();
-        bits.serialized_int(0, 2).repeat(false, 3);
-        assert_eq!(walk_bits(&bits, Some(2)).0.unwrap(), (0, 4));
-    }
-
-    /// A one-bit block (only a handle) is not a clean `Ok((0, 0))`.
-    #[test]
-    fn class_net_cache_handle_only_block_is_not_a_clean_success() {
-        let mut bits = Vec::new();
-        bits.serialized_int(0, 2);
-        assert_eq!(bits.len(), 1);
-        assert_eq!(walk_bits(&bits, Some(2)).0.unwrap(), (0, 1));
     }
 }

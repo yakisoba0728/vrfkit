@@ -1,12 +1,20 @@
-//! Native bindings for vrfkit. See include/vrfkit.h for ABI and ownership rules.
+#![deny(unsafe_op_in_unsafe_fn)]
+#![deny(clippy::undocumented_unsafe_blocks)]
+
+//! Native ABI 1. The C declarations and caller obligations are in
+//! `include/vrfkit.h`. Only this module handles foreign pointers.
 
 mod replay;
+#[cfg(test)]
+mod tests;
 
 use std::ffi::{CStr, c_char};
 use std::panic::{UnwindSafe, catch_unwind};
 use std::ptr;
 
-// Integer codes also admit unknown values from newer callers.
+pub const VRFKIT_ABI_VERSION: u32 = 1;
+
+/// An integer so that even an unknown value is valid across the ABI.
 pub type VrfkitStatus = u32;
 pub const VRFKIT_STATUS_OK: VrfkitStatus = 0;
 pub const VRFKIT_STATUS_NULL_POINTER: VrfkitStatus = 1;
@@ -17,6 +25,7 @@ pub const VRFKIT_STATUS_REPLAY: VrfkitStatus = 5;
 pub const VRFKIT_STATUS_SERIALIZATION: VrfkitStatus = 6;
 pub const VRFKIT_STATUS_INTERNAL_PANIC: VrfkitStatus = 7;
 
+/// A single allocation released by passing the pair to [vrfkit_buffer_free].
 #[repr(C)]
 pub struct VrfkitBuffer {
     pub ptr: *mut u8,
@@ -32,77 +41,84 @@ impl Default for VrfkitBuffer {
     }
 }
 
-fn guarded<T>(fallback: T, f: impl FnOnce() -> T + UnwindSafe) -> T {
-    match catch_unwind(f) {
-        Ok(result) => result,
+type Output = Result<Vec<u8>, VrfkitStatus>;
+
+fn guard<T: Copy>(failure: T, call: impl FnOnce() -> T + UnwindSafe) -> T {
+    match catch_unwind(call) {
+        Ok(value) => value,
         Err(payload) => {
-            // An arbitrary panic payload can itself panic on drop.
-            std::mem::forget(payload);
-            fallback
+            // Ordinary panic! strings can be reclaimed. Other payloads can
+            // unwind again from Drop, so never run their destructors here.
+            if !payload.is::<&'static str>() && !payload.is::<String>() {
+                std::mem::forget(payload);
+            }
+            failure
         }
     }
 }
 
-type Output = Result<Vec<u8>, VrfkitStatus>;
-
 /// # Safety
-/// Non-null out must be aligned, writable and exclusive for the call.
+/// A non-null slot must be aligned, exclusive and writable for one buffer.
 unsafe fn output(
     out: *mut VrfkitBuffer,
-    make: impl FnOnce() -> Output + UnwindSafe,
+    produce: impl FnOnce() -> Output + UnwindSafe,
 ) -> VrfkitStatus {
-    guarded(VRFKIT_STATUS_INTERNAL_PANIC, || {
+    guard(VRFKIT_STATUS_INTERNAL_PANIC, || {
         if out.is_null() {
             return VRFKIT_STATUS_NULL_POINTER;
         }
-        // SAFETY: Caller supplies an output slot. Never read uninitialized storage.
+        // SAFETY: The slot may be uninitialized. Write without reading or
+        // dropping the old contents, before any fallible work.
         unsafe { out.write(VrfkitBuffer::default()) };
-        match make() {
-            Ok(bytes) => {
-                if !bytes.is_empty() {
-                    let len = bytes.len();
-                    let ptr = Box::into_raw(bytes.into_boxed_slice()).cast::<u8>();
-                    // SAFETY: The same slot remains exclusive until return.
-                    unsafe { out.write(VrfkitBuffer { ptr, len }) };
-                }
-                VRFKIT_STATUS_OK
-            }
-            Err(status) => status,
+        let bytes = match produce() {
+            Ok(bytes) => bytes,
+            Err(code) => return code,
+        };
+        if !bytes.is_empty() {
+            // A boxed slice needs just its length to recover the allocation.
+            let len = bytes.len();
+            let ptr = Box::into_raw(bytes.into_boxed_slice()).cast::<u8>();
+            // SAFETY: The caller still grants exclusive access to this slot.
+            unsafe { out.write(VrfkitBuffer { ptr, len }) };
         }
+        VRFKIT_STATUS_OK
     })
 }
 
 /// # Safety
-/// The output contract applies. A non-null path must be a readable, immutable
-/// C string in a single allocation, disjoint from out, until return.
-unsafe fn with_path(
+/// The slot follows [output]. A non-null path must be a readable C string,
+/// immutable and disjoint from the output for the duration of the call.
+unsafe fn path_output(
     path: *const c_char,
     out: *mut VrfkitBuffer,
     read: impl FnOnce(&str) -> Output + UnwindSafe,
 ) -> VrfkitStatus {
-    // SAFETY: Both contracts are forwarded from the path entry points.
-    unsafe {
-        output(out, || {
-            if path.is_null() {
-                return Err(VRFKIT_STATUS_NULL_POINTER);
-            }
-            let path = CStr::from_ptr(path)
-                .to_str()
-                .map_err(|_| VRFKIT_STATUS_INVALID_UTF8)?;
-            read(path)
-        })
-    }
+    let produce = || {
+        if path.is_null() {
+            return Err(VRFKIT_STATUS_NULL_POINTER);
+        }
+        // SAFETY: The caller keeps the string alive through the synchronous read.
+        let name = unsafe { CStr::from_ptr(path) };
+        read(name.to_str().map_err(|_| VRFKIT_STATUS_INVALID_UTF8)?)
+    };
+    // SAFETY: The slot contract is identical and produce cannot access it.
+    unsafe { output(out, produce) }
 }
 
+// SAFETY: The eight unmangled names below are reserved for this library.
+// The header and the dynamic symbol table are checked independently in CI.
+
+/// Return the revision of the C interface.
 #[unsafe(no_mangle)]
 pub extern "C" fn vrfkit_abi_version() -> u32 {
-    guarded(0, || 1)
+    guard(0, || VRFKIT_ABI_VERSION)
 }
 
+/// Borrow a static ASCII message for any status. Never free this pointer.
 #[unsafe(no_mangle)]
 pub extern "C" fn vrfkit_status_message(code: VrfkitStatus) -> *const c_char {
-    guarded(c"internal panic".as_ptr(), || {
-        match code {
+    guard(c"internal panic".as_ptr(), || {
+        let message = match code {
             VRFKIT_STATUS_OK => c"ok",
             VRFKIT_STATUS_NULL_POINTER => c"null pointer",
             VRFKIT_STATUS_INVALID_UTF8 => c"invalid UTF-8",
@@ -112,61 +128,69 @@ pub extern "C" fn vrfkit_status_message(code: VrfkitStatus) -> *const c_char {
             VRFKIT_STATUS_SERIALIZATION => c"serialization failed",
             VRFKIT_STATUS_INTERNAL_PANIC => c"internal panic",
             _ => c"unknown status",
-        }
-        .as_ptr()
+        };
+        message.as_ptr()
     })
 }
 
-/// Return the binding package version in UTF-8.
+/// Write the package version without a terminator.
+///
 /// # Safety
-/// Non-null out must be aligned, writable and exclusive for the call.
+/// A non-null output must be aligned, exclusive, writable and free of any
+/// outstanding allocation. On success, release the result with [vrfkit_buffer_free].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vrfkit_version(out: *mut VrfkitBuffer) -> VrfkitStatus {
-    // SAFETY: The caller supplies the output slot.
+    // SAFETY: The caller supplies a valid output slot or null.
     unsafe { output(out, || Ok(env!("CARGO_PKG_VERSION").as_bytes().to_vec())) }
 }
 
-/// Read metadata and count checkpoints without decoding replay data.
+/// Return metadata and a checkpoint count as UTF-8 JSON.
+///
 /// # Safety
-/// Non-null out must be aligned, writable and exclusive. A non-null path must
-/// be a valid, immutable, disjoint C string for the duration of the call.
+/// The output follows [vrfkit_version]. A non-null path must be readable
+/// through its NUL in one allocation of at most isize::MAX bytes. Keep it
+/// immutable and disjoint from the output until the call returns.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vrfkit_inspect_path(
     path_utf8: *const c_char,
     redact_identifiers: bool,
     out: *mut VrfkitBuffer,
 ) -> VrfkitStatus {
-    // SAFETY: The caller guarantees the path and output contracts.
-    unsafe { with_path(path_utf8, out, |p| replay::inspect(p, redact_identifiers)) }
+    let inspect = |path: &str| replay::inspect(path, redact_identifiers);
+    // SAFETY: The caller guarantees both path and slot requirements.
+    unsafe { path_output(path_utf8, out, inspect) }
 }
 
-/// Return a main-stream validation report. Check block_verdict on success.
+/// Return a report. Inspect its `block_verdict` to determine validation success.
+///
 /// # Safety
-/// Same pointer requirements as [vrfkit_inspect_path].
+/// The path and output must satisfy [vrfkit_inspect_path].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vrfkit_validate_path(
     path_utf8: *const c_char,
     out: *mut VrfkitBuffer,
 ) -> VrfkitStatus {
-    // SAFETY: The caller guarantees the path and output contracts.
-    unsafe { with_path(path_utf8, out, replay::validate) }
+    // SAFETY: The caller upholds the shared path and slot contract.
+    unsafe { path_output(path_utf8, out, replay::validate) }
 }
 
-/// Return a gameplay summary.
+/// Request the gameplay JSON projection.
+///
 /// # Safety
-/// Same pointer requirements as [vrfkit_inspect_path].
+/// The path and output must satisfy [vrfkit_inspect_path].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vrfkit_gameplay_path(
     path_utf8: *const c_char,
     out: *mut VrfkitBuffer,
 ) -> VrfkitStatus {
-    // SAFETY: The caller guarantees the path and output contracts.
-    unsafe { with_path(path_utf8, out, replay::gameplay) }
+    // SAFETY: Both pointers follow the same contract as the metadata call.
+    unsafe { path_output(path_utf8, out, replay::gameplay) }
 }
 
-/// Return a vrfview v1 bundle, optionally gzip compressed.
+/// Request a viewer bundle at 0 (all distinct timestamps) or 1..=1000 Hz.
+///
 /// # Safety
-/// Same pointer requirements as [vrfkit_inspect_path].
+/// The path and output must satisfy [vrfkit_inspect_path].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vrfkit_vrfview_path(
     path_utf8: *const c_char,
@@ -174,44 +198,61 @@ pub unsafe extern "C" fn vrfkit_vrfview_path(
     gzip: bool,
     out: *mut VrfkitBuffer,
 ) -> VrfkitStatus {
-    // SAFETY: The caller guarantees the path and output contracts.
-    unsafe { with_path(path_utf8, out, |p| replay::viewer(p, sample_hz, gzip)) }
+    let viewer = |path: &str| replay::viewer(path, sample_hz, gzip);
+    // SAFETY: Neither scalar option changes the path or slot preconditions.
+    unsafe { path_output(path_utf8, out, viewer) }
 }
 
-/// Release one output allocation. Null or empty buffers are ignored.
+/// Release an output by value. A null pointer or zero length is inert.
+///
 /// # Safety
-/// A nonempty buffer must be an unchanged, live output from this library.
-/// Release exactly once, with no concurrent or subsequent accesses.
+/// Otherwise supply a live, unchanged pair from this instance exactly once.
+/// No one may access the allocation during or after this call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vrfkit_buffer_free(buf: VrfkitBuffer) {
-    guarded((), || {
-        if !buf.ptr.is_null() && buf.len != 0 {
-            let slice = ptr::slice_from_raw_parts_mut(buf.ptr, buf.len);
-            // SAFETY: Reconstitute exactly the boxed slice transferred by output.
-            unsafe { drop(Box::from_raw(slice)) };
+    guard((), || {
+        if buf.ptr.is_null() || buf.len == 0 {
+            return;
         }
+        let allocation = ptr::slice_from_raw_parts_mut(buf.ptr, buf.len);
+        // SAFETY: The original pointer and length reconstruct the unique
+        // Box<[u8]> transferred by output, using the same allocator.
+        unsafe { drop(Box::from_raw(allocation)) };
     });
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
+fn validate_slot(path: &CStr, out: Option<&mut VrfkitBuffer>) -> VrfkitStatus {
+    let slot = out.map_or(ptr::null_mut(), ptr::from_mut);
+    // SAFETY: The path is a live, immutable C string. The slot is either
+    // null or an exclusive, disjoint reference for the duration of the call.
+    unsafe { vrfkit_validate_path(path.as_ptr(), slot) }
+}
 
-    #[test]
-    fn unwind_clears_output_and_never_drops_a_hostile_payload() {
-        struct Payload;
-        impl Drop for Payload {
-            fn drop(&mut self) {
-                panic!("secondary panic");
-            }
+#[test]
+fn a_panicking_reader_cannot_unwind_through_the_c_abi() {
+    struct PanicOnDrop;
+
+    impl Drop for PanicOnDrop {
+        fn drop(&mut self) {
+            panic!("unexpected payload drop");
         }
-        let mut out = VrfkitBuffer {
-            ptr: ptr::dangling_mut(),
-            len: 99,
-        };
-        // SAFETY: out is a live exclusive slot. Its previous fields are never read.
-        let status = unsafe { output(&mut out, || std::panic::panic_any(Payload)) };
-        assert_eq!(status, VRFKIT_STATUS_INTERNAL_PANIC);
-        assert!(out.ptr.is_null() && out.len == 0);
     }
+
+    // An uncaught unwind through this non-unwinding ABI aborts the test.
+    extern "C" fn probe(out: &mut VrfkitBuffer) -> VrfkitStatus {
+        // SAFETY: The literal stays live and separate from the exclusive slot.
+        unsafe {
+            path_output(c"test".as_ptr(), out, |_| {
+                std::panic::panic_any(PanicOnDrop)
+            })
+        }
+    }
+
+    let mut out = VrfkitBuffer {
+        ptr: ptr::dangling_mut(),
+        len: 1,
+    };
+    assert_eq!(probe(&mut out), VRFKIT_STATUS_INTERNAL_PANIC);
+    assert!(out.ptr.is_null() && out.len == 0);
 }

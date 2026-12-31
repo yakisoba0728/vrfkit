@@ -1,44 +1,31 @@
-//! Complete MulticastHitImpact calls. The underlying windows use
-//! [`crate::hit_result::Kind::Melee`].
+#![forbid(unsafe_code)]
 
 pub use crate::hit_result::{Error, HitResult};
-use crate::{hit_result::Kind, wire};
-use vrf_bitio::BitReader;
+use crate::{hit_result::Kind, strict};
+use vrf_base::Cursor;
 
-#[cfg(test)]
-mod tests;
-
-/// One complete melee impact call. An impact alone establishes no damage.
-#[derive(Debug, Clone, PartialEq)]
-#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq)]
 pub struct MeleeImpact {
     pub hit: HitResult,
-    /// The measured wire sends true explicitly and otherwise omits the field.
     pub was_backstab: Option<bool>,
 }
 
-/// Decode just the `HitResult` parameter, including the exact storage length
-/// and zero padding above the final bit.
 pub fn decode(raw: &[u8], bits: u32) -> Result<HitResult, Error> {
     Kind::Melee.decode(raw, bits)
 }
 
-/// Check the whole RPC from its clear checksum flag through the zero handle.
-/// The optional backstab bit must come from this exact call.
-pub fn decode_rpc(mut r: BitReader<'_>) -> Result<MeleeImpact, Error> {
+pub fn decode_rpc(mut r: Cursor<'_>) -> Result<MeleeImpact, Error> {
     if r.read_bit()? {
         return Err(Error::Framing);
     }
     let hit = Kind::Melee.argument(&mut r, 0)?;
-    let was_backstab = if r.bits_remaining() == 8 {
-        None
-    } else {
-        if wire::short_field_width(&mut r, 1) != Some(1) || !r.read_bit()? {
-            return Err(Error::Framing);
-        }
-        Some(true)
+    let was_backstab = match r.remaining() {
+        8 => None,
+        _ if strict::short(&mut r, 1) == Some(1) && r.read_bit()? => Some(true),
+        _ => return Err(Error::Framing),
     };
-    if r.read_u8()? != 0 || !r.at_end() {
+    strict::small(&mut r, 0, Error::Framing)?;
+    if !r.at_end() {
         return Err(Error::Framing);
     }
     Ok(MeleeImpact { hit, was_backstab })

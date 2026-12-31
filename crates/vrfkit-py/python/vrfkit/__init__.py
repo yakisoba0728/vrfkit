@@ -1,8 +1,9 @@
-# SPDX-License-Identifier: Apache-2.0
-"""In-process replay decoding with redacted defaults."""
+"""Read and stream redacted replay evidence using the native vrfkit engine."""
 
-import json as _json
-import os as _os
+import json
+import os
+from dataclasses import dataclass
+from typing import Literal, TypeAlias
 
 from . import _native
 from ._native import (
@@ -32,125 +33,220 @@ __all__ = [
     "to_vrfview_bytes",
     "validate",
     "version",
+    "ActorReference",
+    "RoundPhase",
+    "GameplayEvent",
+    "EventCounts",
+    "stream_gameplay",
 ]
 
-MAX_INPUT_BYTES = _native.MAX_INPUT_BYTES
 __version__ = _native.VERSION.replace("-alpha.", "a")
+MAX_INPUT_BYTES = _native.MAX_INPUT_BYTES
+
+GameplayKind: TypeAlias = Literal[
+    "round_started",
+    "character_death",
+    "spike_planted",
+    "spike_defused",
+    "spike_exploded",
+    "character_ultimate_used",
+    "switch_teams",
+    "round_phase_observed",
+]
+
+
+@dataclass(frozen=True, slots=True)
+class ActorReference:
+    """Replay-local actor NetGUID. Zero denotes a null reference."""
+
+    net_guid: int
+
+    @property
+    def status(self) -> Literal["null", "unresolved"]:
+        return "null" if self.net_guid == 0 else "unresolved"
+
+
+@dataclass(frozen=True, slots=True)
+class RoundPhase:
+    """Original phase byte, including observations with unknown meaning."""
+
+    wire_value: int
+
+    @property
+    def kind(self) -> Literal[
+        "reset", "round_start", "buy_phase_end", "unnamed_post_round", "side_switch", "unknown"
+    ]:
+        match self.wire_value:
+            case 2:
+                return "reset"
+            case 3:
+                return "round_start"
+            case 4:
+                return "buy_phase_end"
+            case 5:
+                return "unnamed_post_round"
+            case 6:
+                return "side_switch"
+            case _:
+                return "unknown"
+
+
+@dataclass(frozen=True, slots=True, weakref_slot=True)
+class GameplayEvent:
+    """One provisional observation in source order."""
+
+    ordinal: int
+    time_ms: int
+    kind: GameplayKind
+    round_number: int | None = None
+    killer: ActorReference | None = None
+    victim: ActorReference | None = None
+    character: ActorReference | None = None
+    completed_round: int | None = None
+    phase: RoundPhase | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class EventCounts:
+    """Unknown phases are emitted. Unknown native groups are counted separately."""
+
+    emitted: int = 0
+    round_started: int = 0
+    character_death: int = 0
+    spike_planted: int = 0
+    spike_defused: int = 0
+    spike_exploded: int = 0
+    character_ultimate_used: int = 0
+    switch_teams: int = 0
+    round_phase_observed: int = 0
+    unknown_events: int = 0
+    unknown_phases: int = 0
 
 
 def version():
-    """Return the Python distribution version."""
+    """Return the installed distribution's version in Python notation."""
     return __version__
 
 
 def abi_info():
-    """Return a fresh description of this binding and the linked reader."""
-    return {
-        "binding_api": _native.BINDING_API,
-        "version": version(),
-        "python_abi": "cp311-abi3",
-        "vrfview_version": 1,
-        "gameplay_version": 1,
-        "capabilities": ("vrfview", "gzip", "gameplay", "inspect", "validate"),
-        "supported_builds": _native.supported_builds(),
-        "max_input_bytes": MAX_INPUT_BYTES,
-    }
+    """Describe the wheel ABI and linked decoder."""
+    pending = () if _native.GAMEPLAY_AVAILABLE else ("gameplay",)
+    if not _native.VIEWER_AVAILABLE:
+        pending += ("vrfview", "gzip")
+    return dict(
+        binding_api=_native.BINDING_API,
+        version=__version__,
+        python_abi="cp311-abi3",
+        gameplay_version=1,
+        vrfview_version=1,
+        capabilities=("vrfview", "gzip", "gameplay", "inspect", "validate", "stream_gameplay"),
+        pending=pending,
+        supported_builds=_native.supported_builds(),
+        max_input_bytes=MAX_INPUT_BYTES,
+    )
 
 
-def _parse(text):
-    try:
-        return _json.loads(text)
-    except ValueError:
-        # JSONDecodeError retains its input document.
-        pass
-    raise VrfDecodeError("invalid replay document")
-
-
-def _boolean(value):
-    if type(value) is not bool:
-        raise VrfInputError("expected a boolean option")
-
-
-def _source(source, limit):
-    if type(limit) is not int or not 0 < limit <= MAX_INPUT_BYTES:
+def _input(source, budget):
+    if type(budget) is not int or not 1 <= budget <= MAX_INPUT_BYTES:
         raise VrfInputError("invalid max_input_bytes")
     if type(source) is bytes:
-        # Rust checks the true length while borrowing the immutable buffer.
         return source
-    if issubclass(type(source), (bytes, bytearray, memoryview)):
+    if issubclass(type(source), (bytearray, memoryview, bytes)):
         try:
-            with memoryview(source) as view:
-                if view.nbytes > limit:
+            with memoryview(source) as buffer:
+                if buffer.nbytes > budget:
                     raise VrfLimitError("replay processing limit exceeded")
-                return view.tobytes()
-        except (BufferError, ValueError, TypeError):
+                return buffer.tobytes(order="C")
+        except (TypeError, BufferError, ValueError):
             pass
         raise VrfInputError("invalid input buffer")
+
+    # Never chain a path protocol exception. Its message may contain the path.
     try:
-        path = _os.fspath(source)
-        if isinstance(path, bytes):
-            path = _os.fsdecode(path)
-        path = str.__str__(path)
+        path = str.__str__(os.fsdecode(os.fspath(source)))
         if path and "\x00" not in path:
             return path
     except MemoryError:
         raise
-    except Exception:  # noqa: BLE001, S110
-        # Discard protocol errors before raising, including their context.
+    except Exception:
         pass
     raise VrfInputError("expected replay bytes or a file path")
 
 
-def to_vrfview_bytes(
-    source, *, sample_hz=12, gzip=False, max_input_bytes=MAX_INPUT_BYTES
-):
-    """Return a redacted vrfview v1 document ending in LF, optionally gzipped."""
-    if type(sample_hz) is not int or not 0 <= sample_hz <= 1000:
-        raise VrfInputError("sample_hz must be an integer from 0 through 1000")
-    _boolean(gzip)
-    return _native.to_vrfview_bytes(
-        _source(source, max_input_bytes), max_input_bytes, sample_hz, gzip
-    )
+def _flag(option):
+    if type(option) is not bool:
+        raise VrfInputError("expected a boolean option")
+    return option
 
 
-def gameplay_json(source, *, redact_identifiers=True, max_input_bytes=MAX_INPUT_BYTES):
-    """Return CLI gameplay v1 JSON. Both modes omit account and session IDs."""
-    _boolean(redact_identifiers)
-    return _native.gameplay_json(_source(source, max_input_bytes), max_input_bytes)
-
-
-def gameplay(source, *, redact_identifiers=True, max_input_bytes=MAX_INPUT_BYTES):
-    """Parse the gameplay v1 report into a dictionary."""
-    return _parse(
-        gameplay_json(
-            source,
-            redact_identifiers=redact_identifiers,
-            max_input_bytes=max_input_bytes,
-        )
-    )
+def _document(text):
+    try:
+        return json.loads(text)
+    except ValueError:
+        # JSONDecodeError retains the entire document.
+        pass
+    raise VrfDecodeError("invalid replay document")
 
 
 def inspect_json(source, *, redact_identifiers=True, max_input_bytes=MAX_INPUT_BYTES):
-    """Read allowlisted metadata and count chunks without decoding payloads."""
-    _boolean(redact_identifiers)
-    return _native.inspect_json(
-        _source(source, max_input_bytes), max_input_bytes, redact_identifiers
-    )
+    """Read metadata and chunk extents. Private mode can reveal identifiers."""
+    redact = _flag(redact_identifiers)
+    data = _input(source, max_input_bytes)
+    return _native.inspect_json(data, max_input_bytes, redact)
 
 
 def inspect(source, *, redact_identifiers=True, max_input_bytes=MAX_INPUT_BYTES):
-    """Parse the metadata report into a dictionary."""
-    return _parse(
-        inspect_json(
-            source,
-            redact_identifiers=redact_identifiers,
-            max_input_bytes=max_input_bytes,
-        )
-    )
+    """Return the inspection document as a dictionary."""
+    text = inspect_json(source, redact_identifiers=redact_identifiers, max_input_bytes=max_input_bytes)
+    return _document(text)
 
 
 def validate(source, *, max_input_bytes=MAX_INPUT_BYTES):
-    """Return the CLI block verdict, exit code and main-stream counts."""
-    return _parse(
-        _native.validate_json(_source(source, max_input_bytes), max_input_bytes)
+    """Return the main-stream verdict, exit code and block counts."""
+    data = _input(source, max_input_bytes)
+    return _document(_native.validate_json(data, max_input_bytes))
+
+
+def gameplay_json(source, *, redact_identifiers=True, max_input_bytes=MAX_INPUT_BYTES):
+    """Read gameplay v1 JSON. Both modes omit direct account identifiers."""
+    _flag(redact_identifiers)
+    return _native.gameplay_json(_input(source, max_input_bytes), max_input_bytes)
+
+
+def gameplay(source, *, redact_identifiers=True, max_input_bytes=MAX_INPUT_BYTES):
+    """Return the finalized gameplay report as a dictionary."""
+    text = gameplay_json(source, redact_identifiers=redact_identifiers, max_input_bytes=max_input_bytes)
+    return _document(text)
+
+
+def _event(ordinal, time_ms, kind, number, killer, victim, character, completed, phase):
+    return GameplayEvent(
+        ordinal, time_ms, kind,
+        round_number=number,
+        killer=ActorReference(killer) if killer is not None else None,
+        victim=ActorReference(victim) if victim is not None else None,
+        character=ActorReference(character) if character is not None else None,
+        completed_round=completed,
+        phase=RoundPhase(phase) if phase is not None else None,
     )
+
+
+def stream_gameplay(source, on_event, *, max_input_bytes=MAX_INPUT_BYTES):
+    """Call on_event synchronously in source order. Return None from the callback.
+
+    Raising stops decoding immediately. Treat all events as provisional until
+    this function returns an EventCounts instance.
+    """
+    if not callable(on_event):
+        raise VrfInputError("on_event must be callable")
+    data = _input(source, max_input_bytes)
+    return EventCounts(*_native.stream_gameplay(data, max_input_bytes, on_event, _event))
+
+
+def to_vrfview_bytes(source, *, sample_hz=12, gzip=False, max_input_bytes=MAX_INPUT_BYTES):
+    """Return LF-terminated native viewer JSON, optionally as one gzip member."""
+    if type(sample_hz) is not int or not 0 <= sample_hz <= 1000:
+        raise VrfInputError("sample_hz must be an integer from 0 through 1000")
+    compress = _flag(gzip)
+    data = _input(source, max_input_bytes)
+    return _native.to_vrfview_bytes(data, max_input_bytes, sample_hz, compress)

@@ -1,0 +1,29 @@
+[package]
+name = "vrf-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Streaming replay engine, visitor/sink orchestration, checkpoints, and validation verdict"
+
+[lints]
+workspace = true
+
+[features]
+default = []
+native = []
+browser = []
+
+[dependencies]
+vrf-base = { workspace = true }
+vrf-data = { workspace = true }
+vrf-container = { workspace = true, features = ["oodle"] }
+vrf-records = { workspace = true }
+vrf-net = { workspace = true }
+vrf-decode = { workspace = true }
+smallvec = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+vrf-testkit = { workspace = true }

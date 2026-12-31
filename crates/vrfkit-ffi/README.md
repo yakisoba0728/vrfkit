@@ -1,95 +1,105 @@
-# vrfkit C ABI v1
+# vrfkit C ABI 1
 
-Build this standalone workspace from the repository root with Rust 1.86 or later.
+This standalone Rust package builds a shared library, a static library and an
+rlib. The C11 and C++17 declarations are in [vrfkit.h](include/vrfkit.h).
+The binding selects only the facade's `vrfview-gzip` feature. It has no
+Arrow, Parquet or Zstd dependency.
+
+## Build and link
+
+Run from the repository root with Rust 1.86.0.
 
 ```sh
-cargo build --locked --release --manifest-path crates/vrfkit-ffi/Cargo.toml
+cargo +1.86.0 build --manifest-path crates/vrfkit-ffi/Cargo.toml --release --locked
 ```
 
-Use [include/vrfkit.h](include/vrfkit.h) and link against `vrfkit_ffi`. Cargo
-writes the shared, static and Rust libraries in `crates/vrfkit-ffi/target/release`
-unless `CARGO_TARGET_DIR` overrides the target directory. Integrators using
-a parent workspace with a `crates/*` member glob must exclude
-`crates/vrfkit-ffi` from that workspace.
+Find the libraries in `crates/vrfkit-ffi/target/release` or
+`$CARGO_TARGET_DIR/release` when overridden. On Linux, link the shared
+library with `-lvrfkit_ffi` or name `libvrfkit_ffi.a` explicitly for static
+linkage. On MSVC, use `vrfkit_ffi.dll.lib` with `vrfkit_ffi.dll` for dynamic
+linkage or `vrfkit_ffi.lib` for static linkage. Static callers must also link
+the native libraries reported for their target, in the order printed.
 
-## Calling from native code
+```sh
+cargo +1.86.0 rustc --manifest-path crates/vrfkit-ffi/Cargo.toml --release --locked --lib -- --print=native-static-libs
+```
+
+Include the repository [license](../../LICENSE) and [notices](../../NOTICE.md)
+when distributing the library.
+
+## Inspect a replay
+
+This client requests a redacted report and writes its exact byte range.
 
 ```c
 #include "vrfkit.h"
 #include <stdio.h>
 
-int inspect(const char *path) {
-    if (vrfkit_abi_version() != VRFKIT_ABI_VERSION) return 1;
-    VrfkitBuffer buf;
-    VrfkitStatus status = vrfkit_inspect_path(path, true, &buf);
-    if (status != VRFKIT_STATUS_OK) {
-        fprintf(stderr, "%s\n", vrfkit_status_message(status));
+int main(int argc, char **argv) {
+    if (argc != 2 || vrfkit_abi_version() != VRFKIT_ABI_VERSION) return 2;
+    VrfkitBuffer out;
+    VrfkitStatus code = vrfkit_inspect_path(argv[1], true, &out);
+    if (code != VRFKIT_STATUS_OK) {
+        fprintf(stderr, "%s\n", vrfkit_status_message(code));
         return 1;
     }
-    size_t written = fwrite(buf.ptr, 1, buf.len, stdout);
-    vrfkit_buffer_free(buf);
-    return written == buf.len ? 0 : 1;
+    int failed = fwrite(out.ptr, 1, out.len, stdout) != out.len;
+    vrfkit_buffer_free(out);
+    return failed;
 }
 ```
 
-Use the C calling convention, unsigned 32-bit status values, one-byte
-booleans on common platforms, and a native pointer followed by a native
-`size_t`. Pass the buffer by value to free. Copy the bytes before releasing
-if the host needs them later. Never treat an output as a C string. Status
-messages are static ASCII strings owned by the library. No error details,
-input paths or panic payloads are returned.
+Pass an immutable, NUL-terminated UTF-8 path and a separate, aligned,
+exclusive output slot. Keep the file stable during the call. The slot can
+be uninitialized. Release any previous allocation before reuse. A failed
+call clears a valid slot to `{NULL, 0}`.
 
-All calls are synchronous. Rust unwinding panics during report generation
-produce `VRFKIT_STATUS_INTERNAL_PANIC` and an empty buffer. Keep panic unwinding
-enabled. The library leaves Rust's panic hook unchanged, so a hook may log to
-stderr before a panic is caught. Invalid pointers, aborts, stack exhaustion
-and allocator aborts cannot be recovered through this API.
+Read exactly `len` bytes. Results have no added terminator. Return the
+unchanged pair **by value, once**, to the same library instance with
+`vrfkit_buffer_free(out)`. A null pointer or zero length is inert. Copy the
+bytes before release if you need to retain them. The caller's stale copy
+must never be freed again. Status messages are borrowed NUL-terminated ASCII
+strings and remain valid until the library unloads.
 
-## Outputs
+## Reports and errors
 
-`vrfkit_version` returns the UTF-8 package version. The following compact
-UTF-8 JSON reports have `schema_version` 1. They are projections of the
-public Rust reader APIs. Ignore unknown fields and use keys independently
-of their order.
+The version call returns the UTF-8 package version. Inspection, validation
+and gameplay use compact UTF-8 JSON with `schema_version` 1 and no trailing LF.
 
-* **Inspect** uses `CheckpointReader::open` to read metadata and index
-  checkpoint headers. It returns `checkpoint_count`, `replay_info` (duration
-  in `length_in_ms`, compression, encryption, friendly name and timestamp
-  ticks), and `header` (network and replay versions). Redaction sets
-  `friendly_name`, `timestamp_ticks` and `replay_version.branch` to null.
-  Session IDs and encryption keys are always omitted.
-* **Validate** uses `ReplayReader::read_path`. Check `block_verdict` even on
-  success. Only `passed` indicates successful block validation. Other values
-  are `failed`, `no_content_blocks` and `unknown`. The report counts frames,
-  packets, replay data chunks, events, unknown chunks, skipped checkpoints,
-  partial rows and decode errors. Checkpoint payloads are skipped.
-* **Gameplay** uses `gameplay::read_path`. It includes `block_verdict`,
-  `players`, played `rounds`, `deaths`, and counts of `awarded_rounds` and
-  `unknown_events`. Deaths reference players through replay-local numeric
-  `player_state` values in `killer` and `victim`. Unresolved references,
-  unknown teams and missing round observations can be null. Times are in
-  milliseconds.
+- Inspection indexes checkpoint headers and returns `checkpoint_count`,
+  `replay_info` and `header`. Redaction replaces `friendly_name`,
+  `timestamp_ticks` and `header.replay_version.branch` with JSON null.
+  Encryption keys and session identifiers are always omitted.
+- Validation covers the main stream and skips checkpoint bodies. Status 0
+  means a report was produced. Only `block_verdict` equal to `passed`
+  indicates successful validation. Treat `failed`, `no_content_blocks`
+  and unrecognized verdicts as unsuccessful. The report includes frame,
+  packet, chunk, decode-error and partial-row counts.
+- Gameplay reports `block_verdict`, `players`, `rounds`, `deaths`, `awarded_rounds`
+  and `unknown_events`. Players and deaths use replay-local player state
+  references. Unresolved references and unavailable round results are null.
+- Viewer output is a redacted vrfview v1 bundle. Plain JSON has no trailing
+  LF. The deterministic gzip member includes one LF. Pass 12 for the default
+  sample rate or 0 to keep all distinct timestamps. Rates above 1000 return
+  `VRFKIT_STATUS_INVALID_RATE` before the file is opened.
 
-**Vrfview** returns the exact bytes of `Bundle::write_json` or
-`Bundle::write_gzip`. Use a binary-safe host buffer. The compressed stream
-includes a newline after the JSON document. Sampling at zero retains every
-distinct timestamp. Movement and events can still be recognizable.
+The C boundary converts Rust unwinds to status 7. It reclaims ordinary
+string panic payloads and deliberately retains other payloads whose
+destructors could panic. The process panic hook may run before recovery.
+Keep unwinding enabled. Invalid pointers, allocator aborts and process
+aborts are outside this recovery mechanism.
 
-## Verification
-
-From this crate directory on Linux, run the Rust tests and C smoke test.
+## Verify
 
 ```sh
-cargo test --locked
-cargo build --locked
-lib="${CARGO_TARGET_DIR:-$PWD/target}/debug"
-cc -std=c11 -Wall -Wextra -Werror -Iinclude tests/c_smoke.c \
-   -L"$lib" -Wl,-rpath,"$lib" -lvrfkit_ffi -o "$lib/c_smoke"
-"$lib/c_smoke"
+cargo +1.86.0 test --manifest-path crates/vrfkit-ffi/Cargo.toml --locked
+python3 -B -S -W error -m dev.ci.bindings ffi
 ```
 
-For an opt-in parity check, set `VRFKIT_FFI_REPLAY` to a single small replay
-with a supported roster and movement, then run
-`cargo test --locked --test abi real_replay -- --ignored`. The test compares
-both vrfview encodings byte for byte and checks summary fields without
-printing replay content.
+The Rust tests exercise report projections and unwinding. The second command
+checks the dependency graph, header and eight shared exports, then builds and
+runs [one client](tests/c_smoke.c) as C11 with both link modes and as C++17
+with dynamic linkage. It generates its own synthetic input in the build
+directory. To exercise successful viewer conversion, run each client again
+with a replay containing an identified player and movement as its sole
+argument. On Windows run from an MSVC developer shell.

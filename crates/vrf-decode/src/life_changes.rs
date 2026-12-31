@@ -1,46 +1,33 @@
-//! Complete section arrays in damage, healing, decay and life updates.
-//!
-//! Select the parent from the live declaration and verified function
-//! before decoding. A missing array has no window. Neither the parent
-//! amount nor its sign can be derived from a sum of section deltas.
+#![forbid(unsafe_code)]
 
-use crate::wire;
-use vrf_bitio::{BitError, BitReader};
+//! Life section changes share their four-member envelope with temporary
+//! death and downed notifications. The latter narrow the allowed handles,
+//! reference widths and value ranges.
 
-#[cfg(test)]
-mod tests;
+use crate::strict;
+use vrf_base::{Cursor, Fault};
 
-/// Physical member positions in one validated parameter group.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
 pub enum Layout {
-    /// MulticastSectionLifeChange.LifeChangeEvents at handle 0.
-    Section,
-    /// LifeChangeBySection on heal or overheal decay at handle 1.
-    BySection,
-    /// LifeChangeEvents on a damage notification at handle 9.
-    Damage,
-    /// DamageIconOverride shifts LifeChangeEvents to handle 10.
-    DamageWithIcon,
+    Section = 0,
+    BySection = 1,
+    Damage = 9,
+    DamageWithIcon = 10,
 }
 
-/// One transmitted section update, in array order.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Change {
-    /// ChangedComponent. Zero is an explicit null.
     pub component_net_guid: u32,
     pub life_result: f32,
-    /// Keep the signed value sent by the server.
     pub delta_life: f32,
     pub alive_after_change: bool,
 }
 
-/// A failure rejects the whole array, including any intact prefix.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[non_exhaustive]
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum Error {
     #[error(transparent)]
-    Bits(#[from] BitError),
+    Bits(#[from] Fault),
     #[error("invalid life-change window or unconsumed bits")]
     Window,
     #[error("unexpected life-change count, index, handle, width or terminator")]
@@ -50,61 +37,52 @@ pub enum Error {
 }
 
 impl Layout {
-    /// Zero-based handle of the parent parameter.
-    #[must_use]
     pub const fn parent(self) -> u8 {
-        match self {
-            Self::Section => 0,
-            Self::BySection => 1,
-            Self::Damage => 9,
-            Self::DamageWithIcon => 10,
-        }
+        self as u8
     }
 
-    /// Decode exactly one present parameter. The caller checks the
-    /// function, branch, member declarations and source component.
     pub fn decode(self, raw: &[u8], bits: u32) -> Result<Vec<Change>, Error> {
-        wire::small_array(raw, bits, 1..=4, Error::Layout, Error::Window, |r, _, _| {
-            read_change(r, self.parent(), reference, Error::Layout, Error::Value)
+        let r = strict::window(raw, bits, Error::Window)?;
+        strict::array(r, 1..=4, Error::Layout, Error::Window, |r, _, _| {
+            read_change(r, self.parent(), false, Error::Layout, Error::Value)
         })
     }
 }
 
-fn reference(r: &mut BitReader<'_>) -> Result<u32, Error> {
-    let width = match r.read_u8()? {
-        b @ (16 | 32 | 48 | 64 | 80) => u64::from(b >> 1),
-        _ => return Err(Error::Layout),
-    };
-    wire::exact_packed(r.sub_reader(width)?, Error::Value)
-}
-
-// The temporary-death broadcasts use different positions and stricter
-// reference and value constraints, with the same four member encodings.
-pub(crate) fn read_change<E: Clone + From<BitError>>(
-    r: &mut BitReader<'_>,
+pub(crate) fn read_change<E: From<Fault> + Clone>(
+    r: &mut Cursor<'_>,
     parent: u8,
-    reference: impl FnOnce(&mut BitReader<'_>) -> Result<u32, E>,
+    notification: bool,
     layout: E,
     value: E,
 ) -> Result<Change, E> {
-    wire::expect_small(r, parent + 2, layout.clone())?;
-    let component_net_guid = reference(r)?;
-    let mut number = |slot| {
-        wire::expect_small(r, slot, layout.clone())?;
-        wire::expect_small(r, 32, layout.clone())?;
-        let v = r.read_f32()?;
-        v.is_finite().then_some(v).ok_or_else(|| value.clone())
-    };
-    let life_result = number(parent + 3)?;
-    let delta_life = number(parent + 4)?;
-    wire::expect_small(r, parent + 5, layout.clone())?;
-    wire::expect_small(r, 1, layout.clone())?;
+    let parent = u32::from(parent);
+    strict::small(r, parent + 2, layout.clone())?;
+    let width = r.read_u8()?;
+    if !matches!(width, 16 | 32 | 48 | 64 | 80) || (notification && !matches!(width, 32 | 48)) {
+        return Err(layout);
+    }
+    let component_net_guid = strict::exact(r.sub_reader(u64::from(width / 2))?, value.clone())?;
+    if notification && component_net_guid & 1 != 0 {
+        return Err(value);
+    }
+    let mut fields = [0.; 2];
+    for (offset, slot) in fields.iter_mut().enumerate() {
+        strict::small(r, parent + 3 + offset as u32, layout.clone())?;
+        strict::small(r, 32, layout.clone())?;
+        *slot = r.read_f32()?;
+        if !slot.is_finite() {
+            return Err(value);
+        }
+    }
+    strict::small(r, parent + 5, layout.clone())?;
+    strict::small(r, 1, layout.clone())?;
     let alive_after_change = r.read_bit()?;
-    wire::expect_small(r, 0, layout)?;
+    strict::small(r, 0, layout)?;
     Ok(Change {
         component_net_guid,
-        life_result,
-        delta_life,
+        life_result: fields[0],
+        delta_life: fields[1],
         alive_after_change,
     })
 }

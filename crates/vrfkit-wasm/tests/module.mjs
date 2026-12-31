@@ -1,93 +1,108 @@
-// Run on the final bytes after wasm-bindgen and Binaryen. No WASI prelude,
-// shims, polyfills or filesystem functions are supplied to the instance.
+// Inspect the optimized on-disk artifact, including its declared memory.
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { readFileSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { readFileSync, readdirSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { checkPolicy } from './validate.mjs'
 
-const dir = resolve(process.argv[2])
-const read = name => readFileSync(join(dir, name))
-const manifest = JSON.parse(read('build.json'))
-const policy = JSON.parse(read('browser-policy.json'))
-assert.equal(manifest.abi, 1)
-assert.equal(manifest.memoryMaxPages, 4096)
-assert.equal(policy.vrfkitVersion, manifest.version)
-assert.equal(policy.schema, manifest.policyVersion)
-assert.equal(policy.builds.length, 29)
-assert.equal(policy.notes.length, 3)
-assert.equal(policy.projection, 'native')
-for (const [name, { bytes, sha256 }] of Object.entries(manifest.files)) {
-  const content = read(name)
-  assert.equal(content.length, bytes)
-  assert.equal(createHash('sha256').update(content).digest('hex'), sha256)
-  const data = content.toString('latin1')
-  assert(!/\/(?:home|Users|private|tmp|var\/tmp)\/|[A-Za-z]:[\\/]Users[\\/]/.test(data))
-  assert(!/VRFKIT_PRIVATE_CANARY|[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}/i.test(data))
-}
-
-const bytes = read('vrfkit_wasm_bg.wasm')
-const mod = await WebAssembly.compile(bytes)
-const imports = WebAssembly.Module.imports(mod)
-const expected = [
-  '__wbg___wbindgen_boolean_get', '__wbg___wbindgen_is_undefined', '__wbg___wbindgen_is_function',
-  '__wbg___wbindgen_jsval_eq', '__wbg___wbindgen_memory', '__wbg___wbindgen_number_get',
-  '__wbg___wbindgen_throw', '__wbg_buffer', '__wbg_buffer', '__wbg_byteLength',
-  '__wbg_byteOffset', '__wbg_call', '__wbg_call', '__wbg_instanceof_ArrayBuffer',
-  '__wbg_instanceof_Uint8Array', '__wbg_length', '__wbg_new_with_length',
-  '__wbg_prototypesetcall', '__wbg_resizable', '__wbg_set', '__wbg_subarray',
-  '__wbindgen_cast', '__wbindgen_init_externref_table'
+const root = resolve(process.argv[2])
+const read = file => readFileSync(resolve(root, file))
+const json = file => JSON.parse(read(file))
+const pkg = json('package.json')
+const build = json('build.json')
+const policy = json('browser-policy.json')
+assert(pkg.name === '@vrfkit/browser' && pkg.private === true && pkg.type === 'module' && !pkg.scripts)
+assert(pkg.version === build.version && pkg.version === policy.vrfkitVersion)
+assert(build.abi === 1 && build.memoryMaxPages === 4096 && policy.abi === 1)
+assert(build.policyVersion === 1 && policy.schema === 1 && policy.projection === 'native')
+assert(policy.builds.length === 29 && policy.notes.length === 3 && policy.maps.length === 14)
+assert(policy.agents.length === 30 && policy.weapons.length === 38 && policy.armor.length === 3)
+assert(policy.limits.memoryMaxPages === 4096 && policy.limits.memorySoftPages === 3840)
+assert(build.wasmBindgen === '0.2.126' && build.wasmBindgenCli === build.wasmBindgen && build.binaryen === '123')
+checkPolicy(policy)
+const files = [
+  'vrfkit_wasm.js', 'vrfkit_wasm.d.ts', 'vrfkit_wasm_bg.wasm', 'vrfkit_wasm_bg.wasm.d.ts',
+  'browser-policy.json', 'package.json', 'THIRD-PARTY-NOTICES.md', 'NOTICE.md', 'LICENSE',
+  'vendor/oozextract/LICENSE'
 ]
-assert.deepEqual(imports.map(({ module, kind, name }) => {
-  assert.equal(module, './vrfkit_wasm_bg.js')
-  assert.equal(kind, 'function')
-  return name.replace(/_[a-f0-9]{16}$/, '')
-}).sort(), expected.sort())
-assert.deepEqual(WebAssembly.Module.exports(mod)
-  .filter(e => e.kind === 'memory').map(e => e.name), ['memory'])
-assert.equal(WebAssembly.Module.customSections(mod, 'name').length, 0)
-assert.equal(WebAssembly.Module.customSections(mod, 'producers').length, 0)
-
-let pos = 8
-function unsigned() {
-  let value = 0
-  for (let i = 0; i < 5; i++) {
-    assert(pos < bytes.length)
-    const byte = bytes[pos++]
-    value += (byte & 0x7f) * 2 ** (7 * i)
-    if (byte < 128) return value
+assert.deepEqual(Object.keys(build.files).sort(), files.sort())
+assert.deepEqual(readdirSync(root, { recursive: true }).map(s => s.replaceAll('\\', '/')).sort(),
+  [...files, 'vendor', 'vendor/oozextract', 'build.json'].sort())
+for (const file of files) {
+  const contents = read(file)
+  assert.equal(build.files[file].bytes, contents.length)
+  assert.equal(build.files[file].sha256, createHash('sha256').update(contents).digest('hex'))
+  let raw = contents.toString('latin1')
+  // The facade links ContainerError::MissingLocalReplayVersion. Pin the
+  // entire public format diagnostic, never allow arbitrary GUIDs in it.
+  if (file === 'vrfkit_wasm_bg.wasm') {
+    raw = raw.replace(/missing LocalFileReplay custom version \(GUID [A-F0-9-]{36}\)/, message => {
+      assert.equal(createHash('sha256').update(message).digest('hex'),
+        '6524b2b246e829fbee4d79a9a454c5cf4ba9c9de6cb520451186a2855d1c7470')
+      return ''
+    })
   }
-  throw new Error('Invalid u32')
+  assert(!/\/(?:Users|home|private|tmp|var\/tmp)\/|[A-Z]:[\\/]Users[\\/]/i.test(raw))
+  assert(!/VRFKIT_PRIVATE_CANARY|[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}/i.test(raw))
 }
 
+const wasm = read('vrfkit_wasm_bg.wasm')
+const compiled = await WebAssembly.compile(wasm)
+const names = WebAssembly.Module.imports(compiled).map(entry => {
+  assert.equal(entry.module, './vrfkit_wasm_bg.js')
+  assert.equal(entry.kind, 'function')
+  return entry.name.replace(/_[a-f0-9]{16}$/, '')
+})
+const required = [
+  ...'is_function is_undefined boolean_get number_get jsval_eq memory throw'.split(' ')
+    .map(s => '__wbg___wbindgen_' + s),
+  ...'buffer buffer byteLength byteOffset call call instanceof_ArrayBuffer instanceof_Uint8Array length prototypesetcall resizable'
+    .split(' ').map(s => '__wbg_' + s),
+  '__wbg_new_with_length', '__wbg_set', '__wbg_subarray',
+  '__wbindgen_init_externref_table', '__wbindgen_cast'
+]
+assert.deepEqual(names.sort(), required.sort())
+for (const name of ['name', 'producers']) assert.equal(WebAssembly.Module.customSections(compiled, name).length, 0)
+const memories = WebAssembly.Module.exports(compiled).filter(x => x.kind === 'memory')
+assert.deepEqual(memories.map(x => x.name), ['memory'])
+
+let at = 8
+function u32() {
+  let n = 0
+  for (let shift = 0; shift <= 28; shift += 7) {
+    assert(at < wasm.length)
+    const octet = wasm[at++]
+    n += (octet & 127) * 2 ** shift
+    if (octet < 128) return n
+  }
+  assert.fail('Invalid section length')
+}
 let minimum
-while (pos < bytes.length) {
-  const section = bytes[pos++]
-  const length = unsigned()
-  const end = pos + length
-  assert(end <= bytes.length)
-  if (section === 5) {
+while (at < wasm.length) {
+  const id = wasm[at++]
+  const end = u32() + at
+  assert(end <= wasm.length)
+  if (id === 5) {
     assert.equal(minimum, undefined)
-    assert.equal(unsigned(), 1)
-    // The maximum is present. Shared, memory64 and custom page flags are absent.
-    assert.equal(unsigned(), 1)
-    minimum = unsigned()
+    assert.equal(u32(), 1)
+    assert.equal(u32(), 1) // maximum present, no shared/memory64/custom page flags
+    minimum = u32()
     assert(minimum > 0 && minimum < 3840)
-    assert.equal(unsigned(), 4096)
-    assert.equal(pos, end)
+    assert.equal(u32(), 4096)
+    assert.equal(at, end)
   }
-  pos = end
+  at = end
 }
-assert.equal(pos, bytes.length)
-
-const js = read('vrfkit_wasm.js').toString('utf8')
-assert(!/\beval\s*\(|\bnew Function\s*\(|\b(?:XMLHttpRequest|Worker|WebSocket|SharedArrayBuffer|Date|performance)\b/.test(js))
-assert(!/\b(?:https?|wss?):\/\//.test(js))
-const api = await import(pathToFileURL(join(dir, 'vrfkit_wasm.js')))
-const core = await api.default({ module_or_path: mod })
+assert(minimum)
+const glue = read('vrfkit_wasm.js').toString('utf8')
+assert(!/\b(?:eval\s*\(|new Function\s*\(|(?:XMLHttpRequest|Worker|WebSocket|SharedArrayBuffer|Date|performance)\b)|\b(?:https?|wss?):\/\//.test(glue))
+const api = await import(pathToFileURL(resolve(root, 'vrfkit_wasm.js')))
+const { memory } = await api.default({ module_or_path: compiled })
 assert.equal(api.abi_version(), 1)
-assert(core.memory.buffer instanceof ArrayBuffer)
-assert.equal(core.memory.buffer.byteLength, minimum * 65536)
-assert.throws(() => core.memory.grow(4097 - minimum), RangeError)
-assert.equal(core.memory.buffer.byteLength, minimum * 65536)
-console.log('Verified ABI, imports, nonshared memory and package digests')
+assert(memory.buffer instanceof ArrayBuffer)
+assert.equal(memory.buffer.byteLength, minimum * 65536)
+assert.throws(() => memory.grow(4097 - minimum), RangeError)
+assert.equal(memory.grow(4096 - minimum), minimum)
+assert.equal(memory.buffer.byteLength, 4096 * 65536)
+console.log('Verified package, policy, %d imports and memory (%d to 4096 pages)', names.length, minimum)

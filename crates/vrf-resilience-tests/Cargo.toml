@@ -3,36 +3,50 @@ name = "vrf-resilience-tests"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.86"
-license.workspace = true
+license = "Apache-2.0"
 publish = false
-description = "Deterministic synthetic boundary tests for vrfkit"
+description = "Bounded regression tests for vrfkit replay readers and native commands"
 
 [workspace]
 resolver = "3"
 
-[workspace.package]
-license = "Apache-2.0"
+[lints.rust]
+unsafe_code = "forbid"
 
 [dev-dependencies]
-flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+flate2 = { version = "=1.2.0", default-features = false, features = ["rust_backend"] }
 serde_json = "1"
-vrfkit = { path = "../vrfkit" }
-vrf-container = { path = "../vrf-container" }
-vrf-bitio = { path = "../vrf-bitio" }
-vrf-schema = { path = "../vrf-schema" }
-vrf-decode = { path = "../vrf-decode" }
-vrf-frame = { path = "../vrf-frame" }
-vrf-net = { path = "../vrf-net" }
-vrf-movement = { path = "../vrf-movement" }
-vrf-testkit = { path = "../../dev/vrf-testkit" }
+vrf-base = { path = "../vrf-base", default-features = false }
+vrf-container = { path = "../vrf-container", default-features = false, features = ["oodle"] }
+vrf-decode = { path = "../vrf-decode", default-features = false }
+vrf-engine = { path = "../vrf-engine", default-features = false, features = ["native"] }
+vrf-export = { path = "../vrf-export", default-features = false }
+vrf-net = { path = "../vrf-net", default-features = false }
+vrf-records = { path = "../vrf-records", default-features = false }
+vrf-testkit = { path = "../../dev/vrf-testkit", default-features = false }
+vrfkit = { path = "../vrfkit", default-features = false, features = ["export", "vrfview-browser"] }
 
-# Keep debug assertions and overflow checks during the repeated full reads.
-[profile.test.package.vrfkit]
-opt-level = 1
+# The runner times the entire binary. Optimize repeated reader work while
+# retaining debug assertions and overflow checks on the tested paths.
+[profile.test]
 debug = 1
+debug-assertions = true
+overflow-checks = true
 
-[profile.test.package.vrf-net]
+[profile.test.package."vrf-resilience-tests"]
 opt-level = 1
 
-[profile.test.package.vrf-decode]
+[profile.test.package."vrf-container"]
+opt-level = 1
+
+[profile.test.package."vrf-net"]
+opt-level = 1
+
+[profile.test.package."vrf-decode"]
+opt-level = 1
+
+[profile.test.package."vrf-engine"]
+opt-level = 1
+
+[profile.test.package."vrfkit"]
 opt-level = 1

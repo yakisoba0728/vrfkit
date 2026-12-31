@@ -16,9 +16,9 @@ checksum = "95832e849adfb21180ccb6826a99da14e5d266ae5c2e668e1602cf234f153797"
 
 [[package]]
 name = "cfg-if"
-version = "1.0.4"
+version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9330f8b2ff13f34540b44e946ef35111825727b38d33286ef986142615121801"
+checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
 name = "crc32fast"
@@ -53,21 +53,21 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "libc"
-version = "0.2.189"
+version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3eaf3ede3fee6db1a4c2ee091bf8a8b4dccdc6d17f656fb07896ee72867612f2"
+checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "log"
-version = "0.4.33"
+version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0ceec5bc11778974d1bcb055b18002eba7f4b3518b6a0081b3af5f21666da9ad"
+checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "memchr"
-version = "2.8.3"
+version = "2.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
+checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
 name = "miniz_oxide"
@@ -102,9 +102,9 @@ checksum = "05c8b63e8d9609db387f0324918f81d68fe27748f084ef092fb35954d0539a85"
 
 [[package]]
 name = "proc-macro2"
-version = "1.0.107"
+version = "1.0.113"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
+checksum = "00f528c9ee4b908f08eb962dc889d0131b4f10de6eecd9e83c18fbaee1bef229"
 dependencies = [
  "unicode-ident",
 ]
@@ -211,7 +211,7 @@ checksum = "b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.3",
+ "syn 3.0.12",
 ]
 
 [[package]]
@@ -235,9 +235,9 @@ checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
 
 [[package]]
 name = "smallvec"
-version = "1.15.2"
+version = "1.16.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8ed6a63f02c8539c91a8685a86f4099661ba3da017932f6ebbea6de3f0fa7c90"
+checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
 
 [[package]]
 name = "syn"
@@ -252,9 +252,9 @@ dependencies = [
 
 [[package]]
 name = "syn"
-version = "3.0.3"
+version = "3.0.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "53e9bae58849f64dfa4f5d5ae372c8341f7305f82a3868709269343628b659a3"
+checksum = "b72eeaa69e2cd64084ba427a92c2838858189ee7942021345e2e5cedf20f3ae5"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -269,33 +269,37 @@ checksum = "8c447be3a2abfa84b2d91680c56600bd6b2873866de27b36ec911be705e291da"
 
 [[package]]
 name = "thiserror"
-version = "2.0.19"
+version = "2.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09a43598840e33d5b0331f38c5e30d13bb11c11210a4b58f0d9b18a5a5eefcd9"
+checksum = "ea02127266918ef4da7ab8c4599b7fbd21e7bc6627fc2454b9834b3a17cfb7c6"
 dependencies = [
  "thiserror-impl",
 ]
 
 [[package]]
 name = "thiserror-impl"
-version = "2.0.19"
+version = "2.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "43cbfe0cf76104d42a574802844187e84a305e531ed54455f11fbde0f10541cd"
+checksum = "8affb847cf9e2042115052c2c7103652ebffd3a83225849e2434b0266e7a0e1f"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.3",
+ "syn 3.0.12",
+ "unicode-ident",
 ]
 
 [[package]]
 name = "unicode-ident"
-version = "1.0.24"
+version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e6e4313cd5fcd3dad5cafa179702e2b244f760991f45397d14d4ebf38247da75"
+checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
-name = "vrf-bitio"
+name = "vrf-base"
 version = "0.9.0"
+dependencies = [
+ "thiserror",
+]
 
 [[package]]
 name = "vrf-container"
@@ -303,8 +307,12 @@ version = "0.9.0"
 dependencies = [
  "oozextract",
  "thiserror",
- "vrf-bitio",
+ "vrf-base",
 ]
+
+[[package]]
+name = "vrf-data"
+version = "0.9.0"
 
 [[package]]
 name = "vrf-decode"
@@ -312,61 +320,60 @@ version = "0.9.0"
 dependencies = [
  "smallvec",
  "thiserror",
- "vrf-bitio",
+ "vrf-base",
+ "vrf-data",
+ "vrf-records",
 ]
 
 [[package]]
-name = "vrf-export"
+name = "vrf-engine"
 version = "0.9.0"
 dependencies = [
  "smallvec",
  "thiserror",
+ "vrf-base",
+ "vrf-container",
+ "vrf-data",
+ "vrf-decode",
+ "vrf-net",
+ "vrf-records",
 ]
 
 [[package]]
-name = "vrf-frame"
+name = "vrf-game"
 version = "0.9.0"
 dependencies = [
+ "smallvec",
  "thiserror",
- "vrf-bitio",
- "vrf-schema",
-]
-
-[[package]]
-name = "vrf-movement"
-version = "0.9.0"
-dependencies = [
- "thiserror",
- "vrf-bitio",
+ "vrf-base",
+ "vrf-data",
+ "vrf-decode",
+ "vrf-engine",
+ "vrf-records",
 ]
 
 [[package]]
 name = "vrf-net"
 version = "0.9.0"
 dependencies = [
+ "smallvec",
  "thiserror",
- "vrf-bitio",
- "vrf-schema",
- "vrf-transform",
+ "vrf-base",
+ "vrf-data",
+ "vrf-records",
 ]
 
 [[package]]
-name = "vrf-schema"
+name = "vrf-records"
 version = "0.9.0"
 dependencies = [
+ "smallvec",
  "thiserror",
- "vrf-bitio",
+ "vrf-base",
 ]
 
 [[package]]
-name = "vrf-transform"
-version = "0.9.0"
-dependencies = [
- "vrf-bitio",
-]
-
-[[package]]
-name = "vrfkit"
+name = "vrf-view"
 version = "0.9.0"
 dependencies = [
  "flate2",
@@ -374,14 +381,29 @@ dependencies = [
  "serde_json",
  "smallvec",
  "thiserror",
- "vrf-bitio",
- "vrf-container",
+ "vrf-base",
+ "vrf-data",
  "vrf-decode",
- "vrf-export",
- "vrf-frame",
- "vrf-movement",
+ "vrf-engine",
+ "vrf-game",
+ "vrf-records",
+]
+
+[[package]]
+name = "vrfkit"
+version = "0.9.0"
+dependencies = [
+ "smallvec",
+ "thiserror",
+ "vrf-base",
+ "vrf-container",
+ "vrf-data",
+ "vrf-decode",
+ "vrf-engine",
+ "vrf-game",
  "vrf-net",
- "vrf-schema",
+ "vrf-records",
+ "vrf-view",
 ]
 
 [[package]]
@@ -390,9 +412,6 @@ version = "0.1.0-alpha.1"
 dependencies = [
  "pyo3",
  "serde_json",
- "vrf-container",
- "vrf-frame",
- "vrf-transform",
  "vrfkit",
 ]
 

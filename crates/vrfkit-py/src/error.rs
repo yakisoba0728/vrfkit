@@ -1,110 +1,96 @@
-// SPDX-License-Identifier: Apache-2.0
-//! Only fixed diagnostics cross the Python boundary. Never format a native error.
+#![forbid(unsafe_code)]
+//! Classify structured causes without interpolating paths, event data or parser text.
+
 use pyo3::{create_exception, exceptions::PyException, prelude::*};
-use vrf_container::{ContainerError, ContainerReadError};
-use vrf_frame::FrameError;
-use vrfkit::{ReadError, ReplayError, SchemaError};
+use std::error::Error;
+use vrfkit::{ContainerError, Fault, ReadError, SchemaError};
 
 create_exception!(vrfkit, VrfError, PyException);
-create_exception!(vrfkit, VrfInputError, VrfError);
-create_exception!(vrfkit, VrfContainerError, VrfError);
-create_exception!(vrfkit, VrfUnsupportedVersionError, VrfError);
-create_exception!(vrfkit, VrfDecodeError, VrfError);
-create_exception!(vrfkit, VrfLimitError, VrfError);
 
-pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
-    module.add("VrfError", module.py().get_type::<VrfError>())?;
-    module.add("VrfInputError", module.py().get_type::<VrfInputError>())?;
-    module.add(
-        "VrfContainerError",
-        module.py().get_type::<VrfContainerError>(),
-    )?;
-    module.add(
-        "VrfUnsupportedVersionError",
-        module.py().get_type::<VrfUnsupportedVersionError>(),
-    )?;
-    module.add("VrfDecodeError", module.py().get_type::<VrfDecodeError>())?;
-    module.add("VrfLimitError", module.py().get_type::<VrfLimitError>())
-}
+macro_rules! exceptions {
+    ($($class:ident),+) => {
+        $(create_exception!(vrfkit, $class, VrfError);)+
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Error {
-    Input,
-    Empty,
-    Limit,
-    Container,
-    Unsupported,
-    Decode,
-}
-
-impl From<Error> for PyErr {
-    fn from(value: Error) -> Self {
-        match value {
-            Error::Input => VrfInputError::new_err("replay input unavailable"),
-            Error::Empty => VrfInputError::new_err("empty replay input"),
-            Error::Limit => VrfLimitError::new_err("replay processing limit exceeded"),
-            Error::Container => VrfContainerError::new_err("invalid replay container"),
-            Error::Unsupported => VrfUnsupportedVersionError::new_err("unsupported replay version"),
-            Error::Decode => VrfDecodeError::new_err("replay processing failed"),
+        pub fn install(module: &Bound<'_, PyModule>) -> PyResult<()> {
+            module.add("VrfError", module.py().get_type::<VrfError>())?;
+            $(module.add(stringify!($class), module.py().get_type::<$class>())?;)+
+            Ok(())
         }
-    }
+    };
 }
 
-impl From<std::io::Error> for Error {
-    fn from(_: std::io::Error) -> Self {
-        Self::Input
-    }
+exceptions!(
+    VrfInputError,
+    VrfContainerError,
+    VrfUnsupportedVersionError,
+    VrfDecodeError,
+    VrfLimitError
+);
+
+pub fn input() -> PyErr {
+    VrfInputError::new_err("replay input unavailable")
 }
 
-impl From<ContainerReadError> for Error {
-    fn from(error: ContainerReadError) -> Self {
-        match error {
-            ContainerReadError::Io(_) => Self::Input,
-            ContainerReadError::Container(e) => e.into(),
-        }
-    }
+pub fn limit() -> PyErr {
+    VrfLimitError::new_err("replay processing limit exceeded")
 }
 
-impl From<ContainerError> for Error {
-    fn from(error: ContainerError) -> Self {
-        match error {
-            ContainerError::UnsupportedFileVersion { .. }
-            | ContainerError::UnexpectedNetworkVersion { .. }
-            | ContainerError::UnexpectedEngineNetProtoVersion { .. }
-            | ContainerError::UnsupportedLocalReplayVersion { .. } => Self::Unsupported,
-            ContainerError::CountOverflow { count, max, .. } if count > max => Self::Limit,
-            ContainerError::InvalidMemorySize { size } if size > 0 => Self::Limit,
-            _ => Self::Container,
-        }
-    }
+pub fn decode() -> PyErr {
+    VrfDecodeError::new_err("replay processing failed")
 }
 
-impl From<ReplayError> for Error {
-    fn from(error: ReplayError) -> Self {
-        match error {
-            ReplayError::Io(_) => Self::Input,
-            ReplayError::Container(e) => e.into(),
-            ReplayError::UnsupportedBranch { .. } => Self::Unsupported,
-            ReplayError::Checkpoint { error, .. } => (*error).into(),
-            ReplayError::CheckpointIndexLimit { .. }
-            | ReplayError::CheckpointSchema {
-                error: SchemaError::ResourceLimit { .. },
-                ..
+pub fn container() -> PyErr {
+    VrfContainerError::new_err("invalid replay container")
+}
+
+fn unsupported() -> PyErr {
+    VrfUnsupportedVersionError::new_err("unsupported replay version")
+}
+
+pub fn classify(fault: Fault) -> PyErr {
+    use ContainerError as C;
+    let mut cause: &(dyn Error + 'static) = &fault;
+    let mut framing = false;
+    loop {
+        match cause.downcast_ref::<Fault>() {
+            Some(Fault::Checkpoint { error, .. }) => {
+                cause = error.as_ref();
+                continue;
             }
-            | ReplayError::Frame(FrameError::Schema(SchemaError::ResourceLimit { .. })) => {
-                Self::Limit
-            }
-            _ => Self::Decode,
+            Some(Fault::Io(_)) => return input(),
+            Some(Fault::UnsupportedBranch(_)) => return unsupported(),
+            Some(Fault::CheckpointIndexLimit { .. }) => return limit(),
+            Some(Fault::Container(_)) => framing = true,
+            _ => {}
         }
+        match cause.downcast_ref::<C>() {
+            Some(
+                C::UnsupportedFileVersion { .. }
+                | C::UnsupportedLocalReplayVersion { .. }
+                | C::UnexpectedNetworkVersion { .. }
+                | C::UnexpectedEngineNetProtoVersion { .. },
+            ) => return unsupported(),
+            Some(C::CountOverflow { count, max, .. }) if count > max => return limit(),
+            Some(C::InvalidMemorySize { size }) if *size > 0 => return limit(),
+            Some(_) => framing = true,
+            None => {}
+        }
+        if matches!(
+            cause.downcast_ref::<SchemaError>(),
+            Some(SchemaError::ResourceLimit { .. })
+        ) {
+            return limit();
+        }
+        let Some(next) = cause.source() else { break };
+        cause = next;
     }
+    if framing { container() } else { decode() }
 }
 
-impl<E> From<ReadError<E>> for Error {
-    fn from(error: ReadError<E>) -> Self {
-        match error {
-            ReadError::Replay(e) => e.into(),
-            ReadError::InputLimit { .. } => Self::Limit,
-            _ => Self::Decode,
-        }
+pub fn stream(error: ReadError<PyErr>) -> PyErr {
+    match error {
+        ReadError::Consumer(original) => original,
+        ReadError::Replay(fault) => classify(fault),
+        ReadError::InputLimit { .. } => limit(),
     }
 }

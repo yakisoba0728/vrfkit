@@ -1,10 +1,13 @@
-//! Synchronous ABI for a fresh dedicated worker. No stringified errors,
-//! metadata, filesystem access, or Wasm-backed result views cross this API.
+#![forbid(unsafe_code)]
 
-use crate::{output, window::Window};
+//! Bind only primitive arguments and the two synchronous callbacks.
+
+use crate::{
+    Failure, output,
+    window::{Window, convert_bounded_stream},
+};
 use js_sys::{ArrayBuffer, Function, Uint8Array, WebAssembly::Memory};
 use std::io::{self, ErrorKind};
-use vrfkit::vrfview::browser::{self, Failure};
 use wasm_bindgen::{JsCast, prelude::*};
 
 #[wasm_bindgen]
@@ -13,9 +16,9 @@ pub fn abi_version() -> u32 {
 }
 
 #[wasm_bindgen(typescript_custom_section)]
-const ABI: &str = r#"
-export type ReadAt = (offset: number, length: number) => Uint8Array;
+const TYPES: &str = r#"
 export type Progress = (phase: 1 | 2 | 3, done: number, total: number) => void;
+export type ReadAt = (offset: number, length: number) => Uint8Array;
 export function convert_vrf_to_vrfview_json(
     fileBytes: number, readAt: ReadAt, progress: Progress, redact?: true
 ): Uint8Array;
@@ -28,73 +31,97 @@ pub fn convert_vrf_to_vrfview_json(
     progress: &Function,
     redact: JsValue,
 ) -> Result<Uint8Array, JsValue> {
-    if !redact.is_undefined() && redact.as_bool() != Some(true) {
-        return Err(JsValue::from(Failure::Privacy as u32));
-    }
-    convert(file_bytes, read_at, progress).map_err(|e| JsValue::from(e as u32))
+    let result = if redact.is_undefined() || redact.as_bool() == Some(true) {
+        run(file_bytes, read_at, progress)
+    } else {
+        Err(Failure::Privacy)
+    };
+    result.map_err(|code| (code as u32).into())
 }
 
-fn check_memory() -> Result<(), Failure> {
-    // 240 MiB soft stop. The final module also has a 4096-page maximum.
+fn budget() -> Result<(), Failure> {
     if core::arch::wasm32::memory_size::<0>() >= 3840 {
         return Err(Failure::Budget);
     }
     Ok(())
 }
 
-fn convert(size: JsValue, read_at: &Function, progress: &Function) -> Result<Uint8Array, Failure> {
-    let size = size.as_f64().ok_or(Failure::InputSize)?;
-    check_memory()?;
-    let memory = wasm_bindgen::memory().unchecked_into::<Memory>();
-    let mut window = Window::new(size, |at: u32, dst: &mut [u8]| -> io::Result<()> {
-        check_memory().map_err(|_| ErrorKind::OutOfMemory)?;
-        if !read_at.is_function() {
+fn ranges(read: &Function) -> impl FnMut(u32, &mut [u8]) -> io::Result<()> + '_ {
+    let memory: Memory = wasm_bindgen::memory().unchecked_into();
+    // The import allowlist excludes WeakSet. Keep only JS handles for the
+    // two forward passes, dropped with the window before allocating output.
+    let mut seen: Vec<JsValue> = Vec::new();
+    move |offset, dest| {
+        budget().map_err(|_| ErrorKind::OutOfMemory)?;
+        if !read.is_function() {
             return Err(ErrorKind::InvalidData.into());
         }
-        let want = dst.len() as u32;
-        let bytes = read_at
-            .call2(&JsValue::UNDEFINED, &at.into(), &want.into())
+        let size = dest.len() as u32;
+        let view = read
+            .call2(&JsValue::UNDEFINED, &offset.into(), &size.into())
             .and_then(JsCast::dyn_into::<Uint8Array>)
             .map_err(|_| ErrorKind::InvalidData)?;
-        check_memory().map_err(|_| ErrorKind::OutOfMemory)?;
-        let buffer = bytes.buffer();
-        if bytes.length() != want
-            || bytes.byte_offset() != 0
+        budget().map_err(|_| ErrorKind::OutOfMemory)?;
+        let buffer = view.buffer();
+        if view.length() != size
+            || view.byte_offset() != 0
             || !buffer.is_instance_of::<ArrayBuffer>()
-            || buffer.byte_length() != want
+            || buffer.byte_length() != size
             || buffer.resizable()
-            || JsValue::from(buffer) == memory.buffer()
         {
             return Err(ErrorKind::InvalidData.into());
         }
-        bytes.copy_to(dst);
+        let handle = JsValue::from(buffer);
+        if handle == memory.buffer() || seen.contains(&handle) {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        // Forward traversal and checkpoint skips cannot require more
+        // than two complete sets of windows, including each short tail.
+        if seen.len()
+            >= 2 * vrfkit::browser::MAX_INPUT_BYTES as usize / vrfkit::browser::MAX_WINDOW_BYTES
+        {
+            return Err(ErrorKind::OutOfMemory.into());
+        }
+        seen.try_reserve(1).map_err(|_| ErrorKind::OutOfMemory)?;
+        seen.push(handle);
+        view.copy_to(dest);
         Ok(())
-    })?;
-    let bundle = browser::read(&mut window, |phase, done, total| {
-        check_memory()?;
-        if !progress.is_function() {
+    }
+}
+
+fn run(size: JsValue, read: &Function, notify: &Function) -> Result<Uint8Array, Failure> {
+    let size = size.as_f64().ok_or(Failure::InputSize)?;
+    budget()?;
+    let source = Window::new(size, ranges(read))?;
+    let (bundle, size) = convert_bounded_stream(source, |phase, done, total| {
+        budget()?;
+        if !notify.is_function() {
             return Err(Failure::Callback);
         }
-        let response = progress
+        let value = notify
             .call3(
                 &JsValue::UNDEFINED,
-                &(phase as u32).into(),
+                &phase.into(),
                 &done.into(),
                 &total.into(),
             )
             .map_err(|_| Failure::Callback)?;
-        if !response.is_undefined() {
+        if !value.is_undefined() {
             return Err(Failure::Callback);
         }
-        check_memory()
+        budget()
     })?;
-    drop(window);
-    check_memory()?;
-    let len = output::count(&bundle)?;
-    let bytes = Uint8Array::new_with_length(len);
-    output::write(&bundle, len, |at, chunk| {
-        bytes.subarray(at, at + chunk.len() as u32).copy_from(chunk);
-    })?;
-    check_memory()?;
-    Ok(bytes)
+    budget()?;
+    let result = Uint8Array::new_with_length(size);
+    output::write(
+        |sink| bundle.write_json(sink).map_err(io::Error::other),
+        size,
+        |offset, data| {
+            result
+                .subarray(offset, offset + data.len() as u32)
+                .copy_from(data);
+        },
+    )?;
+    budget()?;
+    Ok(result)
 }

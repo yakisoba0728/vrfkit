@@ -3,21 +3,28 @@ target/
 **/*.rs.bk
 __pycache__/
 *.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+/dist/
+/build/
+/.venv/
 
-# Local checkout of the reference C# sources; never committed.
+# Local reference checkouts & private replays; never committed.
 /.refsrc/
-
-# Replays and parsed output are large and user-specific.
 *.vrf
 /out/
 *.parquet
 
-# Editor / OS
+# Generated browser build outputs
+crates/vrfkit-wasm/pkg/
+crates/vrfkit-wasm/dist/
+
+# Editor / OS / local agent worktrees
 .vscode/
 .idea/
 .DS_Store
 Thumbs.db
-
-# Agent and local worktrees of this repo.
 /.claude/
 /.worktrees/

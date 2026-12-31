@@ -1,23 +1,16 @@
-//! Sparse BlindManager updates. A missing member carries no new value.
+#![forbid(unsafe_code)]
 
-use super::{EffectSource, Error, Layout, wire};
-use vrf_bitio::BitReader;
+use super::{EffectSource, Error, Layout, Result, strict};
+use vrf_base::Cursor;
 
-type Result<T> = std::result::Result<T, Error>;
-
-/// Resize to the advertised capacity before applying the ordered writes.
 #[derive(Clone, Debug, PartialEq)]
-#[non_exhaustive]
 pub struct ActiveBlinds {
     pub capacity: u8,
     pub writes: Vec<BlindWrite>,
-    /// A positive-capacity update with no edits has an extra zero octet.
     pub trailing_zero: bool,
 }
 
-/// One changed slot in ActiveBlinds. `Some(0)` explicitly clears the causer.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub struct BlindWrite {
     pub index: u8,
     pub blind_id: Option<u32>,
@@ -33,47 +26,57 @@ pub struct BlindWrite {
 }
 
 impl BlindWrite {
-    /// Wire handles in the order transmitted on this branch.
-    pub fn handles(&self) -> impl Iterator<Item = u32> {
-        (3..=11).filter(|&slot| self.members & (1 << slot) != 0)
+    pub fn handles(&self) -> impl Iterator<Item = u32> + '_ {
+        (3..=11).filter(|h| self.members & (1 << h) != 0)
     }
-
-    #[must_use]
     pub fn leaf_count(&self) -> u32 {
         self.members.count_ones()
     }
+
+    fn valid(&self) -> bool {
+        self.effect_id.is_none_or(|id| id > 0)
+            && self.local != Some(true)
+            && self.transient != Some(true)
+            && self
+                .initial_duration
+                .is_none_or(|n| n.is_finite() && n > 0.)
+            && self
+                .start_net_movement_time
+                .is_none_or(|n| n >= 0. && (f64::from(n) * 128.).fract() == 0.)
+            && self.blind_config_net_guid.is_none_or(|id| id & 1 == 1)
+            && self.causing_actor_net_guid.is_none_or(|id| id & 1 == 0)
+    }
+}
+
+fn number(r: &mut Cursor<'_>) -> Result<u8> {
+    let octet = r.read_u8()?;
+    (octet & 1 == 0).then_some(octet >> 1).ok_or(Error::Framing)
 }
 
 impl Layout {
-    /// A fourth slot is measured only as a full append on 13.11. Check
-    /// owner, declarations and config references in the current pass.
     pub fn decode_blinds(self, raw: &[u8], bits: u32) -> Result<ActiveBlinds> {
-        let mut r = wire::window(raw, bits, Error::Framing)?;
-        let number = |r: &mut BitReader<'_>| {
-            let byte = r.read_u8()?;
-            (byte & 1 == 0).then_some(byte >> 1).ok_or(Error::Framing)
-        };
+        let mut r = strict::window(raw, bits, Error::Framing)?;
         let capacity = number(&mut r)?;
-        if capacity > 3 && !(self.fourth_blind && capacity == 4) {
+        if capacity > 3 + u8::from(self.0.fourth_blind) {
             return Err(Error::Framing);
         }
         let mut writes = Vec::new();
-        let mut last = 0;
-        while let slot @ 1.. = number(&mut r)? {
-            if slot <= last || slot > capacity {
+        let mut min = 0;
+        while let Some(index) = number(&mut r)?.checked_sub(1) {
+            if index < min || index >= capacity {
                 return Err(Error::Framing);
             }
-            last = slot;
-            writes.push(self.blind(&mut r, slot - 1)?);
+            min = index + 1;
+            writes.push(self.blind(&mut r, index)?);
         }
         if capacity == 4
-            && !matches!(writes.as_slice(), [w] if w.index == 3 && w.leaf_count() == 9 && w.causing_actor_net_guid != Some(0))
+            && !matches!(writes.as_slice(),[v] if v.index==3 && v.leaf_count()==9 && v.causing_actor_net_guid!=Some(0))
         {
             return Err(Error::Framing);
         }
-        let trailing_zero = capacity > 0 && writes.is_empty();
+        let trailing_zero = capacity != 0 && writes.is_empty();
         if trailing_zero {
-            wire::expect_small(&mut r, 0, Error::Framing)?;
+            strict::small(&mut r, 0, Error::Framing)?;
         }
         if !r.at_end() {
             return Err(Error::Framing);
@@ -85,58 +88,47 @@ impl Layout {
         })
     }
 
-    fn blind(self, r: &mut BitReader<'_>, index: u8) -> Result<BlindWrite> {
-        let mut write = BlindWrite {
+    fn blind(self, r: &mut Cursor<'_>, index: u8) -> Result<BlindWrite> {
+        let mut row = BlindWrite {
             index,
-            ..BlindWrite::default()
+            ..Default::default()
         };
-        let mut last = 2;
-        let packed =
-            |reader: &mut BitReader<'_>| reader.read_minimal_int_packed()?.ok_or(Error::Framing);
-        while let Some(handle) = packed(r)?.checked_sub(1) {
-            if handle <= last || handle > 11 {
+        let mut min = 3;
+        let source_slot = if self.source_first() { 4 } else { 5 };
+        while let Some(h) = strict::packed(r, Error::Framing)?.checked_sub(1) {
+            if !(min..=11).contains(&h) {
                 return Err(Error::Framing);
             }
-            last = handle;
-            write.members |= 1 << handle;
-            let width = packed(r)?;
-            let mut field = r.sub_reader(width.into())?;
-            match (handle, width) {
-                (3, 32) => write.blind_id = Some(field.read_u32()?),
-                (4 | 5, _) if (handle == 4) == self.source_first => {
-                    self.source.read(&mut field)?;
-                    write.source_id = Some(self.source);
+            row.members |= 1 << h;
+            min = h + 1;
+            let bits = strict::packed(r, Error::Framing)?;
+            let mut payload = r.sub_reader(bits.into())?;
+            match (h, bits) {
+                (3, 32) => row.blind_id = Some(payload.read_u32()?),
+                _ if h == source_slot => {
+                    self.source_id().read(&mut payload)?;
+                    row.source_id = Some(self.source_id());
                 }
-                (4 | 5, 64) => write.effect_id = Some(field.read_u64()? as i64),
-                (6, 1) => write.local = Some(field.read_bit()?),
-                (7, 1) => write.transient = Some(field.read_bit()?),
-                (8, 32) => write.initial_duration = Some(field.read_f32()?),
-                (9, 32) => write.start_net_movement_time = Some(field.read_f32()?),
-                (10, 16) => write.blind_config_net_guid = Some(packed(&mut field)?),
-                (11, 8 | 16 | 24) => write.causing_actor_net_guid = Some(packed(&mut field)?),
+                (4 | 5, 64) => row.effect_id = Some(payload.read_u64()? as i64),
+                (6, 1) => row.local = Some(payload.read_bit()?),
+                (7, 1) => row.transient = Some(payload.read_bit()?),
+                (8, 32) => row.initial_duration = Some(payload.read_f32()?),
+                (9, 32) => row.start_net_movement_time = Some(payload.read_f32()?),
+                (10, 16) => {
+                    row.blind_config_net_guid = Some(strict::packed(&mut payload, Error::Framing)?)
+                }
+                (11, 8 | 16 | 24) => {
+                    row.causing_actor_net_guid = Some(strict::packed(&mut payload, Error::Framing)?)
+                }
                 _ => return Err(Error::Framing),
             }
-            if !field.at_end() {
+            if !payload.at_end() {
                 return Err(Error::Framing);
             }
         }
-        if write.members == 0 {
+        if row.members == 0 {
             return Err(Error::Framing);
         }
-        if write.effect_id.is_some_and(|v| v <= 0)
-            || write.local == Some(true)
-            || write.transient == Some(true)
-            || write
-                .initial_duration
-                .is_some_and(|v| !v.is_finite() || v <= 0.)
-            || write
-                .start_net_movement_time
-                .is_some_and(|v| v < 0. || (f64::from(v) * 128.).fract() != 0.)
-            || write.blind_config_net_guid.is_some_and(|v| v & 1 == 0)
-            || write.causing_actor_net_guid.is_some_and(|v| v & 1 != 0)
-        {
-            return Err(Error::Value);
-        }
-        Ok(write)
+        row.valid().then_some(row).ok_or(Error::Value)
     }
 }

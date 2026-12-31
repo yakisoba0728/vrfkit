@@ -1,75 +1,52 @@
-//! `CellularPatch:NetMulticastUpdateNodeGrid` on two measured patch actors.
-//!
-//! Pass the parameter rows of one call in physical order. The caller checks
-//! the actor, function and declared parameter group, and keeps the original
-//! rows even on error. Both X/Y pairs have the same leaf names. Their checksums
-//! distinguish `NewGrid.Min` from `NewGrid.Max`. See `docs/CELLULAR_PATCHES.md`.
+#![forbid(unsafe_code)]
 
-use crate::{
-    FVector,
-    decode::read_fixed_vector_normal,
-    wire::{field_width, is_zero_padded},
-};
-use vrf_bitio::{BitError, BitReader};
+//! Ground patches use a dense row-major grid. Derive the number of nodes
+//! from checked bounds before traversing the variable-length parameter.
 
-#[cfg(test)]
-mod tests;
+use crate::{BuildId, FVector, Scope, is_zero_padded, strict};
+use vrf_base::{Cursor, Fault};
+use vrf_data::arrays::{PANDEMIC, THORNE, THORNE_INVALID};
 
-/// Owner classes with a measured main-stream grid RPC.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Route {
-    /// `Patch_Thorne_4_SlowField_Production_C`, function handle 3.
     Thorne,
-    /// `Patch_Pandemic_X_Circular_C`, function handle 1 on two early builds.
     Pandemic,
 }
 
-/// One exported parameter. Use the declared checksum, never the field name alone.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct Parameter<'a> {
     pub compatible_checksum: u32,
     pub raw_bits: &'a [u8],
     pub bit_count: u32,
 }
 
-/// All values of one `FPatchNode` including zero and sentinel states.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Node {
-    /// Signed grid coordinates. X varies fastest.
     pub xy: [i32; 2],
     pub floor_z: f32,
     pub ceiling_z: f32,
-    /// Grid steps, including `f32::MAX` on many state-4 nodes.
     pub distance: f32,
     pub normal: FVector,
-    /// The transmitted bit of `bEdgePoint`.
     pub edge_point: bool,
-    /// Numeric code. The `GroundVolumeComponent` enum does not apply here.
     pub status: u8,
 }
 
-/// One complete `NewGrid`. The bounds are inclusive, in grid units.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Grid {
     pub min: [i32; 2],
     pub max: [i32; 2],
     pub lowest_node: f32,
-    /// The declared parameter is spelled `HeighestNode`.
     pub highest_node: f32,
-    /// Some Pandemic nodes exceed the transmitted value.
     pub max_distance: f32,
     pub line_size: i32,
     pub patch_is_valid: bool,
-    /// Absent only in the measured explicit invalid form.
     pub nodes: Option<Vec<Node>>,
 }
 
-/// No partial grid is returned on error.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[non_exhaustive]
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum Error {
     #[error(transparent)]
-    Bits(#[from] BitError),
+    Bits(#[from] Fault),
     #[error("unmeasured cellular patch build or route")]
     Scope,
     #[error("unexpected cellular patch parameter, width or padding")]
@@ -84,222 +61,171 @@ pub enum Error {
     Summary,
 }
 
-fn version(branch: &str, route: Route) -> Result<&str, Error> {
-    let v = branch
-        .strip_prefix("++Ares-Core+release-")
-        .ok_or(Error::Scope)?;
-    let valid = match route {
-        Route::Pandemic => matches!(v, "11.09" | "12.00"),
-        Route::Thorne => matches!(
-            v,
-            "11.06"
-                | "11.08"
-                | "11.09"
-                | "11.10"
-                | "11.11"
-                | "12.00"
-                | "12.01"
-                | "12.02"
-                | "12.03"
-                | "12.04"
-                | "12.05"
-                | "12.06"
-                | "12.07"
-                | "12.08"
-                | "12.09"
-                | "13.01"
-                | "13.02"
-                | "13.04"
-                | "13.05"
-                | "13.09"
-                | "13.10"
-                | "13.11"
-                | "china-13.11"
-        ),
-    };
-    valid.then_some(v).ok_or(Error::Scope)
-}
+type Result<T> = std::result::Result<T, Error>;
 
-// At most 169 nodes measured. Even the largest count and one-based index
-// require just two groups. Reject overlong representations of small values.
-fn expect(r: &mut BitReader<'_>, wanted: u32) -> Result<(), Error> {
-    (r.read_minimal_int_packed()? == Some(wanted))
-        .then_some(())
-        .ok_or(Error::Array)
-}
-
-fn leaf(r: &mut BitReader<'_>, handle: u32, width: u32) -> Result<(), Error> {
-    let actual = field_width(r, handle, Error::Array, |_| Error::Array)?;
-    (actual == width).then_some(()).ok_or(Error::Array)
-}
-
-fn node(r: &mut BitReader<'_>, xy: [i32; 2], route: Route) -> Result<Node, Error> {
-    leaf(r, 8, 32)?;
-    let floor_z = r.read_f32()?;
-    leaf(r, 9, 32)?;
-    let ceiling_z = r.read_f32()?;
-    leaf(r, 10, 32)?;
-    let distance = r.read_f32()?;
-    leaf(r, 11, 48)?;
-    let normal = read_fixed_vector_normal(r)?;
-    leaf(r, 12, 1)?;
-    let edge_point = r.read_bit()?;
-    leaf(r, 13, 3)?;
-    let status = r.read_bits(3)? as u8;
-    expect(r, 0)?;
-
-    let up = normal.x == 0.0 && normal.y == 0.0 && normal.z == 1.0;
-    let norm = normal.x * normal.x + normal.y * normal.y + normal.z * normal.z;
-    let origin = xy == [0, 0];
-    let valid = match status {
-        0 => floor_z == 0.0 && ceiling_z == 0.0 && distance == 0.0 && norm == 0.0,
-        2 => up && distance > 0.0 && distance < f32::MAX,
-        3 => (norm - 1.0).abs() <= 0.00006 && distance < f32::MAX && (distance == 0.0) == origin,
-        4 => up && (distance == f32::MAX || (route == Route::Pandemic && distance > 0.0)),
-        _ => false,
-    };
-    if !valid
-        || !floor_z.is_finite()
-        || !ceiling_z.is_finite()
-        || floor_z > ceiling_z
-        || !distance.is_finite()
-        || distance < 0.0
-        || (origin && status != 3)
-        || (edge_point && (route != Route::Pandemic || status != 3))
-    {
-        return Err(Error::Node);
+impl Parameter<'_> {
+    fn check(self, crc: u32, bits: u32) -> Result<()> {
+        if self.compatible_checksum != crc
+            || self.bit_count != bits
+            || !is_zero_padded(self.raw_bits, bits)
+        {
+            return Err(Error::Parameter);
+        }
+        Ok(())
     }
-    Ok(Node {
-        xy,
-        floor_z,
-        ceiling_z,
-        distance,
-        normal,
-        edge_point,
-        status,
-    })
+    fn word(self, crc: u32) -> Result<[u8; 4]> {
+        self.check(crc, 32)?;
+        self.raw_bits.try_into().map_err(|_| Error::Parameter)
+    }
+}
+
+pub fn decode(params: &[Parameter<'_>], branch: &str, route: Route) -> Result<Grid> {
+    let mask = match route {
+        Route::Thorne => THORNE,
+        Route::Pandemic => PANDEMIC,
+    };
+    let build = BuildId::for_branch(branch)
+        .filter(|id| mask.contains(*id, Scope::Main))
+        .ok_or(Error::Scope)?;
+    let [x0, y0, x1, y1, lo, hi, dist, middle @ .., valid, stride] = params else {
+        return Err(Error::Parameter);
+    };
+    valid.check(87046630, 1)?;
+    let mut grid = Grid {
+        min: [
+            i32::from_le_bytes(x0.word(2015810256)?),
+            i32::from_le_bytes(y0.word(2039689165)?),
+        ],
+        max: [
+            i32::from_le_bytes(x1.word(1675081106)?),
+            i32::from_le_bytes(y1.word(1650608271)?),
+        ],
+        lowest_node: f32::from_le_bytes(lo.word(640684540)?),
+        highest_node: f32::from_le_bytes(hi.word(2293516150)?),
+        max_distance: f32::from_le_bytes(dist.word(934544349)?),
+        line_size: i32::from_le_bytes(stride.word(1192550726)?),
+        patch_is_valid: valid.raw_bits[0] != 0,
+        nodes: None,
+    };
+    let count = grid.area()?;
+    match (grid.patch_is_valid, middle) {
+        (true, [nodes]) => grid.nodes = Some(grid.nodes(*nodes, route, count)?),
+        (false, [])
+            if route == Route::Thorne
+                && THORNE_INVALID.contains(build, Scope::Main)
+                && count == 1
+                && grid.lowest_node == f32::MAX
+                && grid.highest_node == -f32::MAX
+                && grid.max_distance == 0. => {}
+        _ => return Err(Error::Summary),
+    }
+    Ok(grid)
 }
 
 impl Grid {
-    fn area(&self) -> Result<u32, Error> {
-        let mut size = 1;
-        for axis in 0..2 {
-            let span = i64::from(self.max[axis]) - i64::from(self.min[axis]) + 1;
-            if self.min[axis] > 0
-                || self.max[axis] < 0
-                || span > 169
-                || (axis == 0 && span != i64::from(self.line_size))
-            {
+    fn area(&self) -> Result<u32> {
+        let mut area = 1;
+        for (i, (&a, &b)) in self.min.iter().zip(&self.max).enumerate() {
+            let length = i64::from(b) - i64::from(a) + 1;
+            if a > 0 || b < 0 || length > 169 || (i == 0 && length != i64::from(self.line_size)) {
                 return Err(Error::Bounds);
             }
-            size *= span as u32;
+            area *= length as u32;
         }
-        if size > 169 {
-            return Err(Error::Bounds);
-        }
-        Ok(size)
+        (area <= 169).then_some(area).ok_or(Error::Bounds)
     }
-
-    fn read_nodes(&self, p: Parameter<'_>, route: Route, count: u32) -> Result<Vec<Node>, Error> {
-        let mut r = BitReader::with_bit_len(p.raw_bits, p.bit_count.into())?;
+    fn nodes(&self, p: Parameter<'_>, route: Route, count: u32) -> Result<Vec<Node>> {
+        // The count itself and indices 128..=count add one more octet.
+        let extra = if count < 128 { 0 } else { count - 126 };
+        p.check(303536822, 16 + 260 * count + 8 * extra)?;
+        let mut r = Cursor::with_bit_len(p.raw_bits, p.bit_count.into())?;
         expect(&mut r, count)?;
-        let mut nodes = Vec::with_capacity(count as usize);
-        let mut low = f32::MAX;
-        let mut high = -f32::MAX;
-        let mut found = false;
+        let mut entries = Vec::with_capacity(count as usize);
+        let (mut lo, mut hi, mut found) = (f32::MAX, -f32::MAX, false);
         for i in 0..count {
             expect(&mut r, i + 1)?;
-            let x = self.min[0] + (i as i32 % self.line_size);
-            let y = self.min[1] + (i as i32 / self.line_size);
-            let n = node(&mut r, [x, y], route)?;
-            if n.status == 3 {
-                low = low.min(n.floor_z);
-                high = high.max(n.ceiling_z);
-                found |= n.distance == self.max_distance;
+            let xy = [
+                self.min[0] + i as i32 % self.line_size,
+                self.min[1] + i as i32 / self.line_size,
+            ];
+            let item = Node::read(&mut r, xy, route)?;
+            if item.status == 3 {
+                lo = lo.min(item.floor_z);
+                hi = hi.max(item.ceiling_z);
+                found |= item.distance == self.max_distance;
             }
-            nodes.push(n);
+            entries.push(item);
         }
         expect(&mut r, 0)?;
         if !r.at_end() {
             return Err(Error::Array);
         }
-        if !found || low != self.lowest_node || high != self.highest_node {
+        if !found || self.lowest_node != lo || self.highest_node != hi {
             return Err(Error::Summary);
         }
-        Ok(nodes)
+        Ok(entries)
     }
 }
 
-fn check(p: Parameter<'_>, checksum: u32, width: u32) -> Result<(), Error> {
-    if p.compatible_checksum != checksum
-        || p.bit_count != width
-        || !is_zero_padded(p.raw_bits, width)
-    {
-        return Err(Error::Parameter);
+fn expect(r: &mut Cursor<'_>, key: u32) -> Result<()> {
+    (strict::packed(r, Error::Array)? == key)
+        .then_some(())
+        .ok_or(Error::Array)
+}
+fn leaf(r: &mut Cursor<'_>, h: u32, bits: u32) -> Result<()> {
+    let actual = strict::header(r, h, Error::Array, |_| Error::Array)?;
+    (actual == bits).then_some(()).ok_or(Error::Array)
+}
+
+impl Node {
+    fn read(r: &mut Cursor<'_>, xy: [i32; 2], route: Route) -> Result<Self> {
+        let mut number = |h| {
+            leaf(r, h, 32)?;
+            Ok::<_, Error>(r.read_f32()?)
+        };
+        let floor_z = number(8)?;
+        let ceiling_z = number(9)?;
+        let distance = number(10)?;
+        leaf(r, 11, 48)?;
+        let normal = FVector::normal(r)?;
+        leaf(r, 12, 1)?;
+        let edge_point = r.read_bit()?;
+        leaf(r, 13, 3)?;
+        let status = r.read_bits(3)? as u8;
+        expect(r, 0)?;
+        let item = Self {
+            xy,
+            floor_z,
+            ceiling_z,
+            distance,
+            normal,
+            edge_point,
+            status,
+        };
+        item.valid(route).then_some(item).ok_or(Error::Node)
     }
-    Ok(())
-}
-
-fn word(p: Parameter<'_>, checksum: u32) -> Result<[u8; 4], Error> {
-    check(p, checksum, 32)?;
-    p.raw_bits.try_into().map_err(|_| Error::Parameter)
-}
-
-/// Decode a complete set of parameter windows from a main-stream call.
-/// Pass the full `replay_build` string. Check function checksum 29324730 and
-/// the `/Script/ShooterGame.CellularPatch:NetMulticastUpdateNodeGrid`
-/// declarations before calling. Node coordinates do not imply world spacing.
-pub fn decode(params: &[Parameter<'_>], branch: &str, route: Route) -> Result<Grid, Error> {
-    let v = version(branch, route)?;
-    let [
-        x0,
-        y0,
-        x1,
-        y1,
-        low,
-        high,
-        distance,
-        middle @ ..,
-        valid,
-        stride,
-    ] = params
-    else {
-        return Err(Error::Parameter);
-    };
-    check(*valid, 87046630, 1)?;
-    let mut grid = Grid {
-        min: [
-            i32::from_le_bytes(word(*x0, 2015810256)?),
-            i32::from_le_bytes(word(*y0, 2039689165)?),
-        ],
-        max: [
-            i32::from_le_bytes(word(*x1, 1675081106)?),
-            i32::from_le_bytes(word(*y1, 1650608271)?),
-        ],
-        lowest_node: f32::from_le_bytes(word(*low, 640684540)?),
-        highest_node: f32::from_le_bytes(word(*high, 2293516150)?),
-        max_distance: f32::from_le_bytes(word(*distance, 934544349)?),
-        line_size: i32::from_le_bytes(word(*stride, 1192550726)?),
-        patch_is_valid: valid.raw_bits[0] != 0,
-        nodes: None,
-    };
-    let area = grid.area()?;
-    match (grid.patch_is_valid, middle) {
-        (true, [p]) => {
-            // One count and a root terminator, then 260 bits per node.
-            // Capacity and indices from 128 each require one extra byte.
-            let extra = area.saturating_sub(127) + u32::from(area >= 128);
-            check(*p, 303536822, 16 + 260 * area + 8 * extra)?;
-            grid.nodes = Some(grid.read_nodes(*p, route, area)?);
+    fn valid(&self, route: Route) -> bool {
+        let origin = self.xy == [0, 0];
+        let d = self.distance;
+        if ![self.floor_z, self.ceiling_z, d]
+            .into_iter()
+            .all(f32::is_finite)
+            || self.floor_z > self.ceiling_z
+            || d < 0.
+            || (origin && self.status != 3)
+            || (self.edge_point && (self.status != 3 || route != Route::Pandemic))
+        {
+            return false;
         }
-        (false, [])
-            if route == Route::Thorne
-                && matches!(v, "11.09" | "13.01" | "13.05")
-                && area == 1
-                && grid.lowest_node == f32::MAX
-                && grid.highest_node == -f32::MAX
-                && grid.max_distance == 0.0 => {}
-        _ => return Err(Error::Summary),
+        let axis = self.normal.to_array();
+        let up = axis == [0., 0., 1.];
+        let length2 = axis.into_iter().map(|n| n * n).sum::<f64>();
+        match self.status {
+            0 => self.floor_z == 0. && self.ceiling_z == 0. && d == 0. && length2 == 0.,
+            2 => up && d > 0. && d < f32::MAX,
+            3 => (length2 - 1.).abs() <= 0.00006 && d < f32::MAX && (d == 0.) == origin,
+            4 => up && (d == f32::MAX || (route == Route::Pandemic && d > 0.)),
+            _ => false,
+        }
     }
-    Ok(grid)
 }

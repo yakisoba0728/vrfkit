@@ -1,547 +1,364 @@
-//! Arrow schemas of the 13 export tables, public so a consumer can check a
-//! file it did not write. Every schema compiles under `parquet` alone; a
-//! table's array builder compiles only with the features that write it.
+#![forbid(unsafe_code)]
 
-use arrow_schema::{DataType, Field, Schema};
-use std::sync::{Arc, OnceLock};
+//! Arrow layouts in physical file order. An Arrow dictionary and a Parquet
+//! dictionary page are separate choices. See [Table::DICTIONARY_COLUMNS].
 
-#[cfg(any(
-    test,
-    feature = "fields",
-    feature = "actors",
-    feature = "net-guids",
-    feature = "events",
-    feature = "partials",
-    feature = "checkpoint-context"
-))]
-pub(crate) mod buffers;
+use arrow_array::ArrayRef;
+use arrow_schema::{Field, Schema, SchemaRef};
 
-/// Declares a table's columns once, in file order. `$schema()` is the Arrow
-/// schema and `$row::columns(rows)` builds the matching arrays, so a column's
-/// name, type and value cannot come apart (`RecordBatch::try_new` checks only
-/// types). `name?:` is nullable; `dict(d, b)` is `Dictionary<Int32, Utf8>`, its
-/// builder sized for `d` distinct values of `b` bytes. `dict_interned` has the
-/// same type for an `Arc<str>` column, keyed by the allocation's address.
-macro_rules! columns {
-    (
-        $(#[$doc:meta])* $vis:vis fn $schema:ident;
-        #[cfg($cfg:meta)] $row:ident {
-            $($name:ident $(?: $opt:ident)? $(: $kind:ident)? $(($($size:literal),*))? $(=> $get:expr)?,)+
-        }
-    ) => {
-        $(#[$doc])*
-        $vis fn $schema() -> Schema {
-            Schema::new(vec![$(Field::new(
-                stringify!($name),
-                column!(@type $($opt)? $($kind)? $(($($size),*))?),
-                column!(@nullable $($opt)?),
-            )),+])
-        }
+use crate::columns::*;
+use crate::record::*;
+use crate::{ExportError, Table};
 
-        #[cfg($cfg)]
-        impl crate::record::$row {
-            pub(crate) fn columns<'a>(
-                rows: impl ExactSizeIterator<Item = &'a Self> + Clone,
-            ) -> Result<Vec<arrow_array::ArrayRef>, crate::ExportError> {
-                Ok(vec![$(column!(rows $name $(@opt $opt)? $(@kind $kind)? $(($($size),*))? $(@get $get)?)),+])
+type Result<T = ()> = std::result::Result<T, ExportError>;
+
+// A column's type determines its Arrow field and storage. Its expression
+// runs once per borrowed row and cannot retain the source borrow. An
+// optional => parameter lets the stream supply a borrowed column directly.
+macro_rules! layout {
+    (dense $vis:vis $name:ident ($row:ty) |$r:ident| {
+        $($column:ident : $ty:ty = $value:expr),+ $(,)?
+    }) => {
+        layout! { $vis $name($row) |$r| { $($column: $ty = $value,)+ } }
+        impl $name {
+            pub(crate) fn extend(&mut self, rows: &[$row]) {
+                $(self.$column.extend(rows.iter().map(|$r| $value));)+
             }
         }
     };
+    ($vis:vis $name:ident ($row:ty) |$r:ident| {
+        $($column:ident : $ty:ty = $value:expr $(=> $arg:ident : $input:ty)?),+ $(,)?
+    }) => {
+        $vis struct $name {
+            $($column: $ty,)+
+        }
+
+        impl $name {
+            #[inline]
+            pub(crate) fn append_view(&mut self, $r: &$row, $($($arg: $input,)?)*) -> Result {
+                $(self.$column.push(layout!(@read $value $(=> $arg)?).into())?;)+
+                Ok(())
+            }
+        }
+
+        impl Layout<$row> for $name {
+            fn fields() -> Vec<Field> {
+                vec![$(<$ty>::field(stringify!($column))),+]
+            }
+
+            fn allocate(rows: usize) -> Self {
+                Self { $($column: <$ty>::allocate(rows),)+ }
+            }
+
+            fn check<'a>(rows: impl Iterator<Item = &'a $row> + Clone) -> Result {
+                $(<$ty>::check(rows.clone().map(|$r| ($value).into()))?;)+
+                Ok(())
+            }
+
+            #[inline]
+            fn append(&mut self, $r: &$row) -> Result {
+                $($(let $arg = $value;)?)*
+                self.append_view($r, $($($arg,)?)*)
+            }
+
+            fn drain(&mut self, arrays: &mut Vec<ArrayRef>) -> Result {
+                $(arrays.push(self.$column.take()?);)+
+                Ok(())
+            }
+
+            fn recycle(&mut self, arrays: &mut impl Iterator<Item = ArrayRef>) {
+                $(self.$column.recycle(arrays.next().expect("same table layout"));)+
+            }
+        }
+    };
+    (@read $value:expr => $arg:ident) => { $arg };
+    (@read $value:expr) => { $value };
 }
 
-/// Arrow type, nullability and buffer construction for [`columns!`].
-macro_rules! column {
-    (@nullable) => { false };
-    (@nullable $kind:ident) => { true };
-    (@type bool) => { DataType::Boolean };
-    (@type str) => { DataType::Utf8 };
-    (@type bytes) => { DataType::Binary };
-    (@type dict($distinct:literal, $bytes:literal)) => {
-        DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8))
-    };
-    (@type dict_interned($distinct:literal, $bytes:literal)) => {
-        column!(@type dict($distinct, $bytes))
-    };
-    (@type $prim:ident) => {
-        <column!(@prim $prim) as arrow_array::types::ArrowPrimitiveType>::DATA_TYPE
-    };
-    (@prim u8) => { arrow_array::types::UInt8Type };
-    (@prim u32) => { arrow_array::types::UInt32Type };
-    (@prim u64) => { arrow_array::types::UInt64Type };
-    (@prim i32) => { arrow_array::types::Int32Type };
-    (@prim i64) => { arrow_array::types::Int64Type };
-    (@prim f32) => { arrow_array::types::Float32Type };
-    (@prim f64) => { arrow_array::types::Float64Type };
-    (@array $array:expr) => { Arc::new($array) as arrow_array::ArrayRef };
-    // A column read through a closure, for a value the row stores in another
-    // shape (the typed value is one enum, not four options).
-    ($rows:ident $name:ident @opt bool @get $get:expr) => {
-        column!(@array buffers::optional_boolean_values($rows.clone().map($get)))
-    };
-    ($rows:ident $name:ident @opt dict($distinct:literal, $bytes:literal) @get $get:expr) => {
-        column!(@array crate::dictionary::dict_strs($rows.clone().map($get), $distinct, $bytes)?)
-    };
-    ($rows:ident $name:ident @opt $prim:ident @get $get:expr) => {
-        column!(@array buffers::optional_primitive::<column!(@prim $prim)>(
-            $rows.clone().map($get),
-        ))
-    };
-    ($rows:ident $name:ident @kind bool) => {
-        column!(@array buffers::boolean_values($rows.clone().map(|r| r.$name)))
-    };
-    ($rows:ident $name:ident @opt bool) => {
-        column!(@array buffers::optional_boolean_values($rows.clone().map(|r| r.$name)))
-    };
-    ($rows:ident $name:ident @kind str) => {
-        column!(@array buffers::byte_values::<arrow_array::types::Utf8Type>(
-            $rows.clone().map(|r| Some(&*r.$name))
-        )?)
-    };
-    ($rows:ident $name:ident @opt str) => {
-        column!(@array buffers::byte_values::<arrow_array::types::Utf8Type>(
-            $rows.clone().map(|r| r.$name.as_deref())
-        )?)
-    };
-    ($rows:ident $name:ident @kind bytes) => {
-        column!(@array buffers::byte_values::<arrow_array::types::BinaryType>(
-            $rows.clone().map(|r| Some(&*r.$name))
-        )?)
-    };
-    ($rows:ident $name:ident @opt bytes) => {
-        column!(@array buffers::optional_binary_values($rows.clone().map(|r| r.$name.as_deref()))?)
-    };
-    ($rows:ident $name:ident @kind dict($distinct:literal, $bytes:literal)) => {
-        column!(@array crate::dictionary::dict_strs(
-            $rows.clone().map(|r| Some(&*r.$name)),
-            $distinct,
-            $bytes,
-        )?)
-    };
-    ($rows:ident $name:ident @opt dict($distinct:literal, $bytes:literal)) => {
-        column!(@array crate::dictionary::dict_strs(
-            $rows.clone().map(|r| r.$name.as_deref()),
-            $distinct,
-            $bytes,
-        )?)
-    };
-    ($rows:ident $name:ident @kind dict_interned($distinct:literal, $bytes:literal)) => {
-        column!(@array crate::dictionary::dict_interned(
-            $rows.clone().map(|r| &r.$name),
-            $distinct,
-            $bytes,
-        )?)
-    };
-    ($rows:ident $name:ident @opt dict_interned($distinct:literal, $bytes:literal)) => {
-        column!(@array crate::dictionary::dict_interned_opt(
-            $rows.clone().map(|r| r.$name.as_ref()),
-            $distinct,
-            $bytes,
-        )?)
-    };
-    ($rows:ident $name:ident @kind $prim:ident) => {
-        column!(@array arrow_array::PrimitiveArray::<column!(@prim $prim)>::from_iter_values(
-            $rows.clone().map(|r| r.$name),
-        ))
-    };
-    ($rows:ident $name:ident @opt $prim:ident) => {
-        column!(@array buffers::optional_primitive::<column!(@prim $prim)>(
-            $rows.clone().map(|r| r.$name),
-        ))
-    };
+layout! {
+    pub FieldsTable(FieldRecord) |r| {
+        time_ms: U32 = r.time_ms,
+        packet_id: U32 = r.packet_id,
+        channel_index: U32 = r.channel_index,
+        actor_net_guid: U32 = r.actor_net_guid,
+        object_net_guid: OptU32 = r.object_net_guid,
+        group_path: Shared<224, 40> = &r.group_path,
+        handle: U32 = r.handle,
+        field_name: Shared<448, 64, true> = r.field_name.as_ref(),
+        compatible_checksum: OptU32 = r.compatible_checksum,
+        bit_count: U32 = r.bit_count,
+        raw_bits: OptBinary = r.raw_bits.as_deref(),
+        value_i64: OptI64 = r.value_i64(),
+        value_f64: OptF64 = r.value_f64(),
+        value_bool: Flags<true> = r.value_bool(),
+        value_str: Dict<768, 56, true> = r.value_str(),
+    }
 }
 
-// Checkpoint schema pairs also name the payload schema to prefix with identity.
-macro_rules! schema_refs {
-    ($($ref_fn:ident => $schema_fn:ident $(($base:ident))?),+ $(,)?) => {
-        $(
-            $(
-                /// Snapshot columns prefixed by `checkpoint_index` and `checkpoint_id`.
-                pub fn $schema_fn() -> Schema {
-                    checkpoint_schema($base())
+layout! {
+    dense pub MovementTable(MovementRecord) |r| {
+        time_ms: U32 = r.time_ms,
+        packet_id: U32 = r.packet_id,
+        character_net_guid: U32 = r.character_net_guid,
+        pos_x: F32 = r.pos_x,
+        pos_y: F32 = r.pos_y,
+        pos_z: F32 = r.pos_z,
+        yaw: F32 = r.yaw,
+        pitch: F32 = r.pitch,
+        vel_x: F32 = r.vel_x,
+        vel_y: F32 = r.vel_y,
+        vel_z: F32 = r.vel_z,
+        timestamp: U32 = r.timestamp,
+        movement_state: U8 = r.movement_state,
+        move_type: U8 = r.move_type,
+    }
+}
+
+layout! {
+    pub ActorsTable(ActorRecord) |r| {
+        time_ms: U32 = r.time_ms,
+        packet_id: U32 = r.packet_id,
+        channel_index: U32 = r.channel_index,
+        actor_net_guid: U32 = r.actor_net_guid,
+        event: Text = r.event,
+        class_path: Shared<128, 30, true> = r.class_path.as_ref(),
+        archetype_path: Shared<128, 30, true> = r.archetype_path.as_ref(),
+        spawn_x: OptF32 = r.spawn_x,
+        spawn_y: OptF32 = r.spawn_y,
+        spawn_z: OptF32 = r.spawn_z,
+        spawn_pitch: OptF32 = r.spawn_pitch,
+        spawn_yaw: OptF32 = r.spawn_yaw,
+        spawn_roll: OptF32 = r.spawn_roll,
+        spawn_vx: OptF32 = r.spawn_vx,
+        spawn_vy: OptF32 = r.spawn_vy,
+        spawn_vz: OptF32 = r.spawn_vz,
+    }
+}
+
+layout! {
+    pub NetGuidsTable(NetGuidRecord) |r| {
+        net_guid: U32 = r.net_guid,
+        path: Shared<1024, 40> = &r.path,
+        outer_net_guid: OptU32 = r.outer_net_guid,
+    }
+}
+
+layout! {
+    pub EventsTable(EventRecord) |r| {
+        id: Text = r.id.as_str(),
+        group: Dict<16, 24> = r.group.as_str(),
+        metadata: Text = r.metadata.as_str(),
+        time1: U32 = r.time1,
+        time2: U32 = r.time2,
+        payload_size: I32 = r.payload_size,
+        raw_payload: Binary = r.raw_payload.as_slice() => payload: &[u8],
+        word0: OptU32 = r.word0,
+        word1: OptU32 = r.word1,
+        payload_tag: OptU32 = r.payload_tag,
+        payload_name: OptText = r.payload_name.as_deref(),
+        payload_seconds: OptF32 = r.payload_seconds,
+    }
+}
+
+layout! {
+    pub PartialsTable(PartialRecord) |r| {
+        source: Text = r.source => source: &str,
+        checkpoint_id: OptText = r.checkpoint_id.as_deref(),
+        payload_kind: Text = r.payload_kind,
+        reason: Text = r.reason,
+        source_packet_id: I32 = r.source_packet_id,
+        source_payload_bit_offset: I64 = r.source_payload_bit_offset,
+        rejection_packet_id: OptI32 = r.rejection_packet_id,
+        channel_index: U32 = r.channel_index,
+        channel_sequence: I32 = r.channel_sequence,
+        open: Flags = r.open,
+        close: Flags = r.close,
+        dormant: Flags = r.dormant,
+        replication_paused: Flags = r.replication_paused,
+        reliable: Flags = r.reliable,
+        partial: Flags = r.partial,
+        partial_initial: Flags = r.partial_initial,
+        partial_final: Flags = r.partial_final,
+        has_package_map_exports: Flags = r.has_package_map_exports,
+        has_must_be_mapped_guids: Flags = r.has_must_be_mapped_guids,
+        close_reason: U8 = r.close_reason,
+        source_payload_bit_count: I32 = r.source_payload_bit_count,
+        bit_count: U64 = r.bit_count,
+        raw_bits: Binary = r.raw_bits.as_slice(),
+    }
+}
+
+layout! {
+    Identity(CheckpointIdentity) |r| {
+        checkpoint_index: U32 = r.checkpoint_index,
+        checkpoint_id: Text = r.checkpoint_id.as_ref(),
+    }
+}
+
+layout! {
+    Blocks(CheckpointBlockRecord) |r| {
+        block_index: U32 = r.block_index,
+        time_ms: U32 = r.time_ms,
+        packet_id: U32 = r.packet_id,
+        channel_index: U32 = r.channel_index,
+        actor_net_guid: U32 = r.actor_net_guid,
+        object_net_guid: OptU32 = r.object_net_guid,
+        class_net_guid: OptU32 = r.class_net_guid,
+        outer_net_guid: OptU32 = r.outer_net_guid,
+        has_rep_layout: Flags = r.has_rep_layout,
+        is_actor: Flags = r.is_actor,
+        is_deleted: Flags = r.is_deleted,
+        is_stably_named: Flags = r.is_stably_named,
+        delete_flags: U8 = r.delete_flags,
+        resolved_group_path: Text = r.resolved_group_path.as_ref(),
+        group_resolution_source: Text = r.group_resolution_source,
+        group_declared: Flags = r.group_declared,
+        resolution_memo_hit: Flags = r.resolution_memo_hit,
+        function_count: U32 = r.function_count,
+        function_count_source: Text = r.function_count_source,
+        actor_archetype_path: OptText = r.actor_archetype_path.as_deref(),
+        actor_archetype_outer_path: OptText = r.actor_archetype_outer_path.as_deref(),
+        actor_guid_path: OptText = r.actor_guid_path.as_deref(),
+        class_guid_path: OptText = r.class_guid_path.as_deref(),
+        object_guid_path: OptText = r.object_guid_path.as_deref(),
+        object_outer_path: OptText = r.object_outer_path.as_deref(),
+        field_row_start: U64 = r.field_row_start,
+        field_row_count: U32 = r.field_row_count,
+    }
+}
+
+layout! {
+    GuidEntries(CheckpointGuidEntryRecord) |r| {
+        ordinal: U32 = r.ordinal,
+        net_guid: U32 = r.net_guid,
+        outer_net_guid: U32 = r.outer_net_guid,
+        path_is_string: Flags = r.path_is_string,
+        literal_path: OptText = r.literal_path.as_deref(),
+        name_index: OptU32 = r.name_index,
+        flags: U8 = r.flags,
+    }
+}
+
+layout! {
+    ExportGroups(CheckpointExportGroupRecord) |r| {
+        ordinal: U32 = r.ordinal,
+        path_name_index: U32 = r.path_name_index,
+        group_path: Text = r.group_path.as_str(),
+        declared_slots: U32 = r.declared_slots,
+    }
+}
+
+layout! {
+    ExportFields(CheckpointExportFieldRecord) |r| {
+        group_ordinal: U32 = r.group_ordinal,
+        path_name_index: U32 = r.path_name_index,
+        slot: U32 = r.slot,
+        handle: U32 = r.handle,
+        compatible_checksum: U32 = r.compatible_checksum,
+        rendered_name: Text = r.rendered_name.as_str(),
+        exported_flag: U8 = r.exported_flag,
+        fname_kind: U8 = r.fname_kind,
+        fname_base: OptText = r.fname_base.as_deref(),
+        fname_index: OptU32 = r.fname_index,
+        fname_number: OptI32 = r.fname_number,
+    }
+}
+
+// Every saved table starts with the physical ordinal and the wire ID.
+// The payload can be part of a wrapper or live on the declaration itself.
+macro_rules! saved {
+    ($name:ident ($row:ty) => $payload:ident $(.$part:ident: $base:ty)?) => {
+        pub struct $name {
+            identity: Identity,
+            payload: $payload,
+        }
+
+        impl Layout<$row> for $name {
+            fn fields() -> Vec<Field> {
+                let mut fields = Identity::fields();
+                fields.extend($payload::fields());
+                fields
+            }
+
+            fn allocate(rows: usize) -> Self {
+                Self {
+                    identity: Identity::allocate(rows),
+                    payload: $payload::allocate(rows),
                 }
-            )?
-            /// Shared, lazily initialized Arrow schema.
-            pub fn $ref_fn() -> Arc<Schema> {
-                static SCHEMA: OnceLock<Arc<Schema>> = OnceLock::new();
-                Arc::clone(SCHEMA.get_or_init(|| Arc::new($schema_fn())))
+            }
+
+            fn check<'a>(rows: impl Iterator<Item = &'a $row> + Clone) -> Result {
+                Identity::check(rows.clone().map(|r| &r.checkpoint))?;
+                $payload::check(rows $(.map(|r| &r.$part))?)
+            }
+
+            #[inline]
+            fn append(&mut self, row: &$row) -> Result {
+                self.identity.append(&row.checkpoint)?;
+                self.payload.append(saved!(@row row $(.$part)?))
+            }
+
+            fn drain(&mut self, arrays: &mut Vec<ArrayRef>) -> Result {
+                self.identity.drain(arrays)?;
+                self.payload.drain(arrays)
+            }
+
+            fn recycle(&mut self, arrays: &mut impl Iterator<Item = ArrayRef>) {
+                self.identity.recycle(arrays);
+                self.payload.recycle(arrays);
+            }
+        }
+
+        $(
+            impl $name {
+                #[inline]
+                pub(crate) fn append_parts(&mut self, id: &CheckpointIdentity, row: &$base) -> Result {
+                    self.identity.append(id)?;
+                    self.payload.append(row)
+                }
+            }
+        )?
+    };
+    (@row $r:ident.$part:ident) => { &$r.$part };
+    (@row $r:ident) => { $r };
+}
+
+saved!(CheckpointFieldsTable(CheckpointFieldRecord) => FieldsTable.field: FieldRecord);
+saved!(CheckpointActorsTable(CheckpointActorRecord) => ActorsTable.actor: ActorRecord);
+saved!(CheckpointNetGuidsTable(CheckpointNetGuidRecord) => NetGuidsTable.net_guid: NetGuidRecord);
+saved!(CheckpointBlocksTable(CheckpointBlockRecord) => Blocks);
+saved!(CheckpointGuidEntriesTable(CheckpointGuidEntryRecord) => GuidEntries);
+saved!(CheckpointExportGroupsTable(CheckpointExportGroupRecord) => ExportGroups);
+saved!(CheckpointExportFieldsTable(CheckpointExportFieldRecord) => ExportFields);
+
+macro_rules! accessors {
+    ($($table:ident => $owned:ident, $shared:ident;)+) => {
+        $(
+            #[doc = concat!("The Arrow schema for [", stringify!($table), "].")]
+            pub fn $owned() -> Schema {
+                $shared().as_ref().clone()
+            }
+
+            #[doc = concat!("Cached Arrow schema for [", stringify!($table), "].")]
+            pub fn $shared() -> SchemaRef {
+                $table::schema()
             }
         )+
     };
 }
 
-schema_refs! {
-    checkpoint_fields_schema_ref => checkpoint_fields_schema,
-    checkpoint_actors_schema_ref => checkpoint_actors_schema(actors_schema),
-    checkpoint_net_guids_schema_ref => checkpoint_net_guids_schema(net_guids_schema),
-    checkpoint_blocks_schema_ref => checkpoint_blocks_schema(blocks_schema),
-    checkpoint_guid_entries_schema_ref => checkpoint_guid_entries_schema(guid_entries_schema),
-    checkpoint_export_groups_schema_ref => checkpoint_export_groups_schema(export_groups_schema),
-    checkpoint_export_fields_schema_ref => checkpoint_export_fields_schema(export_fields_schema),
-    fields_schema_ref => fields_schema,
-    movement_schema_ref => movement_schema,
-    actors_schema_ref => actors_schema,
-    net_guids_schema_ref => net_guids_schema,
-    events_schema_ref => events_schema,
-    partials_schema_ref => partials_schema,
-}
-
-columns! {
-    /// The two identity columns every checkpoint schema starts with.
-    fn identity_schema;
-    #[cfg(feature = "checkpoint-context")]
-    CheckpointIdentity {
-        checkpoint_index: u32,
-        checkpoint_id: str,
-    }
-}
-
-/// `base` with the two checkpoint identity columns in front of its own.
-fn checkpoint_schema(base: Schema) -> Schema {
-    Schema::new([identity_schema().fields().to_vec(), base.fields().to_vec()].concat())
-}
-
-/// Field columns with the checkpoint identity prefix. The Python fixture
-/// schema check reads this expression directly.
-pub fn checkpoint_fields_schema() -> Schema {
-    checkpoint_schema(fields_schema())
-}
-
-columns! {
-    fn blocks_schema;
-    #[cfg(feature = "checkpoint-context")]
-    CheckpointBlockRecord {
-        block_index: u32,
-        time_ms: u32,
-        packet_id: u32,
-        channel_index: u32,
-        actor_net_guid: u32,
-        object_net_guid?: u32,
-        class_net_guid?: u32,
-        outer_net_guid?: u32,
-        has_rep_layout: bool,
-        is_actor: bool,
-        is_deleted: bool,
-        is_stably_named: bool,
-        delete_flags: u8,
-        resolved_group_path: str,
-        group_resolution_source: str,
-        group_declared: bool,
-        resolution_memo_hit: bool,
-        function_count: u32,
-        function_count_source: str,
-        actor_archetype_path?: str,
-        actor_archetype_outer_path?: str,
-        actor_guid_path?: str,
-        class_guid_path?: str,
-        object_guid_path?: str,
-        object_outer_path?: str,
-        field_row_start: u64,
-        field_row_count: u32,
-    }
-}
-
-columns! {
-    fn guid_entries_schema;
-    #[cfg(feature = "checkpoint-context")]
-    CheckpointGuidEntryRecord {
-        ordinal: u32,
-        net_guid: u32,
-        outer_net_guid: u32,
-        path_is_string: bool,
-        literal_path?: str,
-        name_index?: u32,
-        flags: u8,
-    }
-}
-
-columns! {
-    fn export_groups_schema;
-    #[cfg(feature = "checkpoint-context")]
-    CheckpointExportGroupRecord {
-        ordinal: u32,
-        path_name_index: u32,
-        group_path: str,
-        declared_slots: u32,
-    }
-}
-
-columns! {
-    fn export_fields_schema;
-    #[cfg(feature = "checkpoint-context")]
-    CheckpointExportFieldRecord {
-        group_ordinal: u32,
-        path_name_index: u32,
-        slot: u32,
-        handle: u32,
-        compatible_checksum: u32,
-        rendered_name: str,
-        exported_flag: u8,
-        fname_kind: u8,
-        fname_base?: str,
-        fname_index?: u32,
-        fname_number?: i32,
-    }
-}
-
-columns! {
-    /// Schema for the `fields` table (long format). An unresolved ClassNetCache
-    /// block is one explicitly marked row, not split into fabricated fields.
-    /// Address columns first, for predicate pushdown; the sparse value columns,
-    /// at most one non-null per row, last. Nulls: [`crate::record::FieldRecord`].
-    pub fn fields_schema;
-    #[cfg(any(feature = "fields", feature = "checkpoint-context"))]
-    FieldRecord {
-        time_ms: u32,
-        packet_id: u32,
-        channel_index: u32,
-        actor_net_guid: u32,
-        object_net_guid?: u32,
-        group_path: dict_interned(224, 40),
-        handle: u32,
-        field_name?: dict_interned(448, 64),
-        compatible_checksum?: u32,
-        bit_count: u32,
-        raw_bits?: bytes,
-        value_i64?: i64 => |r| r.value_i64(),
-        value_f64?: f64 => |r| r.value_f64(),
-        value_bool?: bool => |r| r.value_bool(),
-        // A dictionary although the most varied string: enum strings and JSON repeat.
-        value_str?: dict(768, 56) => |r| r.value_str(),
-    }
-}
-
-columns! {
-    /// Schema for the `movement` table: every row dense, no nulls.
-    ///
-    /// Unreal's left-handed Z-up coordinates: positions in cm, velocity in cm/s,
-    /// yaw and pitch in degrees `[0, 360)` -- a `u16` scaled by `360/65536`, never
-    /// negative, so a downward pitch reads near 360, not as a small negative.
-    /// Consumers address these columns by position, so new ones are appended.
-    pub fn movement_schema;
-    #[cfg(feature = "movement")]
-    MovementRecord {
-        time_ms: u32,
-        packet_id: u32,
-        character_net_guid: u32,
-        pos_x: f32,
-        pos_y: f32,
-        pos_z: f32,
-        yaw: f32,
-        pitch: f32,
-        vel_x: f32,
-        vel_y: f32,
-        vel_z: f32,
-        // The move header's server tick; `time_ms` is the replay-relative packet time.
-        timestamp: u32,
-        // One wire byte each, kept as u8 (`move_type` is effectively a bool).
-        movement_state: u8,
-        move_type: u8,
-    }
-}
-
-columns! {
-    /// Schema for the `actors` table (one row per channel open, close or
-    /// dormancy). It shows actors that never replicate a field -- weapon and
-    /// ability instances, DefuserItem, HeavyArmorItem -- which `fields.parquet`
-    /// alone cannot resolve. Static actors and close rows have no spawn data.
-    pub fn actors_schema;
-    #[cfg(any(feature = "actors", feature = "checkpoint-context"))]
-    ActorRecord {
-        time_ms: u32,
-        packet_id: u32,
-        channel_index: u32,
-        actor_net_guid: u32,
-        // Plain Utf8 in Arrow; the Parquet column still gets a dictionary.
-        event: str,
-        class_path?: dict(128, 30),
-        archetype_path?: dict(128, 30),
-        spawn_x?: f32,
-        spawn_y?: f32,
-        spawn_z?: f32,
-        spawn_pitch?: f32,
-        spawn_yaw?: f32,
-        spawn_roll?: f32,
-        spawn_vx?: f32,
-        spawn_vy?: f32,
-        spawn_vz?: f32,
-    }
-}
-
-columns! {
-    /// Schema for the `net_guids` table (one row per registered NetGUID): the
-    /// object path and containing object. `actors.parquet` covers only GUIDs
-    /// that opened a channel, so a subobject such as a weapon's `FiringState`
-    /// appears nowhere else. `outer_net_guid` is null, not 0, when no outer is
-    /// declared: 0 is the engine's "invalid" sentinel, a different statement.
-    pub fn net_guids_schema;
-    #[cfg(any(feature = "net-guids", feature = "checkpoint-context"))]
-    NetGuidRecord {
-        net_guid: u32,
-        path: dict(1024, 40),
-        outer_net_guid?: u32,
-    }
-}
-
-columns! {
-    /// Schema for the `events` table (one row per Event chunk): the server's own
-    /// labelled timeline. The header fields and `raw_payload`, every byte
-    /// verbatim, are never null (an empty `metadata` or payload is empty).
-    ///
-    /// A payload's word count is not self-describing (`vrf_container::EventChunk`),
-    /// so the structural overlay (tag, words, FString, trailing f32) is filled
-    /// only for groups of established arity, and stays null rather than guessing
-    /// for an unknown or changed one.
-    pub fn events_schema;
-    #[cfg(feature = "events")]
-    EventRecord {
-        id: str,
-        group: dict(16, 24),
-        metadata: str,
-        time1: u32,
-        time2: u32,
-        // `raw_payload`'s length, readable from statistics.
-        payload_size: i32,
-        raw_payload: bytes,
-        word0?: u32,
-        word1?: u32,
-        payload_tag?: u32,
-        payload_name?: str,
-        payload_seconds?: f32,
-    }
-}
-
-columns! {
-    pub fn partials_schema;
-    #[cfg(feature = "partials")]
-    PartialRecord {
-        source: str,
-        checkpoint_id?: str,
-        payload_kind: str,
-        reason: str,
-        source_packet_id: i32,
-        source_payload_bit_offset: i64,
-        rejection_packet_id?: i32,
-        channel_index: u32,
-        channel_sequence: i32,
-        open: bool,
-        close: bool,
-        dormant: bool,
-        replication_paused: bool,
-        reliable: bool,
-        partial: bool,
-        partial_initial: bool,
-        partial_final: bool,
-        has_package_map_exports: bool,
-        has_must_be_mapped_guids: bool,
-        close_reason: u8,
-        source_payload_bit_count: i32,
-        bit_count: u64,
-        raw_bits: bytes,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use arrow_array::types::Int64Type;
-    use arrow_array::{Array, BinaryArray, BooleanArray, Int64Array};
-    use buffers::*;
-
-    #[test]
-    fn checkpoint_schemas_only_prepend_the_identity_columns() {
-        let identity = [
-            Field::new("checkpoint_index", DataType::UInt32, false),
-            Field::new("checkpoint_id", DataType::Utf8, false),
-        ];
-        for (checkpoint, base) in [
-            (checkpoint_fields_schema_ref(), fields_schema()),
-            (checkpoint_actors_schema_ref(), actors_schema()),
-            (checkpoint_net_guids_schema_ref(), net_guids_schema()),
-            (checkpoint_blocks_schema_ref(), blocks_schema()),
-            (checkpoint_guid_entries_schema_ref(), guid_entries_schema()),
-            (
-                checkpoint_export_groups_schema_ref(),
-                export_groups_schema(),
-            ),
-            (
-                checkpoint_export_fields_schema_ref(),
-                export_fields_schema(),
-            ),
-        ] {
-            assert_eq!(checkpoint.field(0), &identity[0]);
-            assert_eq!(checkpoint.field(1), &identity[1]);
-            assert_eq!(&checkpoint.fields()[2..], base.fields().as_ref());
-        }
-    }
-
-    #[test]
-    fn nullable_booleans_keep_every_physical_bit_in_a_byte() {
-        for mut pattern in 0..3u32.pow(8) {
-            let rows: [Option<bool>; 8] = std::array::from_fn(|_| {
-                let value = [None, Some(false), Some(true)][(pattern % 3) as usize];
-                pattern /= 3;
-                value
-            });
-            let actual = optional_boolean_values(rows.into_iter());
-            let expected = BooleanArray::from_iter(rows);
-            assert_eq!(actual.values(), expected.values(), "{rows:?}");
-            assert_eq!(actual.nulls(), expected.nulls(), "{rows:?}");
-        }
-    }
-
-    #[test]
-    fn primitive_slots_keep_float_payloads_and_zero_nulls() {
-        use arrow_array::types::Float64Type;
-
-        let rows = [
-            Some(-0.0),
-            None,
-            Some(f64::from_bits(0x7ff8_0000_0000_0001)),
-            Some(f64::INFINITY),
-            Some(f64::NEG_INFINITY),
-            Some(f64::from_bits(1)),
-            Some(0.0),
-            None,
-            Some(-1.25),
-        ];
-        let actual = optional_primitive::<Float64Type>(rows.into_iter());
-        for (i, value) in rows.into_iter().enumerate() {
-            assert_eq!(actual.is_valid(i), value.is_some());
-            assert_eq!(
-                actual.value(i).to_bits(),
-                value.unwrap_or_default().to_bits()
-            );
-        }
-    }
-
-    #[test]
-    fn packed_validity_and_values_match_arrow_at_word_boundaries() {
-        for len in (0..=65).chain([127, 128, 129, 8191, 8192, 8193]) {
-            for period in [0, 1, 2, 7, 64] {
-                let present = |i| period == 0 || i % period != 0;
-                let ints = (0..len).map(|i| present(i).then_some(-(i as i64) - 1));
-                let expected = Int64Array::from_iter(ints.clone());
-                let actual = optional_primitive::<Int64Type>(ints);
-                assert_eq!(actual.values(), expected.values());
-                assert_eq!(actual.nulls(), expected.nulls());
-
-                let payloads: [&[u8]; 4] = [b"", b"x", b"abc", &[0xff; 137]];
-                let slices = (0..len).map(|i| present(i).then_some(payloads[i % 4]));
-                let expected = BinaryArray::from_iter(slices.clone());
-                let actual = optional_binary_values(slices).unwrap();
-                assert_eq!(actual.values(), expected.values());
-                assert_eq!(actual.value_offsets(), expected.value_offsets());
-                assert_eq!(actual.nulls(), expected.nulls());
-
-                let bools = (0..len).map(|i| present(i).then_some(i % 3 == 1));
-                let expected = BooleanArray::from_iter(bools.clone());
-                let actual = optional_boolean_values(bools);
-                assert_eq!(actual.values(), expected.values());
-                assert_eq!(actual.nulls(), expected.nulls());
-            }
-            let dense = (0..len).map(|i| i % 5 == 1);
-            let expected = BooleanArray::from_iter(dense.clone().map(Some));
-            assert_eq!(boolean_values(dense), expected);
-        }
-    }
+accessors! {
+    FieldsTable => fields_schema, fields_schema_ref;
+    MovementTable => movement_schema, movement_schema_ref;
+    ActorsTable => actors_schema, actors_schema_ref;
+    NetGuidsTable => net_guids_schema, net_guids_schema_ref;
+    EventsTable => events_schema, events_schema_ref;
+    PartialsTable => partials_schema, partials_schema_ref;
+    CheckpointFieldsTable => checkpoint_fields_schema, checkpoint_fields_schema_ref;
+    CheckpointActorsTable => checkpoint_actors_schema, checkpoint_actors_schema_ref;
+    CheckpointNetGuidsTable => checkpoint_net_guids_schema, checkpoint_net_guids_schema_ref;
+    CheckpointBlocksTable => checkpoint_blocks_schema, checkpoint_blocks_schema_ref;
+    CheckpointGuidEntriesTable => checkpoint_guid_entries_schema, checkpoint_guid_entries_schema_ref;
+    CheckpointExportGroupsTable => checkpoint_export_groups_schema, checkpoint_export_groups_schema_ref;
+    CheckpointExportFieldsTable => checkpoint_export_fields_schema, checkpoint_export_fields_schema_ref;
 }

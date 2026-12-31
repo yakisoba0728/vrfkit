@@ -1,93 +1,173 @@
 # Synthetic replay conformance
 
-This crate writes complete unencrypted replay containers from invented records. No generator command accepts a source file, seed, account, asset directory or clock. Schema names and checksums identify public decoder routes. Every position, identity, event and observation belongs to an authored recipe.
+The standalone workspace builds the `vrf-synth` generator, checker and benchmark
+driver. It creates every input from invented events, explicit wire declarations
+and the dependency-free builders in `dev/vrf-testkit`. Its generators accept no
+input replay, directory of assets, random seed or clock. The suite has its own
+lockfile and always invokes the CLI executable supplied by the caller.
 
-## Running the suite
+## Reproduce the hosted job
 
-Use Rust 1.86.0 with rustfmt and Clippy, and a Python interpreter with the repository's `requirements.txt` installed. Python and Arrow checks are mandatory. The commands below run from the repository root.
+Run from the repository root with Rust 1.86.0 and a Python 3.12 virtual environment
+activated. The pinned Python dependencies include PyArrow and NumPy.
 
 ```bash
 set -eu
-umask 077
-scratch="$(mktemp -d)"
-export TMPDIR="$scratch" CARGO_TARGET_DIR="$scratch/target"
-export PYTHON="$(command -v python3)" PYTHONDONTWRITEBYTECODE=1
-export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
-export CARGO_BUILD_JOBS=4 RUST_TEST_THREADS=4
-suite=crates/vrf-synth-suite
-manifest="$suite/Cargo.toml"
+export CARGO_TARGET_DIR="$PWD/target/rw-wire-suites" CARGO_BUILD_JOBS=4
+mkdir -p "$CARGO_TARGET_DIR/tmp"
+export TMPDIR="$CARGO_TARGET_DIR/tmp"
+export PYTHON="$(command -v python)" OPENBLAS_NUM_THREADS=1
+export VRFKIT_EXE="$CARGO_TARGET_DIR/debug/vrfkit"
+manifest=crates/vrf-synth-suite/Cargo.toml
+"$PYTHON" -m pip install --only-binary=":all:" -r dev/ci/python-3.12.txt
+"$PYTHON" -m pip check
+cargo +1.86.0 build --locked -p vrfkit --bin vrfkit
 cargo +1.86.0 fmt --manifest-path "$manifest" --check
-cargo +1.86.0 clippy --locked --manifest-path "$manifest" --all-targets -- -D warnings
-cargo +1.86.0 test --locked --manifest-path "$manifest"
+cargo +1.86.0 clippy --manifest-path "$manifest" --all-targets --locked -- -D warnings
+cargo +1.86.0 test --manifest-path "$manifest" --locked
 ```
 
-The standalone manifest uses its own workspace and lockfile. A parent workspace that matches `crates/*` must exclude `crates/vrf-synth-suite` for root-level Cargo commands. The repository documentation guard also needs a `vrf-synth-suite` row in the layer table of `docs/USAGE.md`, even when the crate is excluded. The actual testkit is in `dev/vrf-testkit`. The `synth-consumer` target compiles the shipping dispatcher at `../vrfkit/src/main.rs` against the same local library.
+The `synth-suite` job in `.github/workflows/ci.yml` supplies `VRFKIT_EXE` and
+`PYTHON`. The integration test forwards these as `--cli PATH` and `--python PATH`.
+GitHub Actions requires both. Locally, omitting `VRFKIT_EXE` still runs the
+generator, gameplay stream, opt-in doors, browser and native writer tests.
+Supplying only `VRFKIT_EXE` adds the CLI checks and a one-block benchmark.
+The repository helper `dev/ci/suite.py` checks unittest
+discovery in other jobs. Cargo runs this crate's integration test directly.
 
-To inspect the generated set locally, run these commands in the same shell. Destinations must be new directories.
+## Run individual commands
+
+Use a new destination for each generation or report. The checker and benchmark
+use temporary directories and keep the requested JSON report only.
 
 ```bash
-cargo +1.86.0 build --locked --manifest-path "$manifest" --release --bins
-bin="$CARGO_TARGET_DIR/release"
-"$bin/vrf-synth" identity
-"$bin/vrf-synth" generate all "$scratch/fixtures"
-"$bin/vrf-synth" generate s1 "$scratch/motion"
-"$bin/synth-consumer" vrfview "$scratch/motion/s1.vrf" --sample-hz 12 --gzip > "$scratch/s1.json.gz"
+scratch="$(mktemp -d)"
+cargo +1.86.0 build --manifest-path "$manifest" --locked --bin vrf-synth
+driver="$CARGO_TARGET_DIR/debug/vrf-synth"
+"$driver" identity
+"$driver" generate all "$scratch/cases"
+"$driver" generate s1 "$scratch/motion"
+"$driver" check --cli "$VRFKIT_EXE" --python "$PYTHON"
+"$driver" scale 1 "$scratch/scale"
+"$driver" benchmark --cli "$VRFKIT_EXE" --blocks 1 --out "$scratch/smoke.json"
 ```
 
-## What the fixtures establish
+`identity` lists the case names in generation order, the suite version,
+compiler version, target, profile, optimization level, architecture,
+operating system and debug assertion setting. Benchmark reports include
+the same generator identity and the initial pair order.
+`check`, `conformance`
+and the shorthand `vrf-synth --cli PATH` exercise all seven workloads. Each
+of 31 cases runs ten commands, for 310 invocations. These cover redacted
+inspection, validation and diagnostics, gameplay JSON, viewer JSON at 0 and
+12 Hz, viewer gzip at 12 Hz, main export and both parallel and serial checkpoint
+export. Exit status, stdout and stderr are checked separately. JSON reports
+and manifests must have unique member names at every depth. Reports must
+omit the synthetic input marker and account strings.
+Exports retain synthetic identifiers for joins. Keep all replay and export data
+in temporary storage.
 
-The checked-in JSON facts list 19 primary recipes and 12 controls. Tests generate the entire inventory twice in separate processes and also repeat the encoder in memory. Every small fixture must be distinct, byte-reproducible and shorter than 50,000 bytes.
+| Recipes | Evidence checked |
+| --- | --- |
+| `s1`, `no-reviver` | Fragmented movement, replacement body, same-time corrections, missing caster |
+| `s2`, `duel`, `lag`, `reuse` | Damage, death and revival clocks, strict pairing and ambiguous evidence |
+| `s3`, `reopen`, `section-invalid` | Direct and proxy custody, same-time writes, plant attempts and defuse |
+| `s4`, `rival-armor` | Equipment transfer, armor attachment, ultimate balance and round grants |
+| `s5`, `rays`, `sparse-ray` | Overlapping blinds, refresh, paired casts, walls, ground cells and firing |
+| `s6`, `partial`, `schema-loss` | Three independently declared snapshots, missing argument group and unfinished fragment |
+| `s7`, `swift-cn`, `overtime`, `short-handed`, `award`, `switch-tie` | Regional decoding, side switches, forty rounds, partial roster and score award |
+| `s8`, `clip`, `conflict`, `bad-phase` | Repeated or conflicting results, source numbering and declaration drift |
+| `future`, `packet-cut`, `truncated`, `bad-gzip` | Metadata-only build, failed validation, invalid containers |
 
-| Family | Recipes | Key probes |
-| --- | --- | --- |
-| S1 | `s1`, `no-reviver` | Exact 480/481 ms follow-ups, invalid first observations, replacement, close, correction order, 500 cm vertical jump, 1,000/1,001 ms gaps, two deaths and revival at one clock, last tick, valid target without a known caster |
-| S2 | `s2`, `duel`, `lag`, `reuse` | Opposed and friendly falls, a verified scout owner, delayed post-death attack, competing type 3/4 assist evidence, forward 0-50 ms ledger and symmetric 100 ms visual attachment, shared lethal observation and self-contact |
-| S3 | `s3`, `reopen`, `section-invalid` | Direct and proxy custody, competing writes at 44,100 ms, expiry and a new plant, half-defuse, zero versus missing section, invalid section, timeout and reverse lookup |
-| S4 | `s4`, `rival-armor` | Pre-bind zero, unobserved ammo, reload, handoff, replacement, Plasma life and pool, contradictory attached sections, reward words, held/acquired ultimate points, side switch and paired grant |
-| S5 | `s5`, `rays`, `sparse-ray` | Equal-time casts and cleared array, fourth blind and same-source refresh, empty/populated patches, wall and screen transforms, smoke and zone, predictions, projectile movement and collision cues, sparse shot vectors |
-| S6 | `s6`, `schema-loss`, `partial` | Three independent declaration scopes, saved balances and poses, reverse checkpoint reads, schema loss or an unfinished fragment in the middle checkpoint |
-| S7 | `s7`, `swift-cn`, `overtime`, `short-handed`, `award`, `switch-tie`, `clip`, `conflict`, `future` | Regional Swiftplay routes, four-round half, forty starts plus a final reset, 5v4 with a spare state, started and unstarted awards, exact switch tie, original round seven, conflicting result and metadata-only build |
-| S8 | `s8`, `bad-gzip`, `truncated`, `packet-cut`, `bad-phase` | Redaction, repeated result, bad magic and truncated container, malformed packet, declaration drift, gzip CRC/length/trailing members and clean retry |
+## What a pass establishes
 
-### Independent expectations
+- Each small input is unique, under 50,000 bytes and identical across independent
+  generations. Authored counts in `src/evidence.rs` cover movement, calls, events,
+  players, checkpoint isolation and selected typed routes.
+- The tests compare memory, bounded stream, seek, prefetch and serial readers.
+  They check transform boundaries, scalar widths, record ordering, partial
+  reassembly, callback cancellation, reverse snapshot reads and retries.
+  Mermaid history is tested with both policies, both envelopes and three input
+  methods, including rejection of history inherited across archives.
+- All 28 exportable cases are checked against the six main and seven checkpoint
+  schemas, embedded Arrow IPC messages, ZSTD metadata, row counts, movement
+  batches and manifest counters. Both main and snapshot network and decoder
+  counters are reconciled with diagnostic JSON and export receipts.
+  Enabling checkpoints preserves main file bytes except for the combined partials
+  table when a saved fragment is pending. Serial and parallel checkpoint outputs
+  must match byte for byte, with only manifest elapsed time excluded.
+- With `--python`, `tests/interop.py` runs round extraction, match reports and
+  Valplay for all 28 exports, including expected refusals. The driver requires a
+  receipt listing every checked case. Python checks typed roles,
+  round clocks, receipts, source hashes and selected domain views. A single
+  velocity edit in a separate copy must change exactly one projected cell.
+- Additional probes cover validation exit 2, redacted diagnostic failure cells,
+  rollback on checkpoint failure, malformed event clocks, gzip CRC, length and
+  trailing members. An altered coordinate in an otherwise valid scale replay
+  must fail the independent motion calculation.
 
-* `tests/expectations.json` holds authored inventories, facts and required command refusals. `tests/oracles.py` computes round clocks and the common gameplay and viewer projections without loading a producer. A check must also reject its one-fact mutation. No snapshot-recording mode exists.
-* `tests/replay.rs` drives `ReplayReader`, `MatchBuilder`, `CheckpointReader`, typed histories and both memory and path viewer APIs. `tests/conformance.py` exercises the actual CLI. The six main Parquet tables must be byte-identical with checkpoint decoding enabled and disabled. The checkpoint export is the input to Python because several extractors require saved tables even on an empty checkpoint stream.
-* `tests/transport.py` pins column order, types and nullability for all 13 Parquet tables. It independently reconstructs raw movement rows, checks receipt hashes against the files before and after each report and verifies every player-round membership and role. The JSON readers reject duplicate fields, nonfinite numbers and malformed UTF-8.
-* All 28 exportable cases run `match_report.py`, `extract_rounds.py` and `to_valplay_bundle.py`. `tests/evidence.py` adds domain extractors and counterexamples that alter exactly one owner or one typed velocity in a separate export. A refused call, rejected report or absent file must match the expected route. `duel` supplies complete pairs for the strict damage exporter. The intentionally ambiguous S2 feed must fail it.
-* Native motion packets have packet IDs. The Valplay movement rows at 6,500 ms omit that ordering evidence. S1 tests both forms and an empty frame. A packetless event at 44,100 ms has ambiguous custody while the ordered interval track has a new holder. Browser rendering, browser caches and external packers live outside this repository.
-* Route support is pinned to this implementation. Both 13.11 Swiftplay profiles admit the reset. Global admits the resurrection and China reports an unknown revival. The sparse firing call is refused by the strict native route. Valplay retains its declared two projectiles and one observed vector. These differences are asserted separately.
+## Gameplay and viewer coverage
 
-### Privacy
+The checker and benchmark always run gameplay and viewer routes. The old
+`--gameplay` and `--vrfview` flags and the integration test settings
+`VRF_SYNTH_GAMEPLAY=1` and `VRF_SYNTH_VRFVIEW=1` still work.
 
-Use `--redact-identifiers` for inspection, validation and diagnostics. The S5 and S8 gates pass the marked input path directly to `validate` and `diag`, check stdout and stderr independently, then scan decoded JSON strings. Schema v4 must retain the aggregates and report `[redacted]` in `file`, `branch` and each `group_path`. Full exports contain the invented identifiers needed for joins. Keep exports, logs and replays ephemeral.
+- Gameplay JSON must match the main roster, body attribution, round indices,
+  native round and death clocks, validation verdict and skipped checkpoints.
+  Each positive case also has independently specified phase clocks, sides and
+  results. Additional checks cover kill corroboration, spike outcomes, reward
+  words and the unstarted final round in overtime.
+  The event sink compares memory and file delivery in source order. The
+  four 13.11 door fixtures verify that the opt-in history stays separate
+  from the public event stream and gameplay report.
+- Viewer checks cover redaction, row counts, player and track membership,
+  increasing timestamps and six values per sample. The CLI probes exercise
+  0, 1, 12 and 1000 Hz, corrections, discontinuities and invalid rates.
+  The browser adapter must reproduce native 12 Hz JSON and its exact byte
+  count. The gzip member must reproduce the plain CLI document including LF.
+- The in-process and CLI checks share the expectations in
+  `src/evidence/projections.rs`. They cover corrected samples, kill credit and
+  location, spike transfers, equipment clears, paired casts, blind intervals,
+  projectile vectors and regional revivals. Tests alter one field in every
+  positive case and require rejection without changing any table length.
 
-Unflagged reports still echo the supplied filename. The suite uses a byte-identical relative `input.vrf` inside the private temporary directory and checks for additional disclosures. For comparisons with a binary that predates both flags, pass `--legacy-aliases` before the generator and consumer paths to `tests/conformance.py`. The normal test gate always requires direct redaction.
+## Benchmark interpretation
 
-The separate private probe below deliberately omits the flags and prints only a count. It exits nonzero on any raw disclosure. Three echoes are expected for the legacy output contract.
+To check the largest workload against the shipping CLI, use the same
+environment and scratch directory as above and build both executables
+in release mode.
 
 ```bash
-"$PYTHON" -B "$suite/tests/conformance.py" --audit-raw-paths "$bin/vrf-synth" "$bin/synth-consumer"
+cargo +1.86.0 build --locked --release -p vrfkit --bin vrfkit
+cargo +1.86.0 build --manifest-path "$manifest" --locked --release --bin vrf-synth
+export VRFKIT_EXE="$CARGO_TARGET_DIR/release/vrfkit"
+driver="$CARGO_TARGET_DIR/release/vrf-synth"
+"$driver" --cli "$VRFKIT_EXE" --python "$PYTHON"
+"$driver" benchmark --cli "$VRFKIT_EXE" --blocks 20 --out "$scratch/full.json"
+"$driver" benchmark --cli "$VRFKIT_EXE" --candidate "$VRFKIT_EXE" \
+  --blocks 1 --warmups 1 --repeats 2 --candidate-first --out "$scratch/aa.json"
 ```
 
-## Performance runs
+Use the same executable twice for an A/A check. For comparisons supply a
+separately built candidate with equivalent build settings. Each block supplies
+1,000 ticks at 32 Hz, 10,000 movement rows, 17,500 main RPCs, 100 damage calls,
+ten life changes, four data chunks and a checkpoint with ten saved poses.
+There are 56 main actor rows and 124 main GUIDs. The 160 initial fields grow
+by 21,635 fields per block and two more at the side switch after round 12.
+Each checkpoint contains 100 fields, 25 actors and 54 content blocks.
+The driver accepts 1 to 20 blocks, 0 to 10 warmups and 1 to 50 measured repeats.
+It regenerates the stream and checks every pose, serial, combat update and
+round boundary before measuring. It independently recomputes the selected
+pose indices at both sample rates and checks loadouts, balances, damage, HP
+and phase clocks in the CLI documents. Pair order alternates and warmups are
+excluded from reported measurements. All repetitions, including warmups,
+must reproduce stdout and the exported tables and manifests. Only the
+validation duration and manifest elapsed time are omitted from comparison.
 
-```bash
-"$PYTHON" -B "$suite/benchmark.py" --bin-dir "$bin" --blocks 1 --out "$scratch/smoke.json"
-"$PYTHON" -B "$suite/benchmark.py" --bin-dir "$bin" --blocks 20 --out "$scratch/full.json"
-```
-
-Each block contributes 1,000 ticks at 32 Hz, 10,000 moves, 17,500 total main RPCs including movement, 100 damage calls, ten life calls, one round and one checkpoint. Use any integer from 1 through 20. For a standalone input, run `"$bin/vrf-synth" scale 20 "$scratch/scale"`. Its preflight rereads the complete stream, including serial payloads and saved poses.
-
-| Blocks | Main motion | Main RPCs | Checkpoints | Native poses at 12 Hz |
-| ---: | ---: | ---: | ---: | ---: |
-| 1 | 10,000 | 17,500 | 1 | 3,790 |
-| 5 | 50,000 | 87,500 | 5 | 18,950 |
-| 10 | 100,000 | 175,000 | 10 | 37,900 |
-| 20 | 200,000 | 350,000 | 20 | 75,810 |
-
-The driver checks two independent generations, then runs plain JSON controls and a deliberate coordinate mutation before starting timed work. The clock is `1000 + (125*k + 2) // 4`. Sampling keeps the first observation per bin, endpoints and the neighbors of every authored phase change and switch. Every raw and sampled coordinate is compared with the integer triangle-wave recipe.
-
-Each E0 (main export), EC (checkpoint export), ES (serial checkpoint export), G (gameplay), N0 and N12 (gzip viewer) run uses a fresh process with separate stdout and stderr. Times include CLI startup through exit. The driver verifies output and computes hashes after timing. Input MB/s uses decimal units and memory uses bytes and MiB. Motion and RPC rates always represent input work. No allocator or browser measurement is implied.
-
-For a paired comparison, add `--candidate /path/to/second/consumer --warmups 1 --repeats 7`. Passing the baseline executable itself with five repeats performs an A/A calibration. Each pair alternates order. For the confirmation batch, add `--candidate-first` and use a new output filename. Read `performance_status` and the per-metric assessments alongside the semantic `verdict`. The report validator recomputes throughput and paired statistics from the samples. A noisy repeat is inconclusive. An alarm requires a second qualified run before attributing a regression. Shared CI should gate on correct work and positive resource measurements. Keep only the aggregate JSON.
+Wall time covers process launch through exit and output collection, including
+the timer wrapper where available. Output verification runs after timing.
+On Linux with GNU `/usr/bin/time`, peak RSS comes from the child in KiB and
+is reported in bytes. Elsewhere the field is null. MB/s uses decimal input bytes.
+Movement and RPC rates use the total input workload for every command, including
+metadata-only inspection. A passing verdict describes correctness on synthetic
+inputs. Compare raw samples on an isolated host for performance conclusions.

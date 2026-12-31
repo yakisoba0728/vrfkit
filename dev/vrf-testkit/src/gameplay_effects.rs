@@ -1,104 +1,83 @@
-//! Independent synthetic ActiveGameplayEffects bodies and ClassNetCache framing.
+//! ActiveGameplayEffects fast-array and ClassNetCache samples.
+#![forbid(unsafe_code)]
 
-use crate::{BitWrite, BitWriter};
+use crate::replication::{Members, calls, dense, float, guid, members, uint};
+use crate::schema::Name;
+use crate::{BitBuf, BitWrite};
 
-fn member(b: &mut BitWriter, handle: u32, payload: &[bool]) {
-    b.int_packed(handle + 1)
-        .int_packed(payload.len() as u32)
-        .extend_bits(payload);
-}
-
-pub fn header() -> BitWriter {
-    let mut b = BitWriter::new();
-    b.bit(true).i32(9).i32(7).i32(1).i32(1).i32(55).i32(91);
-    b
-}
-
-pub fn attributes(name: &str, guid: u32) -> BitWriter {
-    let mut b = BitWriter::new();
-    b.int_packed(1).int_packed(1);
-    member(&mut b, 28, BitWriter::new().fstring("Example"));
-    member(
-        &mut b,
-        29,
-        BitWriter::new()
-            .i32(1)
-            .bit(false)
-            .fstring(name)
-            .i32(0)
-            .int_packed(guid),
-    );
-    member(&mut b, 30, BitWriter::new().int_packed(191));
-    member(&mut b, 31, BitWriter::new().f32(-0.25));
-    b.int_packed(0).int_packed(0);
-    b
-}
-
-pub fn context(mask: u8, extra: u8) -> BitWriter {
-    let mut b = BitWriter::new();
-    b.bits(3, 9).bits(mask.into(), 7);
-    if mask & 1 != 0 {
-        b.int_packed(1234);
+/// One removed and one changed item after the delta keys.
+pub fn header() -> BitBuf {
+    let mut out = vec![true];
+    for word in [9, 7, 1, 1, 55, 91] {
+        out.i32(word);
     }
-    if mask & 2 != 0 {
-        b.int_packed(5678);
+    out
+}
+
+pub fn attributes(name: &str, id: u32) -> BitBuf {
+    let mut example = BitBuf::new();
+    example.fstring("Example");
+    let mut target = BitBuf::new();
+    target.i32(1);
+    Name::text(name).write_bits(&mut target);
+    target.int_packed(id);
+    dense(&[vec![
+        (28, example),
+        (29, target),
+        (30, guid(191)),
+        (31, float(-0.25)),
+    ]])
+}
+
+pub fn context(mask: u8, extra: u8) -> BitBuf {
+    let mut out = uint(3, 9);
+    out.bits(mask.into(), 7);
+    for (flag, id) in [(1, 1234), (2, 5678)] {
+        if mask & flag != 0 {
+            out.int_packed(id);
+        }
     }
-    b.bits(extra.into(), 2);
+    out.bits(extra.into(), 2);
     if extra & 1 != 0 {
-        b.u32(11);
+        out.u32(11);
     }
     if extra & 2 != 0 {
-        b.int_packed(20_000);
+        out.int_packed(20_000);
     }
-    b
+    out
 }
 
-pub fn modifiers() -> BitWriter {
-    let mut b = BitWriter::new();
-    b.int_packed(2);
-    for (i, value) in [(1, 0.25), (2, -0.5)] {
-        b.int_packed(i);
-        member(&mut b, 39, BitWriter::new().f32(value));
-        b.int_packed(0);
-    }
-    b.int_packed(0);
-    b
+pub fn modifiers() -> BitBuf {
+    dense(&[0.25, -0.5].map(|n| vec![(39, float(n))]))
 }
 
-pub fn fields() -> Vec<(u32, BitWriter)> {
-    let mut b = Vec::new();
-    let mut add = |h, v: &BitWriter| b.push((h, v.clone()));
-    add(26, BitWriter::new().int_packed(301));
-    add(27, &attributes("Example", 191));
-    add(33, BitWriter::new().f32(4.25));
-    add(34, BitWriter::new().f32(0.125));
-    add(35, BitWriter::new().f32(1.0));
-    add(36, &vec![true]);
-    add(37, &vec![true]);
-    add(38, &modifiers());
-    add(41, BitWriter::new().i32(3));
-    add(42, &vec![false; 16]);
-    add(45, &context(3, 3));
-    add(46, BitWriter::new().f32(1.5));
-    add(47, &vec![false; 2]);
-    add(48, &vec![false; 16]);
-    add(51, BitWriter::new().f32(67.0));
-    b
+/// The sparse handles leave room for negative tests to insert unknown fields.
+pub fn fields() -> Members {
+    vec![
+        (26, guid(301)),
+        (27, attributes("Example", 191)),
+        (33, float(4.25)),
+        (34, float(0.125)),
+        (35, float(1.)),
+        (36, vec![true]),
+        (37, vec![true]),
+        (38, modifiers()),
+        (41, uint(3, 32)),
+        (42, uint(0, 16)),
+        (45, context(3, 3)),
+        (46, float(1.5)),
+        (47, uint(0, 2)),
+        (48, uint(0, 16)),
+        (51, float(67.)),
+    ]
 }
 
-pub fn body(items: &[(u32, BitWriter)]) -> BitWriter {
-    let mut b = header();
-    for (h, bits) in items {
-        member(&mut b, *h, bits);
-    }
-    b.int_packed(0);
-    b
+pub fn body(items: &[(u32, BitBuf)]) -> BitBuf {
+    let mut out = header();
+    members(&mut out, items);
+    out
 }
 
-pub fn tail(h: u32, b: &BitWriter) -> BitWriter {
-    let mut t = BitWriter::new();
-    t.serialized_int(h, 37)
-        .int_packed(b.bit_len())
-        .extend_bits(b);
-    t
+pub fn tail(handle: u32, payload: &BitBuf) -> BitBuf {
+    calls(37, &[(handle, payload.clone())])
 }

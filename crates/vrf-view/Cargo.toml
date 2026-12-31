@@ -1,0 +1,32 @@
+[package]
+name = "vrf-view"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "2D replay bundle projection, motion sampling, JSON/gzip serialization, and browser streaming"
+
+[lints]
+workspace = true
+
+[features]
+default = []
+gzip = ["dep:flate2"]
+browser = ["vrf-engine/browser"]
+
+[dependencies]
+vrf-base = { workspace = true }
+vrf-data = { workspace = true }
+vrf-records = { workspace = true }
+vrf-decode = { workspace = true }
+vrf-engine = { workspace = true }
+vrf-game = { workspace = true }
+smallvec = { workspace = true }
+thiserror = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+flate2 = { workspace = true, optional = true }
+
+[dev-dependencies]
+vrf-testkit = { workspace = true }

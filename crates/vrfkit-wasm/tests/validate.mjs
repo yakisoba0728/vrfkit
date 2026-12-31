@@ -1,103 +1,154 @@
-// Independent, fail-closed policy check used by the producer tests. The
-// consumer still validates its own native v1 schema before installation.
+// Validate parsed JSON in a disposable consumer. Never echo rejected values.
 import assert from 'node:assert/strict'
 
+const integer = n => Number.isSafeInteger(n) && n >= 0
+const vector = xyz => Array.isArray(xyz) && xyz.length === 3 && xyz.every(Number.isFinite)
+
+function bounded(array, max, min = 0) {
+  assert(Array.isArray(array) && array.length >= min && array.length <= max)
+  return array
+}
+
 export function validate(doc, policy) {
-  const limits = policy.limits
-  const keys = Object.fromEntries(Object.entries(policy.keys).map(([k, v]) => [k, new Set(v)]))
-  const checkKeys = (row, type) => {
-    assert(row && typeof row === 'object' && !Array.isArray(row))
-    assert(Object.keys(row).every(k => keys[type].has(k)))
+  const { limits, keys } = policy
+  const vocabulary = new Map(Object.entries(keys).map(([kind, words]) => [kind, new Set(words)]))
+  function object(value, kind, required = []) {
+    assert(value && typeof value === 'object' && !Array.isArray(value))
+    assert(Object.keys(value).every(name => vocabulary.get(kind).has(name)))
+    assert(required.every(name => Object.hasOwn(value, name)))
   }
-  const plain = value => value === null || typeof value === 'boolean' || Number.isFinite(value)
-  const vector = v => Array.isArray(v) && v.length === 3 && v.every(Number.isFinite)
-  const labels = {
-    team: policy.teams, attack: policy.teams, winner: policy.teams, result: policy.results,
-    agent: policy.agents, effectAgent: policy.agents, hitRegion: policy.hitRegions,
-    site: policy.sites, kind: policy.eventKinds, armorType: policy.armor,
-    primary: policy.weapons, sidearm: policy.weapons, weapon: policy.weapons
-  }
-  const checkRow = (row, type) => {
-    checkKeys(row, type)
-    for (const [k, v] of Object.entries(row)) {
-      if (Object.hasOwn(labels, k)) assert(v === null || labels[k].includes(v))
-      else if (k === 'label') assert(v === 'Player ' + row.id)
-      else if (k === 'loadouts') assert(Array.isArray(v))
-      else if (k === 'at' || k === 'vector') assert(vector(v))
-      else if (k === 'extraVectors') assert(Array.isArray(v) && v.every(vector))
-      else assert(plain(v))
-    }
-  }
-  checkKeys(doc, 'bundle')
+
+  object(doc, 'bundle', keys.bundle)
   assert(doc.format === 'vrfview' && doc.version === 1)
-  checkKeys(doc.map, 'map')
-  assert(policy.maps.some(m => m.name === doc.map.name && m.url === doc.map.url))
-  assert(doc.players.length > 0 && doc.players.length <= limits.players)
-  doc.players.forEach((p, i) => {
-    checkRow(p, 'player')
-    assert(p.id === i + 1 && p.label === 'Player ' + p.id)
-  })
-  assert(doc.rounds.length > 0 && doc.rounds.length <= limits.rounds)
-  let loadouts = 0
-  for (const r of doc.rounds) {
-    checkRow(r, 'round')
-    assert(Number.isInteger(r.start) && r.start < r.end)
-    for (const item of r.loadouts ?? []) {
-      checkRow(item, 'loadout')
-      loadouts++
-    }
-  }
-  assert(loadouts <= limits.loadouts)
-  let samples = 0
-  let gaps = 0
-  assert(doc.tracks.length && doc.tracks.length <= doc.players.length)
-  let player = 0
-  for (const t of doc.tracks) {
-    checkKeys(t, 'track')
-    assert(Number.isInteger(t.p) && t.p > player && t.p <= doc.players.length)
-    player = t.p
-    assert(Array.isArray(t.samples) && t.samples.length > 0 && t.samples.length % 6 === 0)
-    samples += t.samples.length / 6
-    assert(samples <= limits.samples)
-    assert(t.samples.every(Number.isFinite))
-    for (let i = 0; i < t.samples.length; i += 6) {
-      assert(Number.isSafeInteger(t.samples[i]) && (i === 0 || t.samples[i] > t.samples[i - 6]))
-    }
-    assert((t.cuts?.length ?? 0) < t.samples.length / 6)
-    gaps += t.gaps?.length ?? 0
-    for (const points of [t.cuts ?? [], t.gaps ?? []]) {
-      assert(Array.isArray(points))
-      assert(points.every((at, i) => Number.isSafeInteger(at) && at > (i ? points[i - 1] : t.samples[0])))
-    }
-  }
-  assert(gaps <= limits.gaps)
-  assert(doc.states.length <= limits.states && doc.events.length <= limits.events)
-  for (const type of ['state', 'event']) {
-    let last = -1
-    for (const obj of doc[type + 's']) {
-      checkRow(obj, type)
-      assert(Number.isInteger(obj.t) && obj.t >= last)
-      last = obj.t
-    }
-  }
+  object(doc.map, 'map', ['name'])
+  assert(policy.maps.some(({ name, url }) => doc.map.name === name && doc.map.url === url))
   const p = doc.provenance
-  checkKeys(p, 'provenance')
-  for (const key of ['source', 'projection', 'redacted', 'sampleHz', 'vrfkitVersion']) {
-    assert(p[key] === policy[key])
-  }
-  assert(p.source === 'vrfkit' && p.redacted === true && p.sampleHz === 12)
+  object(p, 'provenance', keys.provenance)
+  assert(p.redacted === true && p.sampleHz === 12 && p.source === 'vrfkit' && p.projection === 'native')
+  assert(p.vrfkitVersion === policy.vrfkitVersion)
   assert(p.build === null || policy.builds.includes(p.build))
   assert(JSON.stringify(p.notes) === JSON.stringify(policy.notes))
-  for (const type of ['counts', 'layers', 'diagnostics', 'manifest', 'tables']) {
-    checkKeys(p[type], type)
-    if (type !== 'diagnostics' && type !== 'manifest') {
-      assert(Object.keys(p[type]).length === keys[type].size)
-    }
-    for (const value of Object.values(p[type])) {
-      if (type === 'layers') assert(policy.layerStatuses.includes(value))
-      else assert(Number.isSafeInteger(value) && value >= 0)
+  for (const kind of ['layers', 'counts', 'tables', 'manifest', 'diagnostics']) {
+    object(p[kind], kind, ['manifest', 'diagnostics'].includes(kind) ? [] : keys[kind])
+    for (const entry of Object.values(p[kind])) {
+      assert(kind === 'layers' ? policy.layerStatuses.includes(entry) : integer(entry))
     }
   }
-  assert(p.counts.movement === samples && p.counts.players === doc.players.length)
-  assert(p.counts.rounds === doc.rounds.length && p.counts.loadouts === loadouts)
+
+  const players = bounded(doc.players, limits.players, 1).length
+  const player = n => integer(n) && n > 0 && n <= players
+  const catalog = {
+    attack: 'teams', winner: 'teams', team: 'teams', result: 'results', kind: 'eventKinds',
+    site: 'sites', armorType: 'armor', hitRegion: 'hitRegions', agent: 'agents',
+    effectAgent: 'agents', weapon: 'weapons', sidearm: 'weapons', primary: 'weapons'
+  }
+  function row(value, kind, required) {
+    object(value, kind, required)
+    for (const [name, field] of Object.entries(value)) {
+      if (Object.hasOwn(catalog, name)) {
+        assert((field === null && name !== 'kind') || policy[catalog[name]].includes(field))
+      } else if (['p', 'target', 'caster'].includes(name)) {
+        assert(player(field))
+      } else if (name === 'label') {
+        assert(field === 'Player ' + value.id)
+      } else if (name === 'vector' || name === 'at') {
+        assert(vector(field))
+      } else if (name === 'extraVectors') {
+        assert(Array.isArray(field) && field.every(vector))
+      } else if (name === 'loadouts') {
+        assert(Array.isArray(field))
+      } else {
+        assert(typeof field === 'boolean' || Number.isFinite(field) || field === null)
+      }
+    }
+  }
+
+  doc.players.forEach((entry, index) => {
+    row(entry, 'player', ['id', 'label'])
+    assert(entry.id === index + 1)
+  })
+  let loadouts = 0
+  for (const round of bounded(doc.rounds, limits.rounds, 1)) {
+    row(round, 'round', ['start', 'end'])
+    assert(integer(round.start) && integer(round.end) && round.end > round.start)
+    for (const item of round.loadouts ?? []) {
+      assert(++loadouts <= limits.loadouts)
+      row(item, 'loadout', ['p'])
+    }
+  }
+  let previous = 0
+  let gaps = 0
+  let movement = 0
+  for (const track of bounded(doc.tracks, players, 1)) {
+    object(track, 'track', ['p', 'samples'])
+    assert(player(track.p) && track.p > previous)
+    previous = track.p
+    const values = bounded(track.samples, (limits.samples - movement) * 6, 6)
+    assert(values.length % 6 === 0 && values.every(Number.isFinite))
+    movement += values.length / 6
+    let time = -1
+    for (let i = 0; i < values.length; i += 6) {
+      assert(integer(values[i]) && values[i] > time)
+      time = values[i]
+    }
+    for (const name of ['cuts', 'gaps']) {
+      if (!Object.hasOwn(track, name)) continue
+      const max = name === 'cuts' ? values.length / 6 - 1 : limits.gaps - gaps
+      let after = values[0]
+      for (const point of bounded(track[name], max)) {
+        assert(integer(point) && point > after)
+        after = point
+      }
+      if (name === 'gaps') gaps += track[name].length
+    }
+  }
+
+  for (const [kind, required] of [['state', ['t', 'p']], ['event', ['t', 'kind']]]) {
+    const group = kind + 's'
+    let last = 0
+    for (const entry of bounded(doc[group], limits[group])) {
+      row(entry, kind, required)
+      assert(integer(entry.t) && entry.t >= last)
+      last = entry.t
+    }
+  }
+  const expected = { players, rounds: doc.rounds.length, loadouts, movement }
+  for (const [name, count] of Object.entries(expected)) assert(p.counts[name] === count)
+}
+
+// Exercise the policy independently of decoder availability.
+export function checkPolicy(policy) {
+  const columns = (key, value) => Object.fromEntries(policy.keys[key].map(name => [name, value]))
+  const doc = {
+    format: 'vrfview', version: 1, map: policy.maps.at(-1),
+    players: [{ id: 1, label: 'Player 1', team: null, agent: null }],
+    rounds: [{ number: 1, start: 0, end: 100 }],
+    tracks: [{ p: 1, samples: [0, 1, 2, 3, 4, 5] }], states: [], events: [],
+    provenance: {
+      source: 'vrfkit', projection: 'native', redacted: true, sampleHz: 12, build: null,
+      vrfkitVersion: policy.vrfkitVersion, notes: policy.notes,
+      counts: { ...columns('counts', 0), players: 1, rounds: 1, movement: 1 },
+      layers: columns('layers', 'empty'), tables: columns('tables', 0), diagnostics: {}, manifest: {}
+    }
+  }
+  validate(doc, policy)
+  for (const alter of [
+    d => { d.map.url = 'unexpected' },
+    d => { d.players[0].label = 'unexpected' },
+    d => { d.provenance.redacted = false },
+    d => { d.provenance.build = 'unexpected' },
+    d => { d.provenance.counts.extra = 1 },
+    d => { delete d.provenance.layers.movement },
+    d => { d.tracks[0].samples[3] = 'unexpected' },
+    d => { d.tracks[0].samples.push(...d.tracks[0].samples) },
+    d => { d.states.push({ t: 1, p: 2, hp: 50 }) },
+    d => { d.events.push({ t: 0, kind: 'shot', weapon: 'unexpected' }) },
+    d => { d.rounds[0].loadouts = [{ p: 1, sidearm: 'unexpected' }] },
+    d => { d.provenance.diagnostics.extra = 0 },
+    d => { d.provenance.notes[0] = 'unexpected' }
+  ]) {
+    const changed = structuredClone(doc)
+    alter(changed)
+    assert.throws(() => validate(changed, policy), assert.AssertionError)
+  }
 }
