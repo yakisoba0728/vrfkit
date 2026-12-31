@@ -25,6 +25,11 @@ separate [verification gates](CONTRIBUTING.md#ci-and-release-evidence).
   redacted observations. Preserve the completed match API for final
   identity and kill attribution. Separate viewer sampling, reproducible
   gzip and staged Parquet publication.
+- Add `Mode::Tables`-only lossless field projections across all 29 measured
+  builds (`11.06` through `13.11` plus China `13.11`), reaching 100% typed
+  payload-row coverage across the 1,126-replay verification archive
+  (1,727,983,811 valid payload rows, 0 raw-only rows remaining, `raw_bits`
+  preserved verbatim) with compatible downstream Python and Valplay readers.
 
 ### Applications and tools
 

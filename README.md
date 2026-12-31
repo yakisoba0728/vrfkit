@@ -1,20 +1,30 @@
-# vrfkit
+# vrfkit — VALORANT Replay Parser (.vrf)
 
-**Decode VALORANT `.vrf` replays locally.** Read a match, follow gameplay
-events in file order, or trace a result back to the packet that recorded
-it. Use the Rust engine through the CLI, native Python ABI3 SDK, a
-dedicated browser WebAssembly worker or the C11/C++17 interface.
-Every Rust workspace target forbids unsafe code. The standalone C library
-isolates its eight ABI exports in one file for review.
+**Fast, memory-safe VALORANT `.vrf` replay parser and analysis engine.**
+Decode local VALORANT `.vrf` recordings without uploading files to any
+server: extract 128 Hz player movement and aim, kills and damage events,
+Spike plants and defuses, round economy and loadouts, abilities, redacted
+2D viewer bundles, and Arrow-backed Parquet tables. Use one Rust engine
+through the CLI, Rust library, native Python ABI3 SDK (`vrfkit-py`),
+dedicated browser WebAssembly worker (`@vrfkit/browser`), or C11/C++17
+ABI (`vrfkit-ffi`). Every Rust workspace target enforces
+`#![forbid(unsafe_code)]`; the standalone C library isolates its eight ABI
+exports in one audited file.
 
-The catalog distinguishes **29 recorded builds**, including the separate
-China 13.11 branch. Produce a redacted 2D viewer bundle, measure tactical
-outcomes, export Arrow-backed Parquet, or opt in to world door observations
-on global 13.11. Coverage varies by build, mode and stream.
+- **100% lossless table payload coverage** verified across **29 recorded
+  VALORANT builds** (`11.06` through `13.11`, plus China `13.11`;
+  1,727,983,811 valid payload rows across 1,126 archived replays and
+  21,048 checkpoints, preserving every `raw_bits` window).
+- **Try it in your browser (zero install):** open
+  **[vrfview](https://yaki.kr/vrfview/)** and drag and drop a local `.vrf`
+  replay for offline 2D tactical playback powered by `@vrfkit/browser` WASM.
+- **Prebuilt binaries & releases:** download packaged releases from
+  [GitHub Releases](https://github.com/yakisoba0728/vrfkit/releases) or
+  build from source below.
 
 [Command guide](docs/USAGE.md) · [Rust and bindings](docs/RUST_API.md) ·
 [Review v1](docs/REVIEW_V1.md) · [Patch guide](docs/PATCH_ONBOARDING.md) ·
-[AI guide](docs/AI_GUIDE.md)
+[AI guide](docs/AI_GUIDE.md) · [llms.txt](llms.txt)
 
 ## Five quick starts
 
@@ -87,6 +97,17 @@ VrfkitBuffer out = {NULL, 0};
 if (vrfkit_gameplay_path(path, &out) != VRFKIT_STATUS_OK) return 1;
 int failed = fwrite(out.ptr, 1, out.len, stdout) != out.len; vrfkit_buffer_free(out); return failed || fflush(stdout) == EOF;
 ```
+
+## Ecosystem
+
+Open-source tools built on `vrfkit`:
+
+| Project | Purpose | Links |
+| --- | --- | --- |
+| **vrfview** | Offline 2D interactive VALORANT `.vrf` replay viewer with direct browser drag-and-drop (WASM) | [Live viewer](https://yaki.kr/vrfview/) · [Repository](https://github.com/yakisoba0728/vrfview) |
+| **vrfscout** | Multi-match SQLite scouting warehouse, anti-strat dossiers, and AI coach MCP server | [Repository](https://github.com/yakisoba0728/vrfscout) |
+| **vrfclip** | Highlight detector, CMX 3600 EDL / Apple FCPXML / Resolve / FFmpeg exporter, and OBS 2D minimap overlay | [Repository](https://github.com/yakisoba0728/vrfclip) |
+| **vrfhub** | Self-hosted team replay portal, SVG scorecards, share links, and Discord webhooks | [Repository](https://github.com/yakisoba0728/vrfhub) |
 
 ## Optional note for AI coding assistants
 
