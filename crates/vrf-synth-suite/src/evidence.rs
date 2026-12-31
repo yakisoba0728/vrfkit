@@ -114,6 +114,7 @@ impl Facts {
 
 pub struct Evidence {
     pub summary: ReplaySummary,
+    pub diagnostic_decode: DecodeStats,
     pub poses: Vec<MovementRecord>,
     pub starts: Vec<(u32, u32)>,
     pub deaths: Vec<u32>,
@@ -143,6 +144,7 @@ impl Evidence {
         let mut saved_guids = 0;
         let mut saved_network = NetStats::default();
         let mut saved_decode = DecodeStats::default();
+        let mut wall_rotations = 0;
         let mut declarations = [0; 3];
         let mut order = RecordOrder::default();
         let summary = reader()
@@ -150,6 +152,20 @@ impl Evidence {
                 match event {
                     ReplayEvent::Records(rows) => {
                         order.record(rows).ok_or("packet order changed")?;
+                        for row in rows.fields {
+                            if row.field_name.as_deref() == Some("MulticastAddSmokeScreenPoint.249")
+                            {
+                                // The barrier generator writes an identity rotation.
+                                if row.compatible_checksum != Some(177696787)
+                                    || row.bit_count != 192
+                                    || row.raw_bits.as_deref() != Some(&[0; 24][..])
+                                    || row.value_str() != Some("(0,0,0)")
+                                {
+                                    return Err("unexpected wall rotation evidence");
+                                }
+                                wall_rotations += 1;
+                            }
+                        }
                         if rows.movement.len() != rows.movement_provenance.len()
                             || rows.movement_wire.map(|w| w.len()) != Some(rows.movement.len())
                         {
@@ -199,8 +215,18 @@ impl Evidence {
         {
             return Err("row coverage mismatch");
         }
+        // The v4 diagnostic catalog omits these record-only rotations. Keep the
+        // original record counts for the export receipt and all other checks.
+        let mut diagnostic_decode = summary.decode.clone();
+        let overlay = &mut diagnostic_decode.overlay;
+        overlay.decoded_ok = overlay
+            .decoded_ok
+            .checked_sub(wall_rotations)
+            .ok_or("missing decoded wall rotations")?;
+        overlay.not_in_table += wall_rotations;
         Ok(Self {
             summary,
+            diagnostic_decode,
             poses,
             starts,
             deaths,

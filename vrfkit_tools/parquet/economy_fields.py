@@ -4,7 +4,8 @@ from __future__ import annotations
 from collections import defaultdict
 from dataclasses import dataclass, field
 
-from ..wire import (PROPERTY_COLUMNS, InputError, check_typed_column, indexed_member, optional_scalar,
+from ..core.economy_projection import check_array
+from ..wire import (PROPERTY_COLUMNS, InputError, indexed_member, optional_scalar,
                     owner_reference, parse_array, remember_component, require_field_keys)
 from . import player_info
 from .player_identity import PLAYER_STATE_GROUPS, player_bodies
@@ -51,7 +52,7 @@ class Window:
 
     def add(self, row, counts):
         if row["field_name"] == ARRAY:
-            check_typed_column(row, None, "RoundInfos projection")
+            check_array(row, "RoundInfos projection")
             self.raw.append((row["raw_bits"], row["bit_count"]))
             counts["RoundInfos raw windows"] += 1
         else:

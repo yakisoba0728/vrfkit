@@ -137,7 +137,9 @@ impl Decoder {
         {
             return Err(Error::Declaration);
         }
-        if !row.value.is_none() {
+        // A declared property may also carry an overlay projection. Its
+        // reader checks the projection against the original packed value.
+        if !declared && !row.value.is_none() {
             return Err(Error::Value);
         }
         let value = read(alias, schema, row, scope)?;
@@ -149,6 +151,32 @@ impl Decoder {
             value,
         })
     }
+}
+
+fn reference_width(id: u32, width: u32, scope: Scope) -> Result<()> {
+    if id != 0 && (scope == Scope::Checkpoint || !matches!(width, 16 | 24)) {
+        return Err(Error::Unobserved);
+    }
+    Ok(())
+}
+
+// The referenced actor can open later in this tick. It must be distinct
+// from the ability, its component and all registered subobjects.
+pub(super) fn check_subequippable(
+    schema: PacketSchema<'_>,
+    row: &FieldRecord,
+    scope: Scope,
+    id: u32,
+) -> Result<()> {
+    reference_width(id, row.bit_count, scope)?;
+    if id & 1 != 0
+        || id == row.actor_net_guid
+        || Some(id) == row.object_net_guid
+        || id != 0 && schema.guid(id).is_some()
+    {
+        return Err(Error::Component);
+    }
+    Ok(())
 }
 
 fn read(alias: &Alias, schema: PacketSchema<'_>, row: &FieldRecord, scope: Scope) -> Result<Value> {
@@ -212,28 +240,20 @@ fn read(alias: &Alias, schema: PacketSchema<'_>, row: &FieldRecord, scope: Scope
             }
             Value::Icon(id)
         }
-        name @ ("Subequippable" | "LastKnownDamageOwner") => {
+        "Subequippable" => {
             let id = reference()?;
-            if id != 0 && (scope == Scope::Checkpoint || !matches!(row.bit_count, 16 | 24)) {
-                return Err(Error::Unobserved);
-            }
-            if name == "LastKnownDamageOwner" {
-                let actor = (id != 0)
-                    .then(|| handler_owner(schema, id).ok_or(Error::Component))
-                    .transpose()?;
-                Value::LastKnownDamageOwner {
-                    damage_handler_net_guid: id,
-                    actor_net_guid: actor,
-                }
-            } else {
-                if id & 1 != 0
-                    || id == row.actor_net_guid
-                    || Some(id) == row.object_net_guid
-                    || id != 0 && schema.guid(id).is_some()
-                {
-                    return Err(Error::Component);
-                }
-                Value::Subequippable(id)
+            check_subequippable(schema, row, scope, id)?;
+            Value::Subequippable(id)
+        }
+        "LastKnownDamageOwner" => {
+            let id = reference()?;
+            reference_width(id, row.bit_count, scope)?;
+            let actor = (id != 0)
+                .then(|| handler_owner(schema, id).ok_or(Error::Component))
+                .transpose()?;
+            Value::LastKnownDamageOwner {
+                damage_handler_net_guid: id,
+                actor_net_guid: actor,
             }
         }
         _ => return Err(Error::Unobserved),

@@ -7,6 +7,7 @@ from typing import NamedTuple
 from ..wire import (InputError, WireError, check_typed_column, field_scope, parse_array,
                     same_array_source, valid_window)
 from .export_scan import SAMPLED_12_10_TO_13_00, SAMPLED_29, release_builds
+from .field_projection import check_array
 from .parameters import fname, ref, scalar, small, transform
 from .roster import OWNER
 from .subjects import account
@@ -72,13 +73,16 @@ def grouped(rows, parent="Rounds"):
         yield block
 
 
-def projected(rows, reason, *, scope=None):
+def projected(rows, reason, *, scope=None, declared=None, parent_column=None):
     end, parent = rows[-1]
     if (not field_scope(parent, scope)
             or any(i != end - offset or not same_array_source(r, parent)
                    for offset, (i, r) in enumerate(reversed(rows)))):
         raise WireError(reason)
-    check_typed_column(parent, None, "report_columns")
+    if declared is None:
+        check_typed_column(parent, parent_column, "report_columns")
+    else:
+        check_array(parent, declared, "report_columns")
     return iter(rows[:-1])
 
 
@@ -134,11 +138,12 @@ class Decoder:
         self.build, self.actors, self.resolve = build, actors, resolve
         self.late = build in LATE
         self.handles = {}
+        self.fields = declared.get(GROUP, {})
         for h, member in MEMBERS.items():
             if not self.late and h in (36, 71):
                 continue
             index = h + ((h > 36) + (h > 71) if self.late else 0)
-            if declared.get(GROUP, {}).get(index) == member:
+            if self.fields.get(index) == member:
                 self.handles[index] = h
 
     def _walk(self, parent, prefix, data, size, rows):
@@ -174,7 +179,7 @@ class Decoder:
         if (parent["group_path"] != GROUP or parent["handle"] != 2 or 2 not in self.handles
                 or (parent["field_name"], parent["compatible_checksum"]) != MEMBERS[2]):
             raise WireError("report_parent")
-        rows = projected(run, "report_coordinates", scope=scope)
+        rows = projected(run, "report_coordinates", scope=scope, declared=self.fields)
         actor, obj, opened = parent["actor_net_guid"], parent["object_net_guid"], self.actors.on_channel(parent)
         if not opened or opened["class_path"] != OWNER or actor & 1 or not obj or obj & 1 or obj == actor:
             raise WireError("report_source")

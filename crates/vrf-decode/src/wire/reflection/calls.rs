@@ -3,9 +3,11 @@
 //! Typed projections of complete method calls. Numeric lookups keep the
 //! transmitted handle. Name lookups require an unambiguous argument.
 
+mod abilities;
 mod commands;
 use super::{ArrayUpdate, MethodCall, Parameter, ParameterValue, Value};
 use crate::FVector;
+pub use abilities::AbilityCommand;
 pub use commands::*;
 
 trait ArgumentKey {
@@ -63,6 +65,22 @@ pub struct ItemPickup {
     pub item: u32,
     pub current_was_dropped: Option<bool>,
 }
+/// The optional banner describes the round announcement. The result of
+/// the round is transmitted separately. Earlier calls omit the banner.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EndRound<'a> {
+    pub new_round_number: i32,
+    pub banner_type: Option<u8>,
+    pub teams_on_match_point: Option<&'a ArrayUpdate>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DoorSounds {
+    pub new_state: Option<u8>,
+    pub old_state: Option<u8>,
+    pub is_move_to: Option<bool>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Playspace {
     pub component: u32,
@@ -273,6 +291,22 @@ impl MethodCall {
         Some(ItemPickup {
             item: self.guid(0)?,
             current_was_dropped: self.flag(1),
+        })
+    }
+    pub fn end_round(&self) -> Option<EndRound<'_>> {
+        self.method_is("MulticastEndRound")?;
+        Some(EndRound {
+            new_round_number: self.int(0)?,
+            banner_type: self.code(1),
+            teams_on_match_point: self.array(2),
+        })
+    }
+    pub fn play_door_sounds(&self) -> Option<DoorSounds> {
+        self.method_is("PlayDoorSounds")?;
+        Some(DoorSounds {
+            new_state: self.code(0),
+            old_state: self.code(1),
+            is_move_to: self.flag(2),
         })
     }
     pub fn playspace(&self) -> Option<Playspace> {

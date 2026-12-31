@@ -4,9 +4,11 @@ from __future__ import annotations
 import re
 from collections import Counter
 
-from ..wire import VALUE_COLUMNS, valid_window
+from ..core.economy_projection import check_omitted
+from ..wire import VALUE_COLUMNS, WireError, valid_window
 from .export_scan import character_asset
 from .reader import match_labels
+from .table_delta import check_json
 
 BOMB = "/Game/GameModes/Bomb/TimedBomb.TimedBomb_C"
 EVENTS = "/Game/GameModes/Components/Comp_BombEvents.Comp_BombEvents_C"
@@ -45,8 +47,28 @@ def scoped_call(key) -> bool:
 
 
 def empty_parameters(row) -> bool:
-    return (valid_window(row.get("raw_bits"), row.get("bit_count"), 9)
-            and row["raw_bits"] == bytes(2) and all(row.get(k) is None for k in VALUE_COLUMNS))
+    if not valid_window(row.get("raw_bits"), row.get("bit_count"), 9) or row["raw_bits"] != bytes(2):
+        return False
+    if row.get("value_str") is None:
+        return all(row.get(k) is None for k in VALUE_COLUMNS)
+
+    label = row.get("field_name")
+    if label == "MulticastBeep":
+        try:
+            check_omitted(row, "beep_projection")
+        except WireError:
+            return False
+        return True
+    if label not in (CANCEL, EXPLODE) or row.get("group_path") != CACHE or row.get("compatible_checksum") is not None:
+        return False
+    # Some spike reports select only the property columns, without the handle.
+    if "handle" in row and (type(row["handle"]) is not int or row["handle"] != (9 if label == CANCEL else 7)):
+        return False
+    try:
+        check_json(row, lambda: dict(method=label, body="omitted", arguments=[]), "empty_parameters")
+    except WireError:
+        return False
+    return True
 
 
 def bomb_destinations(source, counts: Counter, key: str, *, optional=False):

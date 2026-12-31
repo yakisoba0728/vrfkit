@@ -125,6 +125,21 @@ assert not list(history.conflicts())
         self.assertIsNone(death.verified_owner)
         self.assertIn("native", death.checks)
 
+    def test_optional_alarm_parent_must_match_the_declared_children(self):
+        signal = alarm()
+        declared = GROUPS[GAME + ":SoundTheAlarm"]
+        members = [dict(handle=h, name=declared[h][0], value=v)
+                   for h, v in ((1, 8), (2, [250, -120, 30]))]
+        text = json.dumps(dict(capacity=1, edits=[dict(index=0, members=members)]))
+        signal[2]["value_str"] = text
+        history = build(combat_export(self.root, calls=signal + damage()))
+        self.assertEqual(len(list(history.confirmed_alarms())), 1)
+        for wrong in (text.replace("250", "249"), text.replace("SpottedCharacter", "Unknown"), "{}"):
+            signal[2]["value_str"] = wrong
+            history = build(combat_export(self.root, calls=signal + damage()))
+            self.assertEqual(history.counts["invalid_signals"], 1)
+            self.assertFalse(list(history.confirmed_alarms()))
+
     def test_corrupt_alarm_and_life_child(self):
         signal = alarm()
         signal[0]["value_i64"] = 6

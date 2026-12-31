@@ -3,9 +3,10 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from tests.support.armor import BASIC, CACHE, PLASMA, POOL, armor_export, loss, set_life
-from tests.support.evidence import export, field, packed
+from tests.support.armor import BASIC, CACHE, LIGHT, NATIVE, PLASMA, POOL, armor_export, loss, set_life
+from tests.support.evidence import export, field, packed, ref
 from tests.support.isolated import invoke, read_stream, receipt
+from tests.support.observations import bits
 from vrfkit_tools.extract import armor, write_view
 from vrfkit_tools.parquet import Export, armor_sections
 from vrfkit_tools.wire import InputError
@@ -75,6 +76,23 @@ class ArmorTests(unittest.TestCase):
         self.assertEqual(data.counts["break_damage"], 1)
         self.assertEqual(data.streams["pool_steps"], [])
         self.assertEqual(data.streams["markers"][0]["kind"], "break")
+
+    def test_break_and_hidden_owner_projections_must_agree_with_raw_evidence(self):
+        owner = field(None, 300, 20, group=NATIVE, handle=5, object_net_guid=22, bits=ref(200))
+        marker = field("OnArmorBreak", 310, 20, group=LIGHT + CACHE, handle=0, bits=bits(0, 9))
+        clear = field(None, 140, 20, group=NATIVE, handle=5, object_net_guid=22, bits=ref(0))
+        raw = self.read(light=True, extra=[owner, marker], saved=[clear])
+        typed = self.read(light=True, extra=[dict(owner, value_i64=200), dict(marker, value_bool=True)],
+                          saved=[dict(clear, value_i64=0)])
+        self.assertFalse(typed.problems)
+        self.assertEqual(typed.counts, raw.counts)
+        self.assertEqual(typed.streams["markers"], raw.streams["markers"])
+        for bad, reason in ((dict(owner, value_i64=0), "reference_disagreement"),
+                            (dict(marker, value_bool=False), "armor_typed_value"),
+                            (dict(marker, value_i64=1), "armor_typed_value"),
+                            (dict(marker, value_bool=True, raw_bits=b"\0\2"), "armor_marker")):
+            with self.subTest(reason=reason):
+                self.assertIn(reason, self.read(light=True, extra=[bad]).problems)
 
     def test_rejection_cuts_ownership_and_is_preserved(self):
         data = self.read(cut=True)

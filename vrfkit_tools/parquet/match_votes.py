@@ -10,6 +10,7 @@ from .export_scan import release_builds
 from .inventory_slots import reference, row_reference
 from .parameters import CACHE as SUFFIX, scalar, small
 from .team_state import ORDER
+from .table_delta import check_delta
 
 
 def _path(relative):
@@ -58,6 +59,7 @@ def _members(decoder, row, vote):
     players = (prior + [None] * size)[:size]
     for edit in delta.leaves:
         players[edit.index] = reference(edit.payload, edit.width)
+    check_delta(row, delta, lambda edit: ("Participants", players[edit.index]), "vote_participant_columns")
     if any(not player or player & 1 for player in players) or len(set(players)) != size:
         raise WireError("vote_participants")
     return players
@@ -84,7 +86,6 @@ def _observe(decoder, row, vote, event):
     elif path != vote["group_path"] or obj is not None:
         raise WireError("vote_actor")
     elif key == "Participants":
-        check_typed_column(row, None, "vote_participant_columns")
         vote["rosters"].append(dict(event, players=_members(decoder, row, vote)))
     elif key == "VotePeriodSeconds":
         check_typed_column(row, "value_f64", "vote_period_columns")

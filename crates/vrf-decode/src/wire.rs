@@ -7,8 +7,29 @@
 use vrf_records::{ActorRecord, FieldRecord, NetFieldExportGroup, PacketSchema, Registry};
 
 pub use crate::{Route, Routes, Scope};
+pub mod corpus_downed_combat;
+pub mod corpus_masks;
+pub mod corpus_match_cosmetics;
+pub mod corpus_world_instances;
 pub mod enums;
+pub mod final_combat_abilities;
+pub mod final_economy;
+pub mod final_tail;
 pub mod reflection;
+pub mod tables;
+
+/// Maximum combined size of the field rows in one packet, including
+/// captured payloads, repeated paths and all projected strings.
+pub const PACKET_LIMIT: usize = 64 << 20;
+
+// Each completed-packet reader starts with the bytes left by earlier
+// readers. Standalone callers can supply rows with existing companions.
+fn remaining_field_bytes(fields: &[FieldRecord]) -> usize {
+    let free = PACKET_LIMIT.saturating_sub(size_of_val(fields));
+    fields
+        .iter()
+        .fold(free, |free, row| free.saturating_sub(row.variable_bytes()))
+}
 
 /// Lightweight input to the independent reflection, enum and alias readers.
 /// Pass an empty actor slice for readers that only need declarations.
@@ -84,11 +105,13 @@ mod actors;
 mod calls;
 mod capture;
 mod checks;
+pub mod combat;
 mod evidence;
 mod gameplay;
 pub mod health;
 mod location;
 mod parameters;
+pub mod projection;
 mod properties;
 
 pub use actors::{ArmorUpdate, Resurrection, handler_owner};

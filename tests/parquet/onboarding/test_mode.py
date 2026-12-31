@@ -262,6 +262,48 @@ class Observed(unittest.TestCase):
             with self.assertRaises(ops.Refusal):
                 self.inspect()
 
+    def test_inline_team_projection_requires_the_complete_ordered_delta(self):
+        sample = Export(self.root, mode="Bomb", version="12.06")
+        sample.registry.append({"net_guid": 8, "path": "RedTeam", "outer_net_guid": 6})
+        # First team: component reference and a win. Second team: an explicit zero.
+        raw = bytes([4, 2, 124, 16, 16, 130, 64, 1, 0, 0, 0, 0, 4, 132, 64]) + bytes(6)
+        sample.fields(sample.state, 60, "TeamComponents", 3860219720, raw)
+        sample.groups[sample.state].update({
+            61: ("241", 3093653748),
+            64: ("Wins", 2082629650),
+            65: ("Points", 2410616530),
+        })
+        sample.emit()
+        legacy = self.inspect()
+        edits = [
+            {
+                "index": 0,
+                "members": [
+                    {"handle": 61, "name": "241", "value": 8},
+                    {"handle": 64, "name": "Wins", "value": 1},
+                ],
+            },
+            {"index": 1, "members": [{"handle": 65, "name": "Points", "value": 0}]},
+        ]
+        shown = json.dumps({"capacity": 2, "edits": edits})
+        self.change("fields", 1, value_str=shown)
+        self.assertEqual(self.inspect(), legacy)
+        for text in (
+            shown.replace('"value": 8', '"value": 6'),
+            shown.replace('"value": 1', '"value": true'),
+            shown.replace('"value": 0', '"value": -0'),
+            shown.replace('"capacity": 2', '"capacity": 2, "capacity": 2'),
+            json.dumps({"capacity": 2, "edits": edits[::-1]}),
+            json.dumps({"capacity": 2, "edits": edits[:1]}),
+            "[]",
+        ):
+            self.change("fields", 1, value_str=text)
+            with self.subTest(text=text), self.assertRaises(ops.Refusal):
+                self.inspect()
+        self.change("fields", 1, value_str=shown, value_i64=1)
+        with self.assertRaises(ops.Refusal):
+            self.inspect()
+
     def test_one_to_one_reset_is_by_body_and_tick(self):
         self.data.reset()
         self.data.emit()
@@ -344,7 +386,12 @@ class Observed(unittest.TestCase):
         self.assertNotIn("queue", report)
         self.assertEqual(report["main"]["modifier_handle_only_heads"], 1)
         self.change("fields", 1, value_i64=14)
-        with self.assertRaises(ops.Refusal):
+        self.assertEqual(self.inspect(), report)
+        self.change("fields", 1, value_i64=16)
+        with self.assertRaisesRegex(ops.Refusal, "reference"):
+            self.inspect()
+        self.change("fields", 1, value_i64=None, value_bool=True)
+        with self.assertRaisesRegex(ops.Refusal, "projection"):
             self.inspect()
 
     def test_cli_scope_and_privacy(self):

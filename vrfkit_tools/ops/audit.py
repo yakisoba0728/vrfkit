@@ -30,7 +30,7 @@ STATUSES = ("OK", "NULL_POINTER", "INVALID_UTF8", "INVALID_RATE", "IO", "REPLAY"
 # to their original path and bytes, including the deliberately dormant table.
 ANCHORS = {
     "vendor/oozextract/": "2afe64c140f87f009bd0a3470dfdb6b349a5ca90b91160f5b7a2892daedf2a95",
-    "crates/vrf-data/data/": "f1d652b0c95652377907d5db1e5fa71e9d6c88835fc3f6bb0b87e4252d11f188",
+    "crates/vrf-data/data/": "2901a02c5f93093728223d86061fedb3888f8c62f771187960ea602a0f99f5af",
 }
 APACHE = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
 ARTIFACT = re.compile(

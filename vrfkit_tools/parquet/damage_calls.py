@@ -7,7 +7,9 @@ from functools import lru_cache
 
 from ..wire import ExactBits, WireError, check_typed_column, same_coordinates
 from . import damage_arrays as arrays
+from .combat_abilities import check_array
 from .export_scan import RELEASE_PREFIX, SAMPLED_26
+from .final_tail import check_assists
 from .parameters import checked_vector, class_package, fname, ref, scalar, small, split_calls
 
 BASE = "/Script/ShooterGame.DamageableComponent"
@@ -172,11 +174,18 @@ class Decoder:
             if (slot <= last or r["compatible_checksum"] != checksum or (children and key != arrays.LIFE)
                     or declared.get(slot) != (key, checksum)):
                 raise WireError("damage_parameter")
+            if fn == DIRECT and key == arrays.ASSISTS and r.get("value_str") is not None:
+                check_assists(r, version, slot)
+                r = dict(r, value_str=None)
             last = slot
             if slot in nested:
                 if any(declared.get(slot + j) != member for j, member in enumerate(nested[slot], 1)):
                     raise WireError("damage_parameter")
-                check_typed_column(r, None, "damage_typed_column")
+                if key == arrays.LIFE:
+                    check_array(r, "damage_typed_column", root=slot)
+                else:
+                    column = "value_str" if fn == POINT and key == arrays.ASSISTS else None
+                    check_typed_column(r, column, "damage_typed_column")
             if key == arrays.LIFE:
                 args[key] = arrays.life(r, fn, slot, arrays.LIFE_KEYS, children)
                 children.clear()

@@ -37,7 +37,9 @@ class Loadout:
         if (entries.get(row["handle"]) != (row["field_name"], row["compatible_checksum"])
                 or path == MULTI and entries.get(2) != ("MultiContents", 31807053)):
             raise WireError("loadout_declaration")
-        typed(row, None if path == MULTI else "value_i64")
+        # InventoryState verifies each multi-item delta against its optional JSON.
+        if path != MULTI:
+            typed(row, "value_i64")
 
     def observe(self, i, row):
         actor, obj, h = row["actor_net_guid"], row["object_net_guid"], row["handle"]

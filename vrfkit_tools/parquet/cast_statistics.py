@@ -16,6 +16,7 @@ from ..wire import (PROPERTY_SUFFIX, VALUE_COLUMNS, InputError, check_typed_colu
                     parse_array, require_field_keys, valid_array_index, vector_double)
 from .ability_history import CAST, EFFECT, TARGET
 from .ability_updates import ARRAY, DECLARED, GROUP, nested_window
+from .field_projection import check_array
 from .replication_schema import resolved_members
 
 INITIAL = {3: 328, 4: 8, 5: 32, 6: 8, 7: 32, 8: 192, 12: 32}
@@ -169,7 +170,9 @@ class Component:
             else:
                 self.counts[UNKNOWN] += 1
             return
-        if label in TYPES:
+        if vector:
+            check_array(row, DECLARED, "cast member projection", parent=9)
+        elif label in TYPES:
             check_typed_column(row, TYPES[label], "cast member projection")
         self.children += 1
         self.counts["child rows"] += 1
@@ -250,7 +253,7 @@ class Component:
         self.children = 0
 
     def parent(self, ordinal, row):
-        check_typed_column(row, None, "cast array projection")
+        check_array(row, DECLARED, "cast array projection")
         self.counts["array windows"] += 1
         if self.children == 0 and is_u32(row["bit_count"]) and row["bit_count"] > 16:
             self.counts["array windows with no child rows"] += 1

@@ -3,7 +3,10 @@ from collections import Counter
 from types import SimpleNamespace
 import unittest
 
+from tests.support.evidence import actor, field
+from vrfkit_tools.parquet import tactical_signals as signals
 from vrfkit_tools.parquet.hold_interactions import ACTIVE
+from vrfkit_tools.parquet.movement_evidence import Actors
 from vrfkit_tools.parquet.tactical_rounds import pressure, trades
 from vrfkit_tools.parquet.tactical_ultimates import Ultimates
 from vrfkit_tools.wire import WireError
@@ -19,6 +22,28 @@ def hit(killer, victim, time):
 
 
 class TacticalTests(unittest.TestCase):
+    def test_end_round_banner_accepts_matching_or_absent_projection(self):
+        game = signals.GAME[0]
+        group = game + "_ClassNetCache"
+        params, slots = signals.PARAMETERS[signals.END]
+        roster = SimpleNamespace(build="++Ares-Core+release-13.11", actors=Actors([actor(2, game)]),
+                                 declared={group: {14: (signals.END, 838897005)}, params: slots})
+        common = dict(group=group, handle=14, object_net_guid=None)
+        number = field("MulticastEndRound.NewRoundNumber", value=11, bits=((11).to_bytes(4, "little"), 32),
+                       checksum=4009389030, **common)
+        banner = field("MulticastEndRound.Type", bits=(b"\x00", 3), checksum=3239582843, **common)
+        self.assertIsNone(signals.decode(roster, [(0, number)])["type_code"])
+
+        def read(**values):
+            return signals.decode(roster, [(0, number), (1, dict(banner, **values))])["type_code"]
+
+        self.assertEqual(read(), 0)
+        self.assertEqual(read(value_i64=0), 0)
+        self.assertEqual(read(raw_bits=b"\x02", value_i64=2), 2)
+        for invalid in [dict(value_i64=1), dict(value_bool=False), dict(raw_bits=b"\x08"), dict(bit_count=4)]:
+            with self.assertRaises(WireError):
+                read(**invalid)
+
     def test_trade_breaks_at_a_life_boundary_or_ambiguous_latest_point(self):
         first, second = hit(1, 2, 300), hit(4, 1, 5300)
         self.assertEqual(trades([first, second], [], Counter())[0]["delay_ms"], 5000)

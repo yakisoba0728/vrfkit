@@ -126,13 +126,12 @@ pub fn input_rows(rows: &[FieldRecord], id: i32) -> Result<(&FieldRecord, &Field
     Ok((player, data))
 }
 
-fn input(p: Proof<'_>, rows: &[FieldRecord], bits: Cursor<'_>) -> Result<Value> {
-    let n = bits.remaining();
+pub(super) fn input(p: Proof<'_>, rows: &[FieldRecord], bits: Cursor<'_>) -> Result<Value> {
     let layout =
         input_event::Layout::for_branch(p.catalog.build.branch()).ok_or(Error::Unmeasured)?;
-    let capture = layout.decode_rpc(bits)?;
-    let (_, data) = input_rows(rows, capture.player_id)?;
-    if n != 73 + u64::from(data.bit_count) {
+    let capture = layout.decode_rpc(bits.clone())?;
+    let (player, data) = input_rows(rows, capture.player_id)?;
+    if !arguments(bits, [(0, player), (1, data)]) {
         return Err(InputError::Framing.into());
     }
     Ok(Value::InputCapture(capture))
@@ -184,13 +183,16 @@ fn stop(p: Proof<'_>, rows: &[FieldRecord], bits: Cursor<'_>) -> Result<Value> {
     Ok(Value::EffectStop(stop))
 }
 
+pub(super) fn melee_owner(schema: vrf_records::PacketSchema<'_>, row: &FieldRecord) -> bool {
+    let name = component(schema, row).and_then(|s| s.strip_prefix("MeleeAttackState"));
+    row.actor_net_guid & 1 == 0 && matches!(name, Some("_Alt" | "1" | "2" | "3" | "4" | "5"))
+}
+
 fn melee_call(p: Proof<'_>, rows: &[FieldRecord], bits: Cursor<'_>) -> Result<Value> {
     let impact = melee::decode_rpc(bits.clone())?;
     let first = &rows[0];
-    let name = component(p.schema, first).and_then(|s| s.strip_prefix("MeleeAttackState"));
     require(
-        first.actor_net_guid & 1 == 0
-            && matches!(name, Some("_Alt" | "1" | "2" | "3" | "4" | "5"))
+        melee_owner(p.schema, first)
             && rows.len() == 1 + usize::from(impact.was_backstab.is_some()),
     )?;
     for (h, row) in (0..).zip(rows) {
@@ -257,8 +259,10 @@ fn notification(
     let [row] = rows else {
         return Err(NotificationError::Framing.into());
     };
-    require(hit_owner(row))?;
     let beep = p.route == Route::BombBeep;
+    require(
+        row.actor_net_guid != 0 && row.actor_net_guid & 1 == 0 && row.object_net_guid.is_none(),
+    )?;
     let decoder = if beep {
         Notification::MulticastBeep
     } else {
@@ -283,11 +287,13 @@ fn notification(
     }
     if let Some(v) = code {
         p.parameter(row, row, 0)?;
-        if row.bit_count != u32::from(decoder.width()) || row.raw_bits.as_deref() != Some(&[v][..])
-        {
+        // Both calls may have projected arguments. Check the scalar against
+        // its preserved window and the independently decoded complete call.
+        if super::code(row, decoder.width()) != Some(v) {
             return Err(NotificationError::Framing.into());
         }
-    } else if row.field_name.as_deref() != Some(p.root.name)
+    } else if !row.value.is_none()
+        || row.field_name.as_deref() != Some(p.root.name)
         || row.compatible_checksum.is_some()
         || row.bit_count != 9
         || row.raw_bits.as_deref() != Some(&[0, 0][..])

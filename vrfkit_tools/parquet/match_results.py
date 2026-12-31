@@ -16,6 +16,7 @@ from .inventory_slots import BUILDS, SHIFTED, reference
 from .movement_evidence import Actors, snapshot_evidence
 from .parameters import fname, small
 from .replication_schema import main_declarations
+from .table_delta import check_delta, delta_value
 from .team_state import Decoder, EARLY, GAME, INLINE, ROLES, TEAM, TRANSITION
 
 ARRAY = "RoundResults"
@@ -90,8 +91,25 @@ class Update:
                 or (parent["field_name"], parent["compatible_checksum"]) != self.layout[0]):
             raise WireError("result_parent")
 
-    def entries(self, data, width, start=0):
-        size, count, leaves = parse_array(data, width, canonical=True)
+    def _member(self, leaf, nested=False):
+        slot = leaf.handle - self.offset
+        if not 0 < slot < len(self.layout) or not self.layout[slot]:
+            raise WireError("result_declaration")
+        name, crc = self.layout[slot]
+        if crc in (2407415955, 2026293610):
+            if nested:
+                raise WireError("result_shape")
+            child = parse_array(leaf.payload, leaf.width, canonical=True)
+            return name, delta_value(child, lambda cell: self._member(cell, True))
+        if name in ("WinningTeam", "TeamName"):
+            return name, dict(name=_team(leaf), number=0)
+        if name == "EliminatedTeams":
+            return name, reference(leaf.payload, leaf.width)
+        return name, _number(leaf, {"TeamNumber": 32, "RoundResult": 4}.get(name, 3))
+
+    def entries(self, data, width, start=0, *, parent=None):
+        delta = parse_array(data, width, canonical=True)
+        size, count, leaves = delta
         entries = {}
         for leaf in leaves:
             member = leaf.handle - self.offset
@@ -102,6 +120,8 @@ class Update:
         if (not count or count != len(entries) or not start <= size <= 128 or sorted(entries) != list(entries)
                 or [i for i in entries if i >= start] != list(range(start, size))):
             raise WireError("result_indices")
+        if parent is not None:
+            check_delta(parent, delta, self._member, "report_columns")
         return entries.items()
 
     def teams(self, leaf, winner, role):
@@ -166,10 +186,10 @@ def _position(i, row):
 
 
 def decode(decoder, rows, start=0, *, scope=None):
-    children = projected(rows, "result_origin", scope=scope)
+    children = projected(rows, "result_origin", scope=scope, parent_column="value_str")
     i, parent = rows[-1]
     update = Update(decoder, parent)
-    entries = update.entries(parent["raw_bits"], parent["bit_count"], start)
+    entries = update.entries(parent["raw_bits"], parent["bit_count"], start, parent=parent)
     records = [dict(update.record(index, cells, children), **_position(i, parent)) for index, cells in entries]
     if next(children, None) is not None:
         raise WireError("result_extra_child")

@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from ..core.columnar import column_values
+from ..core.economy_projection import companions
 from ..wire import InputError, is_u32
 from ._io import check_cancel
 from .reader import plain, u32_column
@@ -167,15 +168,71 @@ def _typed(batch):
             records[valid] = (column_values(dense) if key == "value_str"
                               else dense.to_numpy(zero_copy_only=False).tolist())
             counts += valid
-    return records.tolist(), counts > 1, boolean, numeric & (counts == 1), counts == 0
+    # Valplay v2 publishes the original BitCount and Data for these rows.
+    for i, _ in companions(batch, pa.array(counts != 0)):
+        records[i], counts[i], numeric[i] = None, 0, False
+    return records.tolist(), counts > 1, boolean & (counts != 0), numeric & (counts == 1), counts == 0
 
 
-def load_fields(batches, group_index):
+# Valplay v2 predates the optional table companions. Keep its original
+# BitCount/Data objects, including for a sparse array with no child rows.
+_ARES = "/Script/ShooterGame.AresAbilitySystemComponent"
+_CASTS = "/Game/Characters/_Core/Comp_AbilityStatisticsReplicator.Comp_AbilityStatisticsReplicator_C"
+_WIRE = {
+    "ClientReplayReceiveInputEventProcessingCapture.InputEventData":
+        ("/Game/Characters/_Core/BaseReplayController.BaseReplayController_C_ClassNetCache",),
+    "ActiveGameplayEffects": (_ARES + CLASS_NET_CACHE_SUFFIX,),
+    "_cnc_h1": ("AbilitiesAndBuffsComponent",),
+    "__vrfkit_chained_cnc_h1__": (_ARES,),
+    "__vrfkit_unparsed_rep_layout_tail__": (_ARES, "PatchVolume", "AbilitySystemComp"),
+    "ServerActiveEffects": ("/Script/ShooterGame.EffectManagerComponent",),
+    "AllPlayersObfuscatedPlayerInformation": ("/Script/ShooterGame.OwnerExclusivePlayerInfo",),
+    "Rounds": ("/Game/GameModes/Bomb/Bomb_CombatReportComponent.Bomb_CombatReportComponent_C",),
+    "AbilityCastsThisRound": (_CASTS,),
+}
+_WORDS = {
+    "A": (2532819111, 2011439597, 1821125254, 1549545052, 3254042276),
+    "B": (2485766016, 1966745290, 1850879393, 1585588603, 3274357123),
+    "C": (2510043805, 1955584983, 1877463228, 1597494374, 3265217694),
+    "D": (2442512846, 1887840388, 1810768879, 1530799925, 3331766221),
+}
+
+
+def _wire_receivers(label):
+    if label and label.startswith("SelectedV2[") and label.endswith("].EquippableAttachments"):
+        return ("/Script/ShooterGame.PersonalizationComponent",)
+    if label and label.startswith("AbilityCastsThisRound[") and "].EffectLocations_43_" in label and label[-1] != "]":
+        return (_CASTS,)
+    return _WIRE.get(label)
+
+
+def _restore_blobs(batch, paths, indexes, labels, entries, values, numbers, missing, ambiguous):
+    import numpy as np
+
+    receivers = [_wire_receivers(name) for name in labels]
+    eligible = np.asarray([bool(groups) or name in _WORDS for name, groups in zip(labels, receivers)])[entries]
+    valid = batch["raw_bits"].is_valid().to_numpy(zero_copy_only=False)
+    checksums = batch["compatible_checksum"] if "compatible_checksum" in batch.schema.names else None
+    for i in np.flatnonzero(eligible & valid & ~missing & ~ambiguous):
+        key, path = entries[i], paths[indexes[i]]
+        if receivers[key]:
+            if path not in receivers[key] or not isinstance(values[i], str):
+                continue
+        elif (not path.startswith("/Game/Equippables/") or type(values[i]) is not int
+              or checksums is None or checksums[i].as_py() not in _WORDS[labels[key]]):
+            continue
+        values[i], numbers[i], missing[i] = None, False, True
+
+
+def load_fields(batches, group_index, *, build=None):
     from array import array
     import numpy as np
     import pyarrow as pa
 
     from .bundle_payloads import RAW_BLOB_PREFERRED, RAW_SOURCED_RPC_PARAMS
+    from .bundle_wire import restore as restore_wire
+    from .combat_abilities import restore_blobs as restore_combat_blobs
+    from .final_tail import restore as restore_tail
 
     ids = {k: array("I") for k in ("time_ms", "packet_id", "channel_index", "actor_net_guid", "handle")}
     obj, groups, crc = array("q"), array("I"), array("q")
@@ -213,17 +270,21 @@ def load_fields(batches, group_index):
         rpc.extend(np.asarray([CLASS_NET_CACHE_SUFFIX in p for p in paths], dtype=bool)[indexes].tobytes())
 
         collapsed, ambiguous, boolean, numbers, missing = _typed(batch)
-        values.extend(collapsed)
         multiple.extend(ambiguous.tobytes())
-        has_bool.extend(boolean.tobytes())
         labels = _dictionary(batch["field_name"])
         dictionary = [words.setdefault(x, x) for x in labels.dictionary.to_pylist()] + [None]
         entries = labels.indices.cast(pa.int64()).fill_null(-1).to_numpy()
+        _restore_blobs(batch, paths, indexes, dictionary, entries, collapsed, numbers, missing, ambiguous)
+        restore_combat_blobs(batch, paths, indexes, dictionary, entries, collapsed, numbers, missing, ambiguous)
+        restore_tail(batch, paths, indexes, dictionary, entries, collapsed, missing, build)
+        restore_wire(batch, paths, indexes, dictionary, entries, collapsed, missing, ambiguous, build)
+        values.extend(collapsed)
+        has_bool.extend((boolean & ~missing).tobytes())
         names.extend(np.asarray(dictionary, dtype=object)[entries].tolist())
         hidden, named, blobs, bare = np.asarray([classify(x) for x in dictionary], dtype=bool)[entries].T
         unresolved.extend(hidden.tobytes())
         present.extend(named.tobytes())
-        flat.extend((numbers & bare).tobytes())
+        flat.extend((numbers & bare & ~missing).tobytes())
         wanted = missing | blobs
         if wanted.all():
             raw.extend(batch["raw_bits"].to_pylist())

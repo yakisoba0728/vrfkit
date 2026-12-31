@@ -119,6 +119,22 @@ class CatalogTests(unittest.TestCase):
             with patch("vrfkit_tools.core.catalog.resources.files", return_value=root):
                 self.assertEqual(load_catalog(), catalog)
 
+    def test_bomb_player_byte_requires_its_own_slot(self):
+        group = "/Game/GameModes/Bomb/BombPlayerState.BombPlayerState_C"
+        source = snapshot()
+        byte = "SerializedInt { max: 256 }"
+        source["field_types"].extend([byte, "UInt32"])
+        source["overlay"]["scoped"].extend([
+            dict(group=group, name="B", crc=2260609057, kind=byte),
+            dict(group=group, name="B", crc=943211507, kind="UInt32"),
+        ])
+        catalog = load_catalog(source)
+        self.assertEqual(catalog.resolve(group, "B", 59, 2260609057), (byte, "scoped"))
+        for slot in (None, 58, 60):
+            self.assertEqual(catalog.resolve(group, "B", slot, 2260609057), (None, None))
+            self.assertEqual(catalog.resolve(group, "B", slot, 943211507), ("UInt32", "scoped"))
+        self.assertEqual(catalog.resolve("Other", "B", 59, 2260609057), (None, None))
+
     def test_repeated_declarations_still_validate_types_and_shape(self):
         for change in ({"handle": True}, {"crc": 5.0}, {"name": []}, {"unused": 0}):
             doc = snapshot()

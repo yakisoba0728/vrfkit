@@ -5,22 +5,26 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, replace
 from functools import lru_cache
 
+from ..core.economy_projection import check_array as check_rewards, check_word
 from ..wire import (PROPERTY_SUFFIX, InputError, array_window, check_typed_column, indexed_member, is_u32,
                     optional_scalar, owner_reference, remember_component, require_field_keys, require_u32_keys)
 from ..wire.decode import Bits, fname
 from .economy_fields import BEFORE, INFO, MONEY
+from .field_projection import check_array
 from .player_identity import PLAYER_STATE_GROUPS
 from .replication_schema import declaration_groups
 from .subjects import account
 
 ARRAY = "TrackedRewards"
 VIEWERS = "AllPlayersObfuscatedPlayerInformation"
+VIEWER_FIELDS = ((VIEWERS, 1349268968), ("SubjectUniqueId", 436080552),
+                 ("bIsAfk", 2128726062), ("ConnectionStatus", 2394924769))
 STATUS = ("ConnectionStatus", "bIsAfk")
 RECORD = {"RewardName": "reward_name", "InstancesOfReward": "instances", "Source": "source",
           "RewardGrantStrategy": "grant_strategy"}
 WIDTHS = {"Rewards": 32, "InstancesOfReward": 32, "RewardGrantStrategy": 2, "Source": 3,
           "ConnectionStatus": 3, "bIsAfk": 1}
-COLUMNS = {"RewardName": "value_str", "Rewards": None, "bIsAfk": "value_bool"}
+COLUMNS = {"RewardName": "value_str", "bIsAfk": "value_bool"}
 NEEDED = ("time_ms", "packet_id", "actor_net_guid", "group_path", "field_name", "handle",
           "bit_count", "raw_bits", "value_i64", "value_bool")
 OPTIONAL = ("channel_index", "object_net_guid", "value_f64", "value_str")
@@ -86,7 +90,7 @@ def _selected(source):
     accepted = {INFO: ("Owner", BEFORE, VIEWERS, ARRAY), MONEY: ("Money",),
                 **dict.fromkeys(PLAYER_STATE_GROUPS, ("Owner",))}
     defaults = dict.fromkeys(OPTIONAL)
-    for i, item in source.fields(columns=(*NEEDED, *OPTIONAL), required=NEEDED, mask=_select):
+    for i, item in source.fields(columns=(*NEEDED, *OPTIONAL, "compatible_checksum"), required=NEEDED, mask=_select):
         group = item["group_path"]
         if PROPERTY_SUFFIX.sub("", item["field_name"]).partition("[")[0] not in accepted[group]:
             continue
@@ -149,10 +153,15 @@ class Evidence:
                     self.money[actor].append((*position, row["value_i64"]))
             elif index is not None:
                 self._add_child(row, root, index, name)
+            elif root == ARRAY:
+                check_rewards(row, "unexpected array projection")
+                self.windows[actor].append((position, row))
             else:
-                check_typed_column(row, None, "unexpected array projection")
-                target = self.viewers if root == VIEWERS else self.windows[actor]
-                target.append((position, row))
+                if root == VIEWERS and path == INFO:
+                    check_array(row, dict(enumerate(VIEWER_FIELDS, h)), "unexpected array projection", root=h)
+                else:
+                    check_typed_column(row, None, "unexpected array projection")
+                self.viewers.append((position, row))
         self.players = self._join(owners, controllers)
         for actor in self.ends:
             self.windows.setdefault(actor, [])
@@ -173,6 +182,8 @@ class Evidence:
         elif name in RECORD or name == "Rewards":
             if root != ARRAY:
                 raise InputError("misplaced reward")
+            if name == "Rewards":
+                check_word(row)
             self.counts["child Rewards rows"] += name == "Rewards"
         else:
             return
@@ -186,7 +197,8 @@ class Evidence:
         if child is None:
             self.counts["parent leaves without a child row"] += name == "Rewards"
             return
-        check_typed_column(child, COLUMNS.get(name, "value_i64"), "invalid reward child", expected=value)
+        expected = int.from_bytes(leaf.payload, "little") if name == "Rewards" else value
+        check_typed_column(child, COLUMNS.get(name, "value_i64"), "invalid reward child", expected=expected)
         if (name == "Rewards" or child["raw_bits"] is not None) and (
                 child["bit_count"] != leaf.width or child["raw_bits"] != leaf.payload):
             self.problems.append(f"child {name} row at {key[2]} ms differs from its parent leaf")
@@ -293,6 +305,9 @@ class Evidence:
         return closed, snapshots
 
     def verify_children(self):
+        if any(self.declared.get(key[-1]) == "Rewards" and child.get("value_i64") is not None
+               for key, child in self.children.items()):
+            raise InputError("projected reward child without parent evidence")
         remaining = Counter(self.declared.get(key[-1]) for key in self.children)
         for name, n in remaining.items():
             self.problems.append(f"{n} child {name} row(s) have no leaf in their parent window")

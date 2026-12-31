@@ -9,6 +9,7 @@ mod effects;
 mod names;
 mod paths;
 mod plans;
+mod projection;
 mod rpc;
 mod rpc_arrays;
 mod tails;
@@ -26,14 +27,13 @@ use std::convert::Infallible;
 use std::sync::Arc;
 use vrf_base::BitSpan;
 use vrf_data::{BuildId, Catalog, Scope};
-use vrf_decode::{Capture, validate_overlay_resolved};
+use vrf_decode::{Capture, validate_overlay_resolved, wire::PACKET_LIMIT};
 use vrf_net::{BlockDecision, BlockEvent, BlockSink, ContentBlockContext, FrameError};
 use vrf_records::{
     ActorRecord, CheckpointBlockRecord, FieldRecord, FieldValue, FxHashMap, MovementProvenance,
     MovementRecord, MovementWire, PartialRecord, Registry, SchemaError,
 };
 
-const PACKET_LIMIT: usize = 64 << 20;
 const FAILURE_LINES: usize = 32;
 
 // Carry only the exceeded limit and measured size through the transport.
@@ -145,6 +145,7 @@ struct Stamp {
     object: Option<u32>,
     context: Option<ContentBlockContext>,
     rpc_index: u32,
+    block_start: usize,
 }
 
 pub(crate) struct Decoder<'a> {
@@ -276,6 +277,7 @@ impl<'a> Decoder<'a> {
             return;
         }
         let plan = plan.into_owned();
+        let start = self.buffers.fields.len();
         let raw = self.buffers.pool.copy(payload);
         if let (Some(expansion), Some(parent), Some(bytes)) =
             (plan.children, plan.name.as_deref(), raw.as_deref())
@@ -306,6 +308,9 @@ impl<'a> Decoder<'a> {
             raw,
             value,
         });
+        if self.mode == Mode::Tables && self.refusal.is_none() {
+            self.project_property(registry, start);
+        }
     }
 
     fn identity(&mut self, key: PlayerField, value: &FieldValue) {
@@ -422,6 +427,7 @@ impl BlockSink for Decoder<'_> {
         registry: &Registry,
     ) -> Result<BlockDecision, Limit> {
         let d = self;
+        let first = d.buffers.fields.len();
         let mut reply = BlockDecision::Continue;
         match event {
             BlockEvent::ActorOpen(open) => d.open(registry, open),
@@ -460,6 +466,9 @@ impl BlockSink for Decoder<'_> {
                     d.buffers.partials.push(row);
                 }
             }
+        }
+        if d.mode == Mode::Tables && d.refusal.is_none() {
+            d.project_combat(registry, first);
         }
         if let Some(error) = d.refusal {
             return Err(error);

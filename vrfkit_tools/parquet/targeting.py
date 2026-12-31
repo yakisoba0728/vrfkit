@@ -5,9 +5,11 @@ from collections import defaultdict
 
 from ..wire import FIELD_IDENTITY, InputError, WireError, is_u32, raw_hex
 from . import recovered_rpcs as rpc
+from .combat_abilities import check_command
 from .export_scan import RELEASE_PREFIX, SAMPLED_26, character_asset
 from .parameters import CACHE
 from .replication_schema import main_declarations, registries
+from .table_delta import check_call
 
 COMPONENT = rpc.SHOOTER + "MapTargetingStateComponent"
 GROUP = COMPONENT + CACHE
@@ -78,7 +80,7 @@ class Recovery:
         self.registry, self.classes = registry[None], classes[None]
 
     def _call(self, row, path):
-        rpc.check_field(row, None, "route_identity")
+        rpc.check_field(row, "value_str", "route_identity")
         if row["field_name"] != rpc.UNRESOLVED or row["handle"] != 0xffffffff or row["compatible_checksum"] is not None:
             raise WireError("route_identity")
         actor, obj, label = row["actor_net_guid"], row["object_net_guid"], row["group_path"]
@@ -90,7 +92,14 @@ class Recovery:
         if build not in SAMPLED_26 or label == MAP and build == RELEASE_PREFIX + "12.05":
             raise WireError("unvalidated_build")
         slots = 6 if build <= RELEASE_PREFIX + "12.04" else 12
-        return rpc.call(row, self.schema, RECEIVERS[label], slots, LAYOUTS[slots], _value)
+        result = rpc.call(row, self.schema, RECEIVERS[label], slots, LAYOUTS[slots], _value)
+        if result["function"] in (CLOSE.name, CLEAR.name, STOP.name):
+            check_call(row, result, "route_identity")
+        elif result["function"] in (MULTI.name, SINGLE.name):
+            check_command(row, result, "route_identity")
+        elif row.get("value_str") is not None:
+            raise WireError("route_identity")
+        return result
 
     def observe(self, i, row):
         path = self.classes.get(row["actor_net_guid"])

@@ -39,14 +39,22 @@ fn registered(
     row: &FieldRecord,
     open: &ActorRecord,
 ) -> bool {
-    matches_open(open, row)
-        && instance.registered(
-            &row.group_path,
-            row.actor_net_guid,
-            row.object_net_guid,
-            open.class_path.as_deref(),
-            |id| schema.guid(id),
-        )
+    matches_open(open, row) && registered_class(instance, schema, row, open.class_path.as_deref())
+}
+
+fn registered_class(
+    instance: Instance,
+    schema: PacketSchema<'_>,
+    row: &FieldRecord,
+    class: Option<&str>,
+) -> bool {
+    instance.registered(
+        &row.group_path,
+        row.actor_net_guid,
+        row.object_net_guid,
+        class,
+        |id| schema.guid(id),
+    )
 }
 
 fn declared(schema: PacketSchema<'_>, group: &str, fields: &[(u32, &str, u32)]) -> bool {

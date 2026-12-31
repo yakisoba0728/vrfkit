@@ -31,6 +31,10 @@ fn chained_body(payload: BitSpan<'_>) -> Option<BitSpan<'_>> {
 
 impl Decoder<'_> {
     fn effect_update(&mut self, registry: &Registry, envelope: Option<Cursor<'_>>) {
+        if self.mode == Mode::Tables && self.refusal.is_none() {
+            self.project_window(registry, envelope);
+            return;
+        }
         if self.refusal.is_some()
             || !self
                 .buffers

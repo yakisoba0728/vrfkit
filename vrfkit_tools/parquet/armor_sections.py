@@ -9,6 +9,7 @@ from typing import NamedTuple
 
 from ..wire import ExactBits, WireError, field_scope, same_coordinates
 from . import armor_wire as armor
+from .combat_abilities import check_array
 from .damage_arrays import LIFE, LIFE_KEYS
 from .damage_calls import BASE, CALLS, CNC, DIRECT, POINT, layout
 from .export_scan import SAMPLED_26, SAMPLED_29
@@ -119,7 +120,7 @@ def _mixed(reader, row, fn, attached, history, change, total, amount):
 
 
 def _array(reader, row, fn, begin, amount):
-    armor.typed(row, None)
+    check_array(row, "armor_typed_value", root=begin - 1)
     bits = ExactBits(row["raw_bits"], row["bit_count"])
     bits.check_padding("armor_damage_padding")
     count = bits.packed()

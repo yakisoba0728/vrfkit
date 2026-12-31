@@ -145,7 +145,7 @@ fn lookup_uses_the_physical_field_and_preserves_ties() {
         }
         assert_eq!(source.by_checksum(0).len(), 0);
     }
-    assert_eq!((count, fingerprints), (2913, 8));
+    assert_eq!((count, fingerprints), (2942, 8));
 }
 
 #[test]

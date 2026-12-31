@@ -14,7 +14,8 @@ from .movement_evidence import Position, snapshot_evidence
 from .parameters import scalar, small
 from .replication_schema import Declarations
 from .respawns import typed
-from .validate_ability_array_evidence import BLINDS, BLIND_FIELDS, measured_blind, shape_issue
+from .table_delta import check_json, edits_value
+from .validate_ability_array_evidence import BLINDS, BLIND_FIELDS, blind_value, measured_blind, shape_issue
 
 GROUP, ARRAY, _ = BLINDS
 COMPONENT = "BlindManagerComponent"
@@ -100,7 +101,6 @@ class Decoder:
             raise WireError("blind_sequence")
         parent = run[-1][1]
         self._component(parent, 2)
-        typed(parent, None)
         bits = ExactBits(parent["raw_bits"], parent["bit_count"])
         bits.check_padding("blind_padding")
         length = bits.packed()
@@ -136,6 +136,14 @@ class Decoder:
         if extra and bits.read(8):
             raise WireError("blind_trailer")
         bits.finish()
+
+        def companion():
+            return edits_value(length, (
+                (index, cell["handle"], name, blind_value(name, cell["bit_count"], cell["value"]))
+                for index, fields in writes.items() for name, cell in fields.items()
+            ))
+
+        check_json(parent, companion, "report_columns")
         return dict(size=length, writes=writes, extra_zero=extra)
 
 

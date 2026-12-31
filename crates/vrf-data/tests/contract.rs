@@ -4,20 +4,30 @@
 use vrf_data::{
     self as field, self as key, self as versions, enums as enum_facts, routes as route_facts,
 };
+#[path = "contract/abilities.rs"]
+mod abilities;
 #[path = "contract/admissions.rs"]
 mod admissions;
 #[path = "contract/catalog.rs"]
 mod catalog;
 #[path = "contract/classes.rs"]
 mod classes;
+#[path = "contract/combat.rs"]
+mod combat;
 #[path = "../src/compiler/mod.rs"]
 mod compiler;
 #[path = "contract/declarations.rs"]
 mod declarations;
 #[path = "contract/profiles.rs"]
 mod profiles;
+#[path = "contract/projection.rs"]
+mod projection;
+#[path = "contract/round_state.rs"]
+mod round_state;
 #[path = "contract/support.rs"]
 mod support;
+#[path = "contract/table_fields.rs"]
+mod table_fields;
 
 use vrf_data::{
     BOTH, BUILDS, BuildId, BuildMask, CHECKPOINT, Catalog, MAIN, Scope, TABLES, VERSIONS,
@@ -134,7 +144,7 @@ fn runtime_sources_keep_headers_hashes_whitespace_and_precedence() {
         );
         sum += count;
     }
-    assert_eq!(sum, 9406);
+    assert_eq!(sum, 9439);
     assert_eq!(
         r::instance_value(3019321445).unwrap().child_type,
         Some("TSubclassOf<UPlayspace> ")

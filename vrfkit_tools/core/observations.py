@@ -6,6 +6,7 @@ import math
 import re
 import struct
 from collections.abc import Iterator, Mapping
+from itertools import chain
 from pathlib import Path
 
 from . import atomic_io as io
@@ -22,6 +23,7 @@ from .declarations import (
     uint,
     word,
 )
+from .economy_projection import companions
 from .errors import require
 from .json_io import load_manifest
 from .privacy import RELEASE_PREFIX, unsigned
@@ -500,12 +502,16 @@ class Evidence:
                     if row["group_path"] == BLIND:
                         self.blind_shape(row["raw_bits"], row["bit_count"])
 
-                untyped = pc.greater(batch["bit_count"].cast(pa.int64()), 0)
-                for key in _FIELD_COLUMNS[6:]:
-                    untyped = pc.and_kleene(untyped, pc.is_null(batch[key]))
+                empty = pc.is_null(batch["value_i64"])
+                for key in _FIELD_COLUMNS[7:]:
+                    empty = pc.and_kleene(empty, pc.is_null(batch[key]))
+                untyped = pc.and_kleene(empty, pc.greater(batch["bit_count"].cast(pa.int64()), 0))
                 preserved = text_predicate(labels, pc.starts_with, "__vrfkit_")
                 raw = batch.select(list(_FIELD_COLUMNS[:4])).filter(pc.or_kleene(untyped, preserved))
-                for row in _distinct(raw):
+                # Patch signatures describe the underlying decoder. Optional
+                # table companions leave its declaration coverage unchanged.
+                verified = companions(batch, pc.invert(empty), checkpoint=stream == "checkpoint")
+                for row in chain(_distinct(raw), (entry for _, entry in verified)):
                     crc = row["compatible_checksum"]
                     group = word(row["group_path"])
                     label = row["field_name"] or ""

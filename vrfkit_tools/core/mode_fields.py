@@ -7,7 +7,8 @@ import struct
 from collections.abc import Iterator
 
 from .builds import CNC, GAME_STATES, INVENTORY, SCORE, SHOOTER, TEAM_STATE, releases
-from .mode_evidence import MODE, ensure, exact_reference
+from .json_io import strict_json_loads
+from .mode_evidence import MODE, Refusal, ensure, exact_reference, same
 from .privacy import RELEASE_PREFIX, unsigned
 
 EARLY = releases("11.06 11.07 11.08 11.09")
@@ -150,8 +151,8 @@ def projection(row: dict, column: str | None) -> None:
         ensure(row[name] is None or (name == column and type(row[name]) is kind), "projection")
 
 
-def reference(row: dict, *, placeholder: bool = False) -> int:
-    projection(row, None if placeholder else "value_i64")
+def reference(row: dict) -> int:
+    projection(row, "value_i64")
     return exact_reference(row["raw_bits"], row["bit_count"], row["value_i64"])
 
 
@@ -213,7 +214,7 @@ def modifier(row: dict, build: str, registry: dict, declared: dict) -> bool:
         and row["compatible_checksum"] == (None if placeholder else 1044773357),
         "modifier_head",
     )
-    caller = reference(row, placeholder=placeholder)
+    caller = reference(row)
     ensure(
         caller and not caller & 1 and row["bit_count"] in ((8,) if placeholder else (8, 16)), "modifier_head"
     )
@@ -222,7 +223,7 @@ def modifier(row: dict, build: str, registry: dict, declared: dict) -> bool:
 
 def team_array(row: dict, declared: dict, registry: dict) -> Iterator[tuple[int, dict]]:
     """Decode the two-team layout. All measured lengths, handles and indices fit seven bits."""
-    projection(row, None)
+    projection(row, "value_str")
     bits, data = row["bit_count"], row["raw_bits"]
     ensure(
         unsigned(bits, 1024) and bits and type(data) is bytes and len(data) == (bits + 7) // 8, "team_array"
@@ -244,11 +245,14 @@ def team_array(row: dict, declared: dict, registry: dict) -> Iterator[tuple[int,
         return byte >> 1
 
     ensure(packed() == 2, "team_array")
+    edits = []
+    updates = []
     previous = 0
     while encoded := packed():
         ensure(previous < encoded <= 2, "team_array")
         previous = encoded
         values = {}
+        members = []
         prior = row["handle"]
         while member := packed():
             handle = member - 1
@@ -259,22 +263,32 @@ def team_array(row: dict, declared: dict, registry: dict) -> Iterator[tuple[int,
             width = packed()
             if label == "241":
                 ensure(width in (8, 16, 24, 32, 40), "team_array")
-                guid = exact_reference(take(width).to_bytes(width // 8, "little"), width)
+                value = exact_reference(take(width).to_bytes(width // 8, "little"), width)
                 team = ("RedTeam", "BlueTeam")[encoded - 1]
                 ensure(
-                    guid
-                    and guid % 2 == 0
-                    and guid != row["actor_net_guid"]
-                    and registry.get(guid) == (team, row["actor_net_guid"]),
+                    value
+                    and value % 2 == 0
+                    and value != row["actor_net_guid"]
+                    and registry.get(value) == (team, row["actor_net_guid"]),
                     "team_array",
                 )
             elif label in ("TeamRole", "InitialRole"):
-                ensure(width == 3 and take(3) in (1, 2), "team_array")
+                ensure(width == 3, "team_array")
+                value = take(3)
+                ensure(value in (1, 2), "team_array")
             else:
                 ensure(width == 32, "team_array")
                 value = take(32)
                 ensure(value < 1 << 31, "team_array")
                 values[label] = value
+            members.append(dict(handle=handle, name=label, value=value))
         ensure(prior > row["handle"], "team_array")
-        yield encoded - 1, values
+        edits.append(dict(index=encoded - 1, members=members))
+        updates.append((encoded - 1, values))
     ensure(previous > 0 and offset == bits, "team_array")
+    shown = row["value_str"]
+    if shown is not None:
+        ensure(len(shown) <= 4096, "projection")
+        actual = strict_json_loads(shown, Refusal, preserve_negative_zero=True, max_depth=8)
+        ensure(same(actual, dict(capacity=2, edits=edits)), "projection")
+    yield from updates

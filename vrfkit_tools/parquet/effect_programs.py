@@ -7,6 +7,7 @@ from typing import NamedTuple
 from ..wire import InputError, WireError
 from . import recovered_rpcs as rpc
 from .ability_classes import ABILITY_CLASSES
+from .combat_abilities import check_command
 from .effect_signals import Refusal, before
 from .export_scan import release_builds
 from .gameplay_effects import TRAP_BUILDS
@@ -145,7 +146,7 @@ def envelope(row, component, schema):
     if (row["group_path"], row["field_name"], row["handle"], row["compatible_checksum"]) != (
             component, rpc.UNRESOLVED, 0xffffffff, None):
         raise WireError("phase_envelope")
-    rpc.check_field(row, None, "phase_alias_projection")
+    rpc.check_field(row, "value_str", "phase_alias_projection")
     if component in TRAPS:
         schema.check_slots(SLOTS, required=True)
         data = rpc.call(row, schema, TRAP, 1, {0: TRANSITION}, _argument)
@@ -156,6 +157,7 @@ def envelope(row, component, schema):
         if component in CAN_STOP:
             options[2] = STOP
         data = rpc.call(row, schema, TIMER, 3, options, _argument)
+    check_command(row, data, "phase_alias_projection")
     slot = data["function_handle"]
     args = data["parameters"]
     if slot == 1 and not args and component != "ExpandTimer":
@@ -226,7 +228,7 @@ def _trap(row, at, path, component, schema):
             expected = (0, TRANSITION.name + ".NewState", 1194457553)
         if (row["handle"], row["field_name"], row["compatible_checksum"]) != expected:
             raise WireError("trap_field")
-        rpc.check_field(row, None if alias else "value_i64", "trap_projection")
+        rpc.check_field(row, "value_i64", "trap_projection")
         code = small(row, 3)
     if code not in (codes if command else range(1, 6)):
         raise WireError("trap_code")

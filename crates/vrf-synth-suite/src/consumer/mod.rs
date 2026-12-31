@@ -233,7 +233,12 @@ impl<'a> Run<'a> {
             Route::Diag => {
                 let d = document(bytes)?;
                 redacted(&serde_json::to_vec(&d)?, Some(e))?;
-                receipt::diagnostic(&d["net_main"], &d["sink_main"], &s.network, &s.decode)?;
+                receipt::diagnostic(
+                    &d["net_main"],
+                    &d["sink_main"],
+                    &s.network,
+                    &e.diagnostic_decode,
+                )?;
                 receipt::diagnostic(
                     &d["net_checkpoint"],
                     &d["sink_checkpoint"],

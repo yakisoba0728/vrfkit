@@ -10,7 +10,7 @@ use vrf_data::reflection::{
 };
 use vrf_decode::{
     BuildId, Scope,
-    reflection::{Decoder, MethodCall, Name},
+    reflection::{AbilityCommand, Decoder, MethodCall, Name},
 };
 use vrf_records::{FieldRecord, FieldValue, Registry};
 use vrf_testkit::{
@@ -87,11 +87,16 @@ fn scalar_projection_requires_the_entire_canonical_string() {
     for (kind, text) in [
         (Kind::Name, "24"),
         (Kind::Vector, "(-4,6,8)"),
+        (Kind::Triple, "(-4,6,8)"),
         (Kind::Text, r#"{"flags":0,"history":255,"kind":"empty"}"#),
     ] {
         let binding = PROPERTIES
             .iter()
-            .find(|b| b.kind() == Some(kind) && !b.name.ends_with('*'))
+            .find(|b| {
+                b.kind() == Some(kind)
+                    && !b.name.ends_with('*')
+                    && (kind != Kind::Triple || b.name == "MulticastAddSmokeScreenPoint.249")
+            })
             .unwrap();
         let (registry, mut field) = binding_input(binding);
         let (build, scope) = BuildId::ALL
@@ -234,7 +239,12 @@ fn invoke(decoder: Decoder, m: &Method) -> Input {
             let spec = decoder.parameter_binding(m, h, Scope::Main).unwrap();
             params = params.field(h, spec.name, spec.compatible_checksum);
             let body = match spec.kind {
+                ParameterKind::Enum(3) if m.name == "MulticastTransitionToState" => uint(4, 3),
                 ParameterKind::Enum(w) => uint(1, w.into()),
+                ParameterKind::Scalar(Kind::I32) if spec.name == "DaggersRemaining" => uint(5, 32),
+                ParameterKind::Scalar(Kind::Flag) if spec.name == "PlayerMovingInSlowField" => {
+                    vec![true]
+                }
                 ParameterKind::Scalar(Kind::NetGuid) if spec.name == "AttributeOwner" => guid(5),
                 ParameterKind::Scalar(Kind::Text) if modifier.is_some() => text_choice(),
                 ParameterKind::Scalar(kind) => sample(kind),
@@ -276,6 +286,27 @@ fn invoke(decoder: Decoder, m: &Method) -> Input {
 
 fn verify_views(call: &MethodCall) {
     let name = call.method.name;
+    use AbilityCommand as A;
+    let transmitted = call.method.body == Body::Parameters;
+    let expected = match name {
+        "MulticastSetNetExpireTime" => Some(A::SetNetExpireTime(1.25)),
+        "MulticastSetTimerDuration" => Some(A::SetTimerDuration(Some(1.25))),
+        "MulticastStopTimer" => Some(A::StopTimer),
+        "ClientResetStateMachine" => Some(A::ResetStateMachine),
+        "MulticastTransitionToState" => Some(A::TransitionToState(4)),
+        "CallPlayerMovingInSlowField" => {
+            Some(A::PlayerMovingInSlowField(transmitted.then_some(true)))
+        }
+        "Multicast Update Daggers" => Some(A::UpdateDaggers(transmitted.then_some(5))),
+        "Trigger Zone Warning" => Some(A::TriggerZoneWarning {
+            distance_remaining: 2.5,
+        }),
+        "Reset Segment" => Some(A::ResetSegment {
+            new_location: [-4., 6., 8.].into(),
+        }),
+        _ => None,
+    };
+    assert_eq!(call.ability_command(), expected, "{name}");
     assert_eq!(
         call.voice_line().is_some(),
         matches!(name, "TriggerVOLineToTeam" | "TriggerVOLineToAll")

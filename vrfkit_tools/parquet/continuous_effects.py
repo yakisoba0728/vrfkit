@@ -11,6 +11,7 @@ from ..wire import (ExactBits, InputError, WireError, check_effect_pairs, check_
 from ._io import loads
 from .effect_signals import BOT, CLOUD, SLOW, before
 from .export_scan import character_asset, release_builds
+from .field_projection import check_array
 from .inventory_slots import BUILDS, LEGACY, reference
 from .movement_evidence import Position
 from .parameters import CACHE, TAGS, class_package, fname, parameters, ref, scalar, small, transform
@@ -103,7 +104,8 @@ def pairs(row, name, first, *, empty=False, limit=8):
     bits.finish()
     if row["value_str"] is not None:
         try:
-            check_effect_pairs(loads(row["value_str"]), result)
+            signed = name == "VectorValues" and first == 14
+            check_effect_pairs(loads(row["value_str"], preserve_negative_zero=signed), result)
         except (ValueError, OverflowError, RecursionError, struct.error) as exc:
             raise WireError("effect_values_text") from exc
     return result
@@ -265,7 +267,7 @@ class Decoder:
                 or row["group_path"] != BASE or row["handle"] != 2 or members.get(2) != SNAPSHOT[2]
                 or (row["field_name"], row["compatible_checksum"]) != SNAPSHOT[2]):
             raise WireError("effect_state_parent")
-        check_typed_column(row, None, "effect_state_projection")
+        check_array(row, members, "effect_state_projection")
         origin = self._target(row, False, row["object_net_guid"], True)
         ids = (("EffectID", 1129645208), ("SourceID", 1889256837))
         slots = SNAPSHOT | dict(enumerate(reversed(ids) if self.build in SOURCE_FIRST else ids, 3))

@@ -86,6 +86,9 @@ impl Decoder<'_> {
                 ..Field::default()
             });
         }
+        if self.mode == Mode::Tables && self.refusal.is_none() {
+            self.project_call(registry, start, &plan, payload);
+        }
         if let (Some(captured), Some(capture), None) =
             (call, &mut self.buffers.capture, &self.refusal)
         {

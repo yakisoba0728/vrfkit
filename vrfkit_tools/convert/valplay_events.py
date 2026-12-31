@@ -214,7 +214,7 @@ def write(source, folder, tally) -> Counts:
         monotone, timeline = _server(source, reader)
         counts.timeline_rows_read = len(timeline)
         for chunks, through in packet_windows(reader, projection, FIELD_BATCH_ROWS, monotone):
-            fields = load_fields(chunks, registry)
+            fields = load_fields(chunks, registry, build=source.info.get("replay_build"))
             if monotone:
                 chunks.clear()
             props, calls, hidden = group_rows(fields, first)

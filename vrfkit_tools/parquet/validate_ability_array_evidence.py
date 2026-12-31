@@ -11,6 +11,7 @@ from ..wire.decode import Bits, fname
 from .export_scan import RELEASE_PREFIX
 from .reader import Export
 from .replication_schema import main_declarations
+from .table_delta import Float32, check_delta
 
 BLINDS = ("/Script/ShooterGame.BlindManagerComponent", "ActiveBlinds", 3853965310)
 PRECALC = "/Script/ShooterGame.PrecalculatedProjectileMovementComponent"
@@ -106,6 +107,12 @@ def shape_issue(size, changed, extra_zero, *, build=None, leaves=None):
     return None
 
 
+def blind_value(name, width, value):
+    if name == "SourceID":
+        return dict(index=int(value)) if width == 9 else dict(name=value, number=0)
+    return Float32(value) if name in ("InitialDuration", "StartNetMovementTime") else value
+
+
 def _parse(row, layout, build=None):
     delta, spare = array_window(row["raw_bits"], row["bit_count"], layout, canonical=True)
     prediction = row["field_name"].startswith("MulticastSetPath.")
@@ -138,6 +145,15 @@ def _parse(row, layout, build=None):
             problem = "blind_profile_empty_item"
         elif any(a[:2] >= b[:2] for a, b in zip(delta.leaves, delta.leaves[1:])):
             problem = "blind_profile_member_order"
+
+    def member(leaf):
+        key = layout[leaf.handle][0]
+        value = members[f"{row['field_name']}[{leaf.index}].{key}"][-1]
+        if prediction:
+            return PATH_FIELDS[leaf.handle][0], Float32(value) if leaf.handle == 1 else value
+        return key, blind_value(key, leaf.width, value)
+
+    check_delta(row, delta, member, "projection")
     return (delta.elements, counts, members), tuple(points), problem
 
 
@@ -190,7 +206,8 @@ def compare_children(parent, expected, emitted):
     require_field_keys(0, parent)
     if not is_u32(parent["channel_index"]) or not is_u32(parent["handle"]):
         raise WireError("invalid array coordinates")
-    if len(expected) != len(emitted) or any(parent.get(key) is not None for key in VALUE_COLUMNS):
+    # _parse has already checked the optional JSON against all raw members.
+    if len(expected) != len(emitted) or any(parent.get(key) is not None for key in VALUE_COLUMNS if key != "value_str"):
         raise WireError("unexpected child count or typed array parent")
     for (key, (slot, width, raw, column, value)), child in zip(expected.items(), emitted, strict=True):
         wanted = parent["handle"] if parent["field_name"] == PATH[1] else slot

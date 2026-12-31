@@ -7,8 +7,9 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, replace
 from typing import NamedTuple
 
-from ..wire import MAX_ELEMENTS, VALUE_COLUMNS, ExactBits, InputError, WireError, fastarray_header, is_u32
+from ..wire import MAX_ELEMENTS, ExactBits, InputError, WireError, check_typed_column, fastarray_header, is_u32
 from .export_scan import SAMPLED_26, SAMPLED_29, character_asset, release_builds
+from .field_projection import check_json
 from .movement_evidence import Position
 from .reader import Export
 from .replication_schema import read_declarations
@@ -79,6 +80,17 @@ class Item(NamedTuple):
     chance: float
     level: float
 
+    def _values(self, context, attributes, **paths):
+        return dict(replication_id=self.rid, definition_net_guid=self.definition, **paths, context=context,
+                    modified_attributes=attributes, evaluated_magnitudes=self.magnitudes, duration=self.duration,
+                    chance_to_apply_to_target=self.chance, period=self.period, stack_count=self.stacks,
+                    level=self.level, start_server_world_time=self.start)
+
+    def projection(self):
+        context = dict(source_net_guid=self.source, causer_net_guid=self.causer,
+                       associated_net_guid=self.associated, extra_word=self.extra_word)
+        return self._values(context, self.attributes)
+
     def document(self, registry, classes):
         context = dict(extra_word=self.extra_word)
         for role, guid in (("source", self.source), ("causer", self.causer), ("associated", self.associated)):
@@ -88,11 +100,7 @@ class Item(NamedTuple):
                 context[role + "_path"] = registry.get(guid, (None,))[0]
         attributes = [dict(entry, owner_path=registry.get(entry["owner_net_guid"], (None,))[0])
                       for entry in self.attributes]
-        return dict(replication_id=self.rid, definition_net_guid=self.definition,
-                    definition_path=registry.get(self.definition, (None,))[0], context=context,
-                    modified_attributes=attributes, evaluated_magnitudes=self.magnitudes, duration=self.duration,
-                    chance_to_apply_to_target=self.chance, period=self.period, stack_count=self.stacks,
-                    level=self.level, start_server_world_time=self.start)
+        return self._values(context, attributes, definition_path=registry.get(self.definition, (None,))[0])
 
 
 class _Window(ExactBits):
@@ -186,8 +194,7 @@ class _Window(ExactBits):
 
 def decode(row, route, roster, schema):
     expected, handle, builds = route
-    if any(row.get(name) is not None for name in VALUE_COLUMNS):
-        raise WireError("effect_projection")
+    check_typed_column(row, "value_str", "effect_projection")
     actor, obj = row["actor_net_guid"], row["object_net_guid"]
     if (any(not is_u32(row[k]) for k in ("actor_net_guid", "time_ms", "packet_id", "channel_index"))
             or obj is not None and not is_u32(obj)):
@@ -207,6 +214,7 @@ def decode(row, route, roster, schema):
 
 
 def payload(row, schema, *, wrapped):
+    check_typed_column(row, "value_str", "effect_projection")
     if schema is None:
         raise WireError("missing_or_conflicting_schema")
     if schema.active != ACTIVE:
@@ -220,11 +228,17 @@ def payload(row, schema, *, wrapped):
             raise WireError("cnc_handle")
         if bits.packed() != bits.remaining():
             raise WireError("cnc_width")
+    payload_bits = bits.remaining()
     current, previous, removed, count = fastarray_header(bits, max_items=MAX_ELEMENTS)
     changes = [bits.item(schema) for _ in range(count)]
     bits.finish()
     if len(set(removed).union(change.rid for change in changes)) != len(removed) + count:
         raise WireError("duplicate_replication_id")
+    if row.get("value_str") is not None:
+        delta = dict(array_replication_key=current, base_replication_key=previous,
+                     deleted_replication_ids=removed, changed_items=[change.projection() for change in changes])
+        expected = dict(handle=1, payload_bits=payload_bits, delta=delta) if wrapped else delta
+        check_json(row, expected, "effect_projection")
     return current, previous, removed, changes
 
 

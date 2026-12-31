@@ -55,6 +55,16 @@ fn all_cases_are_distinct_repeatable_and_match_each_source() {
         assert_eq!(v.block_verdict(), e.summary.block_verdict());
         assert_eq!(v.skipped_checkpoint_chunks, expected.snapshots);
         let diag = decoder.diagnose(&bytes, false).unwrap();
+        assert_eq!(
+            diag.sink_main.counters(),
+            e.diagnostic_decode.counters(),
+            "{case}"
+        );
+        assert_eq!(
+            diag.checkpoint.sink.counters(),
+            e.saved_decode.counters(),
+            "{case}"
+        );
         assert!(diag.main_failures.reconciles(&diag.net_main));
         assert!(diag.checkpoint.failures.reconciles(&diag.checkpoint.net));
         assert_eq!(diag.checkpoint.movement_rows, expected.saved);
@@ -62,6 +72,16 @@ fn all_cases_are_distinct_repeatable_and_match_each_source() {
         e.summary.event_chunks += 1;
         assert!(e.check(case).is_err());
     }
+}
+
+#[test]
+fn barrier_rotations_are_typed_only_in_the_record_catalog() {
+    let e = Evidence::collect(&generate("s5")).unwrap();
+    let rows = &e.summary.decode.overlay;
+    let diag = &e.diagnostic_decode.overlay;
+    assert_eq!(rows.decoded_ok, diag.decoded_ok + 3);
+    assert_eq!(diag.not_in_table, rows.not_in_table + 3);
+    assert_eq!(diag.raw_or_skip, rows.raw_or_skip);
 }
 
 #[test]

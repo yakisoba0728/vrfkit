@@ -7,7 +7,7 @@
 use super::super::{Body, ParameterGroup, packed};
 use super::{
     Decoder, Delta, Error, InstanceMethod, InstanceSource, MemberValue, Result, Scope, Value, base,
-    checks, declared, member_error, registered,
+    checks, declared, matches_open, member_error, registered_class,
 };
 use crate::{
     Catalog, FVector,
@@ -258,7 +258,7 @@ fn checked_call(
     catalog: Catalog,
     schema: PacketSchema<'_>,
     row: &FieldRecord,
-    open: Option<&ActorRecord>,
+    class: Result<Option<&str>>,
     mapped: bool,
 ) -> Result<InstanceCall> {
     if !row.value.is_none()
@@ -267,10 +267,10 @@ fn checked_call(
     {
         return Err(Error::Projection);
     }
-    let open = open.ok_or(Error::Declaration)?;
+    let class = class?;
     let mut methods = catalog.instance_methods(&row.group_path).filter(|m| {
         (m.instance.source == InstanceSource::MapTargeting) == mapped
-            && registered(m.instance, schema, row, open)
+            && registered_class(m.instance, schema, row, class)
     });
     let first = methods.next().ok_or(Error::Scope)?;
     if schema.slot_count(first.receiver) != Some(first.slots)
@@ -348,6 +348,32 @@ impl Decoder {
         INSTANCE_METHODS
             .binary_search_by(|m| m.instance.name.cmp(name))
             .ok()?;
-        Some(checked_call(self.catalog(scope), schema, row, open, mapped))
+        let class = open.ok_or(Error::Declaration).and_then(|actor| {
+            matches_open(actor, row)
+                .then_some(actor.class_path.as_deref())
+                .ok_or(Error::Scope)
+        });
+        Some(checked_call(
+            self.catalog(scope),
+            schema,
+            row,
+            class,
+            mapped,
+        ))
+    }
+
+    /// The packet walker already holds the live class for this actor and
+    /// channel. Keep the same registration and frame checks as instance_call.
+    pub(in crate::wire) fn component_call(
+        self,
+        schema: PacketSchema<'_>,
+        row: &FieldRecord,
+        scope: Scope,
+        class: &str,
+    ) -> Result<InstanceCall> {
+        if row.field_name.as_deref() != Some(WHOLE) {
+            return Err(Error::Projection);
+        }
+        checked_call(self.catalog(scope), schema, row, Ok(Some(class)), false)
     }
 }

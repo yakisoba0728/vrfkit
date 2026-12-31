@@ -16,6 +16,7 @@ from .inventory_slots import BUILDS, SHIFTED, actor_ref, row_reference
 from .movement_evidence import Lifetime, Position
 from .parameters import CACHE, scalar, small
 from .player_identity import GAME
+from .table_delta import check_delta, check_json, edits_value
 
 SCREEN = asset("Pandemic/S0/Ability_E/GameObject_Pandemic_E_SmokeScreenManager")
 CLOUD = asset("Pandemic/S0/Ability_4/GameObject_Pandemic_4_SmokeZone")
@@ -193,10 +194,11 @@ def _trail(roster, row, point, path):
     if (path not in GAME or not point.component or point.component & 1 or point.actor == point.component
             or roster.declared.get(TRAILS, {}).get(3) != ("Trails", 2532514693)):
         raise WireError("trail_source")
-    _field(roster, row, 2, "Trails", 452421793, None)
+    _field(roster, row, 2, "Trails", 452421793, "value_str")
     changes, extra = array_window(row["raw_bits"], row["bit_count"], {3}, canonical=True)
     if changes.elements != len(changes.leaves) or extra and (not changes.capacity or changes.elements):
         raise WireError("trail_window")
+    check_delta(row, changes, lambda leaf: ("Trails", exact_ref(leaf.payload, leaf.width)), "phase_projection")
     paths = []
     for leaf in changes.leaves:
         target = exact_ref(leaf.payload, leaf.width)
@@ -209,7 +211,7 @@ def _trail(roster, row, point, path):
 
 
 def _positions(roster, row, point):
-    _field(roster, row, 15, PLAYERS, 2706379034, None)
+    _field(roster, row, 15, PLAYERS, 2706379034, "value_str")
     for h, (prefix, checksum, cpp) in enumerate((
             ("Player_7", 1627709180, "AActor*"), ("PlayerStartLocation_2", 1653133176, "FVector"),
             ("FloorLocation_4", 824292044, "FVector")), 16):
@@ -218,7 +220,7 @@ def _positions(roster, row, point):
                 or implied_parent(crc, key, cpp) != 2744927690):
             raise WireError("position_declaration")
     reader = ExactBits(row["raw_bits"], row["bit_count"])
-    count, targets = reader.packed(), set()
+    count, targets, cells = reader.packed(), set(), []
     if not 1 <= count <= 5:
         raise WireError("array_count")
     for index in reader.array_indices(count):
@@ -240,10 +242,13 @@ def _positions(roster, row, point):
             raise WireError("floor_geometry")
         if reader.packed():
             raise WireError("element_terminator")
+        for handle, value in enumerate((guid, start, floor), 16):
+            cells.append((index, handle, roster.declared[ZONE][handle][0], value))
         opened = roster.actors.at(guid, row)
         life = Lifetime.read(roster.actors, guid) if opened and opened["class_path"] in CHARACTER_CLASSES else None
         yield Levitation(point, index, guid, life, start, floor)
     reader.finish()
+    check_json(row, lambda: edits_value(count, cells), "phase_projection")
 
 
 class Reader:

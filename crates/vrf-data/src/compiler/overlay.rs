@@ -20,11 +20,21 @@ const WHOLE: FieldType = VectorNetQuantize { scale: 1 };
 const FOUR_BITS: FieldType = SerializedInt { max: 16 };
 const PING: FieldType = SerializedInt { max: 65536 };
 
+struct Scoped {
+    ty: FieldType,
+    projection: Option<Projection>,
+}
+
+enum Projection {
+    RecordsOnly,
+    Checked { slot: Option<u32>, raw: bool },
+}
+
 #[derive(Default)]
 struct Overlay {
     entries: BTreeMap<(String, &'static str), FieldType>,
     handles: BTreeMap<(String, u32), &'static str>,
-    scoped: BTreeMap<(&'static str, String, u32), FieldType>,
+    scoped: BTreeMap<(&'static str, String, u32), Scoped>,
     checksums: BTreeMap<u32, FieldType>,
 }
 
@@ -40,8 +50,50 @@ impl Overlay {
     }
 
     fn scope(&mut self, group: &str, name: &'static str, crc: u32, ty: FieldType) {
-        let old = self.scoped.insert((name, group.to_owned(), crc), ty);
+        self.scoped_type(group, name, crc, ty, None);
+    }
+
+    fn scoped_type(
+        &mut self,
+        group: &str,
+        name: &'static str,
+        crc: u32,
+        ty: FieldType,
+        projection: Option<Projection>,
+    ) {
+        let old = self
+            .scoped
+            .insert((name, group.to_owned(), crc), Scoped { ty, projection });
         assert!(old.is_none(), "duplicate scoped type {group} {name} {crc}");
+    }
+
+    // These descriptors are not attempted by the diagnostic reader.
+    fn record_only(&mut self, group: &str, name: &'static str, crc: u32, ty: FieldType) {
+        self.scoped_type(group, name, crc, ty, Some(Projection::RecordsOnly));
+    }
+
+    // Row projections extend the scalar catalog without changing the
+    // count-only diagnostic vocabulary. They may never replace a typed field.
+    fn project(
+        &mut self,
+        group: &str,
+        name: &'static str,
+        crc: u32,
+        ty: FieldType,
+        slot: Option<u32>,
+    ) {
+        let raw = match self.entries.remove(&(group.to_owned(), name)) {
+            Some(Raw) => true,
+            None => false,
+            Some(_) => panic!("projection shadows an overlay field {group} {name}"),
+        };
+        self.scoped_type(
+            group,
+            name,
+            crc,
+            ty,
+            Some(Projection::Checked { slot, raw }),
+        );
     }
 }
 
@@ -72,6 +124,7 @@ macro_rules! fields {
     }};
 }
 
+mod abilities;
 mod blueprints;
 mod checksums;
 mod components;
@@ -89,6 +142,7 @@ pub(super) fn emit(strings: &mut super::Strings) -> String {
     blueprints::register(&mut data);
     components::register(&mut data);
     scoped::register(&mut data);
+    abilities::register(&mut data);
     checksums::register(&mut data);
     // Both tables are ordered by group. Include scoped-only groups too,
     // so a prepared lookup can retain the exact group for CRC matching.
@@ -157,8 +211,28 @@ pub(super) fn emit(strings: &mut super::Strings) -> String {
         data.scoped.len()
     )
     .unwrap();
-    for ((name, group, crc), ty) in data.scoped {
-        writeln!(out,"PackedScoped {{field_name:{},group_path:{},compatible_checksum:{crc},field_type:FIELD_TYPES[{}]}},",strings.intern(name),strings.intern(&group),descriptor(ty)).unwrap();
+    for ((name, group, crc), Scoped { ty, projection }) in data.scoped {
+        if projection.is_some() {
+            assert!(ty.is_typed() && !data.checksums.contains_key(&crc));
+            assert!(!data.entries.contains_key(&(group.clone(), name)));
+        }
+        let (slot, base, records_only) = match projection {
+            None => (None, "None", false),
+            Some(Projection::RecordsOnly) => (None, "None", true),
+            Some(Projection::Checked { slot, raw }) => {
+                let base = if raw {
+                    "Some(ProjectionBase::Raw)"
+                } else {
+                    "Some(ProjectionBase::Unlisted)"
+                };
+                (slot, base, false)
+            }
+        };
+        writeln!(
+            out,
+            "PackedScoped {{field_name:{},group_path:{},compatible_checksum:{crc},field_type:FIELD_TYPES[{}],slot:{slot:?},projection_base:{base},records_only:{records_only}}},",
+            strings.intern(name), strings.intern(&group), descriptor(ty)
+        ).unwrap();
     }
     out.push_str("];\npub static CHECKSUMS: &[(u32,FieldType)] = &[\n");
     for (crc, ty) in data.checksums {

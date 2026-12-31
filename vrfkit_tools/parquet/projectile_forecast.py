@@ -8,7 +8,9 @@ from typing import NamedTuple
 from ..wire import Vector, WireError, check_typed_column, exact_ref, field_scope, parse_array, same_coordinates
 from ..wire.decode import decode_exact
 from .movement_evidence import Position
+from .parameters import scalar, small, transform
 from .property_ids import compatible_checksum
+from .table_delta import Float32, check_delta
 
 WARNINGS = "Trajectory Warning Segments"
 FORECAST = "Multicast Update Segment Data"
@@ -60,14 +62,15 @@ def _signature(declared, *, direct):
 
 
 def _dense(row, handles):
-    size, edits, leaves = parse_array(row["raw_bits"], row["bit_count"], handles, canonical=True)
+    delta = parse_array(row["raw_bits"], row["bit_count"], handles, canonical=True)
+    size, edits, leaves = delta
     if not size or size != edits or len(leaves) != size * len(handles):
         raise WireError("forecast_size")
     for offset, leaf in enumerate(leaves):
         index, member = divmod(offset, len(handles))
         if leaf.index != index or leaf.handle != handles[member]:
             raise WireError("forecast_index")
-    return leaves
+    return delta
 
 
 def _segment(parts):
@@ -84,18 +87,27 @@ class Forecasts:
     def references(self, at, row, declared):
         if declared.get(17) != (WARNINGS, 726413001):
             raise WireError("warnings_declaration")
-        refs = tuple(exact_ref(leaf.payload, leaf.width) for leaf in _dense(row, (17,)))
+        delta = _dense(row, (17,))
+        refs = tuple(exact_ref(leaf.payload, leaf.width) for leaf in delta.leaves)
+        check_delta(row, delta, lambda leaf: (WARNINGS, refs[leaf.index]), "projection")
         if len(set(refs)) != len(refs) or any(not ref or ref & 1 for ref in refs):
             raise WireError("warning_reference")
         self.links[at.actor, at.time_ms].append((at, refs))
 
     def forecast(self, at, row, declared):
-        check_typed_column(row, None, "projection")
+        check_typed_column(row, "value_str", "projection")
         if row["compatible_checksum"] != 2444458738 or declared.get(0) != ("Trajectory Segment Data", 2444458738):
             raise WireError("forecast_declaration")
         _signature(declared, direct=False)
-        leaves = _dense(row, range(1, 9))
+        delta = _dense(row, range(1, 9))
+        leaves = delta.leaves
         segments = tuple(_segment([leaf[2:] for leaf in leaves[i:i + 8]]) for i in range(0, len(leaves), 8))
+
+        def member(leaf):
+            value = segments[leaf.index][0][leaf.handle - 1]
+            return declared[leaf.handle][0], Float32(value) if leaf.handle in (4, 5) else value
+
+        check_delta(row, delta, member, "projection")
         self.calls.append((at, segments))
 
     def initialize(self, at, rows, declared):
@@ -106,7 +118,13 @@ class Forecasts:
             if (i != at.row + len(parts) or not same_coordinates(row, rows[0][1]) or not field_scope(row, None)
                     or (row["field_name"], row["compatible_checksum"]) != expected):
                 raise WireError("warning_member")
-            check_typed_column(row, None, "projection")
+            kind = _TYPES[len(parts)]
+            if kind == "VectorDouble":
+                transform(row)
+            elif kind == "Float":
+                scalar(row, "f")
+            else:
+                small(row, 1, boolean=True)
             parts.append((row["bit_count"], row["raw_bits"]))
         _, raw = _segment(parts)
         self.initial[at.actor, at.time_ms].append((at, raw))

@@ -4,12 +4,13 @@ from __future__ import annotations
 import math
 import struct
 
-from ..wire import (VALUE_COLUMNS, InputError, WireError, parse_array, same_coordinates,
-                    valid_window)
+from ..wire import (InputError, WireError, check_typed_column, parse_array, same_coordinates,
+                    same_number, valid_window)
 from .effect_signals import SLOW
 from .export_scan import character_asset, release_builds
 from .parameters import CACHE
 from .patch_components import OWNER_BUILDS
+from .table_delta import Float32, check_delta
 
 GRID = "NetMulticastUpdateNodeGrid"
 PARAMETERS = "/Script/ShooterGame.CellularPatch:" + GRID
@@ -84,6 +85,15 @@ def _unpack(row, lo, stride, count, pit):
             raise WireError("cellular_node_index")
         y, x = divmod(index, stride)
         nodes.append(_node(leaves, (lo[0] + x, lo[1] + y), pit))
+
+    def member(leaf):
+        node = nodes[leaf.index]
+        offset = leaf.handle - 8
+        key = ("floor_z", "ceiling_z", "distance", "normal", "edge_point", "status")[offset]
+        value = node[key]
+        return NODE[offset][0], Float32(value) if offset < 3 else value
+
+    check_delta(row, delta, member, "cellular_parameter")
     return nodes
 
 
@@ -96,19 +106,26 @@ def _params(run):
         key = offset if offset < len(run) - 2 else 17 + offset - len(run)
         name, crc = LAYOUT[key]
         if (not same_coordinates(row, first) or ordinal != start + offset or row["field_name"] != GRID + "." + name
-                or row["compatible_checksum"] != crc or any(row.get(k) is not None for k in VALUE_COLUMNS)):
+                or row["compatible_checksum"] != crc):
             raise WireError("cellular_parameter")
         raw, size = row["raw_bits"], row["bit_count"]
         if key == 7:
+            check_typed_column(row, "value_str", "cellular_parameter")
             values[key] = row
         elif key == 15:
             if not valid_window(raw, size, 1) or raw[0] > 1:
                 raise WireError("cellular_valid_bit")
             values[key] = bool(raw[0])
+            check_typed_column(row, "value_bool", "cellular_parameter", expected=values[key])
         else:
             if not valid_window(raw, size, 32):
                 raise WireError("cellular_scalar_width")
-            values[key], = struct.unpack("<f" if key in (4, 5, 6) else "<i", raw)
+            floating = key in (4, 5, 6)
+            values[key], = struct.unpack("<f" if floating else "<i", raw)
+            column = "value_f64" if floating else "value_i64"
+            check_typed_column(row, column, "cellular_parameter")
+            if row.get(column) is not None and not same_number(row[column], values[key]):
+                raise WireError("cellular_parameter")
     return values
 
 

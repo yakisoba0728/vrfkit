@@ -339,6 +339,11 @@ EXPECTED = (
     ExpectedItem(1874998526, "249", "SpawnTransform:FTransform", "VectorDouble", "FQuat",
                  "Spawn rotation uses the same 192-bit XYZ layout.", "The SpawnTransform parent reproduces Rotation as FQuat."),
 )
+_VALVE_ROTATION = ExpectedItem(
+    177696787, "249", "ValveSetTransform:FTransform", "VectorDouble", "FQuat",
+    "Smoke wall rotation stores quaternion XYZ as three doubles.",
+    "The following Translation and Scale3D reproduce the same ValveSetTransform parent.",
+)
 EXPECTED_SHAPE = ExpectedItem._fields[:5]
 EXPECTED_KEYS = frozenset(ExpectedItem._fields)
 
@@ -492,6 +497,15 @@ def check(exports=(), *, corpus=None, expected=None, resolver=None, require_comp
     checker = Checker(seeds, object_spellings(classes))
     siblings = SiblingSeeds(spelling_universe(checker.objects))
     report = check_identities(ids, resolver, checker, siblings)
+    # MulticastAddAnchor shares this checksum. Only the scoped smoke wall
+    # argument has a measured VectorDouble projection in the overlay.
+    rotations = [row for row in report.rows if row["checksum"] == _VALVE_ROTATION.checksum]
+    if expected is None and rotations and all(
+        row["source"] == "scoped" and row["handle"] == 0
+        and row["group"].endswith(":MulticastAddSmokeScreenPoint")
+        for row in rotations
+    ):
+        exceptions = (*exceptions, _VALVE_ROTATION)
     counts, bad = check_checksum_table(ids, resolver, checker, report.sibling_seeds)
     outcome = apply_expected(exceptions, report.rows, report.mismatches, bad, declared_checksums(ids))
     orphans = totals["checkpoint declarations without a group"]

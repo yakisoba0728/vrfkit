@@ -9,7 +9,7 @@ use std::{
     hash::{Hash, Hasher},
     sync::OnceLock,
 };
-use vrf_data::overlay::{self, ENGINE_OBJECT_REFS};
+use vrf_data::overlay;
 use vrf_records::{FxHashMap, hash::FxHasher};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
@@ -207,21 +207,7 @@ impl OverlayTable {
                 return decision;
             }
         }
-        if let Some(label) = name {
-            decision.entry = crc
-                .and_then(|c| overlay::lookup_scoped(group, label, c))
-                .map(|ty| (ty, Origin::Scoped))
-                .or_else(|| {
-                    ENGINE_OBJECT_REFS
-                        .contains(&label)
-                        .then_some((FieldType::ObjectNetGuid, Origin::EngineReference))
-                })
-                .or_else(|| {
-                    crc.and_then(overlay::lookup_checksum)
-                        .map(|ty| (ty, Origin::Checksum))
-                });
-        }
-        decision
+        decision.with_fallback(Some(group), name, handle, crc)
     }
 
     fn direct(
