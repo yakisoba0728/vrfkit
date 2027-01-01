@@ -7,6 +7,7 @@ mod input;
 mod projection;
 mod report;
 mod stream;
+mod tables;
 
 use pyo3::{
     prelude::*,
@@ -75,6 +76,14 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(inspect_json, m)?)?;
     m.add_function(wrap_pyfunction!(gameplay_json, m)?)?;
     m.add_function(wrap_pyfunction!(stream::stream_gameplay, m)?)?;
+    m.add_function(wrap_pyfunction!(tables::list_tick_fields, m)?)?;
+    m.add_function(wrap_pyfunction!(tables::list_event_tables, m)?)?;
+    m.add_function(wrap_pyfunction!(tables::parse_ticks_columns, m)?)?;
+    m.add_function(wrap_pyfunction!(tables::parse_ticks_columns_bytes, m)?)?;
+    m.add_function(wrap_pyfunction!(tables::parse_events_columns, m)?)?;
+    m.add_function(wrap_pyfunction!(tables::parse_events_columns_bytes, m)?)?;
+    m.add_function(wrap_pyfunction!(tables::parse_match_columns, m)?)?;
+    m.add_function(wrap_pyfunction!(tables::parse_match_columns_bytes, m)?)?;
     m.add_function(wrap_pyfunction!(to_vrfview_bytes, m)?)
 }
 
