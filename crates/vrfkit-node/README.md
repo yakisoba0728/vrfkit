@@ -55,6 +55,7 @@ accepts a `Buffer` or `Uint8Array` and reads only the given view.
 | `inspectPath`, `inspectBytes` | JSON string containing file size, replay information, header fields and chunk counts |
 | `validatePath`, `validateBytes` | `{ passed, verdict, report }` with a boolean, verdict label and JSON report string |
 | `gameplayPath`, `gameplayBytes` | Redacted gameplay v1 JSON string |
+| `timelinePath`, `timelineBytes` | Public timeline JSON string ending in LF |
 | `toVrfviewPath`, `toVrfviewBytes` | Redacted vrfview v1 JSON as a `Buffer`, optionally gzip compressed |
 
 `inspectPathSync` and `inspectBytesSync` return the same inspection string
@@ -73,6 +74,14 @@ Only `passed` sets the boolean to true. A structurally unreadable replay
 rejects. A valid replay can still lack the roster or movement needed for a
 viewer bundle.
 
+Timeline methods accept a category string as the optional second argument.
+For example, `await timelinePath(path, "gameplay,damage,melee")` collects
+those three categories in one main-stream read. Omit the argument or use
+`"all"` for the original 23 categories and JSON schema version 1. Use
+`"everything"` for all 34. Any added category selects version 2. Supply
+unique names and use presets alone. Invalid selections reject with
+`ERR_VRF_ARGUMENT`. A refused category fails the read.
+
 Viewer options default to `{ sampleHz: 12, gzip: false }`. Use an integer
 from 0 through 1000. Zero retains every distinct timestamp. Both gameplay
 and viewer JSON end with one LF. Decompressing the gzip member yields the
@@ -81,7 +90,9 @@ exact plain viewer bytes.
 ## Input lifetime and limits
 
 Inputs may contain **1 through 268,435,456 bytes (256 MiB)**. Viewer output
-is bounded at 512 MiB after the selected encoding. The engine's structural
+is bounded at 512 MiB after the selected encoding. Timelines are limited to
+1,000,000 events and the current Node runtime's `buffer.constants.MAX_STRING_LENGTH`.
+An oversized result rejects with `ERR_VRF_LIMIT`. The engine's structural
 limits also apply.
 
 All asynchronous file I/O, replay parsing, projection, JSON serialization

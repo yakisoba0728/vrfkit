@@ -17,6 +17,7 @@ use vrf_testkit::{
     replication::guid,
     schema::{Group, Guid, Snapshot},
 };
+use vrfkit::gameplay::timeline::{EventMask, read_timeline};
 use vrfkit::{BuildId, SUPPORTED_BRANCHES, gameplay, vrfview};
 
 // The stock viewer fixture uses a single modern SpawnedCharacter slot.
@@ -78,6 +79,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let build = Build::V1311;
     let viewer = viewer_replay(build);
     let game = gameplay::read(&viewer)?;
+    let timeline = read_timeline(&viewer, EventMask::ALL)?.to_json();
+    let everything = read_timeline(&viewer, EventMask::EVERYTHING)?.to_json();
+    let mut refused = Replay::new(build);
+    refused
+        .event(&EventKind::RoundStarted(0).at(10))
+        .event(&EventKind::RoundStarted(1).at(10));
     let view = vrfview::Options::default()
         .with_sample_hz(24)?
         .read(&viewer)?;
@@ -129,6 +136,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "motionChunk": motion_chunk(build),
             "dataChunk": data_chunk,
             "gameplay": game.value.to_json(&game.summary)?,
+            "timeline": timeline,
+            "everything": everything,
+            "refused": refused.finish(),
             "gzip24": gzip,
             "preamble": Replay::new(build).finish(),
             "failed": failed.finish(),

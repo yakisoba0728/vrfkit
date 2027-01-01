@@ -1,5 +1,6 @@
 'use strict';
 
+const { MAX_STRING_LENGTH } = require('node:buffer').constants;
 const { isSharedArrayBuffer, isUint8Array } = require('node:util/types');
 const { setImmediate: yieldTurn } = require('node:timers/promises');
 const native = require('./vrfkit-node.node');
@@ -42,6 +43,12 @@ function pathString(path) {
 
 function args(method, options = {}) {
   if (method === 'gameplay') return [];
+  if (method === 'timeline') {
+    if (typeof options !== 'string') {
+      throw failure('ERR_VRF_ARGUMENT', 'Expected a string of timeline category names');
+    }
+    return [options, MAX_STRING_LENGTH];
+  }
   if (options === null || typeof options !== 'object' || Array.isArray(options)) {
     throw failure('ERR_VRF_ARGUMENT', 'Expected an options object');
   }
@@ -113,6 +120,8 @@ exports.validatePath = (path, options) => run(fromPath, path, 'validate', option
 exports.validateBytes = (buf, options) => run(fromBytes, buf, 'validate', options);
 exports.gameplayPath = path => run(fromPath, path, 'gameplay');
 exports.gameplayBytes = buf => run(fromBytes, buf, 'gameplay');
+exports.timelinePath = (path, categories = 'all') => run(fromPath, path, 'timeline', categories);
+exports.timelineBytes = (buf, categories = 'all') => run(fromBytes, buf, 'timeline', categories);
 exports.toVrfviewPath = (path, options) => run(fromPath, path, 'view', options);
 exports.toVrfviewBytes = (buf, options) => run(fromBytes, buf, 'view', options);
 
