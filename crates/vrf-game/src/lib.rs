@@ -89,6 +89,7 @@ pub mod scores;
 pub mod spike;
 pub mod targets;
 pub mod ultimates;
+pub mod vision_effects;
 pub mod weapons;
 pub mod world;
 
