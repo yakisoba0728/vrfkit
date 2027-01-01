@@ -44,6 +44,8 @@ mod review;
 mod rewards;
 #[path = "contract/saved.rs"]
 mod saved;
+#[path = "contract/statuses.rs"]
+mod statuses;
 #[path = "contract/stream.rs"]
 mod stream;
 #[path = "contract/support.rs"]
