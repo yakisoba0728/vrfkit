@@ -77,15 +77,26 @@ fn invalid(message: &'static str) -> io::Error {
     io::Error::new(ErrorKind::InvalidInput, message)
 }
 
-fn check_name(path: &Path) -> io::Result<()> {
+fn replay_name(path: &Path) -> bool {
     let lower = path
         .file_name()
         .unwrap_or_default()
         .to_string_lossy()
         .to_ascii_lowercase();
     let name = lower.trim_end_matches([' ', '.']);
-    if name.ends_with(".vrf") || name.ends_with(".replay") {
+    name.ends_with(".vrf") || name.ends_with(".replay")
+}
+
+fn check_name(path: &Path) -> io::Result<()> {
+    if replay_name(path) {
         return Err(invalid("--json output must not be a replay path"));
+    }
+    #[cfg(windows)]
+    if path
+        .file_name()
+        .is_some_and(crate::command::reserved_windows_name)
+    {
+        return Err(invalid("--json output has a reserved Windows name"));
     }
     Ok(())
 }
@@ -181,4 +192,17 @@ fn a_missing_diagnostic_directory_is_not_a_file_name() {
         assert!(ReportFile::prepare(source.to_str().unwrap(), &path).is_err());
         assert!(!file.exists());
     }
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn windows_diagnostics_refuse_ambiguous_names_before_publication() {
+    let dir = vrf_testkit::TestDir::temp();
+    let source = dir.join("input");
+    fs::write(&source, b"synthetic").unwrap();
+    for name in ["report.", "report ", "aux.txt", "report:stream"] {
+        let output = dir.join(name);
+        assert!(ReportFile::prepare(source.to_str().unwrap(), output.to_str().unwrap()).is_err());
+    }
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
 }

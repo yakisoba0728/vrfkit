@@ -4,8 +4,8 @@
 //! before publication and avoid replacing a competing writer without force.
 
 use super::{
-    CommandError, ErrorKind, File, Path, PathBuf, Read, Write, check_name, fs, io, is_link, parent,
-    reserve,
+    CommandError, ErrorKind, File, Path, PathBuf, Read, Write, fs, io, is_link, parent,
+    replay_name, reserve,
 };
 use CommandError::Redacted;
 
@@ -16,23 +16,6 @@ const INVALID: CommandError =
     Redacted("--out must name a regular file, symbolic links are refused");
 const REPLAY: CommandError = Redacted("--out must not overwrite a replay");
 const PUBLISH: CommandError = Redacted("cannot publish --out file");
-
-#[cfg(windows)]
-fn reserved(name: &str) -> bool {
-    let name = name.to_ascii_lowercase();
-    let base = name
-        .split('.')
-        .next()
-        .unwrap_or_default()
-        .trim_end_matches(' ');
-    let port = base
-        .strip_prefix("com")
-        .or_else(|| base.strip_prefix("lpt"));
-    name.ends_with([' ', '.'])
-        || name.chars().any(|c| c < ' ' || r#"<>:"|?*"#.contains(c))
-        || matches!(base, "con" | "prn" | "aux" | "nul" | "conin$" | "conout$")
-        || port.is_some_and(|s| s.chars().count() == 1 && "123456789\u{b9}\u{b2}\u{b3}".contains(s))
-}
 
 pub(in crate::cli) struct ViewFile {
     path: PathBuf,
@@ -47,9 +30,11 @@ impl ViewFile {
             .and_then(|n| n.to_str())
             .filter(|name| output.ends_with(name))
             .ok_or(INVALID)?;
-        check_name(path).map_err(|_| REPLAY)?;
+        if replay_name(path) {
+            return Err(REPLAY);
+        }
         #[cfg(windows)]
-        if reserved(name) {
+        if crate::command::reserved_windows_name(name.as_ref()) {
             return Err(INVALID);
         }
         let path = fs::canonicalize(parent(path))
