@@ -88,7 +88,7 @@ pub struct History {
 #[derive(Default)]
 pub struct Builder {
     timeline: Timeline,
-    history: History,
+    pub(crate) history: History,
     postures: FxHashMap<u32, posture::State>,
     weapons: weapons::Inventory,
     moves: u64,

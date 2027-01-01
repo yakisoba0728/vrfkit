@@ -46,7 +46,7 @@ impl CosmeticEvent {
 }
 
 #[derive(Default)]
-pub(super) struct Builder {
+pub(crate) struct Builder {
     game: MatchBuilder,
     context: Context,
     decoder: Option<Decoder>,
@@ -60,7 +60,7 @@ pub(super) struct Builder {
 sink!(Builder, VoiceCosmeticsReport, MatchError);
 
 impl Builder {
-    fn observe(&mut self, event: &ReplayEvent<'_>) -> Result<(), MatchError> {
+    pub(crate) fn observe(&mut self, event: &ReplayEvent<'_>) -> Result<(), MatchError> {
         self.game.observe(event)?;
         match event {
             ReplayEvent::Metadata(meta) => {

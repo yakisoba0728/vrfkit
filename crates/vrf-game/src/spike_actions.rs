@@ -208,7 +208,7 @@ impl SpikeActionEvent {
 }
 
 #[derive(Default)]
-struct Builder {
+pub(crate) struct Builder {
     game: MatchBuilder,
     actors: Actors,
     instigators: FxHashMap<u32, u32>,
@@ -231,7 +231,7 @@ impl Builder {
         }
     }
 
-    fn observe(&mut self, event: &ReplayEvent<'_>) -> Result<(), MatchError> {
+    pub(crate) fn observe(&mut self, event: &ReplayEvent<'_>) -> Result<(), MatchError> {
         self.game.observe(event)?;
         let ReplayEvent::Records(rows) = event else {
             return Ok(());
@@ -303,7 +303,7 @@ impl Builder {
 
 sink!(Builder, SpikeActionsReport, MatchError);
 
-fn reader() -> ReplayReader {
+pub(crate) fn reader() -> ReplayReader {
     let options = crate::requirements().with_routes(Routes::GAMEPLAY.union(Routes::grouped_rpcs()));
     ReplayReader::new(options)
 }

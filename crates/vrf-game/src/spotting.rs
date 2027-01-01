@@ -21,7 +21,7 @@
 mod capture;
 mod json;
 
-use capture::Capture;
+pub(crate) use capture::Capture;
 use std::io::{Read, Seek};
 use vrf_decode::Routes;
 use vrf_engine::{Decoded, ReadError, ReplayReader};
@@ -107,7 +107,7 @@ pub enum SpottingError {
 
 type Result<T> = std::result::Result<T, ReadError<SpottingError>>;
 
-fn reader() -> ReplayReader {
+pub(crate) fn reader() -> ReplayReader {
     ReplayReader::new(
         vrf_engine::ReadOptions::default()
             .with_movement(vrf_engine::MovementMode::Rows)

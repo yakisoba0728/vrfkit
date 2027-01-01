@@ -173,3 +173,22 @@ fn bad_event_reports_keep_evidence_details_out_of_json_mode() {
             .contains(name(&missing))
     );
 }
+
+#[test]
+fn timeline_is_available_via_the_existing_gameplay_facade() {
+    use api::timeline::{EventMask, FullTimeline, read_timeline, read_timeline_path};
+    let dir = TestDir::temp();
+    let path = dir.join("timeline");
+    let bytes = viewer_replay(Build::V1311);
+    fs::write(&path, &bytes).unwrap();
+    let report: FullTimeline = read_timeline(&bytes, EventMask::ALL).unwrap();
+    assert_eq!(report, read_timeline_path(&path, EventMask::ALL).unwrap());
+    let _: api::world::interactables::History = api::interactables::read(&bytes).unwrap().value;
+    let text = report.to_json();
+    assert!(text.is_ascii() && text.ends_with('\n'));
+    assert!(!text.contains(&"a".repeat(12)));
+    let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(json["enabled_mask"], EventMask::ALL.bits());
+    assert_eq!(json["counts"]["gameplay"], 1);
+    assert_eq!(json["events"][0]["payload"]["kind"], "round_started");
+}

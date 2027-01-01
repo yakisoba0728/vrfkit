@@ -68,6 +68,8 @@ mod statuses;
 mod stream;
 #[path = "contract/support.rs"]
 mod support;
+#[path = "contract/timeline.rs"]
+mod timeline;
 #[path = "contract/ultimates.rs"]
 mod ultimates;
 #[path = "contract/vision_effects.rs"]

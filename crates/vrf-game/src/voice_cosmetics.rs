@@ -20,6 +20,8 @@ mod capture;
 mod json;
 mod voice;
 
+pub(crate) use capture::Builder;
+
 use crate::MatchError;
 use std::io::{Read, Seek};
 use vrf_decode::{Route, Routes};
@@ -194,7 +196,7 @@ impl VoiceCosmeticsReport {
     }
 }
 
-fn reader() -> ReplayReader {
+pub(crate) fn reader() -> ReplayReader {
     let routes = Routes::grouped_rpcs()
         .union(Routes::GAMEPLAY)
         .union(Routes::only(&[Route::SelectedV2]));

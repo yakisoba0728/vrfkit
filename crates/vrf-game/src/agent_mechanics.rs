@@ -30,6 +30,8 @@ mod classify;
 mod json;
 mod state;
 
+pub(crate) use capture::Collector;
+
 use std::{
     collections::BTreeMap,
     io::{Read, Seek},
@@ -95,7 +97,7 @@ pub enum Error {
     Incomplete,
 }
 
-fn reader() -> ReplayReader {
+pub(crate) fn reader() -> ReplayReader {
     let routes = Routes::grouped_rpcs().union(Routes::only(&[Route::Resurrect]));
     ReplayReader::new(crate::counts_only().with_routes(routes))
 }

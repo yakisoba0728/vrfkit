@@ -101,6 +101,7 @@ pub mod spike_actions;
 pub mod spotting;
 pub mod statuses;
 pub mod targets;
+pub mod timeline;
 pub mod ultimates;
 pub mod vision_effects;
 pub mod voice_cosmetics;
@@ -123,7 +124,7 @@ pub use rounds::*;
 pub use spike_summary::*;
 pub use streaming::*;
 pub use summary::*;
-pub use world::doors;
+pub use world::{doors, interactables};
 
 use vrf_engine::{MovementMode, ReadOptions};
 use vrf_records::FieldRecord;

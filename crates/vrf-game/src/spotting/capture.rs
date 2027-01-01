@@ -36,7 +36,7 @@ enum Signal {
 }
 
 #[derive(Default)]
-pub(super) struct Capture {
+pub(crate) struct Capture {
     stream: Stream,
     spawn: Option<u32>,
     receivers: FxHashSet<&'static str>,
@@ -49,7 +49,7 @@ pub(super) struct Capture {
 sink!(Capture, SpottingReport, Error);
 
 impl Capture {
-    fn observe(&mut self, event: &ReplayEvent<'_>) -> Result<(), Error> {
+    pub(crate) fn observe(&mut self, event: &ReplayEvent<'_>) -> Result<(), Error> {
         if let Some(branch) = projection::enter(&mut self.stream.branch, event, Error::Incomplete)?
         {
             if let Some(build) = BuildId::for_branch(branch) {

@@ -118,7 +118,7 @@ pub struct History {
 #[derive(Default)]
 pub struct Builder {
     timeline: Timeline,
-    history: History,
+    pub(crate) history: History,
     bomb: bool,
     conflicting_modes: bool,
     player_indices: FxHashMap<u32, usize>,

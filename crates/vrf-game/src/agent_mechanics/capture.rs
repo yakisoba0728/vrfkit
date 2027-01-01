@@ -76,7 +76,7 @@ impl Signal {
 }
 
 #[derive(Default)]
-pub(super) struct Collector {
+pub(crate) struct Collector {
     context: Context,
     decoder: Option<Decoder>,
     instances: Option<InstanceReader>,
@@ -532,7 +532,7 @@ impl Links<'_> {
 }
 
 impl Collector {
-    pub(super) fn finish(self) -> AgentMechanicsReport {
+    pub(crate) fn finish(self) -> AgentMechanicsReport {
         let mut report = AgentMechanicsReport::default();
         let mut links = Links {
             context: &self.context,
