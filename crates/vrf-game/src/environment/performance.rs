@@ -247,6 +247,9 @@ impl Builder {
 
     pub fn finish(mut self, summary: &ReplaySummary) -> Result<History, Error> {
         self.streams.check(summary, self.error)?;
+        if self.streams.observations_only() {
+            return Ok(self.history);
+        }
         let mut players = BTreeMap::<u32, Vec<u16>>::new();
         let mut frames = Vec::new();
         for row in self.history.main() {

@@ -49,4 +49,11 @@ fn aliases_keep_the_same_types() {
     let _: Option<interactables::InteractableEvent> =
         None::<world_interactables::InteractableEvent>;
     let _: Option<FullTimeline> = None::<timeline::TimelineReport>;
+    let _: zoom::Error = pings::Error::Incomplete;
+    let _: performance::Error = regions::Error::Incomplete;
+    let _: melee::Error = regions::Error::Clock;
+    let _: interactions::Error = world_clock::Error::Incomplete;
+    let _: physics_forces::Error = world_clock::Error::Clock;
+    let _: Option<rules_tuning::Error> = None::<saved_state::Error>;
+    let _: Option<rules_tuning::Array<u32>> = None::<saved_state::Array<u32>>;
 }

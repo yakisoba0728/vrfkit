@@ -53,6 +53,12 @@ impl Streams {
         crate::counts_only().with_checkpoints(self.coverage.mode())
     }
 
+    // Only timelines construct a main-only observer. Derived summaries
+    // and transitions are part of the standalone history contract.
+    pub fn observations_only(&self) -> bool {
+        self.coverage == Coverage::MainOnly
+    }
+
     pub fn actors(&self) -> &Actors {
         self.current
             .as_ref()

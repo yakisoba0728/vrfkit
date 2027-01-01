@@ -506,6 +506,20 @@ fn full_and_sparse_tunings_use_the_live_tag_and_class_dictionary() {
         sparse.edits,
         [(2, all.edits[1].1.clone()), (6, all.edits[3].1.clone())]
     );
+    // The timeline keeps sparse numeric writes and drops class and tag text
+    // from the owned value before either Debug or JSON can expose them.
+    let public = vrf_game::timeline::RuleValue::from(h.main[1].value.clone().unwrap());
+    let diagnostic = format!("{public:?}");
+    assert!(!diagnostic.contains("AbilityTuning.Test"));
+    assert!(!diagnostic.contains("TestClass"));
+    let vrf_game::timeline::RuleValue::AbilityTunings(array) = public else {
+        panic!()
+    };
+    assert_eq!(array.capacity, 8);
+    assert_eq!(
+        array.edits,
+        [(2, all.edits[1].1.values), (6, all.edits[3].1.values)]
+    );
     assert_eq!(h.main[2].value, Ok(Rule::RuntimeRadius(120.5)));
     assert_eq!(h.main[3].value, Err(rules::Refusal::Payload));
 }

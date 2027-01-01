@@ -162,6 +162,8 @@ fn positive_extended_histories_are_invariant_under_selection() {
         assert!(
             json.is_ascii() && json.starts_with(r#"{"schema_version":2,"#) && json.ends_with('\n')
         );
+        let extended = read_timeline(bytes, EventMask::EXTENDED).unwrap();
+        let debug = format!("{extended:?}");
         for marker in [
             "987654321",
             "aaaaaaaaaaaa",
@@ -171,6 +173,7 @@ fn positive_extended_histories_are_invariant_under_selection() {
             "AuthInitialRandomSeed",
         ] {
             assert!(!json.contains(marker), "{marker:?}");
+            assert!(!debug.contains(marker), "{marker:?}");
         }
         for &category in *categories {
             covered |= category.mask();
@@ -189,8 +192,8 @@ fn positive_extended_histories_are_invariant_under_selection() {
                 );
             }
         }
-        for mask in [EventMask::ALL, EventMask::EXTENDED] {
-            let selected = read_timeline(bytes, mask).unwrap();
+        for selected in [read_timeline(bytes, EventMask::ALL).unwrap(), extended] {
+            let mask = selected.enabled;
             assert!(
                 selected.events.iter().eq(all
                     .events

@@ -250,7 +250,8 @@ impl Builder {
             checkpoint_index,
         } = packet;
         let main = checkpoint_index.is_none();
-        if main {
+        let track_transitions = main && !self.streams.observations_only();
+        if track_transitions {
             // Dormancy can preserve player identity, but a reopened channel
             // cannot prove continuous observations of its tracking component.
             for actor in rows.actors {
@@ -267,7 +268,7 @@ impl Builder {
             let component = row.object_net_guid.unwrap_or_default();
             let key = (row.channel_index, component);
             // Even an unverified write interrupts adjacency on this key.
-            let previous = if main {
+            let previous = if track_transitions {
                 self.previous
                     .get_mut(&actor)
                     .and_then(|map| map.remove(&key))
@@ -304,6 +305,9 @@ impl Builder {
                     .and_then(public_leaf)
                     .map(str::to_owned),
             });
+            if !track_transitions {
+                continue;
+            }
             let (Some(link), RegionKind::Callout, Some(leaf)) = (link, kind, leaf) else {
                 continue;
             };
