@@ -60,10 +60,10 @@ mod rewards;
 mod saved;
 #[path = "contract/spike_actions.rs"]
 mod spike_actions;
-#[path = "contract/statuses.rs"]
-mod statuses;
 #[path = "contract/spotting.rs"]
 mod spotting;
+#[path = "contract/statuses.rs"]
+mod statuses;
 #[path = "contract/stream.rs"]
 mod stream;
 #[path = "contract/support.rs"]
