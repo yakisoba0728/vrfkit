@@ -436,3 +436,33 @@ fn json_validation_matches_the_block_score_and_preserves_all_three_exit_codes() 
         assert_eq!(process.stdout, run.out.as_bytes());
     }
 }
+
+#[test]
+fn validation_json_counts_a_lost_block_separately_from_a_preserved_block() {
+    use vrf_testkit::{
+        actor::{Actor, Target},
+        frame::Frame,
+    };
+
+    let actor = Actor::new(Build::V1311, 2, 3);
+    let mut blocks = actor.properties(&[(1, vec![true])]);
+    // A second layout with no terminating handle loses just that block.
+    blocks.extend(actor.block(Target::Actor, true, &[false]));
+    let frame = Frame::new(1.0).bunch(actor.open(None, &blocks)).encode();
+    let mut replay = Replay::new(Build::V1311);
+    replay.data(0, 1_000, &frame);
+    let dir = TestDir::temp();
+    let path = dir.join("two-blocks");
+    fs::write(&path, replay.finish()).unwrap();
+    let report = invoke(&["validate", "--json", name(&path)]);
+    let doc: Value = serde_json::from_str(&report.code(1).out).unwrap();
+    assert_eq!(doc["total_blocks"], 2);
+    assert_eq!(doc["lost_content_blocks"], 1);
+    assert_eq!(doc["passed_blocks"], 1);
+    let text = invoke(&["validate", HIDE, name(&path)]);
+    assert!(
+        text.code(1)
+            .out
+            .contains("50.000000% (1 / 2 blocks passed)")
+    );
+}

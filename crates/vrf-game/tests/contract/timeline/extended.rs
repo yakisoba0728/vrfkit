@@ -10,8 +10,10 @@ use crate::{
 };
 use vrf_engine::{CheckpointMode, ReadError, ReplayReader};
 use vrf_game::{
-    performance, regions, rules_tuning, saved_state,
+    RecordProvenance, interactions, loadout_state, melee, performance, physics_forces,
+    random_state, recognition, regions, rules_tuning, saved_state,
     timeline::{Error, RuleChange, RuleValue},
+    world_clock,
 };
 use vrf_testkit::{Build, Replay, event::EventKind};
 
@@ -203,6 +205,73 @@ fn positive_extended_histories_are_invariant_under_selection() {
         }
     }
     assert_eq!(covered, EventMask::EXTENDED);
+}
+
+#[test]
+fn main_stream_observers_keep_the_standalone_payloads_and_coordinates() {
+    fn check<T>(
+        bytes: Vec<u8>,
+        category: Category,
+        standalone: impl FnOnce(&[u8]) -> Vec<T>,
+        expected: impl Fn(T) -> (RecordProvenance, Payload),
+    ) {
+        let rows = standalone(&bytes);
+        let mut report = read_timeline(&bytes, category.mask()).unwrap();
+        assert!(!rows.is_empty());
+        assert_eq!(report.events.len(), rows.len());
+        report.events.sort_unstable_by_key(|e| e.sequence);
+        for (index, (event, row)) in report.events.into_iter().zip(rows).enumerate() {
+            let (source, payload) = expected(row);
+            assert_eq!(event.sequence, index as u64);
+            assert_eq!(event.time_ms, source.time_ms);
+            assert_eq!(event.packet_id, source.packet_id);
+            assert_eq!(event.payload, payload);
+        }
+    }
+
+    let [clock, uses, forces] = world_use_physics::timeline_replays();
+    check(
+        regions_melee_perf::combined(),
+        Category::Melee,
+        |bytes| melee::read(bytes).unwrap().value.impacts,
+        |row| (row.source, Payload::MeleeImpact(Box::new(row))),
+    );
+    check(
+        clock,
+        Category::WorldClock,
+        |bytes| world_clock::read(bytes).unwrap().value.events,
+        |row| (row.position.source, Payload::WorldClockEvent(row)),
+    );
+    check(
+        uses,
+        Category::Interactions,
+        |bytes| interactions::read(bytes).unwrap().value.events,
+        |row| (row.position.source, Payload::InteractionEvent(row)),
+    );
+    check(
+        forces,
+        Category::PhysicsForces,
+        |bytes| physics_forces::read(bytes).unwrap().value.events,
+        |row| (row.position.source, Payload::PhysicsForceEvent(row)),
+    );
+    check(
+        awards::champions(888_164_233, 2),
+        Category::Recognition,
+        |bytes| recognition::read(bytes).unwrap().value.observations,
+        |row| (row.position.source, Payload::RecognitionObservation(row)),
+    );
+    check(
+        awards::loadout_replay(),
+        Category::LoadoutState,
+        |bytes| loadout_state::read(bytes).unwrap().value.writes,
+        |row| (row.position.source, Payload::LoadoutWrite(Box::new(row))),
+    );
+    check(
+        awards::seed_replay(987_654_321),
+        Category::RandomState,
+        |bytes| random_state::read(bytes).unwrap().value.writes,
+        |row| (row.position.source, Payload::RandomStateChange(row)),
+    );
 }
 
 #[test]
