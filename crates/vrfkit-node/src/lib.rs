@@ -14,7 +14,7 @@ use napi::{Env, Result, Task};
 use napi_derive::napi;
 use replay::{Replay, check_size};
 use report::Validation;
-use vrfkit::{BuildId, vrfview};
+use vrfkit::{SUPPORTED_BRANCHES, vrfview};
 
 #[napi(catch_unwind)]
 pub fn abi_version() -> u32 {
@@ -28,7 +28,7 @@ pub fn version() -> &'static str {
 
 #[napi(catch_unwind)]
 pub fn supported_builds() -> Vec<&'static str> {
-    BuildId::ALL.into_iter().map(BuildId::branch).collect()
+    SUPPORTED_BRANCHES.to_vec()
 }
 
 #[napi(catch_unwind)]

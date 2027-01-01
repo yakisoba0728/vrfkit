@@ -100,7 +100,8 @@ def synthetic_cli(exe, verb, *args, code=0, **options):
     if verb == "--version":
         return f"vrfkit {release.workspace_version()}\n".encode()
     if verb == "--help" or "--help" in args:
-        return "".join(f"  vrfkit {name} <file.vrf>\n" for name in smoke.COMMANDS).encode()
+        return "".join(f"  vrfkit {name} {'[DIR]' if name == 'scan' else '<file.vrf>'}\n"
+                       for name in smoke.COMMANDS).encode()
     if code:
         if not args:
             return f"error: {verb} requires <file.vrf>\n".encode()
@@ -111,6 +112,10 @@ def synthetic_cli(exe, verb, *args, code=0, **options):
         return b"surplus argument" if args[-1] == "vrfkit-canary" else b"I/O error"
     if "--" not in args or not Path(args[-1]).is_absolute():
         raise AssertionError("expect a delimited absolute replay path")
+    if verb == "scan":
+        if args[:-1] != ("--recursive", "--json", "--redact", "--"):
+            raise AssertionError("expected an explicit redacted directory scan")
+        return json_bytes({"schema_version": 1, "files": [{"path": "#1", "status": "invalid"}]})
     if verb == "inspect":
         return json_bytes({"replay_info": {"friendly_name": None, "timestamp_ticks": None}, "header": {"guid": None}})
     if verb == "validate":
@@ -182,7 +187,7 @@ class Smoke(unittest.TestCase):
     def test_help_reports_and_redaction_failures(self):
         with patch.object(smoke, "_run", side_effect=synthetic_cli):
             smoke.smoke_executable(self.exe, release.workspace_version())
-        for command in ("--help", "--version", "diag", "vrfview"):
+        for command in ("--help", "--version", "scan", "diag", "vrfview"):
             def broken(exe, verb, *args, command=command, **opts):
                 if verb == command:
                     return b"vrfkit-canary"
@@ -190,6 +195,18 @@ class Smoke(unittest.TestCase):
 
             with self.subTest(command=command), patch.object(smoke, "_run", side_effect=broken), \
                     self.assertRaises(ValueError):
+                smoke.smoke_executable(self.exe, release.workspace_version())
+
+    def test_directory_smoke_rejects_unredacted_or_incomplete_inventories(self):
+        for row in ({"path": "vrfkit-canary", "status": "invalid"}, {"path": "#1", "status": "ok"},
+                    {"path": "#1", "status": "invalid", "detail": "vrfkit-canary"}):
+            def broken(exe, verb, *args, **opts):
+                if verb == "scan" and "--json" in args:
+                    return json_bytes({"schema_version": 1, "files": [row]})
+                return synthetic_cli(exe, verb, *args, **opts)
+
+            with self.subTest(row=row), patch.object(smoke, "_run", side_effect=broken), \
+                    self.assertRaisesRegex(ValueError, "scan inventory"):
                 smoke.smoke_executable(self.exe, release.workspace_version())
 
     def test_public_runner_checks_both_passes_all_rates_and_cleanup(self):

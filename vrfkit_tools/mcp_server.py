@@ -13,10 +13,9 @@ import subprocess
 import sys
 import time
 from collections import Counter
-from functools import cache
 from typing import BinaryIO
 
-from .core.catalog import load_catalog
+from .core.builds import SUPPORTED_BRANCHES
 from .core.json_io import strict_json_loads
 from .core.privacy import PLAYED, TEAMS, allowed, anonymous_slot, public_build, unsigned
 
@@ -114,11 +113,6 @@ def _decode(binary, command, fd):
                 child.kill()
 
 
-@cache
-def _builds():
-    return load_catalog().builds
-
-
 def _number(value):
     if value is not None and not unsigned(value):
         raise ValueError
@@ -136,7 +130,7 @@ def _inspect(data):
     return {
         "duration_ms": _number(data["replay_info"]["length_in_ms"]),
         "build": public_build(branch),
-        "compatibility": "catalogued" if branch in _builds() else "unknown",
+        "compatibility": "catalogued" if allowed(branch, SUPPORTED_BRANCHES) else "unknown",
         "version": _numbers(version, "major", "minor", "patch", "changelist"),
         "header": _numbers(header, "network_version", "engine_network_protocol_version",
                            "game_network_protocol_version", "flags"),

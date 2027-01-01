@@ -74,7 +74,8 @@ size, read, redaction and numeric error rules as conversion.
 - `inspect_vrf_json` reads the preamble and physical chunk index. It returns
   `file_size_bytes`, `supported`, numeric and boolean fields from
   `replay_info` and `header`, and `chunks` counts with ReplayData bytes.
-  Only measured branches appear in `header.replay_version.branch`.
+  Only registered branches appear in `header.replay_version.branch`.
+  Regional names are preserved even when two branches share a catalog column.
   An unknown branch yields null and `supported: false`. No payload is decoded.
 - `validate_vrf_json` returns the main-stream block verdict, `exit_code`
   and counters. The verdict is `passed` (0), `failed` (1) or

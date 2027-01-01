@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
 from ..core import atomic_io
-from .audit import STANDALONE
+from .audit import SDK_FILES, STANDALONE
 
 ROOT = Path(__file__).resolve().parents[2]
 LEDGER = Path("dev/licenses")
@@ -72,7 +72,8 @@ def _review(root: Path) -> Review:
     vendor = _read(root / "vendor/oozextract/LICENSE", pins["vendor"]).decode()
     sources = _read(base / "sources.md", pins["sources"]).decode()
     _require(all(label in sources for label in (
-        "Michel Giehl", "michel-giehl/ValorantReplayParser", "PR #27", "PR #28", "b51d6742",
+        "Michel Giehl", "michel-giehl/ValorantReplayParser", "PR #27", "PR #28", "PR #29", "b51d6742",
+        "BakaFT/vrfkit", "Monesy696/ValorantReplayParser-CN", "China 13.10",
         "df428f6ca4ce050589f77ff0cbb545787440f341", pins["origins"]["oozextract_0_5_4"],
     )), "incomplete source attribution")
 
@@ -88,7 +89,8 @@ def _review(root: Path) -> Review:
         texts[key] = origin, text
     _require({p.name for p in (base / "texts").iterdir()} == {k + ".txt" for k in texts},
              "unreviewed license text")
-    _require({"vrfkit-mit", "valorant-replay-parser", "bindgen-glue", "rust-compiler-builtins",
+    _require({"vrfkit-mit", "valorant-replay-parser", "valorant-replay-parser-cn",
+              "bindgen-glue", "rust-compiler-builtins",
               "rust-unicode"} <= texts.keys(), "missing required source text")
 
     titles, *rows = _read(base / "registry.tsv", pins["registry"]).decode().splitlines()
@@ -194,7 +196,7 @@ def _resolution(root: Path, review: Review) -> Resolution:
         "portable": Graph("root", "vrfkit", WASM, "core"),
         "browser": Graph("root", "vrfkit-wasm", WASM),
     }
-    for name, short in (("vrfkit-ffi", "ffi"), ("vrfkit-py", "py")):
+    for name, short in (("vrfkit-ffi", "ffi"), ("vrfkit-py", "py"), ("vrfkit-node", "node")):
         for tag, target in (("win", WINDOWS), ("linux", LINUX)):
             graphs[f"{short}-{tag}"] = Graph(name, name, target)
     return Resolution(fingerprint.hexdigest(), locked, graphs)
@@ -268,12 +270,14 @@ def _targets(root: Path, resolution: Resolution, *, live: bool) -> tuple[str, di
         else:
             _require(not names.intersection({"parquet", "zstd", "arrow-array"}),
                      "export dependencies in a portable graph")
-            gzip = tag == "gzip" or graph.package in {"vrfkit-ffi", "vrfkit-py"}
+            gzip = tag == "gzip" or graph.package in {"vrfkit-ffi", "vrfkit-py", "vrfkit-node"}
             _require(("flate2" in names) == gzip, "incorrect gzip feature graph")
         if tag == "browser":
             _require({"js-sys", "wasm-bindgen"} <= names, "incorrect browser graph")
         if tag.startswith("py-"):
             _require("pyo3" in names, "incomplete SDK graph")
+        if tag.startswith("node-"):
+            _require({"napi", "napi-derive", "napi-build"} <= names, "incomplete Node graph")
         rows.extend(f"{tag}\t{name}\t{version}" for name, version in sorted(packages))
     snapshot = "\n".join(rows) + "\n"
     if not live:
@@ -288,7 +292,7 @@ def _render(review: Review, resolution: Resolution, graphs: dict[str, set[Packag
         end = "" if data.endswith("\n") else "\n"
         chunks.append(f"### {title}\n\n```text\n{data}{end}```")
 
-    for key in ("vrfkit-mit", "valorant-replay-parser"):
+    for key in ("vrfkit-mit", "valorant-replay-parser", "valorant-replay-parser-cn"):
         include(*review.texts[key])
     include("oozextract 0.5.4 / vendor/oozextract/LICENSE", review.vendor)
     chunks.append("## Locked dependency inventory")
@@ -308,7 +312,7 @@ def _render(review: Review, resolution: Resolution, graphs: dict[str, set[Packag
     specs = ["| Target | Root package | Triple | Facade features |", "| --- | --- | --- | --- |"]
     for tag, graph in resolution.graphs.items():
         feature = {"vrfkit-wasm": "vrfview-browser", "vrfkit-ffi": "vrfview-gzip",
-                   "vrfkit-py": "vrfview-gzip"}.get(graph.package, graph.features)
+                   "vrfkit-py": "vrfview-gzip", "vrfkit-node": "vrfview-gzip"}.get(graph.package, graph.features)
         specs.append(f"| {tag} | {graph.package} | {graph.target} | {feature} |")
     chunks.append("\n".join(specs))
     packages = set().union(*resolution.locked.values()) & review.packages.keys()
@@ -390,7 +394,7 @@ def _artifact_files(path: Path, root: Path) -> dict[str, bytes]:
         if path.suffix == ".whl":
             names = [n for n in seen if n.endswith(".dist-info/licenses/LICENSE")]
             _require(len(names) == 1 and names[0].removesuffix("LICENSE") + "NOTICE.md" in seen
-                     and {"vrfkit/__init__.py", "vrfkit/__init__.pyi", "vrfkit/py.typed"} <= seen
+                     and SDK_FILES <= seen
                      and sum(n.startswith("vrfkit/_native.") and n.endswith((".so", ".pyd"))
                              for n in seen) == 1, "incomplete Python wheel")
         else:

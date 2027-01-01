@@ -31,6 +31,12 @@ uploaded to a third party.
    scope. Use [patch and mode intake](PATCH_ONBOARDING.md). Keep any
    proposed additions disabled until independent review.
 
+For a directory inventory, start with `vrfkit scan --redact --json`.
+For an agent client, the [local MCP setup](AGENT_SKILL.md) exposes
+read-only tools under one approved root. Use a
+[filtered timeline](RUST_API.md#opt-in-gameplay-histories) to correlate
+multiple event categories from one read.
+
 ## Local read
 
 Install from a checkout as shown in the [quick starts](../README.md#five-quick-starts).
@@ -116,14 +122,15 @@ full client see [Rust subscriptions](RUST_API.md#subscribe-to-gameplay).
   `convert_vrf_to_vrfview_json(size, readAt, progress, true)`. Supply fresh
   exact `Uint8Array` windows from an immutable Blob. Both callbacks are
   synchronous. Never send a filename, URL or raw exception to the UI.
-  The input limit is 64 MiB and the result limit is 32 MiB. Terminate
+  The input limit is 256 MiB and the viewer result limit is 48 MiB. Terminate
   the worker to cancel. Validate the result before replacing a current view.
 - For [C11 and C++17](RUST_API.md#c-abi), check `vrfkit_abi_version()`,
   initialize `VrfkitBuffer out = {NULL, 0};`, call
   `vrfkit_gameplay_path(path, &out)` and require `VRFKIT_STATUS_OK`.
   Read exactly `out.len` bytes. Return the original buffer to the same
   library with `vrfkit_buffer_free(out)` once, even if writing the result
-  fails. Never assume NUL termination.
+  fails. Never assume NUL termination. The four `*_bytes` readers accept
+  a non-null input buffer up to 256 MiB and follow the same ownership rules.
 
 ## Analysis and review
 

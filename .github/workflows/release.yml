@@ -233,6 +233,7 @@ jobs:
               raise ValueError("Unexpected FFI ABI")
           files = {name: (output / name).read_bytes() for name in names}
           files["include/vrfkit.h"] = (root / "include/vrfkit.h").read_bytes()
+          files["include/vrfkit_bytes.h"] = (root / "include/vrfkit_bytes.h").read_bytes()
           files.update({name: Path(name).read_bytes() for name in ("LICENSE", "NOTICE.md")})
           Path("dist").mkdir()
           _write(Path("dist", f"vrfkit-ffi-{tag}-{platform}.{suffix}"), files)

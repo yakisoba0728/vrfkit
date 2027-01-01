@@ -42,7 +42,8 @@ def audit(path):
         record, = (n for n in names if n.endswith(".dist-info/RECORD"))
         native, = (n for n in names if n.startswith("vrfkit/_native.") and n.endswith((".so", ".pyd")))
         prefix = record.removesuffix("RECORD")
-        expected = {native, record, "vrfkit/__init__.py", "vrfkit/__init__.pyi", "vrfkit/py.typed",
+        expected = {native, record, "vrfkit/__init__.py", "vrfkit/__init__.pyi",
+                    "vrfkit/dataframes.py", "vrfkit/py.typed",
                     prefix + "METADATA", prefix + "WHEEL", prefix + "licenses/LICENSE",
                     prefix + "licenses/NOTICE.md"}
         require(set(names) == expected, "unexpected wheel contents")

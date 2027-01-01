@@ -1,5 +1,65 @@
 # Change log
 
+## [Unreleased]
+
+### Replay support and analysis
+
+- Recognize 35 exact branches. The China releases 13.02, 13.04, 13.05,
+  13.08, 13.09 and 13.10 join China 13.11 and 28 global releases.
+  Expose branch names through `vrfkit::SUPPORTED_BRANCHES`, Python
+  `supported_builds()` and Node `supportedBuilds()`. Keep the [29 measured
+  catalog columns](docs/PATCH_ONBOARDING.md#build-and-scope) in their
+  original order.
+- Decode additional global 13.11 fields in table mode. Across 2,243
+  measured replays, all 3,292,496,030 eligible payload rows had a typed
+  projection and retained their original `raw_bits`.
+- Support [global 13.11 Skirmish](docs/RUST_API.md#skirmish) rosters,
+  round phases and resets, results, respawns and score evidence. Preserve
+  player links for combat reports and kills. Handle overlapping flash
+  replacements, paired blind updates and saturated smoke hits in the
+  13.11 viewer.
+- Add 17 [opt-in gameplay histories](docs/RUST_API.md#opt-in-gameplay-histories)
+  for crosshairs, footsteps and jumps, vision effects, pings, zoom,
+  ability casts, world interactables, Spike actions, statuses, gadgets,
+  match flow, player mechanics, spotting, buy requests, loot, voice and
+  cosmetics, and agent mechanics. Flash evidence includes Breach exit
+  hits following [upstream PR #29](https://github.com/michel-giehl/ValorantReplayParser/pull/29).
+- Collect any of 23 event categories in one main-stream read with
+  `gameplay::timeline::FullTimeline`. Keep physical-order callbacks
+  available through `gameplay::stream`.
+- Add [`vrfkit scan`](docs/USAGE.md#scan) for header-only directory
+  inventories and [`vrf_engine::seek`](docs/RUST_API.md#interval-seeking)
+  for checkpoint-backed, inclusive time windows.
+- Add [`vrfkit::analytics_export`](docs/RUST_API.md#analytics-export)
+  with eight flat Parquet or CSV tables, streaming rows and `ndjson-v10`.
+
+### Bindings and tools
+
+- Add inspection, validation and gameplay JSON to the [browser worker](docs/RUST_API.md#browser-worker).
+  Raise the input limit to 256 MiB, output to 48 MiB and viewer events
+  to 131,072. Preserve exact regional names in the browser policy.
+- Extend [C ABI 1](docs/RUST_API.md#c-abi) to 12 symbols with four
+  in-memory readers. Ship `vrfkit_bytes.h` beside `vrfkit.h`. Add
+  [Go, .NET and native Node.js bindings](docs/RUST_API.md#nodejs-go-and-net).
+- Add [`vrfkit.dataframes`](docs/RUST_API.md#dataframes) for tick,
+  event and match columns with optional PyArrow, Polars, pandas and
+  DuckDB integration. Support decoded inputs through `vrfkit_tools.dataframes`.
+- Add [mechanics and tactical analysis](docs/USAGE.md#mechanics-and-cross-event-analysis),
+  signed yaw sensitivity estimates and self-contained HTML reports.
+  Seven cross-event analyses cover contact latency, crossfires, Spike
+  baits, utility assists, round strategies, economy impact and map control.
+- Add a read-only MCP server over stdio and a [local agent skill](docs/AGENT_SKILL.md).
+
+### Packaging and compatibility
+
+- Reject ambiguous Windows report and export paths, including reserved
+  names and reparse points. Update MSVC linkage for C and Go consumers.
+- Add a [multi-platform release workflow](docs/RELEASE.md) with checksums,
+  gated registry publication and Homebrew, Scoop and Winget templates.
+- Verify both C headers, the SDK wheel contents, the Node dependency
+  graph and the browser contract. Refresh [notices](NOTICE.md) for
+  regional support, gameplay work and the native addon.
+
 ## v0.10.0 · architecture rewrite & 100% lossless corpus coverage
 
 This entry describes the integration scope against v0.9.0. The CLI and

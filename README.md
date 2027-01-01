@@ -1,20 +1,23 @@
 # vrfkit — VALORANT Replay Parser (.vrf)
 
-**Fast, memory-safe VALORANT `.vrf` replay parser and analysis engine.**
-Decode local VALORANT `.vrf` recordings without uploading files to any
-server: extract 128 Hz player movement and aim, kills and damage events,
-Spike plants and defuses, round economy and loadouts, abilities, redacted
-2D viewer bundles, and Arrow-backed Parquet tables. Use one Rust engine
-through the CLI, Rust library, native Python ABI3 SDK (`vrfkit-py`),
-dedicated browser WebAssembly worker (`@vrfkit/browser`), or C11/C++17
-ABI (`vrfkit-ffi`). Every Rust workspace target enforces
-`#![forbid(unsafe_code)]`; the standalone C library isolates its eight ABI
-exports in one audited file.
+**Decode and analyze VALORANT `.vrf` replays locally.** Scan a directory,
+read a match, or trace how a round unfolded from player movement, shots,
+damage, abilities and Spike interactions. Export a redacted 2D viewer
+bundle or query individual observations as DataFrames and Parquet tables.
 
-- **100% lossless table payload coverage** verified across **29 recorded
-  VALORANT builds** (`11.06` through `13.11`, plus China `13.11`;
-  1,727,983,811 valid payload rows across 1,126 archived replays and
-  21,048 checkpoints, preserving every `raw_bits` window).
+The Rust engine powers the CLI, Rust library, Python ABI3 SDK, Node.js
+addon, browser WebAssembly worker and C11/C++17 library with Go and .NET
+bindings. Every Rust workspace target enforces `#![forbid(unsafe_code)]`.
+The standalone C library isolates its 12 ABI exports in one audited file.
+
+- **35 supported branches** span 28 global releases from `11.06` to `13.11`
+  and seven China releases. See the [exact build list](docs/PATCH_ONBOARDING.md#build-and-scope)
+  for the 29 measured catalog columns and six regional mappings.
+- **Skirmish on global 13.11** uses the same [gameplay read](docs/RUST_API.md#skirmish)
+  for rosters, round results, respawns and score evidence.
+- **100% typed table payload coverage** in a 2,243-replay measurement.
+  All 3,292,496,030 eligible rows retained their original `raw_bits`.
+  A typed row alone does not establish that a gameplay event occurred.
 - **Try it in your browser (zero install):** open
   **[vrfview](https://yaki.kr/vrfview/)** and drag and drop a local `.vrf`
   replay for offline 2D tactical playback powered by `@vrfkit/browser` WASM.
@@ -24,7 +27,7 @@ exports in one audited file.
 
 [Command guide](docs/USAGE.md) · [Rust and bindings](docs/RUST_API.md) ·
 [Review v1](docs/REVIEW_V1.md) · [Patch guide](docs/PATCH_ONBOARDING.md) ·
-[AI guide](docs/AI_GUIDE.md) · [llms.txt](llms.txt)
+[AI guide](docs/AI_GUIDE.md) · [Local MCP setup](docs/AGENT_SKILL.md) · [llms.txt](llms.txt)
 
 ## Five quick starts
 
@@ -121,9 +124,14 @@ there if they decline or do not respond.
 | **1. Read** a match | `vrfkit gameplay --json`, `vrfkit::gameplay::read_path`, `vrfkit.gameplay`, `vrfkit_gameplay_path` | Replay → roster, rounds, spike and deaths. Full reports include rewards. | Main stream. JSON uses local references. Rust retains private evidence. SDK input ≤256 MiB. | [Gameplay](docs/USAGE.md#gameplay) |
 | **2. Subscribe** to evidence | `vrfkit::gameplay::stream_path` or `vrfkit.stream_gameplay` | Replay → owned events and final counts | Redacted, source order, main only. Wait for success before committing results. | [Streaming](docs/RUST_API.md#subscribe-to-gameplay) |
 | **3. Inspect** records | `vrfkit::ReplayReader`, `vrfkit::CheckpointReader` | Bytes, reader or native file → borrowed rows and schema | Private raw evidence. Keep checkpoint state independent. | [Records](docs/RUST_API.md#inspect-records) |
+| Find compatible recordings | `vrfkit scan --recursive --json --redact` | Directory → sorted header inventory | No payload decoding. Validate each selected file. | [Scan](docs/USAGE.md#scan) |
+| Correlate events | `vrfkit::gameplay::timeline::read_timeline_path` | Replay → `FullTimeline` for a mask of 23 categories | One main-stream read. Counts describe evidence rows. | [Histories](docs/RUST_API.md#opt-in-gameplay-histories) |
+| Read a time interval | `vrf_engine::seek::read_interval_path` | File and inclusive millisecond bounds → visitor callbacks | Checkpoint-backed, with local packet ordinals. | [Seeking](docs/RUST_API.md#interval-seeking) |
 | Build a 2D timeline | `vrfkit vrfview`, `vrfkit::vrfview`, `vrfkit.to_vrfview_bytes` | Replay → viewer v1 JSON or gzip | Redacted. Default 12 Hz, 1–1000 Hz or 0 for distinct timestamps. | [Viewer](docs/USAGE.md#vrfview) |
-| Convert in a browser | `@vrfkit/browser` | Local byte windows → UTF-8 JSON | Worker only, redacted, 64 MiB input and 32 MiB output. | [Worker](docs/RUST_API.md#browser-worker) |
+| Read in a browser | `@vrfkit/browser` | Local byte windows → inspection, validation, gameplay or viewer JSON | Worker only, redacted, 256 MiB input and 48 MiB output. | [Worker](docs/RUST_API.md#browser-worker) |
 | Export for Arrow queries | `vrfkit export` or `vrfkit::export` | Replay → six Parquet tables and manifest | Private. Seven additional tables with `--checkpoints`. | [Export](docs/USAGE.md#export) |
+| Query players and events | `vrfkit.dataframes`, `vrfkit::analytics_export` | Replay → columns, eight flat tables or `ndjson-v10` | Local player numbers. Request redaction for Rust exports. | [DataFrames](docs/RUST_API.md#dataframes) · [Tables](docs/RUST_API.md#analytics-export) |
+| Embed in an application | `@vrfkit/node`, Go, `Vrfkit.Net` | Local file or memory → reports and viewer bytes | Keep input stable through the call. Check validation verdicts. | [Bindings](docs/RUST_API.md#nodejs-go-and-net) |
 | Measure rounds and tactics | `vrfkit_tools.analytics`, `vrfkit-tools tactical` | Gameplay JSON or report → rates with denominators | Anonymous slots. Withhold rates without observations. | [Analytics](docs/USAGE.md#analytics) |
 | Verify viewer evidence | `vrfkit-tools review`, `vrfkit_tools.review` | Bundle → validated families or warnings | Review v1 with 16 or 20 families, 256 MiB decoded limit. | [Profiles](docs/REVIEW_V1.md#closed-profiles) |
 | Track doors and a window | `vrfkit::gameplay::doors::read_path` | Replay → map and observed changes | Opt-in 13.11 main stream only. No default CLI changes. | [Doors](docs/RUST_API.md#world-doors) |

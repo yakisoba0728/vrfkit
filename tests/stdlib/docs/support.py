@@ -31,7 +31,12 @@ class Checkout(TestCase):
         origin = docs.ROOT
         inputs = set(docs.INVENTORY) | {
             "LICENSE", "Cargo.toml", "Cargo.lock", "dev/ci/oozextract.lock",
-            "crates/vrfkit-ffi/include/vrfkit.h", "crates/vrfkit-wasm/WASM_CONTRACT.md",
+            "crates/vrfkit-ffi/include/vrfkit.h", "crates/vrfkit-ffi/include/vrfkit_bytes.h",
+            "crates/vrfkit-ffi/README.md", "crates/vrfkit-node/README.md",
+            "bindings/go/README.md", "bindings/csharp/README.md",
+            ".github/workflows/release.yml", "packaging/homebrew/vrfkit.rb",
+            "packaging/scoop/vrfkit.json", "packaging/winget/yakisoba0728.vrfkit.yaml",
+            "crates/vrfkit-wasm/WASM_CONTRACT.md",
             "vendor/oozextract/LICENSE", "vendor/oozextract/Cargo.toml",
             "vendor/oozextract/README.md",
         }

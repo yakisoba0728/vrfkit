@@ -90,19 +90,24 @@ impl BuildId {
         Self::resolve(branch).map(|(_, name)| name)
     }
 
+    /// Additional exact branches that share a global catalog column.
+    /// Their order follows the measured builds in the payload registry.
+    pub const SHARED_BRANCHES: [&'static str; 6] = [
+        "++Ares-Core+release-china-13.02",
+        "++Ares-Core+release-china-13.04",
+        "++Ares-Core+release-china-13.05",
+        "++Ares-Core+release-china-13.08",
+        "++Ares-Core+release-china-13.09",
+        "++Ares-Core+release-china-13.10",
+    ];
+
     fn resolve(branch: &str) -> Option<(Self, &'static str)> {
         if let Ok(i) = BUILDS.binary_search(&branch) {
             return Some((Self(i as u8), BUILDS[i]));
         }
-        const REGIONAL: [&str; 6] = [
-            "++Ares-Core+release-china-13.02",
-            "++Ares-Core+release-china-13.04",
-            "++Ares-Core+release-china-13.05",
-            "++Ares-Core+release-china-13.08",
-            "++Ares-Core+release-china-13.09",
-            "++Ares-Core+release-china-13.10",
-        ];
-        let name = REGIONAL.into_iter().find(|&name| name == branch)?;
+        let name = Self::SHARED_BRANCHES
+            .into_iter()
+            .find(|&name| name == branch)?;
         let (_, version) = name.rsplit_once('-')?;
         Some((Self::for_version(version)?, name))
     }

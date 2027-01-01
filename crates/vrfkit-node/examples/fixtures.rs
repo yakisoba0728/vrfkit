@@ -17,7 +17,7 @@ use vrf_testkit::{
     replication::guid,
     schema::{Group, Guid, Snapshot},
 };
-use vrfkit::{BuildId, gameplay, vrfview};
+use vrfkit::{BuildId, SUPPORTED_BRANCHES, gameplay, vrfview};
 
 // The stock viewer fixture uses a single modern SpawnedCharacter slot.
 // Encode the measured PlayerState layout for each historical build instead.
@@ -117,6 +117,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &json!({
             "catalog": Build::ALL.iter()
                 .map(|&build| (build.branch(), catalog_replay(build)))
+                .collect::<Vec<_>>(),
+            "regional": SUPPORTED_BRANCHES.iter().copied()
+                .filter(|branch| Build::from_branch(branch).is_none())
+                .map(|branch| {
+                    let header = Header { branch, ..Header::default() };
+                    (branch, Replay::from_parts(&Info::default(), &header).finish())
+                })
                 .collect::<Vec<_>>(),
             "viewer": viewer,
             "motionChunk": motion_chunk(build),

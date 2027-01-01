@@ -409,6 +409,30 @@ fn reports_are_redacted_and_use_main_stream_verdict_and_gameplay() {
 }
 
 #[test]
+fn inspect_preserves_each_supported_regional_branch() {
+    use reports::{Report, run};
+    for &branch in vrfkit::SUPPORTED_BRANCHES {
+        let column = vrfkit::BuildId::for_branch(branch).unwrap();
+        let header = Header {
+            branch,
+            ..Header::for_build(Build::from_branch(column.branch()).unwrap())
+        };
+        let data = Replay::from_parts(&Info::default(), &header).finish();
+        let size = data.len() as u32;
+        let text = run(
+            Report::Inspect,
+            io::Cursor::new(data),
+            size,
+            |_, _, _| panic!(),
+        )
+        .unwrap();
+        let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(doc["supported"], true);
+        assert_eq!(doc["header"]["replay_version"]["branch"], branch);
+    }
+}
+
+#[test]
 fn inspect_is_structural_and_reports_cancel_immediately() {
     use reports::{Report, run};
     let mut input = Replay::from_parts(

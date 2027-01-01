@@ -13,6 +13,7 @@ from ._native import (
     VrfInputError,
     VrfLimitError,
     VrfUnsupportedVersionError,
+    supported_builds,
     supported_routes,
 )
 
@@ -29,6 +30,7 @@ __all__ = [
     "gameplay_json",
     "inspect",
     "inspect_json",
+    "supported_builds",
     "supported_routes",
     "to_vrfview_bytes",
     "validate",
@@ -141,7 +143,7 @@ def abi_info():
         vrfview_version=1,
         capabilities=("vrfview", "gzip", "gameplay", "inspect", "validate", "stream_gameplay"),
         pending=pending,
-        supported_builds=_native.supported_builds(),
+        supported_builds=supported_builds(),
         max_input_bytes=MAX_INPUT_BYTES,
     )
 

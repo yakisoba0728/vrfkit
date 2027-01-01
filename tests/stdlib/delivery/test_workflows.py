@@ -221,6 +221,7 @@ class WorkflowPolicy(unittest.TestCase):
         self.assertIn("--version", commands(jobs["build-cli"]))
         self.assertIn("verify_package", commands(jobs["build-cli"]))
         self.assertIn("include/vrfkit.h", commands(jobs["build-ffi"]))
+        self.assertIn("include/vrfkit_bytes.h", commands(jobs["build-ffi"]))
         self.assertIn("manylinux_2_28", commands(jobs["build-python-wheels"]))
         # npm treats a bare dist/name as GitHub shorthand, even for tarballs.
         for name in ("build-wasm-pkg", "publish-npm"):
@@ -342,6 +343,7 @@ class WorkflowPolicy(unittest.TestCase):
 
     def test_sdk_audits_the_new_wheel_before_replacing_any_installed_copy(self):
         with patch.object(build, "tree"), patch("vrfkit_tools.ops.smoke.public_fixture"), \
+                patch("vrfkit_tools.ops.notices.verify_artifact") as notices, \
                 patch.object(bindings.subprocess, "run") as run:
             def build_wheel(args, **kwargs):
                 if "maturin" in args:
@@ -349,6 +351,7 @@ class WorkflowPolicy(unittest.TestCase):
                     self.assertIn("--remap-path-prefix=", kwargs["env"]["CARGO_ENCODED_RUSTFLAGS"])
                     (args[-1] / "sdk.whl").touch()
                 if "install" in args:
+                    notices.assert_called_once_with(args[-1])
                     raise subprocess.CalledProcessError(1, args)
 
             run.side_effect = build_wheel

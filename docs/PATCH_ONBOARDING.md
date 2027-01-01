@@ -18,9 +18,13 @@ observations. The gaps have no nearest-build fallback.
 13.00 13.01 13.02 13.04 13.05 13.06 13.08 13.09 13.10 13.11 china-13.11
 ```
 
-For example, `++Ares-Core+release-13.11` and
-`++Ares-Core+release-china-13.11` occupy different columns. A matching
-patch number cannot transfer a receiver witness between regions.
+`vrfkit::SUPPORTED_BRANCHES` lists 35 exact transform keys. The 28 global
+branches and China 13.11 above have their own columns. Six more China
+branches (13.02, 13.04, 13.05, 13.08, 13.09 and 13.10) explicitly share
+the corresponding global columns. Use `BuildId::known_branch` for the
+original label and `BuildId::for_branch` for the catalog column. Keep
+regional provenance when recording evidence. A matching patch number
+alone cannot transfer a receiver witness between regions.
 
 | Coverage character | Mask | Admission |
 | --- | ---: | --- |
@@ -176,6 +180,11 @@ including groups outside the mode's selected paths. A mismatch produces
 `checkpoint_index_conflict` in a patch audit and a declaration refusal in mode inspection.
 A refusal returns 1. Successful inspection reports `profile_enabled` as
 false because inspection leaves the active rules unchanged.
+
+The [Rust gameplay reader](RUST_API.md#skirmish) also recognizes global
+13.11 Skirmish rounds, rosters and score evidence. The Python mode
+inspection profiles below cover only Bomb and Swiftplay. A Skirmish
+dossier still goes through the independent `mode verify` checks.
 
 - `Bomb` covers 28 catalog builds, all except 13.09.
 - `Swiftplay` covers 11.06, 13.01, 13.02, 13.04, 13.05, 13.09, 13.10,

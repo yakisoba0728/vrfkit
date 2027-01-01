@@ -76,6 +76,8 @@ if sys.argv[1] == "validate":
 if sys.argv[1] == "inspect":
     assert sys.argv[2:-2] == ["--json", "--redact-identifiers"]
     branch = secret if mode == "unknown" else "++Ares-Core+release-13.11"
+    if mode == "regional":
+        branch = "++Ares-Core+release-china-13.10"
     print(json.dumps(dict(
         replay_info=dict(length_in_ms=12345, friendly_name=secret),
         header=dict(guid=[888888], platform=secret,
@@ -245,6 +247,9 @@ class Server(unittest.TestCase):
         self.assertEqual(info["version"]["changelist"], 42)
         self.assertEqual(info["build"], "13.11")
         self.assertEqual(info["compatibility"], "catalogued")
+        regional = content(self.run_tool(INSPECT, "regional"))
+        self.assertEqual(regional["build"], "china-13.10")
+        self.assertEqual(regional["compatibility"], "catalogued")
         unknown = content(self.run_tool(INSPECT, "unknown"))
         self.assertIsNone(unknown["build"])
         self.assertEqual(unknown["compatibility"], "unknown")

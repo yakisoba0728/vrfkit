@@ -276,6 +276,7 @@ fn words(list: &'static str) -> Vec<&'static str> {
 }
 
 fn browser_policy() -> Value {
+    let branches: Vec<_> = BUILDS.into_iter().chain(BuildId::SHARED_BRANCHES).collect();
     let mut agents: Vec<_> = client::BODIES.iter().map(|b| b.codename).collect();
     agents.sort_unstable();
     let mut maps: Vec<_> = words(
@@ -364,17 +365,17 @@ fn browser_policy() -> Value {
         "schema": 1, "abi": 1, "bundleVersion": 1, "vrfkitVersion": env!("CARGO_PKG_VERSION"),
         "sampleHz": 12, "redacted": true, "source": "vrfkit", "projection": "native",
         "limits": {
-            "inputBytes": 67108864, "confirmBytes": 50331648, "windowBytes": 262144,
-            "outputBytes": 33554432, "memoryMaxPages": 4096, "memorySoftPages": 3840,
+            "inputBytes": 268435456, "confirmBytes": 50331648, "windowBytes": 262144,
+            "outputBytes": 50331648, "memoryMaxPages": 4096, "memorySoftPages": 3840,
             "players": 64, "rounds": 256, "pendingMoves": 8192, "samples": 384000,
-            "gaps": 4096, "states": 128000, "events": 65536, "loadouts": 16384
+            "gaps": 4096, "states": 128000, "events": 131072, "loadouts": 16384
         },
         "keys": keys, "notes": [
             "Main stream only. Player labels and numbers are local to this recording.",
             "States reflect transmitted changes. A missing observation does not imply a zero balance.",
             "Ability times are estimates where the reported phase and buy end share an origin."
         ],
-        "maps": maps, "builds": BUILDS, "agents": agents, "weapons": &weapons[..],
+        "maps": maps, "builds": branches, "agents": agents, "weapons": &weapons[..],
         "armor": ["Heavy", "Light", "Plasma"], "teams": ["Blue", "Red"], "sites": ["A","B","C"],
         "hitRegions": ["normal", "head", "legs"],
         "results": words("elimination defuse detonation time_expired cheat surrendered round_outcome_count invalid"),

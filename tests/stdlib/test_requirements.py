@@ -317,6 +317,21 @@ class CompanionContractTests(unittest.TestCase):
         }
         return doc
 
+    def test_browser_policy_can_preserve_regional_names_for_shared_columns(self):
+        doc = self.contract()
+        measured = BRANCHES[0]
+        regional = measured.replace("release-", "release-china-")
+        for names in ([measured], [measured, regional]):
+            with self.subTest(names=names):
+                doc["browser_policy"]["builds"] = names
+                self.assertEqual(tuple(load_catalog(doc).builds), (measured,))
+        for names in ([regional], [regional, measured], [measured, regional, regional],
+                      [measured, regional.replace("13.10", "13.09")],
+                      [measured, regional.replace("13.10", "13.07")]):
+            with self.subTest(names=names), self.assertRaises(InvalidInput):
+                doc["browser_policy"]["builds"] = names
+                load_catalog(doc)
+
     def test_companion_domain_is_constrained_by_build_and_scope(self):
         spec = self.contract()
         contract = load_catalog(spec)

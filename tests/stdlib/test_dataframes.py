@@ -235,12 +235,12 @@ class Adapters(unittest.TestCase):
         result = subprocess.CompletedProcess([], 0, stdout=json.dumps(viewer()).encode(), stderr=b"PRIVATE")
         with (patch.object(df, "_native", return_value=None), patch.object(df.shutil, "which", return_value="vrfkit"),
               patch.object(df.subprocess, "run", return_value=result) as run):
-            self.assertEqual(df.parse_ticks("-file name.vrf", ["x"], 0), df.parse_ticks(viewer(), ["x"], 0))
-            self.assertEqual(run.call_args.args[0], ["vrfkit", "vrfview", "--sample-hz", "0", "--", "-file name.vrf"])
+            self.assertEqual(df.parse_ticks("-file sample.vrf", ["x"], 0), df.parse_ticks(viewer(), ["x"], 0))
+            self.assertEqual(run.call_args.args[0], ["vrfkit", "vrfview", "--sample-hz", "0", "--", "-file sample.vrf"])
             self.assertEqual(run.call_args.kwargs["stderr"], subprocess.PIPE)
             result.returncode = 1
             with self.assertRaises(ValueError) as err:
-                df.parse_match("PRIVATE.vrf")
+                df.parse_match("PRIVATE/missing.vrf")
             self.assertNotIn("PRIVATE", str(err.exception))
             with self.assertRaises(ImportError):
                 df.parse_ticks(b"vrf")

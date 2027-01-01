@@ -40,13 +40,15 @@ class Ledger(unittest.TestCase):
     def test_origins_and_additional_terms_match_preserved_bytes(self):
         root = notices.ROOT
         data = (root / "NOTICE.md").read_bytes()
-        for key in ("valorant-replay-parser", "vrfkit-mit", "arrow-chronoutil", "arrow-notice",
+        for key in ("valorant-replay-parser", "valorant-replay-parser-cn", "vrfkit-mit",
+                    "napi-rs", "libloading", "convert-case", "arrow-chronoutil", "arrow-notice",
                     "libm", "bindgen-glue", "rust-compiler-builtins", "zstd-legacy", "zstd-native"):
             expected = (root / notices.LEDGER / "texts" / (key + ".txt")).read_bytes()
             self.assertIn(expected, data)
         self.assertIn((root / "vendor/oozextract/LICENSE").read_bytes(), data)
         for text in ("Michel Giehl", "df428f6ca4ce050589f77ff0cbb545787440f341",
-                     "PR #27", "PR #28", "b51d6742", "oozextract 0.5.4", "Windows ZIP"):
+                     "PR #27", "PR #28", "PR #29", "BakaFT/vrfkit", "Monesy696/ValorantReplayParser-CN",
+                     "b51d6742", "oozextract 0.5.4", "Windows ZIP"):
             self.assertIn(text.encode(), data)
         mit = (root / notices.LEDGER / "texts/valorant-replay-parser.txt").read_bytes()
         self.assertEqual(hashlib.sha256(mit).hexdigest(),
@@ -64,6 +66,9 @@ class Ledger(unittest.TestCase):
         self.assertNotIn("parquet", names["core"])
         self.assertNotIn("flate2", names["browser"])
         self.assertIn("wasm-bindgen", names["browser"])
+        for tag in ("node-win", "node-linux"):
+            self.assertLessEqual({"napi", "napi-build", "napi-derive", "flate2"}, names[tag])
+            self.assertNotIn("parquet", names[tag])
         self.assertEqual(resolution.graphs["core"].flags(), ["--no-default-features"])
         self.assertEqual(resolution.graphs["gzip"].flags()[-1], "vrfview-gzip")
         self.assertNotIn("flate2", names["view"])
@@ -153,7 +158,7 @@ class Mismatch(Checkout):
             notices.check(self.root)
             final = notices._resolution(self.root, review)
             self.assertTrue(set(notices.STANDALONE) <= final.locked.keys())
-            for tag in ("py-win", "py-linux", "ffi-win", "ffi-linux"):
+            for tag in ("py-win", "py-linux", "ffi-win", "ffi-linux", "node-win", "node-linux"):
                 self.assertIn(tag, final.graphs)
                 self.assertIn(f"| {tag} | ", (self.root / "NOTICE.md").read_text(encoding="utf-8"))
             python = final.graphs["py-linux"]
@@ -297,7 +302,7 @@ class Distribution(Checkout):
 
     def test_wheel_requires_the_abi_and_license_location(self):
         contents = {f"vrfkit_py.dist-info/licenses/{key}": value for key, value in self.pair.items()}
-        for item in ("__init__.py", "__init__.pyi", "py.typed", "_native.abi3.so"):
+        for item in ("__init__.py", "__init__.pyi", "dataframes.py", "py.typed", "_native.abi3.so"):
             contents[f"vrfkit/{item}"] = b"source"
         notices.verify_artifact(self.zip("sdk.whl", contents), self.root)
         for key in contents:

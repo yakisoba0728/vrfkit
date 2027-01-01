@@ -356,6 +356,7 @@ macro_rules! programs {
         #[test]
         fn profiles_follow_the_build_registry() {
             assert_eq!(&Transform::BRANCHES[..BUILDS.len()], BUILDS);
+            assert_eq!(&Transform::BRANCHES[BUILDS.len()..], BuildId::SHARED_BRANCHES);
             for (i, branch) in Transform::BRANCHES.iter().enumerate() {
                 assert_eq!(Transform::require(branch).unwrap().profile as usize, i);
             }

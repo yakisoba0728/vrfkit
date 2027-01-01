@@ -39,7 +39,8 @@ class Wheel(unittest.TestCase):
         self.assertTrue({"RoundResults", "TrackedRewards"}.issubset(routes))
 
     def test_supported_builds_preserve_regional_names(self):
-        builds = sdk.abi_info()["supported_builds"]
+        builds = sdk.supported_builds()
+        self.assertEqual(builds, sdk.abi_info()["supported_builds"])
         prefix = "++Ares-Core+release-"
         expected = [f"{prefix}11.{n:02}" for n in range(6, 12)]
         expected += [f"{prefix}12.{n:02}" for n in range(12)]

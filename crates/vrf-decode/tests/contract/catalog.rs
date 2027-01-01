@@ -116,7 +116,11 @@ fn portable_catalog_preserves_rows_order_masks_and_live_requirements() {
             }
         }
     }
-    assert_eq!(c["browser_policy"]["builds"], c["builds"]);
+    let branches: Vec<_> = BUILDS.into_iter().chain(BuildId::SHARED_BRANCHES).collect();
+    assert_eq!(c["browser_policy"]["builds"], serde_json::json!(branches));
+    assert_eq!(c["browser_policy"]["limits"]["inputBytes"], 256 << 20);
+    assert_eq!(c["browser_policy"]["limits"]["outputBytes"], 48 << 20);
+    assert_eq!(c["browser_policy"]["limits"]["events"], 131_072);
     assert_eq!(c["browser_policy"]["weapons"].as_array().unwrap().len(), 38);
     assert_eq!(c["browser_policy"]["agents"].as_array().unwrap().len(), 30);
     for event in c["valplay"]["events"].as_array().unwrap() {

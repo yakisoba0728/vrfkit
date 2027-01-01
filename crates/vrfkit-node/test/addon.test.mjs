@@ -26,7 +26,7 @@ function file(name, data) {
 }
 
 const viewer = Buffer.from(fixtures.viewer);
-const branches = fixtures.catalog.map(([branch]) => branch);
+const branches = [...fixtures.catalog, ...fixtures.regional].map(([branch]) => branch);
 const viewerPath = file('synthetic-\uac00-\u{1f3ae}', viewer);
 const methods = ['inspect', 'validate', 'gameplay', 'toVrfview'];
 
@@ -57,7 +57,7 @@ async function refuseBoth(bytes, path, code, operations = methods) {
   }
 }
 
-test('CommonJS and ESM expose the same ABI and the measured build catalog', () => {
+test('CommonJS and ESM expose the same ABI and the full branch registry', () => {
   assert.equal(createRequire(import.meta.url)('@vrfkit/node'), addon);
   const api = [
     'abiVersion', 'version', 'supportedBuilds', 'inspectBytesSync', 'inspectPathSync',
@@ -66,14 +66,27 @@ test('CommonJS and ESM expose the same ABI and the measured build catalog', () =
   assert.deepEqual(Object.keys(addon).sort(), api.sort());
   for (const name of api) assert.equal(named[name], addon[name]);
   assert.equal(addon.abiVersion(), 1);
-  assert.equal(addon.version(), '0.10.0');
+  assert.equal(addon.version(), createRequire(import.meta.url)('../package.json').version);
   const builds = addon.supportedBuilds();
+  assert.equal(new Set(builds).size, 35);
   assert.deepEqual(builds, branches);
   builds.pop();
   assert.deepEqual(addon.supportedBuilds(), branches);
 });
 
-test('every supported build has path and byte parity on compressed movement data', async () => {
+test('regional branches retain their exact names when sharing a catalog column', async () => {
+  for (const [branch, data] of fixtures.regional) {
+    const bytes = Buffer.from(data);
+    const options = { redact: false };
+    const metadata = JSON.parse(await addon.inspectBytes(bytes, options));
+    assert.equal(metadata.header.replay_version.branch, branch);
+    const check = await addon.validateBytes(bytes, options);
+    assert.equal(check.verdict, 'no_content_blocks');
+    assert.equal(JSON.parse(check.report).branch, branch);
+  }
+});
+
+test('every measured build has path and byte parity on compressed movement data', async () => {
   await Promise.all(fixtures.catalog.map(async ([branch, data], index) => {
     const bytes = Buffer.from(data);
     const path = file('build-' + index, bytes);
@@ -231,7 +244,7 @@ test('inspection checks structure even when a later decode must refuse the input
 });
 
 test('missing files and directories never disclose paths in errors', async () => {
-  for (const path of [dir, join(dir, 'synthetic-missing.vrf')]) {
+  for (const path of [dir, join(dir, 'missing.vrf')]) {
     assert.throws(() => addon.inspectPathSync(path), isError('ERR_VRF_IO'));
     for (const method of methods) await rejected(addon[method + 'Path'](path), 'ERR_VRF_IO');
   }

@@ -40,11 +40,11 @@ def native_libs(output: str) -> list[str]:
 
 def ffi() -> None:
     from dev.ci.build import tree
-    from vrfkit_tools.ops.audit import SYMBOLS, check_header
+    from vrfkit_tools.ops.audit import SYMBOLS, check_headers
 
     crate = ROOT / "crates/vrfkit-ffi"
     tree("vrfkit-ffi", cwd=crate)
-    check_header((crate / "include/vrfkit.h").read_text(encoding="ascii"))
+    check_headers(crate / "include")
     result = subprocess.run([*CARGO, "rustc", "--locked", "--color", "never", "--lib", "--", "--print=native-static-libs"],
                             cwd=crate, capture_output=True, check=True)
     libraries = native_libs((result.stdout + result.stderr).decode("utf-8"))
@@ -64,7 +64,7 @@ def ffi() -> None:
         listing = ["nm", "-D", "--defined-only", "-P", shared]
     names = exports(subprocess.check_output(listing, text=True), msvc=msvc)
     if Counter(names) != Counter(SYMBOLS):
-        raise ValueError("shared library must export exactly eight ABI 1 symbols")
+        raise ValueError(f"shared library must export exactly {len(SYMBOLS)} ABI 1 symbols")
     source = crate / "tests/c_smoke.c"
     for language, linkage in (("c", "shared"), ("c", "static"), ("cpp", "shared")):
         cmd: list[str | Path]
@@ -87,12 +87,15 @@ def ffi() -> None:
 
 def installed_sdk(path: Path) -> None:
     import vrfkit
+    from vrfkit import dataframes
 
     if Path(vrfkit.__file__).resolve().is_relative_to(ROOT) or Path.cwd().is_relative_to(ROOT):
         raise ValueError("SDK smoke must run outside the source tree")
     info = vrfkit.abi_info()
     if info["binding_api"] != 1 or info["python_abi"] != "cp311-abi3":
         raise ValueError("incorrect installed ABI")
+    if "time_ms" not in dataframes.list_tick_fields() or "kills" not in dataframes.list_event_tables():
+        raise ValueError("incomplete installed DataFrame API")
     events: list[Any] = []
     counts = vrfkit.stream_gameplay(path, events.append)
     if not events or counts is None or not all(b.ordinal == a.ordinal + 1 for a, b in pairwise(events)):
@@ -122,6 +125,7 @@ def installed_sdk(path: Path) -> None:
 
 def sdk() -> None:
     from dev.ci.build import remap_flags, tree
+    from vrfkit_tools.ops.notices import verify_artifact
     from vrfkit_tools.ops.smoke import public_fixture
 
     crate = ROOT / "crates/vrfkit-py"
@@ -133,6 +137,7 @@ def sdk() -> None:
         subprocess.run([sys.executable, "-m", "maturin", "build", "--locked", "--release",
                         "--interpreter", sys.executable, "--out", folder], cwd=crate, env=env, check=True)
         wheel, = folder.glob("*.whl")
+        verify_artifact(wheel)
         python = [sys.executable, "-I", "-B", "-W", "error"]
         subprocess.run([*python, crate / "tests/audit_wheel.py", wheel], cwd=folder, check=True)
         subprocess.run([sys.executable, "-m", "pip", "install", "--no-index", "--no-deps",

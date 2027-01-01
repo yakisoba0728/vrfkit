@@ -74,10 +74,29 @@ The listener owns any event history it chooses to keep.
   returns redacted v1 JSON bytes with LF, optionally in one deterministic
   gzip member. Integer rates range from 0 to 1000. Zero keeps distinct
   timestamps. The serialized output limit is 512 MiB.
-- `version()` returns the Python distribution version. `supported_routes()`
-  returns names in counter order. `abi_info()` describes ABI 1, schema versions,
-  API capabilities, input limit and measured builds. All projections are
-  enabled, so `abi_info()["pending"]` is empty.
+- `version()` returns the Python distribution version. `supported_builds()`
+  returns 35 exact branch names, including seven China releases.
+  `supported_routes()` returns names in counter order. `abi_info()` describes
+  ABI 1, schema versions, API capabilities, input limit and supported builds.
+  All projections are enabled, so `abi_info()["pending"]` is empty.
+
+## Query replay columns
+
+```python
+from vrfkit.dataframes import parse_events, parse_match, parse_ticks
+
+positions = parse_ticks("match.vrf", fields=["time_ms", "player", "x", "y"])
+kills = parse_events("match.vrf", "kills")
+tables = parse_match("match.vrf", sample_hz=12)
+```
+
+Use `parse_match` for multiple tables from a single read. The default
+`as_format="columns"` uses Python lists. Install PyArrow, Polars or pandas
+to select `"pyarrow"`, `"polars"` or `"pandas"`. With DuckDB installed,
+`tables.to_duckdb()` registers views in an in-memory connection. Use
+`list_tick_fields()` and `list_event_tables()` in `vrfkit.dataframes`
+to discover field and table names. Replay bytes and paths use the native
+reader. Decoded JSON, gzip and exported directories need `vrfkit-tools`.
 
 ## Input and failure handling
 

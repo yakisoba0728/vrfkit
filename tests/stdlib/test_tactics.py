@@ -6,6 +6,7 @@ from copy import deepcopy
 from itertools import permutations
 from math import isclose
 
+from vrfkit_tools import analytics
 from vrfkit_tools.analytics.tactics import (
     analyze_contact_latency,
     analyze_crossfires,
@@ -50,6 +51,10 @@ def attack(*events, **meta):
 
 
 class InputTests(unittest.TestCase):
+    def test_tactics_is_a_public_analytics_module(self):
+        self.assertIn("tactics", analytics.__all__)
+        self.assertIs(analytics.tactics.analyze_match_tactics, analyze_match_tactics)
+
     def test_empty_and_unknown(self):
         empty = analyze_match_tactics({})
         self.assertEqual(empty["round_strategies"]["rounds"], [])

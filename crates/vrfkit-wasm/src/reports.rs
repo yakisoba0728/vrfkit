@@ -127,8 +127,8 @@ fn inspect(input: &mut (impl Read + Seek), total: u32) -> Result<String, Failure
     let header = metadata.header;
     let v = header.replay_version;
     // Use only the catalog's static ASCII release tokens, never a wire string.
-    let build = BuildId::for_branch(&v.branch);
-    let branch = build.map_or_else(|| "null".into(), |id| format!("\"{}\"", id.branch()));
+    let build = BuildId::known_branch(&v.branch);
+    let branch = build.map_or_else(|| "null".into(), |name| format!("\"{name}\""));
     let version = object!(
         major = v.major,
         minor = v.minor,

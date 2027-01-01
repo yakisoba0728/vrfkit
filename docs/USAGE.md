@@ -19,14 +19,34 @@ For tables and tools, jump to [export](#export) or [Python commands](#python-com
 
 ## Native CLI
 
-The default binary provides six commands. A build with
-`--no-default-features` retains `inspect`, `validate`, `diag` and `gameplay`.
+The default binary provides seven commands. A build with
+`--no-default-features` retains `scan`, `inspect`, `validate`, `diag` and `gameplay`.
 Use `vrfkit help`, `vrfkit --help` or `-h` for the complete command list.
 `--help`, `-h`, `--version` and `-V` also work after a subcommand, before
 the argument separator. Each command displays the same help.
-Supply one UTF-8 input path. Options may surround it, each at most once.
+Supply one UTF-8 file path, except for `scan`, which takes an optional
+directory. Options may surround the path, each at most once.
 Use `--key=value` or `--key value` for options taking a value. A standalone
 `--` ends option parsing, even when the filename begins with a dash.
+
+### scan
+
+```sh
+vrfkit scan --redact
+vrfkit scan --recursive --json --redact -- . > inventory.json
+```
+
+List regular `.vrf` files in path order without decompressing replay data.
+The default directory is `%LOCALAPPDATA%\VALORANT\Saved\Demos` on Windows
+and the current directory elsewhere. `--recursive` includes subdirectories.
+`--redact` replaces paths with indices and suppresses unrecognized map
+names and branch strings outside the release naming pattern.
+
+The text table marks compression and encryption with `CE`. `H/D/C/E/U`
+counts headers, ReplayData, checkpoints, events and unknown chunks.
+Use `--json` for a version 1 object with a `files` array. Check each row's
+`status` and `compatibility`. A malformed input can leave an `invalid` row
+in a successful scan. A supported header still needs [validation](#validate).
 
 ### inspect
 
@@ -88,6 +108,11 @@ and reward updates from the main stream. Names and account identifiers are
 omitted. The build and timing remain. Treat an apparently anonymous
 sequence as potentially recognizable.
 
+For [Skirmish on global 13.11](RUST_API.md#skirmish), use the same
+commands. The reader recognizes the mode from the replay. Check round
+results and player links before counting kills across respawns. Leave
+missing Spike or economy observations unresolved.
+
 1. Check `schema_version`, `replay_build` and `coverage.block_verdict`.
 2. Read `partial_rows`, `decode_errors`, `unknown_events` and
    `skipped_checkpoints` under `coverage` alongside the result.
@@ -148,6 +173,12 @@ The destination may be new, empty or contain only recognized export
 output. Foreign entries, links, aliases and redirected destinations are
 refused. Publication follows writer close, cancellation and destination
 checks. Check the process status before consuming a manifest.
+
+On Windows, choose ordinary file and directory names without trailing
+dots or spaces, reserved devices or alternate data streams. Keep reparse
+points out of output paths. For eight flat gameplay tables in CSV or
+Parquet, or a line-oriented `ndjson-v10` stream, use the separate Rust
+[analytics export](RUST_API.md#analytics-export).
 
 ## Python commands
 
@@ -212,6 +243,51 @@ report directory, all its required files count toward that limit together.
 `tactical` verifies the report receipt, match summary, rounds, contacts and
 trades. It ignores separate economy and plant files. Sessions and table
 exports read those optional files and reject competing economy sources.
+
+#### Mechanics and cross-event analysis
+
+Use `gameplay.json` from [gameplay](#gameplay) for tactical associations.
+For mechanics and offline HTML, install the Parquet extra and create
+the `main` directory with [export](#export). Open the result locally.
+
+```python
+import json
+from pathlib import Path
+from vrfkit_tools.analytics import analyze_match, tactics
+from vrfkit_tools.report.html_report import html_report
+
+gameplay = json.loads(Path("gameplay.json").read_text(encoding="utf-8"))
+associations = tactics.analyze_match_tactics(gameplay)
+mechanics = analyze_match("main")
+with open("review.html", "x", encoding="utf-8") as output:
+    output.write(html_report("main"))
+```
+
+Both functions also accept a completed `match-report` directory. Use
+the full export for movement and aim measurements.
+`vrfkit_tools.analytics.estimate_sensitivity` accepts signed per-tick yaw
+deltas in degrees. A sparse input can leave an estimate unresolved.
+
+The `tactics` module analyzes contact latency, crossfires, Spike baits,
+utility assists, round strategies, economy impact and map control. Supply
+timed observations for each question. A gameplay summary alone can lack
+positions, directed shots or visibility intervals. Keep missing rates
+null and treat associations as evidence to review, without inferring intent.
+For direct replay queries see [DataFrames](RUST_API.md#dataframes).
+
+#### Local MCP server
+
+On POSIX systems with descriptor paths, set `ROOT` to an approved input
+directory and `VRFKIT` to the trusted CLI's absolute path. Run from a
+checkout outside that directory. Reserve standard input and output for
+the client's JSON-RPC messages.
+
+```sh
+python3 -B -S -W error -m vrfkit_tools.mcp_server --root "$ROOT" --vrfkit-bin "$VRFKIT"
+```
+
+The [agent guide](AGENT_SKILL.md) covers initialization, read-only tools,
+input limits and privacy. Keep paths and raw diagnostics out of chat.
 
 ### Extraction, conversion and batch work
 
@@ -330,13 +406,16 @@ python3 -B -S -m vrfkit_tools audit shims --check
 | `audit ascii` | Check authored Rust source for non-ASCII bytes. |
 | `audit privacy` | Scan indexed paths and content for private data. |
 | `audit graph` | Audit crate dependencies, targets and the C boundary. |
-| `audit licenses` | Check the five Cargo resolutions, immutable inputs and native attribution. |
+| `audit licenses` | Check the six Cargo resolutions, immutable inputs and native attribution. |
 | `audit shims` | Choose `--check` to detect drift or `--write` to regenerate the 24 adapters. |
 | `smoke cli` | Use `--exe EXE` to check a built CLI. |
 | `smoke public` | Use `--exe EXE` for the digest-pinned public fixture. `--all-builds` adds the other public cases, `--interop` checks columnar and review consumers, `--ci-output` appends the 12 Hz viewer hash to `GITHUB_OUTPUT`. This command downloads public test input. |
 | `smoke corpus` | Provide `--exe EXE --corpus INPUTS --work-dir SCRATCH --output REPORT`. Use new destinations. Repeat `--corpus` if needed. Set positive `--jobs` (default 4) and `--executor thread` (default) or `process` (at most 61 jobs on Windows). Optional `--parser-commit` takes 40 hex digits. `--strict-guid-case` tightens GUID checks and `--evidence FILE` supplies type evidence. Keep the work directory and report private. |
 
 ### Release packages
+
+See the [release guide](RELEASE.md) for the multi-platform artifact list,
+checksums, optional publishers and Homebrew, Scoop and Winget templates.
 
 From the checkout, set `TAG`, `COMMIT` and `EXE` for the Windows build.
 Before the verification command, set `DIGEST` to the archive SHA-256

@@ -33,7 +33,7 @@ fn scan_skips_payloads_and_isolates_bad_extents() {
     fs::write(root.join("c.VRF"), &data).unwrap();
     fs::write(root.join("b.vrf"), &data[..data.len() - 1]).unwrap();
     fs::write(root.join("a.vrf"), [0]).unwrap();
-    fs::write(root.join("ignored.vrf.tmp"), []).unwrap();
+    fs::write(root.join("example.vrf.tmp"), []).unwrap();
     let doc = read(&root, &[]);
     let rows = doc["files"].as_array().unwrap();
     assert_eq!(rows.len(), 3);
@@ -71,7 +71,7 @@ fn scan_recurses_in_path_order_and_redacts_untrusted_text() {
         (dir.join("b.vrf"), "++Ares-Core+release-99.00"),
         (dir.join("a.vrf"), "++Ares-Core+release-console-13.11"),
         (root.join("z.vrf"), "++Ares-Core+release-pbe-13.11"),
-        (root.join("canary.vrf"), "canary"),
+        (root.join("a.vrf"), "canary"),
     ] {
         let header = Header {
             branch,
@@ -83,6 +83,7 @@ fn scan_recurses_in_path_order_and_redacts_untrusted_text() {
     assert_eq!(read(&root, &[])["files"].as_array().unwrap().len(), 2);
     let doc = read(&root, &["--recursive", "--redact"]);
     assert!(!doc.to_string().contains("canary"));
+    assert!(!doc.to_string().contains(".vrf"));
     let rows = doc["files"].as_array().unwrap();
     assert_eq!(rows.len(), 4);
     for (i, row) in rows.iter().enumerate() {

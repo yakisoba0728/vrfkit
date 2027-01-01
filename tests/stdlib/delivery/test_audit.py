@@ -43,6 +43,17 @@ VrfkitStatus vrfkit_gameplay_path(const char *, VrfkitBuffer *);
 VrfkitStatus vrfkit_vrfview_path(const char *, uint16_t, bool, VrfkitBuffer *);
 void vrfkit_buffer_free(VrfkitBuffer);
 }
+#include "vrfkit_bytes.h"
+"""
+C_BYTES = """
+#include "vrfkit.h"
+#define VRFKIT_MAX_INPUT_BYTES (256u * 1024u * 1024u)
+extern "C" {
+VrfkitStatus vrfkit_inspect_bytes(const uint8_t *p, size_t len, bool redact, VrfkitBuffer *b);
+VrfkitStatus vrfkit_validate_bytes(const uint8_t *, size_t, VrfkitBuffer *);
+VrfkitStatus vrfkit_gameplay_bytes(const uint8_t *, size_t, VrfkitBuffer *);
+VrfkitStatus vrfkit_vrfview_bytes(const uint8_t *, size_t, uint16_t, bool, VrfkitBuffer *);
+}
 """
 
 
@@ -235,7 +246,7 @@ class RustBoundary(unittest.TestCase):
             audit.check_rust_source("crates/vrfkit-ffi/src/safe.rs", "fn safe() {}", target=False)
 
     def test_only_exact_ffi_boundary_may_be_unsafe(self):
-        self.assertEqual(len(audit.SYMBOLS), 8)
+        self.assertEqual(len(audit.SYMBOLS), 12)
         audit.check_rust_source(audit.FFI, BOUNDARY)
         for bad in (BOUNDARY.replace(FFI_LINTS, ""), BOUNDARY.replace("deny", "warn", 1),
                     BOUNDARY.replace("vrfkit_version", "vrfkit_abi_version"),
@@ -248,13 +259,21 @@ class RustBoundary(unittest.TestCase):
             audit.check_rust_source("crates/vrfkit-ffi/tests/contract.rs", BOUNDARY)
 
     def test_c_abi_declarations_and_export_tools(self):
-        audit.check_header(C_HEADER)
+        audit.check_header(C_HEADER, C_BYTES)
         for old, new in (("uint16_t", "uint32_t"), ("uint8_t *ptr", "const char *ptr"),
                          ("1u", "2u"), ("INVALID_RATE 3u", "INVALID_RATE 4u"),
                          ("VrfkitBuffer);", "VrfkitBuffer *);"),
-                         ("vrfkit_version", "vrfkit_renamed")):
+                         ("vrfkit_version", "vrfkit_renamed"), ("vrfkit_bytes.h", "missing.h")):
             with self.subTest(name=old), self.assertRaises(ValueError):
-                audit.check_header(C_HEADER.replace(old, new))
+                audit.check_header(C_HEADER.replace(old, new), C_BYTES)
+        for old, new in (("const uint8_t", "uint8_t"), ("size_t", "uint32_t"),
+                         ("uint16_t, bool", "bool, uint16_t"), ("256u", "128u"),
+                         ("vrfkit.h", "missing.h"), ('extern "C"', ""),
+                         ("vrfkit_inspect_bytes", "vrfkit_validate_bytes")):
+            with self.subTest(name=old), self.assertRaises(ValueError):
+                audit.check_header(C_HEADER, C_BYTES.replace(old, new))
+        with self.assertRaises(ValueError):
+            audit.check_header(C_HEADER + C_BYTES, "")
         for msvc in (True, False):
             lines = [f"{i} {i:X} 000000AF {name}" if msvc else f"{name} T 13bc 154"
                      for i, name in enumerate(sorted(audit.SYMBOLS))]
@@ -273,10 +292,12 @@ class RustBoundary(unittest.TestCase):
 
         edge("vrfkit", "vrf-game")
         edge("vrfkit-ffi", "vrfkit", features=["vrfview-gzip"])
+        edge("vrfkit-node", "vrfkit", features=["vrfview-gzip"])
         edge("vrf-decode", "vrf-testkit", kind="dev")
         edge("vrf-synth-suite", "vrf-base")
         for source, target in (("vrf-base", "vrf-game"), ("vrf-net", "vrf-decode"),
-                               ("vrfkit-py", "vrf-export"), ("vrf-testkit", "vrf-base"),
+                               ("vrfkit-py", "vrf-export"), ("vrfkit-node", "vrf-export"),
+                               ("vrf-testkit", "vrf-base"),
                                ("vrfkit-ffi", "cxx"), ("vrf-decode", "vrf-testkit")):
             with self.assertRaises(ValueError):
                 edge(source, target)

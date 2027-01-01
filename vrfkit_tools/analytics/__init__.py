@@ -26,6 +26,7 @@ from .models import (
 )
 
 if TYPE_CHECKING:
+    from . import tactics
     from .aggregate import aggregate_matches
     from .card import render_card, summary_card
     from .diff import replay_diff
@@ -71,6 +72,7 @@ __all__ = [
     "replay_diff",
     "summary_card",
     "tactical_metrics",
+    "tactics",
 ]
 
 _MODULES = {
@@ -94,6 +96,8 @@ _MODULES = {
 
 
 def __getattr__(name: str) -> Any:
+    if name == "tactics":
+        return import_module(".tactics", __name__)
     if name not in _MODULES:
         raise AttributeError(name)
     obj = getattr(import_module("." + _MODULES[name], __name__), name)

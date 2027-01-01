@@ -24,7 +24,7 @@ git tag -a "$tag" -m "$tag"
 git push origin "refs/tags/$tag"
 ```
 
-The [workflow](../.github/workflows/release.yml) reruns CI and verifies
+The [workflow](https://github.com/yakisoba0728/vrfkit/blob/main/.github/workflows/release.yml) reruns CI and verifies
 the remote tag and its ancestry on `main`. Review the run before approving
 the release. The publisher rechecks the remote object after approval and
 marks SemVer prereleases on GitHub. Never move a published tag.
@@ -60,9 +60,10 @@ Extract the CLI on its native host and run `vrfkit --version`. Expect the
 workspace version plus `LICENSE`, `NOTICE.md` and `README.md` in the archive.
 CI's `release verify` checks the original Windows producer ZIP before the
 packaging job adds the README. Verify final downloads with the release
-checksums. FFI packages include both libraries, `include/vrfkit.h`, the
-license and notice, and the MSVC import library on Windows. Check ABI 1.
-See the [C linking guide](../crates/vrfkit-ffi/README.md).
+checksums. FFI packages include both libraries, `include/vrfkit.h`,
+`include/vrfkit_bytes.h`, the license and notice, and the MSVC import
+library on Windows. Keep both headers together and check ABI 1.
+See the [C linking guide](https://github.com/yakisoba0728/vrfkit/blob/main/crates/vrfkit-ffi/README.md).
 
 ## Enable optional registries
 
@@ -98,19 +99,19 @@ and do not roll back the GitHub release.
 
 ## Update package managers
 
-The files under [packaging](../packaging/) are templates. All-zero hashes
+The files under `packaging/` are templates. All-zero hashes
 must be replaced. Use stable releases, versions without the leading `v`
 and the hashes of the downloaded archives. Keep the `v` in URLs.
 
-- **Homebrew**. Copy [the formula](../packaging/homebrew/vrfkit.rb) to
+- **Homebrew**. Copy [the formula](https://github.com/yakisoba0728/vrfkit/blob/main/packaging/homebrew/vrfkit.rb) to
   `Formula/vrfkit.rb` in the tap. Update its version and four platform
   digests. Run `brew audit --strict vrfkit`, install from the tap and run
   `brew test vrfkit` on each supported host.
-- **Scoop**. Update [the bucket manifest](../packaging/scoop/vrfkit.json)
+- **Scoop**. Update [the bucket manifest](https://github.com/yakisoba0728/vrfkit/blob/main/packaging/scoop/vrfkit.json)
   with the Windows ZIP URL and hash. Check that autoupdate reads its
   `.sha256` sidecar. Test `scoop install .\vrfkit.json` and
   `vrfkit --version` before submitting the bucket change.
-- **Winget**. Update [the singleton](../packaging/winget/yakisoba0728.vrfkit.yaml)
+- **Winget**. Update [the singleton](https://github.com/yakisoba0728/vrfkit/blob/main/packaging/winget/yakisoba0728.vrfkit.yaml)
   with the same Windows ZIP digest, version and URLs. Keep `vrfkit.exe`
   at the archive root. Run `winget validate --manifest .\yakisoba0728.vrfkit.yaml`
   and test a local install. Use `wingetcreate` to prepare the required
