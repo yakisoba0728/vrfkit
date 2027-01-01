@@ -6,8 +6,6 @@ use pyo3::prelude::*;
 use std::io::{self, Write};
 use vrfkit::vrfview::{Builder, Options, ViewError};
 
-pub const AVAILABLE: bool = true;
-
 const MAX_OUTPUT: usize = 512 << 20;
 
 #[derive(Default)]

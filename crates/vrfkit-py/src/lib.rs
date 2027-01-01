@@ -66,8 +66,6 @@ fn to_vrfview_bytes<'py>(
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("VERSION", env!("CARGO_PKG_VERSION"))?;
     m.add("BINDING_API", 1u8)?;
-    m.add("GAMEPLAY_AVAILABLE", game::AVAILABLE)?;
-    m.add("VIEWER_AVAILABLE", projection::AVAILABLE)?;
     m.add("MAX_INPUT_BYTES", input::MAX_INPUT_BYTES)?;
     error::install(m)?;
     m.add_function(wrap_pyfunction!(supported_routes, m)?)?;

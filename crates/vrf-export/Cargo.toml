@@ -19,7 +19,6 @@ vrf-base = { workspace = true }
 vrf-container = { workspace = true, features = ["oodle"] }
 vrf-records = { workspace = true }
 vrf-net = { workspace = true }
-vrf-engine = { workspace = true }
 smallvec = { workspace = true }
 thiserror = { workspace = true }
 arrow-array = { workspace = true }

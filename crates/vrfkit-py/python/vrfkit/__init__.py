@@ -42,7 +42,13 @@ __all__ = [
     "stream_gameplay",
 ]
 
-__version__ = _native.VERSION.replace("-alpha.", "a")
+
+def _pep440_version(version: str) -> str:
+    """Match maturin's spelling of numbered Cargo prereleases."""
+    return version.replace("-alpha.", "a").replace("-beta.", "b").replace("-rc.", "rc")
+
+
+__version__ = _pep440_version(_native.VERSION)
 MAX_INPUT_BYTES = _native.MAX_INPUT_BYTES
 
 GameplayKind: TypeAlias = Literal[
@@ -132,9 +138,6 @@ def version():
 
 def abi_info():
     """Describe the wheel ABI and linked decoder."""
-    pending = () if _native.GAMEPLAY_AVAILABLE else ("gameplay",)
-    if not _native.VIEWER_AVAILABLE:
-        pending += ("vrfview", "gzip")
     return dict(
         binding_api=_native.BINDING_API,
         version=__version__,
@@ -142,7 +145,7 @@ def abi_info():
         gameplay_version=1,
         vrfview_version=1,
         capabilities=("vrfview", "gzip", "gameplay", "inspect", "validate", "stream_gameplay"),
-        pending=pending,
+        pending=(),
         supported_builds=supported_builds(),
         max_input_bytes=MAX_INPUT_BYTES,
     )
