@@ -80,6 +80,7 @@ pub mod connections;
 pub mod economy;
 pub mod effects;
 pub mod firing;
+pub mod gadgets;
 pub mod health;
 pub mod items;
 pub mod lives;
