@@ -13,6 +13,9 @@ use vrf_decode::wire::health::{field_bool, field_float, field_guid, field_int};
 use vrf_engine::{ReplayEvent, ReplayRecords, ReplaySummary, Routes};
 use vrf_records::{FieldRecord, FxHashMap};
 
+const SKIRMISH_PACKAGE: &str = "/Game/GameModes/Skirmish/SkirmishGameMode";
+const MODE_CLASS: u32 = 3_576_505_449;
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum GameMode {
@@ -20,6 +23,7 @@ pub enum GameMode {
     Unrated,
     Premier,
     Swiftplay,
+    Skirmish,
     TeamDeathmatch,
     Deathmatch,
     Custom,
@@ -212,6 +216,18 @@ fn orb(rows: ReplayRecords<'_>, i: usize, timeline: &Timeline) -> Option<OrbPick
 /// Classify a game state, mode or game-mode component. Generic Bomb classes
 /// are shared by several queues and are insufficient on their own.
 pub fn classify_class(path: &str) -> GameMode {
+    if groups::SWIFT_RPC.strip_suffix(vrf_records::CLASS_NET_CACHE_SUFFIX) == Some(path) {
+        return GameMode::Swiftplay;
+    }
+    if matches!(
+        path,
+        groups::SKIRMISH_STATE
+            | "/Game/GameModes/Skirmish/SkirmishGameMode.SkirmishGameMode_C"
+            | "SkirmishGameState_C"
+            | "SkirmishGameMode_C"
+    ) {
+        return GameMode::Skirmish;
+    }
     let name = path.rsplit('.').next_back().unwrap_or_default();
     let name = name.strip_suffix("_C").unwrap_or(name);
     if !(name.ends_with("GameState")
@@ -253,6 +269,20 @@ impl Builder {
 
     fn mode(&mut self, path: &str) {
         let mode = classify_class(path);
+        // A referenced class or a similarly named component cannot establish
+        // Skirmish without the exact, live state receiver on the measured build.
+        if mode == GameMode::Skirmish
+            && (path != groups::SKIRMISH_STATE
+                || self
+                    .timeline
+                    .stream
+                    .branch
+                    .as_deref()
+                    .and_then(vrf_decode::measured_version)
+                    != Some("13.11"))
+        {
+            return;
+        }
         if mode != GameMode::Unknown {
             if self.history.mode != GameMode::Unknown && self.history.mode != mode {
                 self.conflicting_modes = true;
@@ -333,6 +363,28 @@ impl Builder {
             if row.object_net_guid.is_some() {
                 continue;
             }
+            if group == groups::SKIRMISH_STATE {
+                // A live state open is positive evidence. A contradictory
+                // declaration or reference must not silently leave it intact.
+                if (row.handle == 14
+                    || row.field_name.as_deref() == Some("GameModeClass")
+                    || row.compatible_checksum == Some(MODE_CLASS))
+                    && self.timeline.stream.actors.class_at(row) == Some(group)
+                {
+                    let package = field_guid(row)
+                        .ok()
+                        .and_then(|id| rpc::asset(rows.schema, id));
+                    self.conflicting_modes |= !crate::counters::declared(
+                        rows.schema,
+                        row,
+                        14,
+                        "GameModeClass",
+                        MODE_CLASS,
+                    ) || rows.schema.slot_count(group) != Some(130)
+                        || package != Some(SKIRMISH_PACKAGE);
+                }
+                continue;
+            }
             let Some(name) = row.field_name.as_deref() else {
                 continue;
             };
@@ -389,7 +441,7 @@ impl Builder {
                     }
                 }
             } else if vrf_decode::canonical_group(group) == groups::STATE {
-                if name == "GameModeClass" && row.compatible_checksum == Some(3_576_505_449) {
+                if name == "GameModeClass" && row.compatible_checksum == Some(MODE_CLASS) {
                     if let Some((class, _)) =
                         field_guid(row).ok().and_then(|id| rows.schema.guid(id))
                     {
@@ -419,7 +471,7 @@ impl Builder {
         for e in &mut self.history.events {
             e.round = self.timeline.round(e.time_ms);
         }
-        if self.conflicting_modes {
+        if self.conflicting_modes || (self.bomb && self.history.mode == GameMode::Skirmish) {
             self.history.mode = GameMode::Unknown;
         } else if self.bomb && self.history.mode == GameMode::Unknown {
             let players = &self.history.players;

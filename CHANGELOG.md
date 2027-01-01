@@ -18,12 +18,18 @@
   player links for combat reports and kills. Handle overlapping flash
   replacements, paired blind updates and saturated smoke hits in the
   13.11 viewer.
-- Add 17 [opt-in gameplay histories](docs/RUST_API.md#opt-in-gameplay-histories)
+- Add 28 [opt-in gameplay histories](docs/RUST_API.md#opt-in-gameplay-histories)
   for crosshairs, footsteps and jumps, vision effects, pings, zoom,
   ability casts, world interactables, Spike actions, statuses, gadgets,
-  match flow, player mechanics, spotting, buy requests, loot, voice and
-  cosmetics, and agent mechanics. Flash evidence includes Breach exit
-  hits following [upstream PR #29](https://github.com/michel-giehl/ValorantReplayParser/pull/29).
+  match flow (including explicit global 13.11 Skirmish recognition),
+  player mechanics, spotting, buy requests, loot, voice and cosmetics,
+  agent mechanics, callout regions, melee impacts and backstabs,
+  server/ping performance, runtime ability tuning and match modifiers,
+  checkpoint saved state, world clock and dilation, hold/corpse
+  interactions, physics/force modules, champion/ceremony recognition,
+  owner loadout/charge state, and random-seed diagnostics. Flash evidence
+  includes Breach exit hits following
+  [upstream PR #29](https://github.com/michel-giehl/ValorantReplayParser/pull/29).
 - Collect any of 23 event categories in one main-stream read with
   `gameplay::timeline::FullTimeline`. Keep physical-order callbacks
   available through `gameplay::stream`.

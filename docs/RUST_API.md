@@ -192,6 +192,10 @@ Spike attempts or status intervals.
 | Gadget lifetimes, agent-specific signals and world interactions | `gadgets`, `agent_mechanics`, `world::interactables` |
 | Round transitions, orb pickups and Spike actions | `match_flow`, `spike_actions` |
 | Buy requests, item custody, voice lines and cosmetics | `buy_requests`, `loot`, `voice_cosmetics` |
+| Callout regions, melee impacts/backstabs and server/ping metrics | `regions`, `melee`, `performance` |
+| Ability tuning, rule modifiers and checkpoint saved state | `rules_tuning`, `saved_state` |
+| World clock/dilation, hold/corpse interactions and force/projectile physics | `world_clock`, `interactions`, `physics_forces` |
+| Champion/ceremony recognition, owner loadout/charge state and seed diagnostics | `recognition`, `loadout_state`, `random_state` |
 
 These histories are opt-in. Coverage varies by branch and event family.
 A footstep cannot establish who heard it. A minimap update alone cannot

@@ -10,6 +10,8 @@ mod agent_mechanics;
 mod arena;
 #[path = "contract/attached.rs"]
 mod attached;
+#[path = "contract/awards_resource_seed.rs"]
+mod awards_resource_seed;
 #[path = "contract/balances.rs"]
 mod balances;
 #[path = "contract/buy_requests_loot.rs"]
@@ -52,10 +54,14 @@ mod observations;
 mod optional_histories;
 #[path = "contract/phases.rs"]
 mod phases;
+#[path = "contract/regions_melee_perf.rs"]
+mod regions_melee_perf;
 #[path = "contract/review.rs"]
 mod review;
 #[path = "contract/rewards.rs"]
 mod rewards;
+#[path = "contract/rules_saved_skirmish.rs"]
+mod rules_saved_skirmish;
 #[path = "contract/saved.rs"]
 mod saved;
 #[path = "contract/skirmish.rs"]
@@ -80,6 +86,8 @@ mod vision_effects;
 mod voice_cosmetics;
 #[path = "contract/walls.rs"]
 mod walls;
+#[path = "contract/world_use_physics.rs"]
+mod world_use_physics;
 
 use vrf_testkit::{
     Build,
