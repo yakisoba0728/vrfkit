@@ -183,7 +183,6 @@ def _reviewed(name: str) -> Counter[tuple[str, str]]:
         # Static Unreal LocalFileReplay format identifier in the version diagnostic.
         return Counter({("uuid", "8e77e8e6e614c220ed3c9846b97cdbf6975454ccb525c6fca02aa5067fc5905b"): 1})
     if name in (
-        "crates/vrf-game/src/abilities/window/declaration.rs",
         "crates/vrf-game/src/utility/abilities/window/declaration.rs",
         "crates/vrf-game/tests/contract/abilities.rs",
     ):

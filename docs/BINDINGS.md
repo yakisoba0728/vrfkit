@@ -51,6 +51,8 @@ These are functions of `vrfkit`. Names after `*` are keyword-only.
 | `validate(source, *, max_input_bytes=MAX_INPUT_BYTES)` | `dict[str, Any]` |
 | `gameplay(source, *, redact_identifiers=True, max_input_bytes=MAX_INPUT_BYTES)` | `dict[str, Any]` |
 | `gameplay_json(source, *, redact_identifiers=True, max_input_bytes=MAX_INPUT_BYTES)` | `str` |
+| `timeline(source, *, categories='all', max_input_bytes=MAX_INPUT_BYTES)` | `dict[str, Any]` |
+| `timeline_json(source, *, categories='all', max_input_bytes=MAX_INPUT_BYTES)` | `str` |
 | `stream_gameplay(source, on_event, *, max_input_bytes=MAX_INPUT_BYTES)` | `EventCounts` |
 | `to_vrfview_bytes(source, *, sample_hz=12, gzip=False, max_input_bytes=MAX_INPUT_BYTES)` | `bytes` |
 
@@ -378,7 +380,9 @@ on Node.js 18 or later. Run `npm run build`, `npm test` and `npm pack`
 in `crates/vrfkit-node` on the deployment platform. The native Node-API 8
 addon supports CommonJS and ESM, with TypeScript declarations.
 `supportedBuilds()` lists all registered branches. The async `Path` and
-`Bytes` methods accept files and byte views respectively. With the default
+`Bytes` methods accept files and byte views respectively, including
+`timelinePath(path, categories?)` and `timelineBytes(buf, categories?)`
+(`"all"` for 23 categories or `"everything"` for 34). With the default
 `{ redact: true }`, all four inspection methods return a null branch.
 Check `passed` before interpreting a validation result.
 

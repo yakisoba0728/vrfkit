@@ -119,13 +119,10 @@ class Privacy(unittest.TestCase):
                 self.assertEqual(audit.scan_file("src.rs", bad.encode()), [audit.Finding(1, "uuid", 1)])
 
     def test_ability_window_properties_are_bound_to_reviewed_declaration_paths(self):
-        paths = ("crates/vrf-game/src/abilities/window/declaration.rs",
-                 "crates/vrf-game/src/utility/abilities/window/declaration.rs")
-        source, = (audit.ROOT / name for name in paths if (audit.ROOT / name).is_file())
-        data = source.read_bytes()
-        for path in paths:
-            self.assertEqual(audit.scan_file(path, data), [])
-            self.assertEqual([item.rule for item in audit.scan_file(path, data * 2)], ["uuid", "uuid"])
+        path = "crates/vrf-game/src/utility/abilities/window/declaration.rs"
+        data = (audit.ROOT / path).read_bytes()
+        self.assertEqual(audit.scan_file(path, data), [])
+        self.assertEqual([item.rule for item in audit.scan_file(path, data * 2)], ["uuid", "uuid"])
         self.assertEqual([item.rule for item in audit.scan_file("other.rs", data)], ["uuid", "uuid"])
 
     def test_ipc_exceptions_require_the_exact_schema_at_its_own_path(self):
