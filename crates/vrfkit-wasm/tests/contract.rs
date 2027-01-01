@@ -3,6 +3,8 @@
 
 #[path = "../src/output.rs"]
 mod output;
+#[path = "../src/reports.rs"]
+mod reports;
 #[path = "../src/window.rs"]
 mod window;
 
@@ -102,7 +104,7 @@ fn plaintext_reservation_and_codec_failures_have_distinct_codes() {
 
 #[test]
 fn no_implicit_size_coercions() {
-    assert_eq!(MAX_INPUT_BYTES, 64 << 20);
+    assert_eq!(MAX_INPUT_BYTES, 256 << 20);
     assert_eq!(MAX_WINDOW_BYTES, 256 << 10);
     let max = f64::from(MAX_INPUT_BYTES);
     for size in [f64::NAN, -1., -0., 0.5, 1.1, max + 1., f64::INFINITY] {
@@ -165,10 +167,10 @@ fn random_access_and_refill_after_partial_failure() {
 fn exact_delivery_rejects_unexpected_lengths_and_partial_failures() {
     use output::write;
     use vrfkit::vrfview::browser::MAX_OUTPUT_BYTES as MAX_OUTPUT;
-    assert_eq!(MAX_OUTPUT, 32 << 20);
+    assert_eq!(MAX_OUTPUT, 48 << 20);
     let block = vec![42; 65536];
     let fill = |sink: &mut dyn Write| {
-        for _ in 0..512 {
+        for _ in 0..MAX_OUTPUT as usize / block.len() {
             sink.write_all(&block)?;
         }
         Ok(())
@@ -358,4 +360,139 @@ fn emit_browser_fixture() {
             file.write_all(&data).unwrap();
         }
     }
+}
+
+#[test]
+fn reports_are_redacted_and_use_main_stream_verdict_and_gameplay() {
+    use reports::{Report, run};
+    use vrfkit::vrfview::browser::Phase;
+    for data in [
+        fixture(false, 2),
+        fixture(true, 2),
+        Replay::default().finish(),
+    ] {
+        let size = data.len() as u32;
+        let input = || io::Cursor::new(&data);
+        let inspect = run(Report::Inspect, input(), size, |_, _, _| panic!()).unwrap();
+        let header: serde_json::Value = serde_json::from_str(&inspect).unwrap();
+        assert_eq!(header["file_size_bytes"], size);
+        assert_eq!(header["supported"], true);
+        assert_eq!(
+            header["header"]["replay_version"]["branch"],
+            Header::default().branch
+        );
+        let mut steps = Vec::new();
+        let validation = run(Report::Validate, input(), size, |phase, done, total| {
+            steps.push((phase, done, total));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(steps[0], (Phase::Evidence, 0, size));
+        assert_eq!(steps[steps.len() - 2], (Phase::Evidence, size, size));
+        assert_eq!(steps.last(), Some(&(Phase::Build, 0, 0)));
+        let report: serde_json::Value = serde_json::from_str(&validation).unwrap();
+        let native = ReplayReader::default().validate(&data).unwrap();
+        assert_eq!(report["exit_code"], native.block_verdict().exit_code());
+        assert_eq!(report["content_blocks"], native.network.content_blocks);
+        assert_eq!(
+            header["chunks"]["checkpoint"],
+            native.skipped_checkpoint_chunks
+        );
+        let gameplay = run(Report::Gameplay, input(), size, |_, _, _| Ok(())).unwrap();
+        let game = vrfkit::gameplay::read(&data).unwrap();
+        assert_eq!(gameplay, game.value.to_json(&game.summary).unwrap());
+        for json in [inspect, validation, gameplay] {
+            assert!(!json.contains("VRFKIT_PRIVATE_CANARY"));
+            assert!(!json.contains(&"f".repeat(12)));
+        }
+    }
+}
+
+#[test]
+fn inspect_is_structural_and_reports_cancel_immediately() {
+    use reports::{Report, run};
+    let mut input = Replay::from_parts(
+        &Info::default(),
+        &Header {
+            branch: "VRFKIT_PRIVATE_CANARY",
+            ..Header::default()
+        },
+    );
+    input.push_chunk(1, &[0]);
+    let data = input.finish();
+    let size = data.len() as u32;
+    let inspect = run(
+        Report::Inspect,
+        io::Cursor::new(&data),
+        size,
+        |_, _, _| panic!(),
+    )
+    .unwrap();
+    assert!(!inspect.contains("VRFKIT_PRIVATE_CANARY"));
+    let doc: serde_json::Value = serde_json::from_str(&inspect).unwrap();
+    assert_eq!(doc["supported"], false);
+    assert!(doc["header"]["replay_version"]["branch"].is_null());
+    assert_eq!(doc["chunks"]["replay_data"]["count"], 1);
+    for report in [Report::Validate, Report::Gameplay] {
+        assert_eq!(
+            run(report, io::Cursor::new(&data), size, |_, _, _| Ok(())),
+            Err(Failure::Version)
+        );
+    }
+    for report in [Report::Validate, Report::Gameplay] {
+        let source = Window::new(size.into(), |_: u32, _: &mut [u8]| -> io::Result<()> {
+            panic!()
+        })
+        .unwrap();
+        assert_eq!(
+            run(report, source, size, |_, _, _| Err(Failure::Callback)),
+            Err(Failure::Callback)
+        );
+    }
+}
+
+#[test]
+fn gameplay_withholds_non_catalog_labels_and_limits_rows_before_serializing() {
+    use vrfkit::gameplay::{self, PlayedRound};
+    let mut game = gameplay::read(&Replay::default().finish()).unwrap().value;
+    for label in ["AceCeremony_C", "VRFKIT_PRIVATE_CANARY"] {
+        game.rounds.played.push(PlayedRound {
+            ceremony: Some(label.into()),
+            ..PlayedRound::default()
+        });
+    }
+    reports::prepare_game(&mut game).unwrap();
+    assert_eq!(
+        game.rounds.played[0].ceremony.as_deref(),
+        Some("AceCeremony_C")
+    );
+    assert!(game.rounds.played[1].ceremony.is_none());
+    game.rounds.played.resize_with(257, PlayedRound::default);
+    assert_eq!(reports::prepare_game(&mut game), Err(Failure::Budget));
+}
+
+#[test]
+fn report_inspection_enforces_header_and_extent_budgets_before_reading_bodies() {
+    use reports::{Report, run};
+    let info = vrf_testkit::container::replay_info(&Info::default());
+    let mut prefix = info;
+    prefix.extend_from_slice(&0_u32.to_le_bytes());
+    prefix.extend_from_slice(&((1_u32 << 20) + 1).to_le_bytes());
+    let size = prefix.len() + (1 << 20) + 1;
+    let mut reads = 0;
+    let mut read = |offset, bytes: &mut [u8]| {
+        assert_eq!(offset, 0);
+        assert_eq!(bytes.len(), MAX_WINDOW_BYTES);
+        reads += 1;
+        bytes[..prefix.len()].copy_from_slice(&prefix);
+        Ok(())
+    };
+    for (n, code) in [(size - 1, Failure::Container), (size, Failure::Budget)] {
+        let source = Window::new(n as f64, &mut read).unwrap();
+        assert_eq!(
+            run(Report::Inspect, source, n as u32, |_, _, _| panic!()),
+            Err(code)
+        );
+    }
+    assert_eq!(reads, 2);
 }

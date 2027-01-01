@@ -4,9 +4,10 @@
 
 use crate::{
     Failure, output,
+    reports::{self, Report},
     window::{Window, convert_bounded_stream},
 };
-use js_sys::{ArrayBuffer, Function, Uint8Array, WebAssembly::Memory};
+use js_sys::{ArrayBuffer, Function, Uint8Array, WeakSet, WebAssembly::Memory};
 use std::io::{self, ErrorKind};
 use wasm_bindgen::{JsCast, prelude::*};
 
@@ -22,6 +23,9 @@ export type ReadAt = (offset: number, length: number) => Uint8Array;
 export function convert_vrf_to_vrfview_json(
     fileBytes: number, readAt: ReadAt, progress: Progress, redact?: true
 ): Uint8Array;
+export function inspect_vrf_json(fileBytes: number, readAt: ReadAt, redact?: true): string;
+export function validate_vrf_json(fileBytes: number, readAt: ReadAt, progress?: Progress, redact?: true): string;
+export function gameplay_vrf_json(fileBytes: number, readAt: ReadAt, progress?: Progress, redact?: true): string;
 "#;
 
 #[wasm_bindgen(skip_typescript)]
@@ -48,9 +52,8 @@ fn budget() -> Result<(), Failure> {
 
 fn ranges(read: &Function) -> impl FnMut(u32, &mut [u8]) -> io::Result<()> + '_ {
     let memory: Memory = wasm_bindgen::memory().unchecked_into();
-    // The import allowlist excludes WeakSet. Keep only JS handles for the
-    // two forward passes, dropped with the window before allocating output.
-    let mut seen: Vec<JsValue> = Vec::new();
+    // Reject reused backing stores across passes without pinning entire files in JS.
+    let seen = WeakSet::<ArrayBuffer>::new_typed();
     move |offset, dest| {
         budget().map_err(|_| ErrorKind::OutOfMemory)?;
         if !read.is_function() {
@@ -71,19 +74,11 @@ fn ranges(read: &Function) -> impl FnMut(u32, &mut [u8]) -> io::Result<()> + '_ 
         {
             return Err(ErrorKind::InvalidData.into());
         }
-        let handle = JsValue::from(buffer);
-        if handle == memory.buffer() || seen.contains(&handle) {
+        let handle: &JsValue = buffer.as_ref();
+        if handle == &memory.buffer() || seen.has(&buffer) {
             return Err(ErrorKind::InvalidData.into());
         }
-        // Forward traversal and checkpoint skips cannot require more
-        // than two complete sets of windows, including each short tail.
-        if seen.len()
-            >= 2 * vrfkit::browser::MAX_INPUT_BYTES as usize / vrfkit::browser::MAX_WINDOW_BYTES
-        {
-            return Err(ErrorKind::OutOfMemory.into());
-        }
-        seen.try_reserve(1).map_err(|_| ErrorKind::OutOfMemory)?;
-        seen.push(handle);
+        seen.add(&buffer);
         view.copy_to(dest);
         Ok(())
     }
@@ -94,22 +89,7 @@ fn run(size: JsValue, read: &Function, notify: &Function) -> Result<Uint8Array, 
     budget()?;
     let source = Window::new(size, ranges(read))?;
     let (bundle, size) = convert_bounded_stream(source, |phase, done, total| {
-        budget()?;
-        if !notify.is_function() {
-            return Err(Failure::Callback);
-        }
-        let value = notify
-            .call3(
-                &JsValue::UNDEFINED,
-                &phase.into(),
-                &done.into(),
-                &total.into(),
-            )
-            .map_err(|_| Failure::Callback)?;
-        if !value.is_undefined() {
-            return Err(Failure::Callback);
-        }
-        budget()
+        notify_progress(notify, phase, done, total)
     })?;
     budget()?;
     let result = Uint8Array::new_with_length(size);
@@ -124,4 +104,85 @@ fn run(size: JsValue, read: &Function, notify: &Function) -> Result<Uint8Array, 
     )?;
     budget()?;
     Ok(result)
+}
+
+fn notify_progress(notify: &Function, phase: u32, done: u32, total: u32) -> Result<(), Failure> {
+    budget()?;
+    if !notify.is_function() {
+        return Err(Failure::Callback);
+    }
+    let value = notify
+        .call3(
+            &JsValue::UNDEFINED,
+            &phase.into(),
+            &done.into(),
+            &total.into(),
+        )
+        .map_err(|_| Failure::Callback)?;
+    if !value.is_undefined() {
+        return Err(Failure::Callback);
+    }
+    budget()
+}
+
+fn report(
+    kind: Report,
+    size: JsValue,
+    read: &Function,
+    progress: &JsValue,
+    redact: JsValue,
+) -> Result<String, JsValue> {
+    let generate = || {
+        if !redact.is_undefined() && redact.as_bool() != Some(true) {
+            return Err(Failure::Privacy);
+        }
+        let size = size.as_f64().ok_or(Failure::InputSize)?;
+        budget()?;
+        let source = Window::new(size, ranges(read))?;
+        let text = reports::run(kind, source, size as u32, |phase, done, total| {
+            if progress.is_undefined() {
+                budget()
+            } else {
+                notify_progress(progress.unchecked_ref(), phase as u32, done, total)
+            }
+        })?;
+        budget()?;
+        Ok(text)
+    };
+    generate().map_err(|code| (code as u32).into())
+}
+
+#[wasm_bindgen(skip_typescript)]
+pub fn inspect_vrf_json(
+    file_bytes: JsValue,
+    read_at: &Function,
+    redact: JsValue,
+) -> Result<String, JsValue> {
+    report(
+        Report::Inspect,
+        file_bytes,
+        read_at,
+        &JsValue::UNDEFINED,
+        redact,
+    )
+}
+
+#[wasm_bindgen(skip_typescript)]
+pub fn validate_vrf_json(
+    file_bytes: JsValue,
+    read_at: &Function,
+    progress: JsValue,
+    redact: JsValue,
+) -> Result<String, JsValue> {
+    report(Report::Validate, file_bytes, read_at, &progress, redact)
+}
+
+#[wasm_bindgen(skip_typescript)]
+pub fn gameplay_vrf_json(
+    file_bytes: JsValue,
+    read_at: &Function,
+    progress: JsValue,
+    redact: JsValue,
+) -> Result<String, JsValue> {
+    report(Report::Gameplay, file_bytes, read_at, &progress, redact)
 }

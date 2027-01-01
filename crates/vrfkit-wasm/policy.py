@@ -5,10 +5,10 @@ import re
 
 MIB = 1 << 20
 LIMITS = dict(
-    inputBytes=64 * MIB, windowBytes=256 << 10, confirmBytes=48 * MIB,
-    memorySoftPages=3840, memoryMaxPages=4096, outputBytes=32 * MIB,
+    inputBytes=256 * MIB, windowBytes=256 << 10, confirmBytes=48 * MIB,
+    memorySoftPages=3840, memoryMaxPages=4096, outputBytes=48 * MIB,
     players=64, rounds=256, pendingMoves=8192, samples=384000,
-    events=65536, loadouts=16384, states=128000, gaps=4096,
+    events=131072, loadouts=16384, states=128000, gaps=4096,
 )
 
 # Wire order is part of the policy snapshot, including optional properties.

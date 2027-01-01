@@ -10,6 +10,7 @@ mod help;
 mod hooks;
 mod inspect;
 mod json;
+mod scan;
 mod validate;
 
 use std::io::{self, Write};
@@ -52,6 +53,14 @@ fn dispatch(
     match Command::parse(args)? {
         Command::Help => writeln!(out, "{}", help::usage())?,
         Command::Version => writeln!(out, "vrfkit {}", env!("CARGO_PKG_VERSION"))?,
+        Command::Scan {
+            dir,
+            recursive,
+            json,
+            redact,
+        } => {
+            protect(redact, scan::run(dir, recursive, json, redact, out))?;
+        }
         Command::Inspect { file, redact, json } => {
             protect(redact, inspect::run(Path::new(file), redact, json, out))?;
         }

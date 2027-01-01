@@ -4,7 +4,7 @@
 
 Use one fresh dedicated worker per immutable, local Blob. Reject remote
 sources, mixed selections and outer compression. Check that the byte count
-is a safe integer from 1 through 67,108,864. Obtain confirmation for inputs
+is a safe integer from 1 through 268,435,456. Obtain confirmation for inputs
 of 50,331,648 bytes or more. Give the worker a nameless Blob, never a path,
 file name, URL or user identity.
 
@@ -22,6 +22,13 @@ export type Progress = (phase: 1 | 2 | 3, done: number, total: number) => void
 export function convert_vrf_to_vrfview_json(
   fileBytes: number, readAt: ReadAt, progress: Progress, redact?: true
 ): Uint8Array
+export function inspect_vrf_json(fileBytes: number, readAt: ReadAt, redact?: true): string
+export function validate_vrf_json(
+  fileBytes: number, readAt: ReadAt, progress?: Progress, redact?: true
+): string
+export function gameplay_vrf_json(
+  fileBytes: number, readAt: ReadAt, progress?: Progress, redact?: true
+): string
 ```
 
 A worker can read the Blob synchronously with this callback.
@@ -33,23 +40,24 @@ function readAt(offset, length) {
 }
 ```
 
-- Check `abi_version() === 1`. Redaction is mandatory. Omit the fourth
+- Check `abi_version() === 1`. Redaction is mandatory. Omit the final
   argument or supply primitive `true` or `undefined`. All other values fail
   before either callback. There are no rate, checkpoint or debug options.
-- Both callbacks run synchronously. A promise is invalid. Return an exact
+- Callbacks run synchronously. A promise is invalid. Return an exact
   fresh Uint8Array over an entire fixed, unshared ArrayBuffer, starting at
   zero and disjoint from Wasm memory. Each miss requests the lesser of
   262,144 bytes and the remaining length. The reader may seek, skip
   checkpoint bodies and revisit offsets. Both passes must see identical
   bytes. Matching counters cannot prove that an arbitrary callback is stable.
-- Progress must return `undefined`. Phases 1 (evidence) and 2 (motion) each
-  start at zero and advance strictly to the input length, with that length
-  as total. Progress describes logical positions, including skipped bytes.
-  Assembly reports `(3, 0, 0)` once. Throttle UI updates on the host.
-- A successful result is a transferable independent Uint8Array spanning its
-  entire buffer. Transfer the buffer, then terminate the decoder before
-  parsing. Decode as strict UTF-8 without BOM, gzip or final newline. Adding
-  one LF must give the plain native CLI bytes at 12 Hz.
+- For conversion, progress must return `undefined`. Phases 1 (evidence)
+  and 2 (motion) each start at zero and advance strictly to the input
+  length, with that length as total. Progress describes logical positions,
+  including skipped bytes. Assembly reports `(3, 0, 0)` once. Throttle UI
+  updates on the host.
+- A successful conversion returns a transferable independent Uint8Array
+  spanning its entire buffer. Transfer the buffer, then terminate the
+  decoder before parsing. Decode as strict UTF-8 without BOM, gzip or
+  final newline. Adding one LF must give the plain native CLI bytes at 12 Hz.
 - Validate against the trusted `browser-policy.json` before installation.
   Require format `vrfview`, version 1, source `vrfkit`, projection `native`,
   redacted true, sampleHz 12 and the pinned producer version. Check all keys,
@@ -57,15 +65,39 @@ function readAt(offset, length) {
   local numbers. Map URLs are catalog tokens and must never be fetched.
   Anonymous play patterns may still be recognizable.
 
+## JSON reports
+
+The three report functions return redacted JSON strings with
+`schema_version` 1. Parse them directly with `JSON.parse`. Use the same
+size, read, redaction and numeric error rules as conversion.
+
+- `inspect_vrf_json` reads the preamble and physical chunk index. It returns
+  `file_size_bytes`, `supported`, numeric and boolean fields from
+  `replay_info` and `header`, and `chunks` counts with ReplayData bytes.
+  Only measured branches appear in `header.replay_version.branch`.
+  An unknown branch yields null and `supported: false`. No payload is decoded.
+- `validate_vrf_json` returns the main-stream block verdict, `exit_code`
+  and counters. The verdict is `passed` (0), `failed` (1) or
+  `no_content_blocks` (2). A failed verdict is a successful report.
+- `gameplay_vrf_json` returns the native redacted gameplay v1 document
+  including its final LF. Player references are local to this replay.
+  Ceremony and reward labels outside the public catalogs become null.
+  The report allows 64 players, 16,384 character bindings, 256 rounds
+  and 65,536 combined custody, death, kill observation and reward rows.
+
+Validation and gameplay each traverse the main stream once, skipping
+checkpoints. Omit progress or pass `undefined` to disable notifications.
+A supplied callback must return `undefined`. Phase 1 advances from zero
+to the input size. Phase 3 reports `(3, 0, 0)` before assembly.
+
 ## Budgets
 
 The module defines one unshared memory with a 4,096-page maximum (256 MiB).
 It stops at 3,840 pages (240 MiB) around callbacks and before success.
 Check high water on the host too. Budget separately for JS, the input Blob,
-output, prior match and UI. Wasm reuses one input window. To detect reuse
-across callbacks without additional module imports, this binding retains
-JS buffer identities for the two passes. These can keep up to 512 windows
-(128 MiB) alive in JS until the window reader drops.
+output, prior match and UI. Wasm reuses one input window.
+A JS WeakSet tracks backing stores across callbacks to reject reuse while
+allowing garbage collection of windows that the host has released.
 
 | Per traversal | Inclusive cap |
 | --- | --- |
@@ -81,8 +113,8 @@ The viewer indexes future minima every 256 raw moves, checks them and the
 pass summaries on reread, and allows at most 8,192 pending mapped moves.
 Evidence allows 64 players, 16,384 bindings, 256 rounds and 65,536 boundary
 inputs. Projection allows 384,000 samples, 4,096 mapped resets, 128,000
-states, 65,536 events and 16,384 loadouts. Count JSON before allocating
-the independent result. Enforce 33,554,432 bytes and check the exact length
+states, 131,072 events and 16,384 loadouts. Count JSON before allocating
+the independent result. Enforce 50,331,648 bytes and check the exact length
 again when writing. Never install a partial result.
 
 ## Errors
@@ -105,7 +137,7 @@ Never log or display thrown text, raw metadata or input-derived identifiers.
 | 9 | TIMING | Invalid clock or round order |
 | 10 | BUDGET | Memory, work or projection cap |
 | 11 | ORDER_LIMIT | Pending movement exceeds 8,192 |
-| 12 | OUTPUT_LIMIT | JSON exceeds 32 MiB |
+| 12 | OUTPUT_LIMIT | JSON exceeds 48 MiB |
 | 13 | PRIVACY | Invalid redaction argument |
 | 14 | CALLBACK | Progress threw or returned a value |
 | 15 | SERIALIZE | Serialization failed or the byte count changed |

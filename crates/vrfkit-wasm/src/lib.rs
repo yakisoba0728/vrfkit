@@ -3,6 +3,7 @@
 #![cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 
 mod output;
+mod reports;
 mod web;
 mod window;
 
