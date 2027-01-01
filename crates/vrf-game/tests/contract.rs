@@ -54,6 +54,8 @@ mod stream;
 mod support;
 #[path = "contract/ultimates.rs"]
 mod ultimates;
+#[path = "contract/vision_effects.rs"]
+mod vision_effects;
 #[path = "contract/walls.rs"]
 mod walls;
 
