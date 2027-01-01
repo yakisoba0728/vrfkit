@@ -56,6 +56,8 @@ mod phases;
 mod review;
 #[path = "contract/rewards.rs"]
 mod rewards;
+#[path = "contract/rules_saved_skirmish.rs"]
+mod rules_saved_skirmish;
 #[path = "contract/saved.rs"]
 mod saved;
 #[path = "contract/skirmish.rs"]
