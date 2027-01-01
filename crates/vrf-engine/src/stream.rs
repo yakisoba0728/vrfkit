@@ -15,7 +15,7 @@ use vrf_decode::wire::{
     corpus_downed_combat, corpus_masks, corpus_match_cosmetics, corpus_world_instances,
     final_combat_abilities, final_economy, final_tail, tables,
 };
-use vrf_net::{FrameError, ReplicationReader, walk_demo_frames};
+use vrf_net::{FrameError, ReplicationReader, Transform, walk_demo_frames};
 use vrf_records::{ActorRecord, FieldRecord, Registry};
 
 pub(crate) struct Completed {
@@ -93,7 +93,7 @@ pub(crate) struct Stream<'a> {
 
 impl<'a> Stream<'a> {
     pub fn new(
-        build: BuildId,
+        transform: Transform,
         flags: u32,
         options: ReadOptions,
         mode: Mode,
@@ -101,10 +101,11 @@ impl<'a> Stream<'a> {
         checkpoint: Option<&'a CheckpointMetadata>,
         field_offset: u64,
     ) -> Self {
+        let build = transform.build();
         Self {
             flags,
             registry,
-            network: ReplicationReader::from_build(build),
+            network: ReplicationReader::from_transform(transform),
             decoder: Decoder::new(build, options, mode, checkpoint, field_offset),
             tables: (mode == Mode::Tables).then(|| {
                 let scope = if checkpoint.is_some() {

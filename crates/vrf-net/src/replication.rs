@@ -89,17 +89,27 @@ impl<S: BlockSink + ?Sized> Packet<'_, S> {
 impl ReplicationReader {
     /// Refuse an unknown full branch before allocating stream state.
     pub fn new(branch: &str) -> Result<Self, Fault> {
-        Ok(Self::from_build(Transform::require(branch)?.build()))
+        Self::from_branch(branch)
+    }
+
+    /// Select the exact payload transform named in the header.
+    pub fn from_branch(branch: &str) -> Result<Self, Fault> {
+        Ok(Self::from_transform(Transform::require(branch)?))
     }
 
     #[must_use]
     pub fn from_build(build: BuildId) -> Self {
+        Self::from_transform(Transform::from_build(build))
+    }
+
+    #[must_use]
+    pub fn from_transform(transform: Transform) -> Self {
         Self {
             packets: RawPacketReader::new(),
             stream: Stream {
                 channels: Slots::default(),
                 fragments: Fragments::default(),
-                blocks: Blocks::new(Transform::from_build(build)),
+                blocks: Blocks::new(transform),
                 stats: NetStats::default(),
             },
         }

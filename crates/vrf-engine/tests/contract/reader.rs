@@ -340,3 +340,104 @@ fn each_truncated_prefix_delivers_the_same_events_from_all_portable_sources() {
         assert_eq!(collect(prefix, 2), expected, "bounded at {end}");
     }
 }
+
+// Each regional word encodes the same 32-bit actor RepLayout for GUID 5:
+// clear checksum, handle 1, seven data bits (0x55), then the zero terminator.
+// The header uses the base build's version numbers and the exact wire branch.
+fn regional_replays() -> impl Iterator<Item = (&'static str, Vec<u8>)> {
+    [
+        (
+            Build::V1302,
+            "++Ares-Core+release-china-13.02",
+            0xad89_5afbu32,
+        ),
+        (Build::V1304, "++Ares-Core+release-china-13.04", 0x7094_5500),
+        (Build::V1305, "++Ares-Core+release-china-13.05", 0x0154_13a4),
+        (Build::V1308, "++Ares-Core+release-china-13.08", 0x1641_6ce1),
+        (Build::V1309, "++Ares-Core+release-china-13.09", 0x27c2_2e10),
+        (Build::V1310, "++Ares-Core+release-china-13.10", 0xa018_e94c),
+    ]
+    .into_iter()
+    .map(|(base, branch, word)| {
+        use vrf_testkit::{BitWrite, unpack};
+        let header = Header {
+            branch,
+            ..Header::for_build(base)
+        };
+        let mut replay = Replay::from_parts(&Info::default(), &header);
+        let actor = Actor::new(base, 3, 5);
+        let mut block = vec![true, true];
+        block.sized(&unpack(&word.to_le_bytes()));
+        let open = actor.open(None, &block);
+        let main = Frame::new(1.0)
+            .schema(&declarations(MAIN, "MainValue"))
+            .bunch(open.clone())
+            .encode();
+        let saved = Frame::new(2.0).bunch(open).encode();
+        replay.data(0, 1000, &main).checkpoint(
+            0,
+            2000,
+            &declarations(SAVED, "SavedValue").encode(&saved),
+        );
+        (branch, replay.finish())
+    })
+}
+
+#[test]
+fn regional_profiles_survive_main_and_checkpoint_reads() {
+    use vrf_engine::{CheckpointEvent, Verdict};
+    for (branch, bytes) in regional_replays() {
+        let engine = reader();
+        let meta = engine.read_metadata(&bytes).unwrap();
+        assert_eq!(meta.header.replay_version.branch, branch);
+        let validation = engine.validate(&bytes).unwrap();
+        assert_eq!(validation.metadata.header.replay_version.branch, branch);
+        assert_eq!(validation.block_verdict(), Verdict::Passed, "{branch}");
+        let diag = engine.diagnose(&bytes, true).unwrap();
+        assert_eq!(diag.metadata.header.replay_version.branch, branch);
+        assert_eq!(diag.net_main.fields, 1, "{branch}");
+        assert_eq!(diag.checkpoint.field_rows, 1, "{branch}");
+
+        let mut groups = Vec::new();
+        engine
+            .read(&bytes, &mut |event: ReplayEvent<'_>| {
+                match event {
+                    ReplayEvent::Metadata(meta) => {
+                        assert_eq!(meta.header.replay_version.branch, branch)
+                    }
+                    ReplayEvent::Records(rows)
+                    | ReplayEvent::Checkpoint(CheckpointEvent::Records { records: rows, .. }) => {
+                        for row in rows.fields {
+                            assert_eq!((row.handle, row.bit_count), (1, 7));
+                            assert_eq!(row.raw_bits.as_deref(), Some([0x55].as_slice()));
+                            groups.push(row.group_path.clone());
+                        }
+                    }
+                    _ => {}
+                }
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+        assert_eq!(
+            groups.iter().map(AsRef::as_ref).collect::<Vec<&str>>(),
+            [MAIN, SAVED],
+            "{branch}"
+        );
+    }
+}
+
+#[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+#[test]
+fn indexed_checkpoints_retain_regional_profiles() {
+    let dir = vrf_testkit::TestDir::temp();
+    let path = dir.join("regional");
+    for (branch, bytes) in regional_replays() {
+        std::fs::write(&path, bytes).unwrap();
+        let mut index = vrf_engine::CheckpointReader::open(&path).unwrap();
+        assert_eq!(index.metadata().header.replay_version.branch, branch);
+        let summary = index
+            .read(0, ReadOptions::default(), |_| Ok::<_, ()>(()))
+            .unwrap();
+        assert_eq!(summary.field_rows, 1, "{branch}");
+    }
+}

@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::sync_channel;
 use std::thread;
 use vrf_container::{ChunkType, EventChunk, InflateContext, read_preamble_seek};
-use vrf_data::BuildId;
+use vrf_net::Transform;
 use vrf_records::{
     ActorRecord, CheckpointBlockRecord, CheckpointDeclaration, FieldRecord, MovementRecord,
     PartialRecord, Registry,
@@ -388,7 +388,7 @@ enum Ready {
 /// Each side can own at most one buffer. Closing either end wakes the worker.
 pub(crate) fn schedule<E>(
     job: Job<'_>,
-    build: BuildId,
+    transform: Transform,
     target: Target<'_, E>,
     progress: Progress<'_, E>,
 ) -> Result<Outcome, ReadError<E>> {
@@ -402,7 +402,7 @@ pub(crate) fn schedule<E>(
     } else if let Some(data) = job.source.slice_bytes() {
         Ahead::Slice(data)
     } else {
-        return job.walk(build, target, progress, None);
+        return job.walk(transform, target, progress, None);
     };
     let info = &job.metadata.info;
     let context = InflateContext::replay_data(info.compressed, info.encrypted);
@@ -411,7 +411,7 @@ pub(crate) fn schedule<E>(
         _ => None,
     };
     let mut snapshots =
-        samples.map(|_| SnapshotPass::new(&job.metadata, build, job.options, target.mode()));
+        samples.map(|_| SnapshotPass::new(&job.metadata, transform, job.options, target.mode()));
     let cancelled = AtomicBool::new(false);
     thread::scope(|scope| {
         let (tx, rx) = sync_channel(1);
@@ -498,7 +498,7 @@ pub(crate) fn schedule<E>(
             Ready::Frames(..) => Err(changed()),
         };
         let result = job.walk(
-            build,
+            transform,
             target,
             progress,
             Some(Prefetch {
