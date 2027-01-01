@@ -4,6 +4,8 @@
 
 #[path = "contract/abilities.rs"]
 mod abilities;
+#[path = "contract/agent_mechanics.rs"]
+mod agent_mechanics;
 #[path = "contract/arena.rs"]
 mod arena;
 #[path = "contract/attached.rs"]

@@ -73,6 +73,7 @@ mod summary;
 
 pub mod abilities;
 pub mod ability_casts;
+pub mod agent_mechanics;
 pub mod arenas;
 pub mod blinds;
 pub mod buy_requests;
