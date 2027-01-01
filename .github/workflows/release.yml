@@ -3,6 +3,13 @@ name: Release
 "on":
   push:
     tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Validate only (disable to retain a combined rehearsal bundle, never publish)
+        type: boolean
+        default: true
+        required: true
 
 permissions:
   contents: read
@@ -11,6 +18,14 @@ concurrency:
   group: release-${{ github.ref }}-${{ github.run_id }}
   cancel-in-progress: false
 
+env:
+  PYTHONUTF8: "1"
+  PYTHONDONTWRITEBYTECODE: "1"
+  CARGO_PROFILE_RELEASE_DEBUG: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_PROFILE_TEST_OPT_LEVEL: "0"
+
 jobs:
   verify:
     name: Verify tagged commit
@@ -18,18 +33,44 @@ jobs:
 
   policy:
     needs: verify
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     timeout-minutes: 8
     outputs:
-      remote_object: ${{ steps.identity.outputs.remote_object }}
+      tag: ${{ steps.identity.outputs.tag }}
+      remote_object: ${{ steps.remote.outputs.remote_object }}
       prerelease: ${{ steps.identity.outputs.prerelease }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 0
-      - name: Require a current tag on main and classify its SemVer prerelease suffix
+      - &python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Validate CI identity and normalize branch rehearsals
         id: identity
+        env:
+          PACKAGE_TAG: ${{ needs.verify.outputs.package_tag }}
+        run: |
+          python -B -S -c '
+          import os, tomllib
+          from pathlib import Path
+          from vrfkit_tools.ops.release import require_workspace_version, validate_identity, workspace_version
+          tag = os.environ["PACKAGE_TAG"]
+          prerelease = validate_identity(tag, os.environ["GITHUB_SHA"])
+          require_workspace_version(tag)
+          version = workspace_version()
+          if "+" in version or (os.environ["GITHUB_REF_TYPE"] == "tag" and tag != "v" + version):
+              raise ValueError("Use the exact workspace tag without build metadata")
+          if tomllib.loads(Path("crates/vrfkit-ffi/Cargo.toml").read_text())["package"]["version"] != version:
+              raise ValueError("Update the FFI version")
+          print("tag=v" + version)
+          print("prerelease=" + str(prerelease).lower())
+          ' >> "$GITHUB_OUTPUT"
+      - name: Require a current tag on main
+        if: github.event_name == 'push'
+        id: remote
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -42,65 +83,457 @@ jobs:
           remote=$(gh api "repos/$GH_REPO/git/ref/tags/$PACKAGE_TAG" --jq '.object.sha')
           test "$(git rev-parse --verify --end-of-options "$remote^{commit}")" = "$GITHUB_SHA"
           echo "remote_object=$remote" >> "$GITHUB_OUTPUT"
-          python3 -B -S -c '
-          import os
-          from vrfkit_tools.ops.release import require_workspace_version, validate_identity
-          tag = os.environ["PACKAGE_TAG"]
-          prerelease = validate_identity(tag, os.environ["GITHUB_SHA"])
-          require_workspace_version(tag)
-          print("prerelease=" + str(prerelease).lower())
-          ' >> "$GITHUB_OUTPUT"
-      - &assets
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: windows-release
           path: release-dist
       - name: Recheck archive contents, provenance and sidecar without rebuilding
         env:
+          PACKAGE_TAG: ${{ needs.verify.outputs.package_tag }}
           EXPECTED_SHA256: ${{ needs.verify.outputs.windows_zip_sha256 }}
         run: >-
           python3 -B -S -W error -m vrfkit_tools release verify
-          --directory release-dist --tag "$GITHUB_REF_NAME" --commit "$GITHUB_SHA"
+          --directory release-dist --tag "$PACKAGE_TAG" --commit "$GITHUB_SHA"
           --expected-sha256 "$EXPECTED_SHA256"
 
-  publish:
+  build-cli:
     needs: ["verify", "policy"]
-    if: github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-24.04
-    timeout-minutes: 8
-    environment: release
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - &linux
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            platform: linux-x64
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            platform: linux-arm64
+          - &mac
+            os: macos-15
+            target: aarch64-apple-darwin
+            platform: macos-arm64
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            platform: macos-x64
+          - &windows
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            platform: windows-x64
+    env: &native
+      TAG: ${{ needs.policy.outputs.tag }}
+      TARGET: ${{ matrix.target }}
+      PLATFORM: ${{ matrix.platform }}
+    steps:
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - *python
+      - &rust
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # 2026-12-10
+        with:
+          toolchain: "1.86.0"
+      - name: Build native CLI
+        if: runner.os != 'Windows'
+        run: cargo +1.86.0 build --locked --release --target "$TARGET" -p vrfkit --bin vrfkit
+      - name: Reuse the independently smoke-tested Windows build
+        if: runner.os == 'Windows'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-release
+          path: verified
+      - name: Smoke test and archive the CLI with documentation
+        shell: python
+        env:
+          PACKAGE_TAG: ${{ needs.verify.outputs.package_tag }}
+          EXPECTED_SHA256: ${{ needs.verify.outputs.windows_zip_sha256 }}
+        run: |
+          import os, subprocess, sys, zipfile
+          from pathlib import Path
+          sys.path.insert(0, os.getcwd())
+          from vrfkit_tools.ops.release import _write, verify_package
+          tag, target, platform = map(os.environ.get, ("TAG", "TARGET", "PLATFORM"))
+          if platform == "windows-x64":
+              source = verify_package("verified", os.environ["PACKAGE_TAG"], os.environ["GITHUB_SHA"],
+                                      expected_sha256=os.environ["EXPECTED_SHA256"])
+              with zipfile.ZipFile(source) as archive:
+                  files = {name: archive.read(name) for name in archive.namelist()}
+              binary = Path("vrfkit.exe").absolute()
+              binary.write_bytes(files["vrfkit.exe"])
+              suffix = "zip"
+          else:
+              binary = Path("target", target, "release", "vrfkit")
+              files = {name: Path(name).read_bytes() for name in ("LICENSE", "NOTICE.md")}
+              files["vrfkit"] = binary.read_bytes()
+              suffix = "tar.gz"
+          if subprocess.check_output([binary, "--version"], text=True).strip() != "vrfkit " + tag[1:]:
+              raise ValueError("Unexpected CLI version")
+          files["README.md"] = Path("README.md").read_bytes()
+          Path("dist").mkdir()
+          _write(Path("dist", f"vrfkit-{tag}-{platform}.{suffix}"), files)
+      - &checksum
+        name: Write portable checksum sidecars
+        shell: python
+        run: |
+          import hashlib
+          from pathlib import Path
+          for path in list(Path("dist").iterdir()):
+              with path.open("rb") as stream:
+                  digest = hashlib.file_digest(stream, "sha256").hexdigest()
+              path.with_name(path.name + ".sha256").write_text(
+                  f"{digest}  {path.name}\n", encoding="ascii", newline="\n")
+      - &upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ship-${{ github.job }}-${{ matrix.platform }}
+          path: dist/*
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+
+  build-ffi:
+    needs: policy
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    strategy: &bindings
+      fail-fast: false
+      matrix:
+        include:
+          - *linux
+          - *mac
+          - *windows
+    env: *native
+    steps:
+      - *checkout
+      - *python
+      - *rust
+      - shell: bash
+        run: cargo +1.86.0 build --manifest-path crates/vrfkit-ffi/Cargo.toml --release --locked --target "$TARGET"
+      - name: Check ABI and package both libraries
+        shell: python
+        run: |
+          import ctypes, os, sys
+          from pathlib import Path
+          sys.path.insert(0, os.getcwd())
+          from vrfkit_tools.ops.release import _write
+          tag, target, platform = map(os.environ.get, ("TAG", "TARGET", "PLATFORM"))
+          root = Path("crates/vrfkit-ffi")
+          output = root / "target" / target / "release"
+          if platform == "windows-x64":
+              names = ["vrfkit_ffi.dll", "vrfkit_ffi.dll.lib", "vrfkit_ffi.lib"]
+              suffix = "zip"
+          else:
+              ext = "dylib" if platform == "macos-arm64" else "so"
+              names = ["libvrfkit_ffi." + ext, "libvrfkit_ffi.a"]
+              suffix = "tar.gz"
+          if ctypes.CDLL(str((output / names[0]).resolve())).vrfkit_abi_version() != 1:
+              raise ValueError("Unexpected FFI ABI")
+          files = {name: (output / name).read_bytes() for name in names}
+          files["include/vrfkit.h"] = (root / "include/vrfkit.h").read_bytes()
+          files.update({name: Path(name).read_bytes() for name in ("LICENSE", "NOTICE.md")})
+          Path("dist").mkdir()
+          _write(Path("dist", f"vrfkit-ffi-{tag}-{platform}.{suffix}"), files)
+      - *checksum
+      - *upload
+
+  build-python-wheels:
+    needs: policy
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    strategy: *bindings
+    env: *native
+    steps:
+      - *checkout
+      - *python
+      - *rust
+      - run: python -m pip install -r dev/ci/sdk.txt
+      - if: runner.os == 'Linux'
+        run: python -m pip install ziglang==0.13.0 build==1.3.0 setuptools==80.9.0 wheel==0.48.0
+      - name: Build, audit and import the cp311-abi3 SDK wheel
+        shell: python
+        run: |
+          import os, subprocess, sys
+          from pathlib import Path
+          sys.path.insert(0, os.getcwd())
+          from dev.ci.build import remap_flags
+          crate = Path("crates/vrfkit-py")
+          flags = ["--zig", "--compatibility", "manylinux_2_28"] if sys.platform == "linux" else []
+          subprocess.run([sys.executable, "-m", "maturin", "build", "--locked", "--release",
+                          "--manifest-path", crate / "Cargo.toml", "--interpreter", sys.executable,
+                          "--out", "dist", *flags], check=True,
+                        env=dict(os.environ, CARGO_ENCODED_RUSTFLAGS="\x1f".join(remap_flags())))
+          wheel, = Path("dist").glob("*.whl")
+          subprocess.run([sys.executable, "-I", crate / "tests/audit_wheel.py", wheel], check=True)
+          subprocess.run([sys.executable, "-m", "pip", "install", "--no-index", "--no-deps", wheel], check=True)
+          subprocess.run([sys.executable, "-I", "-c", "import vrfkit._native"], check=True)
+      - name: Build the tools sdist and universal wheel once
+        if: runner.os == 'Linux'
+        run: |
+          python - <<'PY'
+          import os, tomllib
+          from pathlib import Path
+          from packaging.version import Version
+          tools = tomllib.loads(Path("pyproject.toml").read_text())["project"]["version"]
+          if Version(tools) != Version(os.environ["TAG"][1:]):
+              raise ValueError("Update the tools version")
+          PY
+          python -m build --no-isolation --outdir dist
+          python -m pip install --no-index --no-deps dist/vrfkit_tools-*.whl
+          python -I -m vrfkit_tools --help
+      - *checksum
+      - *upload
+
+  build-wasm-pkg:
+    needs: policy
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      TAG: ${{ needs.policy.outputs.tag }}
+    steps:
+      - *checkout
+      - *python
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # 2026-12-10
+        with:
+          toolchain: "1.86.0"
+          targets: wasm32-unknown-unknown
+      - run: python -B -S dev/ci/toolchain.py wasm-bindgen wasm-opt
+      - name: Build locked release wasm32, bind, optimize and verify against native output
+        run: python -B -S crates/vrfkit-wasm/build.py --out-dir "$RUNNER_TEMP/browser"
+      - name: Make only the verified staging copy public and refresh its file receipt
+        shell: python
+        run: |
+          import json, os, sys
+          from pathlib import Path
+          sys.path.insert(0, str(Path("crates/vrfkit-wasm").resolve()))
+          from build import archive, digest, document
+          folder = Path(os.environ["RUNNER_TEMP"], "browser")
+          manifest = folder / "package.json"
+          package = json.loads(manifest.read_bytes())
+          tag = os.environ["TAG"]
+          if package["name"] != "@vrfkit/browser" or "v" + package["version"] != tag or not package.pop("private"):
+              raise ValueError("Unexpected package identity")
+          document(manifest, package)
+          receipt = folder / "build.json"
+          build = json.loads(receipt.read_bytes())
+          build["files"]["package.json"] = dict(sha256=digest(manifest), bytes=manifest.stat().st_size)
+          document(receipt, build)
+          Path("dist").mkdir()
+          archive(folder, Path("dist", f"vrfkit-browser-{tag}.tgz"))
+      - run: npm publish --dry-run --ignore-scripts --tag next --access public "./dist/vrfkit-browser-$TAG.tgz"
+      - *checksum
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ship-browser
+          path: dist/*
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+
+  release:
+    needs: ["policy", "build-cli", "build-ffi", "build-python-wheels", "build-wasm-pkg"]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: ${{ github.event_name == 'push' && 'release' || 'rehearsal' }}
     permissions:
       contents: write
+    outputs:
+      sums: ${{ steps.inventory.outputs.sums }}
+    env:
+      TAG: ${{ needs.policy.outputs.tag }}
     steps:
       # No checkout or repository code runs with the publication token.
-      - *assets
-      - name: Recheck producer digest, remote ref and main ancestry after approval
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: ship-*
+          path: dist
+          merge-multiple: true
+      - name: Require exactly one of each distribution and verify every sidecar
+        id: inventory
+        working-directory: dist
         shell: bash
-        working-directory: release-dist
+        run: |
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          tag = os.environ["TAG"]
+          patterns = [f"vrfkit-{tag}-{system}-{arch}.tar.gz" for system in ("linux", "macos") for arch in ("x64", "arm64")]
+          patterns.extend([f"vrfkit-{tag}-windows-x64.zip", f"vrfkit-browser-{tag}.tgz",
+                          f"vrfkit-ffi-{tag}-linux-x64.tar.gz", f"vrfkit-ffi-{tag}-macos-arm64.tar.gz",
+                          f"vrfkit-ffi-{tag}-windows-x64.zip", "vrfkit_tools-*-py3-none-any.whl",
+                          "vrfkit_tools-*.tar.gz", "vrfkit_py-*-cp311-abi3-manylinux*x86_64.whl",
+                          "vrfkit_py-*-cp311-abi3-macosx*arm64.whl", "vrfkit_py-*-cp311-abi3-win_amd64.whl"])
+          expected = set()
+          for pattern in patterns:
+              path, = Path().glob(pattern)
+              expected.update((path, Path(path.name + ".sha256")))
+          if set(Path().iterdir()) != expected or any(p.is_symlink() or not p.is_file() or not p.stat().st_size for p in expected):
+              raise ValueError("Unexpected release contents")
+          PY
+          for file in *.sha256; do
+            sha256sum "${file%.sha256}" | cmp - "$file"
+          done
+          LC_ALL=C sort -k2 ./*.sha256 > SHA256SUMS.txt
+          sha256sum --strict --check SHA256SUMS.txt
+          digest=$(sha256sum SHA256SUMS.txt | cut -d' ' -f1)
+          echo "sums=$digest" >> "$GITHUB_OUTPUT"
+          echo "SHA256SUMS.txt SHA-256 is $digest" >> "$GITHUB_STEP_SUMMARY"
+      - if: github.event_name == 'push' || !inputs.dry_run
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-bundle
+          path: dist/*
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+      - name: Recheck remote ref and main ancestry after approval
+        if: github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v') && !inputs.dry_run
+        shell: bash
         env:
-          EXPECTED_SHA256: ${{ needs.verify.outputs.windows_zip_sha256 }}
-          TAG: ${{ needs.verify.outputs.package_tag }}
           REMOTE_OBJECT: ${{ needs.policy.outputs.remote_object }}
-          PRERELEASE: ${{ needs.policy.outputs.prerelease }}
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
           test "$TAG" = "$GITHUB_REF_NAME"
-          archive="vrfkit-$TAG-windows-x64.zip"
-          test -f "$archive"
-          test ! -L "$archive"
-          test -f "$archive.sha256"
-          test ! -L "$archive.sha256"
-          printf '%s  %s\n' "$EXPECTED_SHA256" "$archive" | cmp - "$archive.sha256"
-          sha256sum --strict --check "$archive.sha256"
-          case "$PRERELEASE" in
-            true) flags=(--prerelease) ;;
-            false) flags=() ;;
-            *) exit 1 ;;
-          esac
           status=$(gh api "repos/$GH_REPO/compare/$GITHUB_SHA...main" --jq '.status')
           [[ "$status" == ahead || "$status" == identical ]]
           remote=$(gh api "repos/$GH_REPO/git/ref/tags/$TAG" --jq '.object.sha')
           test -n "$REMOTE_OBJECT"
           test "$remote" = "$REMOTE_OBJECT"
-          gh release create "$TAG" "$archive" "$archive.sha256" --verify-tag --generate-notes --title "$TAG" "${flags[@]}"
+      - uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
+        if: github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v') && !inputs.dry_run
+        with:
+          tag_name: ${{ needs.policy.outputs.tag }}
+          prerelease: ${{ needs.policy.outputs.prerelease }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          overwrite_files: false
+          files: dist/*
+
+  check-secrets:
+    needs: release
+    if: github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v') && !inputs.dry_run
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      crates: ${{ steps.enabled.outputs.crates }}
+      pypi: ${{ steps.enabled.outputs.pypi }}
+      npm: ${{ steps.enabled.outputs.npm }}
+    steps:
+      - id: enabled
+        env:
+          CRATES: ${{ secrets.CARGO_REGISTRY_TOKEN != '' }}
+          PYPI: ${{ secrets.PYPI_API_TOKEN != '' }}
+          NPM: ${{ secrets.NPM_TOKEN != '' }}
+        run: |
+          printf '%s\n' "crates=$CRATES" "pypi=$PYPI" "npm=$NPM" >> "$GITHUB_OUTPUT"
+
+  publish-crates:
+    needs: ["release", "check-secrets"]
+    if: needs.check-secrets.outputs.crates == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    environment: release
+    steps:
+      - *checkout
+      - *python
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # 2026-12-10
+        with:
+          toolchain: "1.100.1"
+      - name: Stage exact registry dependencies outside the checkout
+        shell: bash
+        run: |
+          python -m pip install tomlkit==0.13.3
+          mkdir "$RUNNER_TEMP/registry"
+          git archive HEAD Cargo.toml Cargo.lock crates dev/vrf-testkit dev/extract_component_classes |
+            tar -x -C "$RUNNER_TEMP/registry"
+          python - <<'PY'
+          import os, shutil, tomlkit
+          from pathlib import Path
+          root = Path(os.environ["RUNNER_TEMP"], "registry")
+          manifest = root / "Cargo.toml"
+          doc = tomlkit.parse(manifest.read_text())
+          workspace = doc["workspace"]
+          version = workspace["package"]["version"]
+          for name, dep in workspace["dependencies"].items():
+              if isinstance(dep, dict) and dep.get("path", "").startswith("crates/"):
+                  dep["version"] = "=" + version
+                  for legal in ("LICENSE", "NOTICE.md"):
+                      shutil.copy(legal, root / dep["path"])
+          # Preserve the reviewed portable implementation instead of resolving upstream oozextract.
+          fork = root / "vrfkit-oozextract"
+          shutil.copytree("vendor/oozextract", fork, ignore=shutil.ignore_patterns("target", "Cargo.lock"))
+          meta = tomlkit.parse((fork / "Cargo.toml").read_text())
+          meta["package"].update(name=fork.name, repository=workspace["package"]["repository"], version=version)
+          del meta["package"]["publish"]
+          (fork / "Cargo.toml").write_text(tomlkit.dumps(meta))
+          workspace["members"].append(fork.name)
+          workspace["dependencies"]["oozextract"].update(path=fork.name, package=fork.name, version="=" + version)
+          manifest.write_text(tomlkit.dumps(doc))
+          PY
+      - name: Verify all registry packages together before the first upload
+        working-directory: ${{ runner.temp }}/registry
+        run: cargo +1.100.1 package --workspace --exclude vrf-testkit --exclude vrfkit-wasm --exclude extract-component-classes
+      - name: Publish the portable dependency and layers in dependency order
+        working-directory: ${{ runner.temp }}/registry
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        shell: bash
+        run: |
+          for crate in vrfkit-oozextract \
+            vrf-base vrf-data vrf-container vrf-records \
+            vrf-net vrf-decode \
+            vrf-engine vrf-game vrf-view vrf-export \
+            vrfkit; do
+            cargo +1.100.1 publish --locked --registry crates-io -p "$crate"
+          done
+
+  publish-pypi:
+    needs: ["release", "check-secrets"]
+    if: needs.check-secrets.outputs.pypi == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: release
+    steps:
+      - *python
+      - &bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-bundle
+          path: dist
+      - &verify-bundle
+        name: Check the release manifest and all downloaded bytes
+        working-directory: dist
+        env:
+          EXPECTED: ${{ needs.release.outputs.sums }}
+        run: |
+          printf '%s  SHA256SUMS.txt\n' "$EXPECTED" | sha256sum --strict --check -
+          sha256sum --strict --check SHA256SUMS.txt
+      - run: |
+          python -m pip install twine==7.0.0
+          python -m twine check dist/*.whl dist/vrfkit_tools-*.tar.gz
+      - env:
+          TWINE_USERNAME: __token__
+          TWINE_PASSWORD: ${{ secrets.PYPI_API_TOKEN }}
+        run: python -m twine upload --non-interactive dist/*.whl dist/vrfkit_tools-*.tar.gz
+
+  publish-npm:
+    needs: ["policy", "release", "check-secrets"]
+    if: needs.check-secrets.outputs.npm == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: release
+    steps:
+      - *bundle
+      - *verify-bundle
+      - name: Publish the same scoped archive, keeping prereleases off latest
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          DIST_TAG: ${{ needs.policy.outputs.prerelease == 'true' && 'next' || 'latest' }}
+        shell: bash
+        run: |
+          export NPM_CONFIG_USERCONFIG="$RUNNER_TEMP/npmrc"
+          printf '%s\n' "//registry.npmjs.org/:_authToken=\${NODE_AUTH_TOKEN}" > "$NPM_CONFIG_USERCONFIG"
+          npm publish --ignore-scripts --access public --tag "$DIST_TAG" "./dist/vrfkit-browser-$GITHUB_REF_NAME.tgz"
