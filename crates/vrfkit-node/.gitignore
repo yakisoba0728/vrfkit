@@ -1,0 +1,5 @@
+*.node
+*.tgz
+licenses/
+node_modules/
+target/
