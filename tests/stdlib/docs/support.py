@@ -34,6 +34,7 @@ class Checkout(TestCase):
             "crates/vrfkit-ffi/include/vrfkit.h", "crates/vrfkit-ffi/include/vrfkit_bytes.h",
             "crates/vrfkit-ffi/tests/c_smoke.c", "crates/vrfkit-ffi/tests/viewer.txt",
             "crates/vrfkit-node/NOTICE.node.md", "crates/vrf-game/src/timeline/model.rs",
+            "crates/vrf-game/src/lib.rs",
             ".github/workflows/release.yml", "packaging/homebrew/vrfkit.rb",
             "packaging/scoop/vrfkit.json", "packaging/winget/yakisoba0728.vrfkit.yaml",
             "vendor/oozextract/LICENSE", "vendor/oozextract/Cargo.toml",

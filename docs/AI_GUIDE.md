@@ -35,7 +35,7 @@ For a directory inventory, start with `vrfkit scan --redact --json`.
 For an agent client, the [local MCP setup](AGENT_SKILL.md) exposes
 read-only tools under one approved root. The server lists a startup
 snapshot. Restart it and request new slots after adding files. Use a
-[filtered timeline](RUST_API.md#opt-in-gameplay-histories) to correlate
+[filtered timeline](HISTORIES.md#fulltimeline) to correlate
 multiple event categories from one read.
 
 ## Local read
@@ -124,14 +124,14 @@ full client see [Rust subscriptions](RUST_API.md#subscribe-to-gameplay).
 
 ### Browser and C
 
-- In a [fresh dedicated worker](RUST_API.md#browser-worker), initialize
+- In a [fresh dedicated worker](BINDINGS.md#browser-worker), initialize
   the local ES module, check `abi_version() === 1` and call
   `convert_vrf_to_vrfview_json(size, readAt, progress, true)`. Supply fresh
   exact `Uint8Array` windows from an immutable Blob. Both callbacks are
   synchronous. Never send a filename, URL or raw exception to the UI.
   The input limit is 256 MiB and the viewer result limit is 48 MiB. Terminate
   the worker to cancel. Validate the result before replacing a current view.
-- For [C11 and C++17](RUST_API.md#c-abi), check `vrfkit_abi_version()`,
+- For [C11 and C++17](BINDINGS.md#c-abi), check `vrfkit_abi_version()`,
   initialize `VrfkitBuffer out = {NULL, 0};`, call
   `vrfkit_gameplay_path(path, &out)` and require `VRFKIT_STATUS_OK`.
   Read exactly `out.len` bytes. Return the original buffer to the same

@@ -65,6 +65,10 @@ if mode == "invalid":
     sys.exit()
 if sys.argv[1] == "validate":
     assert sys.argv[2:-2] == ["--redact-identifiers"]
+    if mode == "json":
+        print(json.dumps(dict(schema_version=1, verdict="failed", passed=False, exit_code=1,
+                              passed_blocks=4, total_blocks=5, content_blocks=6, detail=secret)))
+        sys.exit(1)
     code = int(mode)
     print("  Total content blocks:", 0 if code == 2 else 5)
     if code == 2:
@@ -153,6 +157,72 @@ class PlatformAndProtocol(unittest.TestCase):
                 self.assertEqual(refused.stdout, b"")
                 self.assertNotIn(b"PRIVATE", refused.stderr)
                 self.assertIn(b"POSIX", refused.stderr)
+
+
+class Validation(unittest.TestCase):
+    def test_json_and_legacy_verdicts_have_the_same_projection(self):
+        for code, verdict, label, passed, total in (
+            (0, "passed", "PASS", 5, 5),
+            (1, "failed", "FAIL", 4, 5),
+            (1, "failed", "FAIL", 5, 5),
+            (2, "no_content_blocks", "CANNOT VALIDATE", 0, 0),
+        ):
+            report = dict(verdict=verdict, total_blocks=total, passed_blocks=passed)
+            expected = dict(report, scored_blocks=total)
+            rate = (f"ORACLE PASS RATE: {passed * 20}% ({passed} / {total} blocks passed)"
+                    if total else "No content blocks found - cannot validate.")
+            text = f"  Total content blocks: {total}\r\n  {rate}\r\n  VERDICT: {label} - PRIVATE\r\n"
+            with self.subTest(verdict=verdict, passed=passed):
+                raw = b"\n  " + line(dict(report, detail="PRIVATE"))
+                self.assertEqual(mcp._validation(code, bytearray(raw)), expected)
+                full = dict(report, schema_version=1, exit_code=code, passed=code == 0, content_blocks=total)
+                self.assertEqual(mcp._validation(code, line(full)), expected)
+                self.assertEqual(mcp._validation(code, text.encode()), expected)
+                for wrong_code in (-1, (code + 1) % 3, 3):
+                    for response in (raw, text.encode()):
+                        with self.assertRaises(ValueError):
+                            mcp._validation(wrong_code, response)
+
+    def test_deleted_blocks_are_excluded_from_the_score(self):
+        report = dict(verdict="passed", content_blocks=5, total_blocks=3, passed_blocks=3)
+        expected = dict(verdict="passed", total_blocks=5, scored_blocks=3, passed_blocks=3)
+        text = (b"Total content blocks: 5\nORACLE PASS RATE: 100.000000% (3 / 3 blocks passed)\n"
+                b"VERDICT: PASS - done\n")
+        self.assertEqual(mcp._validation(0, line(report)), expected)
+        self.assertEqual(mcp._validation(0, text), expected)
+        report.update(verdict="no_content_blocks", total_blocks=0, passed_blocks=0)
+        expected.update(verdict="no_content_blocks", scored_blocks=0, passed_blocks=0)
+        text = (b"Total content blocks: 5\nNo content blocks found - cannot validate.\n"
+                b"VERDICT: CANNOT VALIDATE - done\n")
+        self.assertEqual(mcp._validation(2, line(report)), expected)
+        self.assertEqual(mcp._validation(2, text), expected)
+
+    def test_invalid_reports_are_refused_without_falling_back_to_embedded_text(self):
+        valid = dict(verdict="passed", content_blocks=5, total_blocks=4, passed_blocks=4)
+        for key in ("verdict", "total_blocks", "passed_blocks"):
+            partial = valid.copy()
+            del partial[key]
+            with self.subTest(missing=key), self.assertRaises(ValueError):
+                mcp._validation(0, line(partial))
+        for key in ("passed_blocks", "total_blocks", "content_blocks"):
+            for value in (True, None, 4.0, "4", -1, 2**64):
+                with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                    mcp._validation(0, line({**valid, key: value}))
+        for override in ({"verdict": "PRIVATE"}, {"passed_blocks": 5}, {"passed_blocks": 3},
+                         {"content_blocks": 3}, {"total_blocks": 0, "passed_blocks": 0},
+                         {"schema_version": True}, {"schema_version": 2}, {"exit_code": 1},
+                         {"exit_code": False}, {"passed": 1}, {"passed": False}):
+            with self.subTest(change=override), self.assertRaises(ValueError):
+                mcp._validation(0, line({**valid, **override}))
+        for raw in (
+            b'{"verdict":"passed","passed_blocks":1,"passed_blocks":1,"total_blocks":1}',
+            b'{"verdict":"passed","passed_blocks":1,"total_blocks":1,"extra":NaN}',
+            b'{\nTotal content blocks: 1\nORACLE PASS RATE: 100% (1 / 1 blocks passed)\nVERDICT: PASS - done\n',
+            b'[\nTotal content blocks: 1\nORACLE PASS RATE: 100% (1 / 1 blocks passed)\nVERDICT: PASS - done\n]',
+            b"[]", b"{}", b"\xff", b"VERDICT: PASS - missing counts\n",
+        ):
+            with self.assertRaises(ValueError):
+                mcp._validation(0, raw)
 
 
 class Server(unittest.TestCase):
@@ -310,6 +380,8 @@ class Server(unittest.TestCase):
             result = content(self.run_tool(VALIDATE, str(code)))
             self.assertEqual(result["verdict"], expect)
             self.assertEqual(result["passed_blocks"], (5, 4, 0)[code])
+        self.assertEqual(content(self.run_tool(VALIDATE, "json")),
+                         dict(verdict="failed", total_blocks=6, scored_blocks=5, passed_blocks=4))
         self.assertTrue(self.run_tool(VALIDATE, "error")["result"]["isError"])
 
     def test_gameplay_and_round_join(self):

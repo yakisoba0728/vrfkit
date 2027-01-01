@@ -1,6 +1,7 @@
 """Synthetic replay documents and dispatch tests. Run even with python -S."""
 from __future__ import annotations
 
+import ast
 import gzip
 import json
 import subprocess
@@ -12,10 +13,54 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from vrfkit_tools import dataframes as df
+from vrfkit_tools._frames import convert, sources
 from vrfkit_tools.core import process
 
 FIELDS = "time_ms round_number player team agent x y z yaw pitch alive hp armor weapon has_spike".split()
 TABLES = "rounds kills damage shots spike_events economy players gameplay_events".split()
+
+
+class SDKContract(unittest.TestCase):
+    """Compare independently shipped Python sources without importing the extension."""
+
+    @staticmethod
+    def definitions(path):
+        nodes = {}
+        for node in ast.parse(path.read_bytes()).body:
+            if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name):
+                nodes[node.targets[0].id] = node.value
+            elif isinstance(node, ast.FunctionDef):
+                nodes[node.name] = node
+            elif isinstance(node, ast.ClassDef):
+                for method in node.body:
+                    if isinstance(method, ast.FunctionDef):
+                        nodes[f"{node.name}.{method.name}"] = method
+        return nodes
+
+    def test_shared_helpers_and_table_conversions_match_the_sdk(self):
+        root = Path(__file__).resolve().parents[2]
+        sdk = self.definitions(root / "crates/vrfkit-py/python/vrfkit/dataframes.py")
+        tools = self.definitions(Path(df.__file__)) | self.definitions(Path(convert.__file__))
+        self.assertEqual(df.__all__, ["FrameProvenance", *ast.literal_eval(sdk["__all__"])])
+        for name in (
+            "Format", "_FORMATS", "_FLOATS", "_BOOLS", "_TEXT",
+            "_select", "_rate", "_optional", "_schema", "_converter", "_columns",
+            "MatchFrames.__getattr__", "MatchFrames.to_columns", "MatchFrames.to_pyarrow",
+            "MatchFrames.to_polars", "MatchFrames.to_pandas", "MatchFrames.to_duckdb",
+        ):
+            with self.subTest(helper=name):
+                self.assertEqual(ast.dump(tools[name]), ast.dump(sdk[name]))
+
+        # Source routing, provenance and caching differ. The positional API
+        # stays identical, with an extra keyword-only backend on tools reads.
+        for name in ("parse_ticks", "parse_events", "parse_match", "ReplayData.__init__",
+                     "ReplayData.parse_ticks", "ReplayData.parse_events", "ReplayData.parse_match"):
+            with self.subTest(signature=name):
+                args = deepcopy(tools[name].args)
+                if name.startswith("parse_") or name == "ReplayData.__init__":
+                    self.assertEqual(args.kwonlyargs.pop().arg, "backend")
+                    self.assertEqual(ast.literal_eval(args.kw_defaults.pop()), "auto")
+                self.assertEqual(ast.dump(args), ast.dump(sdk[name].args))
 
 
 def cli_program(program):
@@ -183,7 +228,9 @@ class Documents(unittest.TestCase):
         self.assertEqual(df.parse_events(doc, "damage")["taken"], [])
 
     def test_no_native_or_optional_imports_for_documents(self):
-        with tempfile.TemporaryDirectory() as tmp, patch.object(df, "import_module", side_effect=AssertionError):
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch.object(sources, "import_module", side_effect=AssertionError),
+              patch.object(convert, "import_module", side_effect=AssertionError)):
             for document in (viewer(), gameplay()):
                 raw = json.dumps(document).encode()
                 expected = df.parse_match(document)
@@ -242,7 +289,7 @@ class Adapters(unittest.TestCase):
         native.parse_ticks_columns_bytes.return_value = {"x": [10]}
         native.parse_events_columns.return_value = {"kills": {"time_ms": [100]}}
         native.parse_match_columns.return_value = {"ticks": {"player": [1]}}
-        with patch.object(df, "_native", return_value=native):
+        with patch.object(sources, "_native", return_value=native):
             self.assertEqual(df.parse_ticks(b"vrf", ["x"], 0), {"x": [10]})
             self.assertEqual(df.parse_events(Path("synthetic.vrf"), "kills"), {"time_ms": [100]})
             frames = df.parse_match(Path("synthetic.vrf"))
@@ -251,32 +298,32 @@ class Adapters(unittest.TestCase):
         native.parse_ticks_columns_bytes.assert_called_once_with(b"vrf", sample_hz=0, fields=("x",))
         native.parse_events_columns.assert_called_once_with("synthetic.vrf", kinds=("kills",))
         native.parse_match_columns.assert_called_once_with("synthetic.vrf", sample_hz=12)
-        with patch.object(df, "_cli", side_effect=AssertionError):
-            with patch.object(df, "_native", return_value=native):
+        with patch.object(sources, "_cli", side_effect=AssertionError):
+            with patch.object(sources, "_native", return_value=native):
                 self.assertEqual(df.parse_match("synthetic.vrf", backend="native"), frames)
                 self.assertEqual(df.parse_ticks(b"vrf", ["x"], backend="native"), {"x": [10]})
                 native.parse_match_columns.side_effect = ValueError("native decode failed")
                 with self.assertRaisesRegex(ValueError, "native decode failed"):
                     df.parse_match("synthetic.vrf")
-            with patch.object(df, "_native", return_value=None):
+            with patch.object(sources, "_native", return_value=None):
                 with self.assertRaisesRegex(ImportError, "vrfkit-py"):
                     df.parse_match("synthetic.vrf", backend="native")
                 with self.assertRaises(ImportError):
                     df.parse_ticks(b"vrf")
 
     def test_cli_is_bounded_shell_free_and_suppresses_private_diagnostics(self):
-        self.enterContext(patch.object(df.shutil, "which", return_value="vrfkit"))
-        self.enterContext(patch.object(df, "_native", return_value=None))
+        self.enterContext(patch.object(sources.shutil, "which", return_value="vrfkit"))
+        self.enterContext(patch.object(sources, "_native", return_value=None))
         raw = json.dumps(viewer()).encode()
         program = f"import sys; sys.stderr.write('PRIVATE'); sys.stdout.buffer.write({raw!r})"
-        with cli_program(program) as run, patch.object(df, "_MAX_DOCUMENT", len(raw)):
+        with cli_program(program) as run, patch.object(sources, "_MAX_DOCUMENT", len(raw)):
             self.assertEqual(df.parse_ticks("-file sample.vrf", ["x"], 0), df.parse_ticks(viewer(), ["x"], 0))
             self.assertEqual(run.call_args.args[0], ["vrfkit", "vrfview", "--sample-hz", "0", "--", "-file sample.vrf"])
             self.assertEqual(run.call_args.kwargs["stderr"], subprocess.PIPE)
             self.assertEqual(run.call_args.kwargs["stdin"], subprocess.DEVNULL)
             self.assertFalse(run.call_args.kwargs.get("shell"))
             # Exercise the portable reader on hosts that normally select pipes.
-            with patch.object(df, "_drain_posix", df._drain_windows):
+            with patch.object(sources, "_drain_posix", sources._drain_windows):
                 frames = df.parse_match("synthetic.vrf")
             self.assertEqual((frames.provenance.backend, frames.provenance.projection), ("cli", "vrfview"))
         with cli_program("import sys; sys.exit('PRIVATE')") as run:
@@ -287,26 +334,26 @@ class Adapters(unittest.TestCase):
 
         for stream in ("stdout", "stderr"):
             program = f"import sys, time; sys.{stream}.buffer.write(b'x' * 1025); sys.{stream}.flush(); time.sleep(10)"
-            with (self.subTest(stream=stream), cli_program(program), patch.object(df, "_CLI_TIMEOUT", 3),
-                  patch.object(df, "_MAX_DOCUMENT", 1024), patch.object(df, "_MAX_STDERR", 1024),
+            with (self.subTest(stream=stream), cli_program(program), patch.object(sources, "_CLI_TIMEOUT", 3),
+                  patch.object(sources, "_MAX_DOCUMENT", 1024), patch.object(sources, "_MAX_STDERR", 1024),
                   self.assertRaisesRegex(ValueError, "size limit")):
                 df.parse_match("synthetic.vrf")
         for close in ("", "os.close(1); os.close(2); "):
             with self.subTest(closed=bool(close)), cli_program(f"import os, time; {close}time.sleep(10)"):
-                with patch.object(df, "_CLI_TIMEOUT", 0.25), self.assertRaisesRegex(ValueError, "timed out") as err:
+                with patch.object(sources, "_CLI_TIMEOUT", 0.25), self.assertRaisesRegex(ValueError, "timed out") as err:
                     df.parse_match("PRIVATE/missing.vrf")
                 self.assertNotIn("PRIVATE", str(err.exception))
                 self.assertIsNone(err.exception.__context__)
 
     def test_cli_sparse_gameplay_only_for_missing_viewer_evidence(self):
-        self.enterContext(patch.object(df, "_native", side_effect=AssertionError))
-        self.enterContext(patch.object(df.shutil, "which", return_value="vrfkit"))
+        self.enterContext(patch.object(sources, "_native", side_effect=AssertionError))
+        self.enterContext(patch.object(sources.shutil, "which", return_value="vrfkit"))
         document = dict(gameplay(), rounds=[], custody=[])
         sparse = subprocess.CompletedProcess([], 0, stdout=json.dumps(document).encode(), stderr=b"")
         for message in (b"error: no players with verified roster identities\r\n",
                         b"error: no finite movement for unambiguous player bodies\n"):
             absent = subprocess.CompletedProcess([], 1, stdout=b"", stderr=message)
-            with self.subTest(message=message), patch.object(df, "_run_cli", side_effect=[absent, sparse]) as run:
+            with self.subTest(message=message), patch.object(sources, "_run_cli", side_effect=[absent, sparse]) as run:
                 result = df.parse_match("synthetic.vrf", backend="cli")
                 self.assertEqual(result.kills["victim"], [2])
                 self.assertEqual(result.rounds["start_ms"], [])
@@ -317,17 +364,17 @@ class Adapters(unittest.TestCase):
                 self.assertIn("unplayed_spike_events", result.provenance.omitted_evidence)
                 self.assertEqual(run.call_args.args[0], ["vrfkit", "gameplay", "--json", "--", "synthetic.vrf"])
                 self.assertEqual(run.call_args.args[1], run.call_args_list[0].args[1])
-        with patch.object(df, "_run_cli", return_value=absent) as run, self.assertRaises(ValueError):
+        with patch.object(sources, "_run_cli", return_value=absent) as run, self.assertRaises(ValueError):
             df.parse_events("synthetic.vrf", "kills", backend="cli")
         self.assertEqual(run.call_count, 2)
-        with patch.object(df, "_run_cli", side_effect=[absent, sparse] * 3):
+        with patch.object(sources, "_run_cli", side_effect=[absent, sparse] * 3):
             bound = df.ReplayData("synthetic.vrf", backend="cli")
             self.assertEqual(bound.parse_ticks("x"), {"x": []})
             self.assertEqual(bound.parse_events(["kills"]).provenance.backend, "cli")
             self.assertEqual(bound.parse_match().provenance.backend, "cli")
         with self.assertRaisesRegex(ValueError, "path"):
             df.parse_match(b"vrf", backend="cli")
-        with patch.object(df.shutil, "which", return_value=None), self.assertRaisesRegex(ImportError, "CLI backend"):
+        with patch.object(sources.shutil, "which", return_value=None), self.assertRaisesRegex(ImportError, "CLI backend"):
             df.parse_match("synthetic.vrf", backend="cli")
 
     def test_path_protocol_exception_does_not_leak(self):
@@ -343,7 +390,7 @@ class Adapters(unittest.TestCase):
     def test_optional_dependencies_are_lazy(self):
         frames = df.parse_match(viewer())
         for name in ("pandas", "pyarrow", "polars", "duckdb"):
-            with patch.object(df, "import_module", side_effect=ModuleNotFoundError(name=name)) as load:
+            with patch.object(convert, "import_module", side_effect=ModuleNotFoundError(name=name)) as load:
                 with self.assertRaisesRegex(ImportError, name):
                     getattr(frames, "to_" + name)()
                 load.assert_called_once_with(name)

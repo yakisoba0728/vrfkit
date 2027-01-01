@@ -14,7 +14,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from dev.ci import bindings
-from vrfkit_tools.ops import audit, smoke
+from vrfkit_tools.ops import _audit_sources, audit, smoke
 
 FORBID = "#![forbid(unsafe_code)]\n"
 FFI_LINTS = "#![deny(unsafe_op_in_unsafe_fn)]\n#![deny(clippy::undocumented_unsafe_blocks)]\n"
@@ -113,10 +113,20 @@ class Privacy(unittest.TestCase):
     def test_schema_property_exceptions_bind_the_name_and_guid(self):
         schema = "Field_3_" + "a" * 32
         key = hashlib.sha256(schema.encode()).hexdigest()
-        with patch.object(audit, "_PROPERTIES", {key}):
+        with patch.object(_audit_sources, "_PROPERTIES", {key}):
             self.assertFalse(audit.scan_file("src.rs", schema.encode()))
             for bad in (schema[8:], schema.replace("3", "4"), schema[:-1] + "b", "More" + schema):
                 self.assertEqual(audit.scan_file("src.rs", bad.encode()), [audit.Finding(1, "uuid", 1)])
+
+    def test_ability_window_properties_are_bound_to_reviewed_declaration_paths(self):
+        paths = ("crates/vrf-game/src/abilities/window/declaration.rs",
+                 "crates/vrf-game/src/utility/abilities/window/declaration.rs")
+        source, = (audit.ROOT / name for name in paths if (audit.ROOT / name).is_file())
+        data = source.read_bytes()
+        for path in paths:
+            self.assertEqual(audit.scan_file(path, data), [])
+            self.assertEqual([item.rule for item in audit.scan_file(path, data * 2)], ["uuid", "uuid"])
+        self.assertEqual([item.rule for item in audit.scan_file("other.rs", data)], ["uuid", "uuid"])
 
     def test_ipc_exceptions_require_the_exact_schema_at_its_own_path(self):
         folder = "crates/vrf-export/src/ipc/"
@@ -145,7 +155,7 @@ class Privacy(unittest.TestCase):
                 data = (audit.ROOT / name).read_bytes()
                 self.assertEqual(audit.scan_file(name, data), [])
                 self.assertEqual([i.rule for i in audit.scan_file("other.rs", data)], [rule] * count)
-                _, offset, value = next(audit._hits(data.decode()))
+                _, offset, value = next(_audit_sources._hits(data.decode()))
                 line = data[:offset].count(b"\n") + 1
                 literal = value.encode()
                 replacement = b"f" if literal[:1] != b"f" else b"e"
@@ -205,8 +215,9 @@ class Privacy(unittest.TestCase):
                 load.assert_called_once_with("vrfkit_tools.cli.bridge")
                 module.sync_shims.assert_called_with(write=write)
         module.sync_shims.return_value = False
-        with patch.object(audit, "import_module", return_value=module):
+        with patch.object(audit, "import_module", return_value=module), redirect_stderr(io.StringIO()) as errors:
             self.assertEqual(args.func(args), 1)
+        self.assertIn("Package changed during adapter generation.", errors.getvalue())
         with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as conflict:
             parser.parse_args(["audit", "shims", "--check", "--write"])
         self.assertEqual(conflict.exception.code, 2)
