@@ -74,4 +74,7 @@ void vrfkit_buffer_free(VrfkitBuffer buf);
 }
 #endif
 
+/* Additive ABI 1 extension. Distribute both headers together. */
+#include "vrfkit_bytes.h"
+
 #endif /* VRFKIT_H */
