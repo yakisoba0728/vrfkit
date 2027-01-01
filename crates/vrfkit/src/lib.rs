@@ -83,6 +83,8 @@ mod report;
 pub use cli::run_cli;
 
 #[cfg(all(feature = "export", not(target_arch = "wasm32")))]
+pub mod analytics_export;
+#[cfg(all(feature = "export", not(target_arch = "wasm32")))]
 pub mod native;
 #[cfg(all(feature = "export", not(target_arch = "wasm32")))]
 pub use native::{ExportReceipt, ExportRequest};
