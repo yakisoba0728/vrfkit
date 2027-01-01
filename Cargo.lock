@@ -225,7 +225,6 @@ version = "0.10.0"
 dependencies = [
  "cityhasher",
  "oozextract",
- "vrf-base",
  "vrf-testkit",
 ]
 
@@ -761,7 +760,6 @@ dependencies = [
  "thiserror",
  "vrf-base",
  "vrf-container",
- "vrf-engine",
  "vrf-net",
  "vrf-records",
  "vrf-testkit",

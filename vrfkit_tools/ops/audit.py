@@ -203,8 +203,6 @@ def _reviewed_lines(name: str, data: bytes, text: str) -> set[tuple[str, int]]:
 def _reviewed(name: str) -> Counter[tuple[str, str]]:
     # A single reviewed occurrence cannot excuse another occurrence, another
     # file, or a modified value. Keep local policy paths out of this source.
-    if name == "AGENTS.md":
-        return Counter({("private-path", "41a23f767b18d42f0816a2690d4ee3221b4a7161a4d2bbc2b496f968edd1d536"): 1})
     if name == "vendor/oozextract/src/decoder/huffman.rs":
         return Counter({("binary-dump", "1abc5f3b28bb71105bed682f0421d8f677c74576cf7ad2fcb2ac4f4b64253280"): 1})
     if name == "crates/vrf-container/src/error.rs":
