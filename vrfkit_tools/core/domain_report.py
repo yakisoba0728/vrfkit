@@ -85,25 +85,6 @@ def package_hashes(root: PathArg = PACKAGE) -> dict[str, str]:
     return dict(sorted(hashes.items()))
 
 
-def artifact_hashes(
-    stage: PathArg, script: PathArg, streams: Iterable[str], *reports: str, sources_key: str = "tools_sha256"
-) -> dict:
-    outputs = [f"{report}/receipt.json" for report in reports] + [name + ".ndjson" for name in streams]
-    hashes = report_hashes(stage, source_files(script), outputs=outputs)
-    return {"artifacts_sha256": hashes["output_sha256"], sources_key: hashes["source_sha256"]}
-
-
-def stream_hashes(stage: PathArg, script: PathArg, *streams: str, **aliases: str) -> dict:
-    hashes = report_hashes(stage, source_files(script), outputs=(name + ".ndjson" for name in streams))
-    sources = hashes["source_sha256"]
-    result = {"source_sha256": sources}
-    for name in streams:
-        result[name + "_sha256"] = hashes["output_sha256"][name + ".ndjson"]
-    for key, name in aliases.items():
-        result[key + "_sha256"] = sources[name]
-    return result
-
-
 def closed_counts(counts: Mapping[str, int], names: Iterable[str]) -> dict[str, int]:
     result = {key: counts.get(key, 0) for key in names}
     require(counts.keys() <= result.keys(), "undeclared counter")

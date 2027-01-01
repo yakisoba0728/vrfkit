@@ -9,12 +9,12 @@ import unittest
 from tests.support.combat import GROUPS, REGISTRY, alarm, combat_export, damage
 from tests.support.evidence import actor, delta, export, field, packed, ref
 from tests.support.isolated import typed
-from tests.support.match import CACHE, GAME, PAWN, STATE, basic_export, declarations, observed
+from tests.support.match import CACHE, GAME, PAWN, STATE, basic_export, observed
 from vrfkit_tools.extract import write_view
 from vrfkit_tools.extract.combat import Combat
 from vrfkit_tools.extract.combat_evidence import build
 from vrfkit_tools.parquet import Export, life_stream
-from vrfkit_tools.parquet.combat_reports import GROUP, History, Patch, Write, apply
+from vrfkit_tools.parquet.combat_reports import GROUP, Patch, Write, apply
 from vrfkit_tools.parquet.roster import OWNER, Roster
 
 

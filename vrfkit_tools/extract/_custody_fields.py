@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from ..parquet import gun_requests as requests
-from ..parquet.equippable_table import FIREARM_CLASSES
 from ..parquet.input_actions import CONTROLLER, Inputs
 from ..parquet.inventory_slots import BUILDS, INVENTORY, LEGACY, SHIFTED, SINGLE, actor_ref, row_reference, slot_value
 from ..parquet.parameters import CACHE, parameters, ref, small, transform

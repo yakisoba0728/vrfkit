@@ -305,9 +305,9 @@ _ALLOWED = {
     "vrf-net": _LOW, "vrf-decode": _LOW, "vrf-engine": _L0 | _L1,
     "vrf-game": _LOW | {"vrf-decode", "vrf-engine"},
     "vrf-view": _LOW | {"vrf-decode", "vrf-engine", "vrf-game"},
-    "vrf-export": {"vrf-base", "vrf-container", "vrf-records", "vrf-net", "vrf-engine"},
+    "vrf-export": {"vrf-base", "vrf-container", "vrf-records", "vrf-net"},
     "vrfkit": _L0 | _L1 | {"vrf-engine", "vrf-game", "vrf-view", "vrf-export"},
-    "vrf-testkit": set(), "extract-component-classes": {"oozextract", "vrf-base"},
+    "vrf-testkit": set(), "extract-component-classes": {"oozextract"},
     "vrfkit-wasm": {"vrfkit"}, "vrfkit-ffi": {"vrfkit"}, "vrfkit-py": {"vrfkit"},
     "vrfkit-node": {"vrfkit", "vrf-container"},
 }
@@ -612,12 +612,38 @@ def audit_licenses(root: os.PathLike[str] | str = ROOT) -> None:
         _check_native_notice(checkout, target, locked, notice)
 
 
+def check_shims(*, root=None) -> bool:
+    """Verify the generated adapters, optionally under a separate root."""
+    from ..wire import InputError
+
+    bridge = import_module("vrfkit_tools.cli.bridge")
+    options = {} if root is None else {"root": root}
+    if not bridge.sync_shims(write=False, **options):
+        raise InputError("Bridge adapters are stale. Run audit shims --write")
+    return True
+
+
+def _run_shims(args: argparse.Namespace) -> int:
+    from ..wire import InputError
+
+    try:
+        if args.write:
+            if not import_module("vrfkit_tools.cli.bridge").sync_shims(write=True):
+                raise InputError("Package changed during adapter generation.")
+        else:
+            check_shims()
+    except InputError as exc:
+        print(f"Shim audit failed. {exc}", file=sys.stderr)
+        return 1
+    except (ImportError, OSError, ValueError):
+        print("Shim audit incomplete. Check the adapter and package directories.", file=sys.stderr)
+        return 1
+    return 0
+
+
 def _dispatch(args: argparse.Namespace) -> int:
     try:
         task = args.audit_command
-        if task == "shims":
-            bridge = import_module("vrfkit_tools.cli.bridge")
-            return 0 if bridge.sync_shims(write=args.write) else 1
         if task == "graph":
             audit_graph()
         elif task == "licenses":
@@ -637,7 +663,7 @@ def _dispatch(args: argparse.Namespace) -> int:
     return 0
 
 
-def register(subparsers: argparse._SubParsersAction) -> None:
+def _commands(subparsers: argparse._SubParsersAction) -> argparse._SubParsersAction:
     # The dispatcher can register the bridge before this module. Share its audit
     # parser, including the shims handler, in either registration order.
     parser = subparsers.choices.get("audit") or subparsers.add_parser(
@@ -647,13 +673,23 @@ def register(subparsers: argparse._SubParsersAction) -> None:
                      if isinstance(action, argparse._SubParsersAction)), None)
     if commands is None:
         commands = parser.add_subparsers(dest="audit_command", required=True)
-    for command in ("ascii", "privacy", "graph", "licenses"):
-        if command not in commands.choices:
-            commands.add_parser(command).set_defaults(audit_command=command, func=_dispatch)
+    return commands
+
+
+def register_shims(subparsers: argparse._SubParsersAction) -> None:
+    commands = _commands(subparsers)
     if "shims" in commands.choices:
         return
     shims = commands.add_parser("shims", help="verify or regenerate the 24 bridge adapters")
-    shims.set_defaults(audit_command="shims", func=_dispatch)
+    shims.set_defaults(audit_command="shims", func=_run_shims)
     mode = shims.add_mutually_exclusive_group(required=True)
     mode.add_argument("--check", action="store_true")
     mode.add_argument("--write", action="store_true")
+
+
+def register(subparsers: argparse._SubParsersAction) -> None:
+    commands = _commands(subparsers)
+    for command in ("ascii", "privacy", "graph", "licenses"):
+        if command not in commands.choices:
+            commands.add_parser(command).set_defaults(audit_command=command, func=_dispatch)
+    register_shims(subparsers)

@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 import pyarrow.parquet as pq
 
-from tests.support.effects import (ACTIVATE, BASE, BOT, CLOUD, SCREEN, STOP, actor, field, opening, phase_export, screen,
+from tests.support.effects import (ACTIVATE, BOT, SCREEN, STOP, actor, field, opening, phase_export, screen,
                                    stopped, toggle)
 from tests.support.evidence import packed
 from tests.support.isolated import typed

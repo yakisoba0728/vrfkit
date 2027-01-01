@@ -1,7 +1,6 @@
 """Generate and verify the 24 private adapters consumed by vrfview."""
 from __future__ import annotations
 
-import argparse
 import hashlib
 import importlib
 import inspect
@@ -11,8 +10,9 @@ import stat
 import sys
 import tempfile
 
-from ..parquet._io import InputError, arrow_errors
 from ..extract._views import BRIDGE_VIEWS, DIRECTORIES, OPTIONS
+from ..ops.audit import check_shims as check_shims, register_shims as register
+from ..parquet._io import InputError, arrow_errors
 
 # Strings are signatures in generated source. All adapter options are keyword only.
 _PRODUCERS = {
@@ -238,12 +238,6 @@ def sync_shims(*, write: bool = False, root=None) -> bool:
     return contents == _contents(base / "vrfkit_tools")
 
 
-def check_shims(*, root=None) -> bool:
-    if not sync_shims(root=root):
-        raise InputError("bridge adapters are stale. Run audit shims --write")
-    return True
-
-
 def build_typed(name, root, **options):
     stem = name if name in _PRODUCERS else "extract_" + name
     if stem not in _PRODUCERS:
@@ -251,27 +245,6 @@ def build_typed(name, root, **options):
     module = importlib.import_module(f"vrfkit_tools.extract.{name}")
     with arrow_errors():
         return module.build(Path(root), **options)
-
-
-def _run_shims(args) -> int:
-    try:
-        return 0 if sync_shims(write=args.write) else 1
-    except (OSError, ValueError):
-        return 1
-
-
-def register(subparsers):
-    audit = subparsers.choices.get("audit") or subparsers.add_parser("audit")
-    children = next((a for a in audit._actions if isinstance(a, argparse._SubParsersAction)), None)
-    if children is None:
-        children = audit.add_subparsers(required=True)
-    if "shims" in children.choices:
-        return
-    parser = children.add_parser("shims", help="Check or regenerate vrfview adapters")
-    mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--check", action="store_true")
-    mode.add_argument("--write", action="store_true")
-    parser.set_defaults(func=_run_shims, handler=_run_shims, run=_run_shims)
 
 
 def bridge_main(name: str, *, verify, sources, argv=None) -> int:

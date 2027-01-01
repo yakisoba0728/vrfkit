@@ -3,6 +3,8 @@
 Input is a mapping with players (id, team), rounds (round_number, live_start_ms,
 live_end_ms, attacker_team) and events (kind, time_ms, round, actor, target).
 Round-local events and typed arrays such as shots, kills and movement also work.
+Rounds retain physical order. A missing round number stays null. Unnumbered
+events need a unique round window, including its opening and excluding its end.
 Clocks are absolute replay milliseconds. Coordinates and distances are cm.
 IDs are opaque local integers or strings. Only one-based roster aliases, numeric
 measurements and closed categories leave this module. Never serialize input rows.
@@ -197,12 +199,14 @@ class _Event:
 
 @dataclass(slots=True, repr=False)
 class _Round:
-    number: int
+    number: int | None
     meta: Mapping
     teams: dict
     attack: object
     start: int
     end: int | None
+    opened: int
+    closed: int
     events: list = field(default_factory=list)
     by: dict = field(default_factory=lambda: defaultdict(list))
     stops: dict = field(default_factory=dict)
@@ -338,6 +342,48 @@ class _Match:
     geometry: Mapping | None
 
 
+def _round_inputs(doc):
+    # Physical ordinals own local rows. Only declarations can name a round
+    # from outside it, even when a declared number equals another ordinal.
+    metadata, declared, pending = {}, {}, []
+
+    def add(meta, number):
+        ordinal = _clock(_first(meta, "round_ordinal", default=len(metadata)))
+        if ordinal is None or ordinal in metadata:
+            raise ValueError("invalid or duplicate round")
+        if number is not None:
+            if _clock(number) is None or number in declared:
+                raise ValueError("invalid or duplicate round")
+            declared[number] = ordinal
+        metadata[ordinal] = number, meta
+        return ordinal
+
+    for meta in _rows(doc.get("rounds")):
+        ordinal = add(meta, _first(meta, "round_number", "round", "number"))
+        pending.extend((ordinal, None, k, row) for k, row in _raw(meta))
+        if _clock(meta.get("plant_ms")) is not None:
+            plant = {"time_ms": meta["plant_ms"], "site": meta.get("plant_site")}
+            pending.append((ordinal, None, "plant", plant))
+    for k, row in _raw(doc):
+        number = _first(row, "round_number", "round")
+        if number is not None and _clock(number) is None:
+            raise ValueError("invalid round")
+        if k != "round":
+            pending.append((None, number, k, row))
+        elif number in declared:
+            ordinal = declared[number]
+            if _clock(_first(row, "round_ordinal", default=ordinal)) != ordinal:
+                raise ValueError("invalid or duplicate round")
+            metadata[ordinal] = number, {**metadata[ordinal][1], **row}
+        else:
+            add(row, number)
+    if not metadata and pending:
+        # Bare event streams can declare rounds through their own references.
+        for number in sorted({n for _, n, _, _ in pending if n is not None}) or [None]:
+            add({}, number)
+    return metadata, declared, pending
+
+
 def _match(data):
     if isinstance(data, _Match):
         return data
@@ -359,29 +405,9 @@ def _match(data):
 
     for p in _rows(doc.get("players")):
         player(_first(p, "id", "slot", "actor_net_guid", "player_state_net_guid", "player_id"), p.get("team"))
-    metadata = {}
-    pending = []
-    for i, meta in enumerate(_rows(doc.get("rounds"))):
-        n = _clock(_first(meta, "round_number", "round", "number", default=i))
-        if n is None or n in metadata:
-            raise ValueError("invalid or duplicate round")
-        metadata[n] = meta
-        pending.extend((n, k, row) for k, row in _raw(meta))
-        if _clock(meta.get("plant_ms")) is not None:
-            pending.append((n, "plant", {"time_ms": meta["plant_ms"], "site": meta.get("plant_site")}))
-    for k, row in _raw(doc):
-        n = _first(row, "round_number", "round")
-        if n is not None and _clock(n) is None:
-            raise ValueError("invalid round")
-        if k == "round":
-            n = n if n is not None else len(metadata)
-            metadata[n] = {**metadata.get(n, {}), **row}
-        else:
-            pending.append((n, k, row))
-    if not metadata:
-        metadata = {n if n is not None else 0: {} for n, _, _ in pending}
+    metadata, declared, pending = _round_inputs(doc)
     rounds, windows = {}, []
-    for n, meta in sorted(metadata.items()):
+    for ordinal, (number, meta) in sorted(metadata.items()):
         start = _clock(_first(meta, "live_start_ms", "buy_end_ms", "live", "start_ms", "start", default=0))
         end = _clock(_first(meta, "live_end_ms", "post_round_ms", "post", "end_ms", "end"))
         if start is None or end is not None and end < start:
@@ -389,29 +415,35 @@ def _match(data):
         attack = _id(
             _first(meta, "attacker_team", "attack", "attacking_team", default=doc.get("attacker_team"))
         )
-        rounds[n] = _Round(n, meta, teams, attack, start, end)
-        opened = _clock(_first(meta, "open_ms", "start", "start_ms", default=start))
-        windows.append((opened, _clock(_first(meta, "next_open_ms", "end")), n))
-    for n, k, row in pending:
+        opened = _first(meta, "open_ms", "start", "start_ms")
+        closed = _first(meta, "next_open_ms", "end", default=_MAX_MS + 1)
+        if (
+            opened is not None and _clock(opened) is None
+            or type(closed) is not int
+            or not (opened or 0) < closed <= _MAX_MS + 1
+        ):
+            raise ValueError("invalid round window")
+        rounds[ordinal] = _Round(number, meta, teams, attack, start, end, opened or 0, closed)
+        # Synthetic rows can give only a live clock. Keep pre-live purchases
+        # for a single round or when their owner is explicit.
+        lower = start if opened is None and len(metadata) > 1 else opened or 0
+        windows.append((lower, closed, ordinal))
+    for ordinal, number, k, row in pending:
         t = _clock(_first(row, "time_ms", "t", "start_ms", "timestamp_ms", "death_ms"))
         if t is None:
             continue
-        if n is None:
-            if len(rounds) == 1:
-                n = next(iter(rounds))
-            else:
-                candidates = [
-                    i for lo, hi, i in windows if lo is not None and lo <= t and (hi is None or t < hi)
-                ]
-                if not candidates:
-                    continue
-                n = candidates[-1]
-        if n not in rounds or (
-            _clock(rounds[n].meta.get("next_open_ms")) is not None and t >= rounds[n].meta["next_open_ms"]
-        ):
+        if number is not None:
+            ordinal = declared.get(number)
+        elif ordinal is None:
+            candidates = [i for lo, hi, i in windows if lo <= t < hi]
+            if len(candidates) != 1:
+                continue
+            ordinal = candidates[0]
+        current = rounds.get(ordinal)
+        if current is None or not current.opened <= t < current.closed:
             continue
         if k == "track_sample":
-            rounds[n].events.append(_Event(t, "movementtick", player(row["p"]), None, row))
+            current.events.append(_Event(t, "movementtick", player(row["p"]), None, row))
             continue
         a = player(
             _first(
@@ -445,7 +477,7 @@ def _match(data):
             else:
                 a = player(row.get("to")) or a
             b = None
-        rounds[n].events.append(_Event(t, k, a, b, row))
+        current.events.append(_Event(t, k, a, b, row))
     pending.clear()
     for r in rounds.values():
         r.index()
@@ -1605,6 +1637,7 @@ def _custody(r, following):
         or following.meta.get("side_switch")
         or r.attack is None
         or r.attack != following.attack
+        or r.number is None
         or following.number != r.number + 1
     ):
         return upgrades, saves
@@ -1635,7 +1668,8 @@ def analyze_economy_impact(match_data) -> dict:
 
     Net paid credits use distinct Purchase.item_instance, beneficiary and
     delivered or equipment evidence before live start. Use generation and
-    carry_over on the next buy for a rifle save. A pre-kill objective lock
+    carry_over on the next buy for a rifle save. Both rounds must have
+    consecutive declared numbers. A pre-kill objective lock
     requires no_alternative plus an all-defuser lower bound strictly greater
     than the remaining upper bound. Open kills carry no inferred win value.
     """
