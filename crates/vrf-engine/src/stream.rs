@@ -12,8 +12,8 @@ use crate::{
 use vrf_data::{BuildId, Catalog, Scope};
 use vrf_decode::OverlayErrorReport;
 use vrf_decode::wire::{
-    corpus_downed_combat, corpus_masks, corpus_match_cosmetics, corpus_world_instances,
-    final_combat_abilities, final_economy, final_tail, tables,
+    corpus_1311_expansion, corpus_downed_combat, corpus_masks, corpus_match_cosmetics,
+    corpus_world_instances, final_combat_abilities, final_economy, final_tail, tables,
 };
 use vrf_net::{FrameError, ReplicationReader, Transform, walk_demo_frames};
 use vrf_records::{ActorRecord, FieldRecord, Registry};
@@ -42,6 +42,7 @@ struct TableProjectors {
     economy: final_economy::Projector,
     combat_abilities: final_combat_abilities::Projector,
     world_instances: corpus_world_instances::Projector,
+    expansion: corpus_1311_expansion::Projector,
     catalog: Catalog,
 }
 
@@ -52,6 +53,7 @@ impl TableProjectors {
             economy: final_economy::Projector::new(build, scope),
             combat_abilities: final_combat_abilities::Projector::new(build, scope),
             world_instances: corpus_world_instances::Projector::new(build, scope),
+            expansion: corpus_1311_expansion::Projector::new(build, scope),
             catalog: Catalog::new(build, scope),
         }
     }
@@ -75,6 +77,7 @@ impl TableProjectors {
         self.world_instances.packet(schema, actors, fields);
         corpus_match_cosmetics::project(self.catalog, registry, fields);
         corpus_downed_combat::project(self.catalog, schema, fields);
+        self.expansion.packet(schema, actors, fields);
     }
 }
 
