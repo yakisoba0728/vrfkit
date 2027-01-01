@@ -44,6 +44,8 @@ mod review;
 mod rewards;
 #[path = "contract/saved.rs"]
 mod saved;
+#[path = "contract/spike_actions.rs"]
+mod spike_actions;
 #[path = "contract/stream.rs"]
 mod stream;
 #[path = "contract/support.rs"]

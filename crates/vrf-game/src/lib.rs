@@ -87,6 +87,7 @@ pub mod records;
 pub mod review;
 pub mod scores;
 pub mod spike;
+pub mod spike_actions;
 pub mod targets;
 pub mod ultimates;
 pub mod weapons;
