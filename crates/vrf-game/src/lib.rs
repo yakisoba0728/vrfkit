@@ -72,6 +72,7 @@ mod streaming;
 mod summary;
 
 pub mod abilities;
+pub mod agent_mechanics;
 pub mod arenas;
 pub mod blinds;
 pub mod classes;
