@@ -124,7 +124,8 @@ jobs:
     env: &native
       TAG: ${{ needs.policy.outputs.tag }}
       TARGET: ${{ matrix.target }}
-      PLATFORM: ${{ matrix.platform }}
+      RELEASE_PLATFORM: ${{ matrix.platform }}
+      RUSTUP_TOOLCHAIN: "1.86.0"
     steps:
       - &checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -154,7 +155,7 @@ jobs:
           from pathlib import Path
           sys.path.insert(0, os.getcwd())
           from vrfkit_tools.ops.release import _write, verify_package
-          tag, target, platform = map(os.environ.get, ("TAG", "TARGET", "PLATFORM"))
+          tag, target, platform = map(os.environ.get, ("TAG", "TARGET", "RELEASE_PLATFORM"))
           if platform == "windows-x64":
               source = verify_package("verified", os.environ["PACKAGE_TAG"], os.environ["GITHUB_SHA"],
                                       expected_sha256=os.environ["EXPECTED_SHA256"])
@@ -221,7 +222,7 @@ jobs:
           sys.path.insert(0, os.getcwd())
           from dev.ci.bindings import build_ffi, check_ffi
           from vrfkit_tools.ops.release import _write
-          tag, target, platform = map(os.environ.get, ("TAG", "TARGET", "PLATFORM"))
+          tag, target, platform = map(os.environ.get, ("TAG", "TARGET", "RELEASE_PLATFORM"))
           root = Path("crates/vrfkit-ffi")
           libraries = build_ffi(root, "--release", "--target", target)
           output = Path(os.environ.get("CARGO_TARGET_DIR", root / "target")) / target / "release"
@@ -299,6 +300,7 @@ jobs:
     timeout-minutes: 40
     env:
       TAG: ${{ needs.policy.outputs.tag }}
+      RUSTUP_TOOLCHAIN: "1.86.0"
     steps:
       - *checkout
       - *python
