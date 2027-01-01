@@ -27,7 +27,7 @@ fn data(row: &FieldRecord) -> Option<(&[u8], u32)> {
         .ok()??;
     Some((bytes, size))
 }
-pub(in crate::abilities::phases) fn trails(
+pub(in crate::utility::abilities::phases) fn trails(
     decoder: &mut StructArrayDecoder,
     schema: PacketSchema<'_>,
     row: &FieldRecord,
@@ -112,7 +112,7 @@ fn geometry_schema(schema: PacketSchema<'_>, row: &FieldRecord) -> Option<()> {
     }
     Some(())
 }
-pub(in crate::abilities::phases) fn geometry(
+pub(in crate::utility::abilities::phases) fn geometry(
     decoder: &mut StructArrayDecoder,
     schema: PacketSchema<'_>,
     row: &FieldRecord,

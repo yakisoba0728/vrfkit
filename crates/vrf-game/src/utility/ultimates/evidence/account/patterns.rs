@@ -70,7 +70,7 @@ impl History {
         }))
     }
 
-    pub(in crate::ultimates::evidence) fn statistic(
+    pub(in crate::utility::ultimates::evidence) fn statistic(
         &self,
         s: &Entry,
         role: Role,

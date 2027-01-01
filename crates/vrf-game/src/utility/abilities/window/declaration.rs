@@ -5,18 +5,18 @@ use super::{Error, Result};
 use vrf_data::{BuildId, ModifierLayout};
 use vrf_records::PacketSchema;
 
-pub(in crate::abilities) const GROUP: &str =
+pub(in crate::utility::abilities) const GROUP: &str =
     "/Game/Characters/_Core/Comp_AbilityStatisticsReplicator.Comp_AbilityStatisticsReplicator_C";
-pub(in crate::abilities) const ROOT: &str = "AbilityCastsThisRound";
+pub(in crate::utility::abilities) const ROOT: &str = "AbilityCastsThisRound";
 pub(super) const LOCATIONS: &str = "EffectLocations_43_87E1E5154C2FB9C8A2D7FABF07AB5AF2";
-pub(in crate::abilities) const GLOBAL: &str =
+pub(in crate::utility::abilities) const GLOBAL: &str =
     "/Game/Characters/Global/StringTables/Characters_Global_Strings.Characters_Global_Strings";
-pub(in crate::abilities) const REPORT: &str =
+pub(in crate::utility::abilities) const REPORT: &str =
     "/Game/UI/InGame/CombatReport/AbilityEffects_Strings.AbilityEffects_Strings";
-pub(in crate::abilities) const MATCH: &str =
+pub(in crate::utility::abilities) const MATCH: &str =
     "/Game/UI/Screens/OutOfGame/MainMenu/MatchDetails/UI_Match_Strings.UI_Match_Strings";
 
-pub(in crate::abilities) fn legacy(branch: &str) -> bool {
+pub(in crate::utility::abilities) fn legacy(branch: &str) -> bool {
     BuildId::for_branch(branch).is_some_and(|b| b.modifiers() == ModifierLayout::Components)
         && !branch.ends_with("-12.03")
 }
@@ -69,7 +69,7 @@ pub(super) fn signature(handle: u32, old: bool) -> Option<(&'static str, u32)> {
 
 /// The set of declared member handles at the last array update.
 #[derive(Default)]
-pub(in crate::abilities) struct Stage(u32);
+pub(in crate::utility::abilities) struct Stage(u32);
 const BASIC: u32 = 0x11fc;
 const VECTORS: u32 = 0x17fc;
 const EFFECTS: u32 = 0x3f7fc;
@@ -96,7 +96,11 @@ impl Stage {
         self.0 = mask;
         Ok(())
     }
-    pub(in crate::abilities) fn finish(&self, branch: &str, checkpoint: bool) -> Result<()> {
+    pub(in crate::utility::abilities) fn finish(
+        &self,
+        branch: &str,
+        checkpoint: bool,
+    ) -> Result<()> {
         if matches!(self.0, 0 | COMPLETE)
             || (branch.ends_with("-13.01") && matches!(self.0, VECTORS | EFFECTS))
             || (checkpoint && branch.ends_with("-13.02") && self.0 == VECTORS)

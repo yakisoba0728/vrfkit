@@ -8,7 +8,7 @@ use std::{collections::BTreeMap, sync::Arc};
 use vrf_decode::FVector;
 type Point = [u32; 3];
 
-pub(in crate::abilities) fn point(coords: [Option<f32>; 3]) -> Option<Point> {
+pub(in crate::utility::abilities) fn point(coords: [Option<f32>; 3]) -> Option<Point> {
     let [Some(x), Some(y), Some(z)] = coords else {
         return None;
     };
@@ -19,7 +19,7 @@ pub(in crate::abilities) fn point(coords: [Option<f32>; 3]) -> Option<Point> {
     Some(values.map(|n| if n == 0. { 0 } else { n.to_bits() }))
 }
 
-pub(in crate::abilities) fn quantize(location: FVector) -> Option<Point> {
+pub(in crate::utility::abilities) fn quantize(location: FVector) -> Option<Point> {
     point(location.to_array().map(|n| {
         let rounded = (n.abs() * 10. + 0.5).floor() / 10.;
         (n.abs() <= 1e37).then_some(rounded.copysign(n) as f32)

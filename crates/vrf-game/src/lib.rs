@@ -44,81 +44,44 @@
 //! separate opt-in observer.
 
 #[macro_use]
-mod projection;
-
-mod actors;
-mod array;
-mod association;
-mod checkpoint;
-mod context;
-mod counters;
-mod custody;
-mod events;
-mod groups;
-mod identity;
-mod inputs;
-mod ledger;
-mod ownership;
-#[cfg(not(target_arch = "wasm32"))]
-mod paths;
-mod public_text;
-mod report;
-mod rewards;
-mod roster;
-mod rounds;
-mod rpc;
-mod spike_summary;
-mod streaming;
-mod summary;
-
-pub mod abilities;
-pub mod ability_casts;
-pub mod agent_mechanics;
-pub mod arenas;
-pub mod blinds;
-pub mod buy_requests;
-pub mod classes;
-pub mod combat;
-pub mod connections;
-pub mod crosshair;
-pub mod economy;
-pub mod effects;
-pub mod firing;
-pub mod footsteps;
-pub mod gadgets;
-pub mod health;
-pub mod interactions;
-pub mod items;
-pub mod lives;
-pub mod loadout_state;
-pub mod loot;
-pub mod match_flow;
-pub mod mechanics;
-pub mod melee;
-pub mod performance;
-pub mod physics_forces;
-pub mod pings;
-pub mod random_state;
-pub mod recognition;
-pub mod records;
-pub mod regions;
-pub mod review;
-pub mod rules_tuning;
-pub mod saved_state;
-pub mod scores;
-pub mod spike;
-pub mod spike_actions;
-pub mod spotting;
-pub mod statuses;
-pub mod targets;
+mod support;
+mod engagement;
+mod environment;
+mod inventory;
+mod match_state;
+mod objective;
+mod perception;
+mod players;
+mod reports;
 pub mod timeline;
-pub mod ultimates;
-pub mod vision_effects;
-pub mod voice_cosmetics;
-pub mod weapons;
-pub mod world;
-pub mod world_clock;
-pub mod zoom;
+mod utility;
+
+pub use engagement::{combat, firing, health, lives, mechanics, melee, weapons};
+pub use environment::{
+    interactions, performance, physics_forces, random_state, regions, world, world_clock,
+};
+pub use inventory::{buy_requests, economy, items, loadout_state, loot};
+pub use match_state::{arenas, match_flow, recognition, rules_tuning, saved_state, scores};
+pub use objective::{spike, spike_actions};
+pub use perception::{
+    blinds, crosshair, footsteps, pings, spotting, vision_effects, voice_cosmetics, zoom,
+};
+pub use players::{classes, connections};
+pub use reports::review;
+pub use support::records;
+pub use utility::{
+    abilities, ability_casts, agent_mechanics, effects, gadgets, statuses, targets, ultimates,
+};
+
+use engagement::rewards;
+use inventory::custody;
+use match_state::rounds;
+use objective::spike_summary;
+use players::{association, identity, inputs, ledger, ownership, roster};
+use reports::{events, streaming, summary};
+#[cfg(not(target_arch = "wasm32"))]
+use support::paths;
+use support::{actors, array, checkpoint, context, counters, groups, projection, public_text, rpc};
 
 pub use association::{Association, Associations};
 pub use checkpoint::CheckpointVisitor;
