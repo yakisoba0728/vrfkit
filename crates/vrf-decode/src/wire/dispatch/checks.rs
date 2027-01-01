@@ -4,8 +4,8 @@
 //! value in the selected layout. Watch declarations apply only to members or
 //! alternatives that the payload actually carries.
 
-use super::{ArrayError, Error, Route, same_source};
 use crate::Catalog;
+use crate::wire::{ArrayError, Error, Route, same_source};
 use vrf_base::Cursor;
 use vrf_data::{
     DeclarationKey as Key, DeclarationKind as Kind,
@@ -13,19 +13,22 @@ use vrf_data::{
 };
 use vrf_records::{FieldRecord, PacketSchema};
 
-pub(super) type Result<T> = std::result::Result<T, Error>;
+pub(in crate::wire) type Result<T> = std::result::Result<T, Error>;
 
-pub(super) fn require(yes: bool) -> Result<()> {
+pub(in crate::wire) fn require(yes: bool) -> Result<()> {
     yes.then_some(()).ok_or(Error::Declaration)
 }
 
-pub(super) fn raw(row: &FieldRecord) -> Result<&[u8]> {
+pub(in crate::wire) fn raw(row: &FieldRecord) -> Result<&[u8]> {
     row.raw_bits
         .as_deref()
         .ok_or(Error::Array(ArrayError::Window))
 }
 
-pub(super) fn component<'a>(schema: PacketSchema<'a>, row: &FieldRecord) -> Option<&'a str> {
+pub(in crate::wire) fn component<'a>(
+    schema: PacketSchema<'a>,
+    row: &FieldRecord,
+) -> Option<&'a str> {
     let object = row.object_net_guid?;
     let actor = row.actor_net_guid;
     let (name, parent) = schema.guid(object)?;
@@ -37,7 +40,7 @@ pub(super) fn component<'a>(schema: PacketSchema<'a>, row: &FieldRecord) -> Opti
     .then_some(name)
 }
 
-pub(super) fn class_package(schema: PacketSchema<'_>, id: u32) -> Option<&str> {
+pub(in crate::wire) fn class_package(schema: PacketSchema<'_>, id: u32) -> Option<&str> {
     let (name, Some(parent)) = schema.guid(id)? else {
         return None;
     };
@@ -52,7 +55,7 @@ pub(super) fn class_package(schema: PacketSchema<'_>, id: u32) -> Option<&str> {
     .then_some(path)
 }
 
-pub(super) fn tag(schema: PacketSchema<'_>, index: u32) -> Result<&str> {
+pub(in crate::wire) fn tag(schema: PacketSchema<'_>, index: u32) -> Result<&str> {
     let (name, crc) = schema
         .field("NetworkGameplayTagNodeIndex", index)
         .ok_or(Error::Declaration)?;
@@ -60,7 +63,7 @@ pub(super) fn tag(schema: PacketSchema<'_>, index: u32) -> Result<&str> {
     Ok(name)
 }
 
-pub(super) fn arguments<'a>(
+pub(in crate::wire) fn arguments<'a>(
     mut payload: Cursor<'_>,
     args: impl IntoIterator<Item = (u32, &'a FieldRecord)>,
 ) -> bool {
@@ -84,7 +87,7 @@ pub(super) fn arguments<'a>(
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct Proof<'a> {
+pub(in crate::wire) struct Proof<'a> {
     pub catalog: Catalog,
     pub schema: PacketSchema<'a>,
     pub route: Route,
@@ -237,7 +240,7 @@ impl<'a> Proof<'a> {
             .catalog
             .route_codes(self.route, key)
             .ok_or(Error::Unmeasured)?;
-        super::code(row, codes.width)
+        crate::wire::code(row, codes.width)
             .filter(|&v| codes.contains(v))
             .ok_or(Error::Code)
     }

@@ -4,7 +4,7 @@
 //! A fallback name on an unlabelled row would change the evidence, so the
 //! reader returns a candidate and leaves the source intact.
 
-use super::{
+use crate::wire::{
     Packet, code, enums, handler_owner,
     health::{field_bool, field_float, field_guid, field_int},
 };
@@ -121,7 +121,7 @@ impl Decoder {
             return Err(Error::Scope);
         }
         if row.actor_net_guid & 1 != u32::from(alias.placed())
-            || super::checks::component(schema, row) != Some(alias.component)
+            || crate::wire::checks::component(schema, row) != Some(alias.component)
         {
             return Err(Error::Component);
         }
@@ -162,7 +162,7 @@ fn reference_width(id: u32, width: u32, scope: Scope) -> Result<()> {
 
 // The referenced actor can open later in this tick. It must be distinct
 // from the ability, its component and all registered subobjects.
-pub(super) fn check_subequippable(
+pub(in crate::wire) fn check_subequippable(
     schema: PacketSchema<'_>,
     row: &FieldRecord,
     scope: Scope,

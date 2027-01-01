@@ -8,8 +8,8 @@ mod arrays;
 mod json;
 mod world;
 
-use super::{Scope, reflection::Decoder};
 use crate::BuildId;
+use crate::wire::{Scope, reflection::Decoder};
 use json::Budget;
 use vrf_records::{ActorRecord, FieldRecord, FxHashMap, Registry};
 

@@ -4,18 +4,18 @@
 //! The recorded handle is always the receiver's function, while the caller
 //! supplies the parameter group and its argument slot separately.
 
-use super::{
+use crate::wire::{
     Error, Route, Value, VoiceEvent, VoiceRequest,
     checks::{Proof, Result, component, raw, require},
 };
 use crate::{Catalog, replicated, temporary_death};
 use vrf_records::{FieldRecord, PacketSchema};
 
-pub(super) fn identify(row: &FieldRecord) -> Option<Route> {
+pub(in crate::wire) fn identify(row: &FieldRecord) -> Option<Route> {
     Route::parameter(row.field_name.as_deref()?)
 }
 
-pub(super) fn decode(
+pub(in crate::wire) fn decode(
     catalog: Catalog,
     schema: PacketSchema<'_>,
     route: Route,

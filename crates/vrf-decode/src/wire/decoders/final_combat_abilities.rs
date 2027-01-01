@@ -8,7 +8,7 @@ mod arrays;
 mod commands;
 mod properties;
 
-use super::{Scope, reflection::Decoder};
+use crate::wire::{Scope, reflection::Decoder};
 use crate::{BuildId, MAX_TOTAL_PATH_BYTES, is_zero_padded};
 use std::fmt::{self, Write};
 use vrf_records::{
@@ -68,7 +68,7 @@ impl Projector {
             }
             self.live.insert(actor.channel_index, actor.clone());
         }
-        let mut remaining = super::remaining_field_bytes(fields);
+        let mut remaining = crate::wire::remaining_field_bytes(fields);
         for i in 0..fields.len() {
             let (before, rest) = fields.split_at_mut(i);
             let row = &mut rest[0];

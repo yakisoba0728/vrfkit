@@ -3,7 +3,7 @@
 //! Table projections of measured combat evidence. The original declaration,
 //! payload and row order stay intact. Missing proof leaves the row untyped.
 
-use super::{
+use crate::wire::{
     Route, Value, aliases, calls,
     checks::{Proof, component},
     properties,

@@ -19,7 +19,7 @@ impl Code {
     }
 }
 
-use super::{Packet, reflection::live};
+use crate::wire::{Packet, reflection::live};
 use crate::{BuildId, Catalog, MAX_ELEMENTS, MAX_FIELDS_PER_ELEMENT, MAX_TOTAL_LEAVES, strict};
 use smallvec::SmallVec;
 use vrf_base::{Cursor, Fault};
@@ -138,7 +138,7 @@ impl Decoder {
         let shape = projection(catalog, schema, row, field, crc).ok_or(Error::Scope)?;
         match shape {
             Projection::Direct(signature) => {
-                let value = super::code(row, signature.width).ok_or(Error::Value)?;
+                let value = crate::wire::code(row, signature.width).ok_or(Error::Value)?;
                 Ok(Update::Direct(Code { signature, value }))
             }
             Projection::Array(_) => {

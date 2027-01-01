@@ -3,7 +3,7 @@
 //! Render only the wire atoms admitted by this projection. Pending text
 //! is bounded while formatting and charged only on success.
 
-use super::super::reflection::{Delta, Member, MemberValue, Value};
+use crate::wire::reflection::{Delta, Member, MemberValue, Value};
 use crate::{MAX_TOTAL_PATH_BYTES, replicated};
 use std::fmt::{self, Write};
 use vrf_base::json::verbatim;

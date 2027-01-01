@@ -4,7 +4,7 @@
 //! slice. Capture advances a physical offset, even for unselected fields.
 //! This prevents reordering equal-time writes and recounting RPC children.
 
-use super::{
+use crate::wire::{
     Counts, Error, GameplayEffectSource, LiveSchema, Observation, Route, Routes, Scope, Value,
     calls, checks::Result as Decoded, gameplay, health, parameters, properties, reflection,
 };
@@ -13,8 +13,9 @@ use std::sync::Arc;
 use vrf_base::{Cursor, Fault};
 use vrf_records::FieldRecord;
 
-pub(super) const BOMB: &str = "/Game/GameModes/Bomb/BombGameState.BombGameState_C_ClassNetCache";
-pub(super) const SWIFT: &str = "/Game/GameModes/_Development/Swiftplay_EndOfRoundCredits/Swiftplay_EoRCredits_GameState.Swiftplay_EoRCredits_GameState_C_ClassNetCache";
+pub(in crate::wire) const BOMB: &str =
+    "/Game/GameModes/Bomb/BombGameState.BombGameState_C_ClassNetCache";
+pub(in crate::wire) const SWIFT: &str = "/Game/GameModes/_Development/Swiftplay_EndOfRoundCredits/Swiftplay_EoRCredits_GameState.Swiftplay_EoRCredits_GameState_C_ClassNetCache";
 const ARMOR: &str =
     "/Game/Gear/BasicArmorAttachedDamageSection.BasicArmorAttachedDamageSection_C_ClassNetCache";
 const REPLAY: &str = "/Script/ShooterGame.ReplayEffectComponent_ClassNetCache";
@@ -23,9 +24,9 @@ const REPLAY: &str = "/Script/ShooterGame.ReplayEffectComponent_ClassNetCache";
 /// Supply the instantiated actor class for health, location and spawn calls.
 #[derive(Clone, Debug)]
 pub struct Call<'a> {
-    pub(super) route: Route,
-    pub(super) payload: Cursor<'a>,
-    pub(super) actor_class: Option<Arc<str>>,
+    pub(in crate::wire) route: Route,
+    pub(in crate::wire) payload: Cursor<'a>,
+    pub(in crate::wire) actor_class: Option<Arc<str>>,
 }
 
 impl<'a> Call<'a> {

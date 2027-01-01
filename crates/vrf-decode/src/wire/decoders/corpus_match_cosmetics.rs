@@ -7,7 +7,7 @@
 mod arrays;
 mod calls;
 
-use super::{
+use crate::wire::{
     capture::BOMB as GAME_CACHE,
     checks::component,
     enums,
@@ -153,7 +153,7 @@ pub fn project(catalog: Catalog, registry: &Registry, fields: &mut [FieldRecord]
         let Some(kind) = target(&fields[i]) else {
             continue;
         };
-        let remaining = budget.get_or_insert_with(|| super::remaining_field_bytes(fields));
+        let remaining = budget.get_or_insert_with(|| crate::wire::remaining_field_bytes(fields));
         let tail = &mut fields[i..];
         let row = &tail[0];
         let value = match kind {

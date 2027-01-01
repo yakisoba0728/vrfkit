@@ -5,7 +5,7 @@
 
 mod damage;
 mod reader;
-use super::{
+use crate::wire::{
     Error, Route, Scope, Value,
     checks::{Proof, Result, component, require},
 };
@@ -156,7 +156,12 @@ pub struct SectionLifeChange {
     pub life_change_event_index: i32,
 }
 
-pub(super) fn identify(build: Option<BuildId>, group: &str, h: u32, name: &str) -> Option<Route> {
+pub(in crate::wire) fn identify(
+    build: Option<BuildId>,
+    group: &str,
+    h: u32,
+    name: &str,
+) -> Option<Route> {
     match name {
         "MulticastNotifyDamage_Base" => Some(Route::DamageBase),
         "MulticastNotifyDamage_Point" => Some(Route::DamagePoint),
@@ -176,7 +181,7 @@ pub(super) fn identify(build: Option<BuildId>, group: &str, h: u32, name: &str) 
     }
 }
 
-pub(super) fn decode(
+pub(in crate::wire) fn decode(
     p: Proof<'_>,
     rows: &[FieldRecord],
     bits: Cursor<'_>,

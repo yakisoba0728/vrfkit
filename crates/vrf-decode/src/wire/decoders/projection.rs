@@ -8,10 +8,10 @@ mod arrays;
 mod effects;
 mod ground;
 
-use super::{
+use crate::Catalog;
+use crate::wire::{
     AssetId, InputEvent, Route, Scope, Value, calls, checks::Proof, properties, reflection,
 };
-use crate::Catalog;
 use std::fmt::{self, Write};
 use vrf_base::{
     Cursor,

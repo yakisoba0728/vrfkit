@@ -3,7 +3,7 @@
 //! Armor, resurrection and reset calls have independent receiver slots.
 //! Omitted defaults keep their original positions in the argument sequence.
 
-use super::{
+use crate::wire::{
     Error, Route, Value,
     checks::{Proof, Result, arguments, component, raw, require},
     health::{field_bool, field_float, field_guid, field_int, field_vector},
@@ -116,12 +116,14 @@ pub(super) fn armor(p: Proof<'_>, rows: &[FieldRecord], payload: Cursor<'_>) -> 
 }
 
 pub(super) fn unmeasured(catalog: Catalog, route: Route, path: &str) -> bool {
-    matches!(path, super::capture::BOMB | super::capture::SWIFT)
-        && !catalog
-            .route(route)
-            .required
-            .iter()
-            .any(|req| req.kind == DeclarationKind::Function && req.group.matches(path))
+    matches!(
+        path,
+        crate::wire::capture::BOMB | crate::wire::capture::SWIFT
+    ) && !catalog
+        .route(route)
+        .required
+        .iter()
+        .any(|req| req.kind == DeclarationKind::Function && req.group.matches(path))
 }
 
 pub(super) fn spawn(

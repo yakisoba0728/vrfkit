@@ -3,7 +3,7 @@
 //! Property owners, companion deltas and GUID runs. Consecutive GUID words
 //! must come from one physical source. A truncated run is still one refusal.
 
-use super::{
+use crate::wire::{
     AbilityTuning, AssetId, Error, HitResult, ReferenceList, RevealDelta, RiftUpdate, Route, Scope,
     Tagged, Value,
     checks::{Proof, Result, class_package, component, raw, require, tag},
@@ -14,7 +14,7 @@ use crate::{
 };
 use vrf_records::{FieldRecord, PacketSchema};
 
-pub(super) fn asset_run(fields: &[FieldRecord]) -> Option<(Route, usize)> {
+pub(in crate::wire) fn asset_run(fields: &[FieldRecord]) -> Option<(Route, usize)> {
     let first = fields.first()?;
     let (route, start) =
         Route::asset_word(first.field_name.as_deref()?, first.compatible_checksum?)?;
@@ -27,7 +27,7 @@ pub(super) fn asset_run(fields: &[FieldRecord]) -> Option<(Route, usize)> {
     Some((route, count))
 }
 
-pub(super) fn asset(
+pub(in crate::wire) fn asset(
     catalog: Catalog,
     schema: PacketSchema<'_>,
     route: Route,
@@ -55,7 +55,7 @@ pub(super) fn asset(
     Ok(Value::Asset(AssetId(words)))
 }
 
-pub(super) fn property(
+pub(in crate::wire) fn property(
     catalog: Catalog,
     schema: PacketSchema<'_>,
     route: Route,
@@ -339,14 +339,14 @@ fn reveal(p: Proof<'_>, row: &FieldRecord, bytes: &[u8]) -> Result<Value> {
     Ok(Value::Revealed(delta))
 }
 
-pub(super) fn hit_owner(row: &FieldRecord) -> bool {
+pub(in crate::wire) fn hit_owner(row: &FieldRecord) -> bool {
     row.actor_net_guid != 0
         && row.actor_net_guid & 1 == 0
         && row.object_net_guid.is_none()
         && row.value.is_none()
 }
 
-pub(super) fn physical_material(schema: PacketSchema<'_>, id: u32) -> bool {
+pub(in crate::wire) fn physical_material(schema: PacketSchema<'_>, id: u32) -> bool {
     let Some((name, Some(parent))) = schema.guid(id) else {
         return false;
     };
@@ -367,7 +367,7 @@ pub(super) fn physical_material(schema: PacketSchema<'_>, id: u32) -> bool {
         }
 }
 
-pub(super) fn hit_references(schema: PacketSchema<'_>, hit: &HitResult) -> bool {
+pub(in crate::wire) fn hit_references(schema: PacketSchema<'_>, hit: &HitResult) -> bool {
     (hit.physical_material_net_guid == 0
         || physical_material(schema, hit.physical_material_net_guid))
         && (hit.component_net_guid == 0

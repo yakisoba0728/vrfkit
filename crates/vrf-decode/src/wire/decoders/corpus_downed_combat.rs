@@ -4,7 +4,7 @@
 //! ability calls. These companions are local to the completed table packet.
 //! A reference is the number on the wire, including an explicit null.
 
-use super::{
+use crate::wire::{
     checks::component,
     enums,
     reflection::{Body, Decoder, Kind, MemberValue, Name, ParameterKind, Value},
@@ -41,7 +41,8 @@ pub fn project(catalog: Catalog, schema: PacketSchema<'_>, fields: &mut [FieldRe
         if let FieldValue::Str(s) = &value {
             // Scalars occupy the existing record. Count variable bytes
             // only on the first text candidate in this packet.
-            let remaining = budget.get_or_insert_with(|| super::remaining_field_bytes(fields));
+            let remaining =
+                budget.get_or_insert_with(|| crate::wire::remaining_field_bytes(fields));
             let Some(left) = remaining.checked_sub(s.len()) else {
                 continue;
             };

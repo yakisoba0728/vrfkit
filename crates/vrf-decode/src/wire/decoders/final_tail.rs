@@ -7,7 +7,7 @@
 mod format;
 mod indexed;
 
-use super::{
+use crate::wire::{
     checks::component,
     reflection::{Decoder, MemberValue, Value},
     same_source,

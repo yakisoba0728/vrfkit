@@ -9,7 +9,7 @@ mod instances;
 mod melee;
 mod text;
 
-use super::{remaining_field_bytes, same_source};
+use crate::wire::{remaining_field_bytes, same_source};
 use crate::{BuildId, Catalog, Scope, is_zero_padded};
 use vrf_records::{ActorRecord, FieldRecord, FxHashMap, PacketSchema};
 

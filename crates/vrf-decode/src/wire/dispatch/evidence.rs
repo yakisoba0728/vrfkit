@@ -3,7 +3,7 @@
 //! Owned companions. Ranges always address the original packet field buffer.
 //! Only successfully validated observations contribute to the width totals.
 
-use super::{ArmorUpdate, LocationPlay, Resurrection, Route, Routes, health, reflection};
+use crate::wire::{ArmorUpdate, LocationPlay, Resurrection, Route, Routes, health, reflection};
 pub use crate::{
     FTextArgument, FTextArgumentValue, FTextName, FTextNumberFormat, FTextTree,
     continuous_effects::{

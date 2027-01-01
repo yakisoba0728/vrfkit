@@ -4,7 +4,7 @@
 //! payload. Firing evidence must include a complete, ordered set of attack
 //! vectors and distinct references for the controller, weapon and character.
 
-use super::{
+use crate::wire::{
     EffectError, EffectId, Error, LocationValues, Route, Tagged, Value,
     checks::{Proof, Result, arguments, class_package, component, raw, require, tag},
 };

@@ -303,10 +303,10 @@ fn breakable(
     }
     match (row.field_name.as_deref(), row.handle) {
         (None, 1) if schema.field(support, 1)? == ("bHidden", 4123802426) => {
-            Some(FieldValue::Bool(super::super::code(row, 1)? != 0))
+            Some(FieldValue::Bool(crate::wire::code(row, 1)? != 0))
         }
-        (None, 3) if super::super::code(row, 3)? == 1 => Some(FieldValue::I64(1)),
-        (None, 12) if super::super::code(row, 3)? == 3 => Some(FieldValue::I64(3)),
+        (None, 3) if crate::wire::code(row, 3)? == 1 => Some(FieldValue::I64(1)),
+        (None, 12) if crate::wire::code(row, 3)? == 3 => Some(FieldValue::I64(3)),
         (Some(WHOLE), u32::MAX)
             if catalog.scope == Scope::Main
                 && schema.slot_count(cache)? == 1

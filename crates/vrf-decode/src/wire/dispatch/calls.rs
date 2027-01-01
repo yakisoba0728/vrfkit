@@ -3,7 +3,7 @@
 //! Whole-call routes. Selection is separate from validation so malformed
 //! calls remain visible in the counters even if a declaration disappeared.
 
-use super::{
+use crate::wire::{
     Call, EffectError, Error, InputError, LiveSchema, MeleeError, NotificationError, RiftTimer,
     Route, Value, actors,
     checks::{Proof, Result, arguments, component, require},
@@ -25,7 +25,7 @@ pub const TRIP_RPC: &str = "SetTripWireLocation";
 pub const BEEP_RPC: &str = "MulticastBeep";
 pub const HALO_RPC: &str = "UpdateHalosEvent";
 
-pub(super) fn identify(name: &str) -> Option<Route> {
+pub(in crate::wire) fn identify(name: &str) -> Option<Route> {
     Some(match name {
         "ActiveGameplayEffects" => Route::GameplayEffects,
         INPUT_RPC => Route::InputCapture,
@@ -39,7 +39,7 @@ pub(super) fn identify(name: &str) -> Option<Route> {
     })
 }
 
-pub(super) fn decode(
+pub(in crate::wire) fn decode(
     catalog: Catalog,
     live: LiveSchema<'_>,
     rows: &[FieldRecord],
@@ -126,7 +126,11 @@ pub fn input_rows(rows: &[FieldRecord], id: i32) -> Result<(&FieldRecord, &Field
     Ok((player, data))
 }
 
-pub(super) fn input(p: Proof<'_>, rows: &[FieldRecord], bits: Cursor<'_>) -> Result<Value> {
+pub(in crate::wire) fn input(
+    p: Proof<'_>,
+    rows: &[FieldRecord],
+    bits: Cursor<'_>,
+) -> Result<Value> {
     let layout =
         input_event::Layout::for_branch(p.catalog.build.branch()).ok_or(Error::Unmeasured)?;
     let capture = layout.decode_rpc(bits.clone())?;
@@ -168,7 +172,7 @@ fn stop(p: Proof<'_>, rows: &[FieldRecord], bits: Cursor<'_>) -> Result<Value> {
         return Err(EffectError::Value.into());
     }
     if let Some(kind) = stop.stop_effect_type {
-        if super::code(take(5, 2)?, 2) != Some(kind) {
+        if crate::wire::code(take(5, 2)?, 2) != Some(kind) {
             return Err(EffectError::Value.into());
         }
     }
@@ -183,7 +187,10 @@ fn stop(p: Proof<'_>, rows: &[FieldRecord], bits: Cursor<'_>) -> Result<Value> {
     Ok(Value::EffectStop(stop))
 }
 
-pub(super) fn melee_owner(schema: vrf_records::PacketSchema<'_>, row: &FieldRecord) -> bool {
+pub(in crate::wire) fn melee_owner(
+    schema: vrf_records::PacketSchema<'_>,
+    row: &FieldRecord,
+) -> bool {
     let name = component(schema, row).and_then(|s| s.strip_prefix("MeleeAttackState"));
     row.actor_net_guid & 1 == 0 && matches!(name, Some("_Alt" | "1" | "2" | "3" | "4" | "5"))
 }
@@ -289,7 +296,7 @@ fn notification(
         p.parameter(row, row, 0)?;
         // Both calls may have projected arguments. Check the scalar against
         // its preserved window and the independently decoded complete call.
-        if super::code(row, decoder.width()) != Some(v) {
+        if crate::wire::code(row, decoder.width()) != Some(v) {
             return Err(NotificationError::Framing.into());
         }
     } else if !row.value.is_none()

@@ -3,7 +3,7 @@
 //! A gameplay effect can be retained as a bare body, a chained call or a
 //! complete unresolved record. Validate framing before decoding any delta.
 
-use super::{
+use crate::wire::{
     Error, GameplayEffectSource as Source, Route, Value,
     checks::{Result, component, require},
 };
@@ -18,10 +18,11 @@ pub const ABILITIES_AND_BUFFS_COMPONENT: &str = "AbilitiesAndBuffsComponent";
 pub const CHAINED_CNC_H1_FIELD_NAME: &str = "__vrfkit_chained_cnc_h1__";
 pub const UNPARSED_REP_LAYOUT_TAIL_FIELD_NAME: &str = "__vrfkit_unparsed_rep_layout_tail__";
 pub const ACTIVE_GAMEPLAY_EFFECTS: &str = "ActiveGameplayEffects";
-pub(super) const CNC: &str = "/Script/ShooterGame.AresAbilitySystemComponent_ClassNetCache";
+pub(in crate::wire) const CNC: &str =
+    "/Script/ShooterGame.AresAbilitySystemComponent_ClassNetCache";
 const SYSTEM: &str = "/Script/ShooterGame.AresAbilitySystemComponent";
 
-pub(super) fn decode(
+pub(in crate::wire) fn decode(
     catalog: Catalog,
     schema: PacketSchema<'_>,
     row: &FieldRecord,

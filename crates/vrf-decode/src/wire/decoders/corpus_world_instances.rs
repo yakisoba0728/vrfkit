@@ -4,7 +4,7 @@
 //! handles and absent declarations stay on the original rows. A declaration
 //! on a supporting class is evidence for a value, never a replacement name.
 
-use super::{
+use crate::wire::{
     reflection::{Body, Decoder, Delta, InstanceCall, MemberValue, Value},
     same_source,
 };
@@ -70,7 +70,7 @@ impl Projector {
             }
         }
         if fields.iter().any(candidate) {
-            let mut remaining = super::remaining_field_bytes(fields);
+            let mut remaining = crate::wire::remaining_field_bytes(fields);
             for i in 0..fields.len() {
                 let rest = &mut fields[i..];
                 let row = &rest[0];
@@ -226,8 +226,8 @@ impl Projector {
             || !candidate(local)
             || local.field_name.is_some()
             || local.handle != 12
-            || super::code(remote, 3) != Some(1)
-            || super::code(local, 3) != Some(3)
+            || crate::wire::code(remote, 3) != Some(1)
+            || crate::wire::code(local, 3) != Some(3)
             || schema.group(&remote.group_path).is_some()
         {
             return None;

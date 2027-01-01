@@ -3,10 +3,8 @@
 //! A flattened effect child carries no checksum. Verify its position and
 //! bytes against the parent and the live effect declarations first.
 
-use super::{
-    super::{Route, properties, reflection::Decoder, same_source},
-    Budget, eligible,
-};
+use super::{Budget, eligible};
+use crate::wire::{Route, properties, reflection::Decoder, same_source};
 use crate::{Catalog, EffectArrayKind, decode_effect_blob_json, replicated};
 use vrf_records::{FieldRecord, FieldValue, PacketSchema};
 

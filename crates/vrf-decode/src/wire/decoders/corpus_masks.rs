@@ -5,7 +5,7 @@
 
 mod arrays;
 
-use super::{
+use crate::wire::{
     RiftTimer,
     capture::{BOMB, SWIFT},
     checks::component,
