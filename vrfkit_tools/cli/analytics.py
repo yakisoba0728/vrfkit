@@ -55,7 +55,8 @@ def register(subparsers) -> None:
     cmd = add("card", "Render an anonymous match summary.", _card)
     cmd.add_argument("source", nargs="?", help="Gameplay JSON, match report directory or - for stdin.")
     cmd.add_argument("--input", help="Alternative to the positional input.")
-    cmd.add_argument("--format", choices=("markdown", "html", "ansi", "json"), default="markdown")
+    cmd.add_argument("--format", choices=("markdown", "html", "ansi", "json", "dossier", "mechanics", "sensitivity"),
+                     default="markdown", help="Dossier, mechanics and sensitivity accept a raw export or match report.")
     cmd.add_argument("--lang", choices=("en", "ko"), default="en")
     cmd.add_argument("--output", type=Path)
 
@@ -150,6 +151,14 @@ def _card(args):
     if (args.source is None) == (args.input is None):
         raise UsageError
     source = args.source or args.input
+    if args.format in ("dossier", "mechanics", "sensitivity"):
+        from ..analytics import analyze_match
+        from ..report.html_report import html_report
+
+        data = strict_json_loads(sys.stdin.read()) if source == "-" else Path(source)
+        text = html_report(data) if args.format == "dossier" else dumps(analyze_match(data, mode=args.format))
+        _publish(text, args.output, [] if source == "-" else [data])
+        return
     if source == "-":
         match = load_match(strict_json_loads(sys.stdin.read()), purpose="card")
     else:

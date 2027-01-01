@@ -30,6 +30,8 @@ if TYPE_CHECKING:
     from .card import render_card, summary_card
     from .diff import replay_diff
     from .inputs import Match, load_match
+    from .mechanics import analyze_match
+    from .sensitivity import estimate_sensitivity
     from .session import SessionInput, publish_session
     from .spatial import Spatial, load_spatial, map_analytics, render_svg
     from .tables import export_tables
@@ -57,6 +59,8 @@ __all__ = [
     "TacticalMatch",
     "TacticalReport",
     "aggregate_matches",
+    "analyze_match",
+    "estimate_sensitivity",
     "export_tables",
     "load_match",
     "load_spatial",
@@ -71,6 +75,8 @@ __all__ = [
 
 _MODULES = {
     "aggregate_matches": "aggregate",
+    "analyze_match": "mechanics",
+    "estimate_sensitivity": "sensitivity",
     "render_card": "card",
     "summary_card": "card",
     "replay_diff": "diff",
