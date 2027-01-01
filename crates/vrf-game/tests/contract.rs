@@ -18,6 +18,8 @@ mod connections;
 mod consumer;
 #[path = "contract/contacts.rs"]
 mod contacts;
+#[path = "contract/crosshair.rs"]
+mod crosshair;
 #[path = "contract/custody.rs"]
 mod custody;
 #[path = "contract/doors.rs"]

@@ -77,6 +77,7 @@ pub mod blinds;
 pub mod classes;
 pub mod combat;
 pub mod connections;
+pub mod crosshair;
 pub mod economy;
 pub mod effects;
 pub mod firing;
