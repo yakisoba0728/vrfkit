@@ -81,6 +81,7 @@ pub mod crosshair;
 pub mod economy;
 pub mod effects;
 pub mod firing;
+pub mod footsteps;
 pub mod health;
 pub mod items;
 pub mod lives;
