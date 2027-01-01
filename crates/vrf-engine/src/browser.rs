@@ -17,7 +17,7 @@ use vrf_container::{
 };
 
 const MIB: usize = 1 << 20;
-pub const MAX_INPUT_BYTES: u32 = 64 << 20;
+pub const MAX_INPUT_BYTES: u32 = 256 << 20;
 pub const MAX_WINDOW_BYTES: usize = 256 << 10;
 const MAX_DATA: usize = 32 * MIB;
 const MAX_HEADER: usize = MIB;
@@ -98,6 +98,18 @@ impl<R: Seek> Seek for Window<R> {
 }
 
 impl<R: Read + Seek> Window<R> {
+    fn new<E>(reader: R, total: u32) -> Result<Self, ReadError<E>> {
+        if total > MAX_INPUT_BYTES {
+            return Err(ReadError::InputLimit {
+                limit: crate::ByteLimit(MAX_INPUT_BYTES as usize),
+            });
+        }
+        Ok(Self {
+            reader: Checked(reader),
+            total: u64::from(total),
+        })
+    }
+
     fn metadata(&mut self) -> Result<Preamble, Fault> {
         let metadata = read_preamble_seek_with_limit(self, MAX_HEADER)?;
         if metadata.info.encrypted {
@@ -117,15 +129,7 @@ impl ReplayReader {
         visitor: &mut V,
         mut progress: impl FnMut(u32) -> Result<(), V::Error>,
     ) -> Result<ReplaySummary, ReadError<V::Error>> {
-        if total > MAX_INPUT_BYTES {
-            return Err(ReadError::InputLimit {
-                limit: crate::ByteLimit(MAX_INPUT_BYTES as usize),
-            });
-        }
-        let mut window = Window {
-            reader: Checked(reader),
-            total: u64::from(total),
-        };
+        let mut window = Window::new(reader, total)?;
         let metadata = window.metadata()?;
         let input = Source::window(&mut window, total.into(), metadata.remaining_offset as u64);
         let options = self.options().with_checkpoints(CheckpointMode::Skip);
@@ -145,4 +149,21 @@ pub fn read<R: Read + Seek, E>(
     progress: impl FnMut(u32) -> Result<(), E>,
 ) -> Result<ReplaySummary, ReadError<E>> {
     ReplayReader::new(options).read_browser(input, total, &mut consumer, progress)
+}
+
+/// Inspect the bounded preamble and visit physical headers without decoding
+/// payloads or requiring a measured build. Metadata can contain private text.
+pub fn inspect<R: Read + Seek, E>(
+    reader: R,
+    total: u32,
+    mut visit: impl FnMut(ChunkType, usize) -> Result<(), E>,
+) -> Result<Preamble, ReadError<E>> {
+    let mut window = Window::new(reader, total)?;
+    let metadata = window.metadata()?;
+    let mut input = Source::window(&mut window, total.into(), metadata.remaining_offset as u64);
+    while let Some((kind, size)) = input.next()? {
+        visit(kind, size).map_err(ReadError::Consumer)?;
+        input.skip()?;
+    }
+    Ok(metadata)
 }

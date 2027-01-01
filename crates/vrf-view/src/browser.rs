@@ -21,11 +21,11 @@ use vrf_engine::{ReadOptions, ReplayEvent, ReplaySummary};
 /// Ask for user confirmation before importing the worker at this size.
 pub const CONFIRM_BYTES: u32 = 48 << 20;
 /// Maximum size of the worker's compact JSON, without a trailing LF.
-pub const MAX_OUTPUT_BYTES: u32 = 32 << 20;
+pub const MAX_OUTPUT_BYTES: u32 = 48 << 20;
 
 const MAX_MOVES: usize = 1 << 22;
 const MAX_ROUNDS: usize = 256;
-const MAX_EVENTS: usize = 65_536;
+const MAX_EVENTS: usize = 131_072;
 const MAX_RESETS: usize = 4096;
 const MAX_SAMPLES: usize = 384_000;
 
@@ -36,6 +36,29 @@ pub enum Phase {
     Evidence = 1,
     Motion = 2,
     Build = 3,
+}
+
+/// One bounded evidence pass for main-stream reports. Returned metadata
+/// and borrowed events are private. Callers must select public fields.
+/// Materialize movement batches so the budget can verify their row counts.
+pub fn read_evidence(
+    input: &mut (impl Read + Seek),
+    total: u32,
+    options: ReadOptions,
+    mut progress: impl FnMut(Phase, u32, u32) -> Result<(), Failure>,
+    receive: impl FnMut(ReplayEvent<'_>) -> Result<(), Failure>,
+) -> Result<ReplaySummary, Failure> {
+    if total == 0 || total > MAX_INPUT_BYTES {
+        return Err(Failure::InputSize);
+    }
+    budget::traverse(
+        input,
+        total,
+        Phase::Evidence,
+        options.with_movement(vrf_engine::MovementMode::Rows),
+        &mut progress,
+        receive,
+    )
 }
 
 /// Traverse an immutable input twice and check the serialized size before

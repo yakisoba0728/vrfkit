@@ -41,7 +41,7 @@ async function exercise(dir, fixtures = process.env.VRFKIT_SYNTH_DIR) {
     fail(13, n, count, count, value)
     fail(13, 0, count, count, value)
   }
-  for (const value of [undefined, null, {}, -1, 0, 1.5, Infinity, NaN, '1', 1n, 64 * MiB + 1]) {
+  for (const value of [undefined, null, {}, -1, 0, 1.5, Infinity, NaN, '1', 1n, 256 * MiB + 1]) {
     fail(1, value, count, count)
   }
   assert.equal(calls, 0)
@@ -126,7 +126,7 @@ async function exercise(dir, fixtures = process.env.VRFKIT_SYNTH_DIR) {
     assert(output instanceof Uint8Array && output.buffer instanceof ArrayBuffer)
     assert(output.buffer !== memory.buffer && !output.buffer.resizable)
     assert(output.byteOffset === 0 && output.byteLength === output.buffer.byteLength)
-    assert(output.length > 0 && output.length <= 32 * MiB && output.at(-1) !== 10)
+    assert(output.length > 0 && output.length <= 48 * MiB && output.at(-1) !== 10)
     const bytes = structuredClone(output, { transfer: [output.buffer] })
     assert.equal(output.byteLength, 0)
     const native = load(label + '.json')
@@ -163,9 +163,79 @@ async function exercise(dir, fixtures = process.env.VRFKIT_SYNTH_DIR) {
   }
   const tied = load('order-limit.bin')
   fail(11, tied.length, (at, len) => tied.slice(at, at + len), noop)
-  for (const size of [48 * MiB - 1, 48 * MiB, 64 * MiB]) {
+  for (const size of [48 * MiB - 1, 48 * MiB, 64 * MiB, 95 * MiB, 256 * MiB]) {
     verify(size, append(2, size - n - 8), 'plain', true, 6)
   }
+  // A long stream of skipped checkpoints touches every range twice, with
+  // the checkpoint header exactly at each window boundary after the first.
+  // Construct only the current range and require byte-identical output.
+  const padded = 95 * MiB
+  let windowsRead = 0
+  const longReplay = convert(padded, (at, length) => {
+    assert.equal(at, (windowsRead++ * window) % padded)
+    assert.equal(length, window)
+    const bytes = new Uint8Array(length)
+    if (at === 0) bytes.set(plain)
+    const view = new DataView(bytes.buffer)
+    const start = at === 0 ? n : 0
+    view.setUint32(start, 2, true)
+    view.setUint32(start + 4, length - start - 8, true)
+    return bytes
+  }, noop)
+  assert.equal(windowsRead, 2 * padded / window)
+  assert.deepEqual(longReplay, load('plain.json'))
+
+  const inspect = api.inspect_vrf_json
+  const check = text => {
+    assert.equal(typeof text, 'string')
+    assert(!text.includes('VRFKIT_PRIVATE_CANARY') && !text.includes('f'.repeat(12)))
+    const doc = JSON.parse(text)
+    assert.equal(doc.schema_version, 1)
+    return doc
+  }
+  const header = check(inspect(n, range))
+  assert.equal(header.file_size_bytes, n)
+  assert.equal(header.supported, true)
+  assert.equal(header.chunks.checkpoint, 2)
+  assert.equal(header.chunks.replay_data.count, 2)
+  assert.throws(() => inspect(n, count, false), e => e === 13)
+  for (const method of [api.validate_vrf_json, api.gameplay_vrf_json]) {
+    const steps = []
+    const text = method(n, range, (...step) => { steps.push(step) }, true)
+    const report = check(text)
+    if (method === api.validate_vrf_json) {
+      assert.equal(report.skipped_checkpoints, 2)
+      assert.equal(report.exit_code, 0)
+    } else {
+      assert.equal(report.players.length, 1)
+      assert(Array.isArray(report.rounds))
+    }
+    assert.deepEqual(steps.shift(), [1, 0, n])
+    assert.deepEqual(steps.pop(), [3, 0, 0])
+    assert.deepEqual(steps.at(-1), [1, n, n])
+    assert(steps.every(([phase]) => phase === 1))
+    assert.equal(method(n, range), text)
+    assert.throws(() => method(n, count, count, false), e => e === 13)
+    for (const invalid of [null, {}, throws, () => 1, async () => {}]) {
+      assert.throws(() => method(n, count, invalid), e => e === 14)
+    }
+  }
+  for (const method of [inspect, api.validate_vrf_json, api.gameplay_vrf_json]) {
+    assert.throws(() => method(256 * MiB + 1, count), e => e === 1)
+    assert.throws(() => method(n, throws), e => e === 2)
+    assert.throws(() => method(1, range), e => e === 3)
+    const size = 256 * MiB
+    let windows = 0
+    const read = append(2, size - n - 8)
+    check(method(size, (at, length) => {
+      windows++
+      assert.equal(at, 0)
+      assert.equal(length, window)
+      return read(at, length)
+    }))
+    assert.equal(windows, 1)
+  }
+  assert.equal(calls, 0)
   const peak = pages()
   fail(2, n, () => {
     memory.grow(3839 - pages())

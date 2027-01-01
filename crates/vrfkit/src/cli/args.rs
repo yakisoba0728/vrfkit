@@ -36,6 +36,12 @@ impl Mode {
 pub(super) enum Command<'a> {
     Help,
     Version,
+    Scan {
+        dir: Option<&'a str>,
+        recursive: bool,
+        json: bool,
+        redact: bool,
+    },
     Inspect {
         file: &'a str,
         redact: bool,
@@ -78,7 +84,7 @@ impl<'a> Command<'a> {
         match name {
             "help" | "-h" | "--help" => return Ok(Self::Help),
             "-V" | "--version" => return Ok(Self::Version),
-            "inspect" | "validate" | "diag" | "gameplay" => {}
+            "scan" | "inspect" | "validate" | "diag" | "gameplay" => {}
             "export" | "vrfview" => {
                 #[cfg(not(feature = "export"))]
                 return Err(Usage(format!(
@@ -98,6 +104,16 @@ impl<'a> Command<'a> {
         }
         let args = Arguments { name, tail };
         let cmd = match name {
+            "scan" => {
+                let (dir, [recursive, json, redact], []) =
+                    args.optional_input(["--recursive", "--json", "--redact"], [])?;
+                Self::Scan {
+                    dir,
+                    recursive,
+                    json,
+                    redact,
+                }
+            }
             "inspect" => {
                 let (file, [redact, json], []) = args.parse([REDACT, "--json"], [])?;
                 Self::Inspect { file, redact, json }
@@ -198,14 +214,24 @@ struct Arguments<'a> {
     tail: &'a [String],
 }
 
-type Tokens<'a, const F: usize, const V: usize> = (&'a str, [bool; F], [Option<&'a str>; V]);
+type Tokens<'a, T, const F: usize, const V: usize> = (T, [bool; F], [Option<&'a str>; V]);
 
 impl<'a> Arguments<'a> {
     fn parse<const F: usize, const V: usize>(
         &self,
         switches: [&str; F],
         options: [(&str, &str); V],
-    ) -> Result<Tokens<'a, F, V>, CommandError> {
+    ) -> Result<Tokens<'a, &'a str, F, V>, CommandError> {
+        let (input, flags, values) = self.optional_input(switches, options)?;
+        let file = input.ok_or_else(|| Usage(format!("{} requires <file.vrf>", self.name)))?;
+        Ok((file, flags, values))
+    }
+
+    fn optional_input<const F: usize, const V: usize>(
+        &self,
+        switches: [&str; F],
+        options: [(&str, &str); V],
+    ) -> Result<Tokens<'a, Option<&'a str>, F, V>, CommandError> {
         let find = |key: &str| options.iter().position(|(name, _)| key == *name);
         let mut args = self.tail.iter().map(String::as_str);
         let mut literal = false;
@@ -247,13 +273,13 @@ impl<'a> Arguments<'a> {
                 .ok_or_else(|| Usage(options[i].1.into()))?;
             values[i] = Some(value);
         }
-        let file = input.ok_or_else(|| Usage(format!("{} requires <file.vrf>", self.name)))?;
-        Ok((file, flags, values))
+        Ok((input, flags, values))
     }
 
     fn surplus(&self, token: &str, hint: bool) -> CommandError {
         // Scan the entire tail, including a redaction flag following a typo.
         let private = match self.name {
+            "scan" => self.tail.iter().any(|arg| arg == "--redact"),
             "vrfview" => true,
             "gameplay" => self.tail.iter().any(|arg| arg == "--json"),
             "inspect" | "validate" | "diag" => self.tail.iter().any(|arg| arg == REDACT),

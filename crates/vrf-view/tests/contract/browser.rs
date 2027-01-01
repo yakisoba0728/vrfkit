@@ -44,8 +44,8 @@ fn worker_codes_and_sizes_are_abi_one() {
     );
     assert_eq!(browser::MAX_WINDOW_BYTES, 256 << 10);
     assert_eq!(browser::CONFIRM_BYTES, 48 << 20);
-    assert_eq!(browser::MAX_INPUT_BYTES, 64 << 20);
-    assert_eq!(browser::MAX_OUTPUT_BYTES, 32 << 20);
+    assert_eq!(browser::MAX_INPUT_BYTES, 256 << 20);
+    assert_eq!(browser::MAX_OUTPUT_BYTES, 48 << 20);
 }
 
 struct Declared(u64);
