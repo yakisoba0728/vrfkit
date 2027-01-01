@@ -1,0 +1,37 @@
+[workspace]
+resolver = "3"
+
+[package]
+name = "vrfkit-node"
+version = "0.10.0"
+edition = "2024"
+rust-version = "1.86"
+license = "Apache-2.0"
+publish = false
+description = "Node-API bindings for the native vrfkit replay reader"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+napi = { version = "=2.16.17", default-features = false, features = ["napi8", "dyn-symbols"] }
+napi-derive = { version = "=2.16.13", default-features = false }
+serde_json = "1"
+vrfkit = { path = "../vrfkit", default-features = false, features = ["vrfview-gzip"] }
+vrf-container = { path = "../vrf-container", default-features = false }
+
+[build-dependencies]
+napi-build = "=2.2.4"
+
+[dev-dependencies]
+# Cargo's test executable has no Node host to supply registration symbols.
+# The JavaScript suite loads the real release cdylib built without dev features.
+napi = { version = "=2.16.17", default-features = false, features = ["noop"] }
+vrf-testkit = { path = "../../dev/vrf-testkit", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "unwind"
+strip = "symbols"
