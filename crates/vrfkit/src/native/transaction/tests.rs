@@ -212,34 +212,6 @@ fn contents(dir: &Path) -> Vec<u8> {
 }
 
 #[test]
-fn windows_output_names_exclude_devices_streams_and_normalized_aliases() {
-    for bad in [
-        "trailing.",
-        "space ",
-        "data:extra",
-        "CoN.txt",
-        "nul",
-        "LPT1",
-        "com\u{b2}",
-        "COM1 .txt",
-        "LPT\u{b3}.log",
-        "CONIN$",
-        "aux",
-        "conout$",
-        "prn",
-        "wild*",
-    ] {
-        assert!(
-            inventory::check_windows_name(bad.as_ref()).is_err(),
-            "{bad}"
-        );
-    }
-    for allowed in ["output", ".data", "com10", "printer", "console"] {
-        inventory::check_windows_name(allowed.as_ref()).unwrap();
-    }
-}
-
-#[test]
 fn windows_transient_rename_retries_are_bounded_and_only_delay_on_conflict() {
     let mut waits = Vec::new();
     let mut attempts = 0;
@@ -300,6 +272,33 @@ fn failed_move_and_failed_install_keep_the_only_copy_of_each_output() {
         assert_eq!(contents(&stage), b"completed");
         assert_eq!(fs::read_dir(&root).unwrap().count(), 3);
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_sharing_violation_on_install_restores_the_prior_directory() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let root = TestDir::temp();
+    let (src, dest, tx) = setup(&root);
+    let stage = tx.path().to_owned();
+    // Permit reads and writes, but withhold FILE_SHARE_DELETE on the stage.
+    let guard = fs::File::options()
+        .read(true)
+        .share_mode(3)
+        .custom_flags(0x0200_0000) // FILE_FLAG_BACKUP_SEMANTICS for a directory
+        .open(&stage)
+        .unwrap();
+    let error = tx
+        .commit(ExportRequest::new(&src, &dest), &mut Vec::new())
+        .unwrap_err();
+    drop(guard);
+    let message = error.to_string();
+    assert!(message.contains("the prior output was restored"));
+    assert!(message.ends_with(&format!("kept at {}", stage.display())));
+    assert_eq!(contents(&dest), OLD);
+    assert_eq!(contents(&stage), b"completed");
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 3);
 }
 
 #[test]

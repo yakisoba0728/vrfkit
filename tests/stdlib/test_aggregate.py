@@ -214,6 +214,20 @@ class AggregateTests(unittest.TestCase):
         with self.assertRaises(ConflictError):
             aggregate_matches([self.source] * 2, teams={1: "Blue", 2: "Red"})
 
+    def test_shared_catalog_columns_do_not_pool_distinct_regional_branches(self):
+        inputs = []
+        for label in ("13.10", "china-13.10"):
+            self.doc["replay_build"] = "++Ares-Core+release-" + label
+            source = self.root / label
+            source.write_text(json.dumps(self.doc), encoding="utf-8")
+            inputs.append(source)
+        summary = aggregate_matches(inputs)
+        self.assertEqual({row["build"] for row in summary["cells"]}, {"13.10", "china-13.10"})
+        self.doc["replay_build"] = "++Ares-Core+release-china-13.07"
+        self.write()
+        with self.assertRaises(ConflictError):
+            aggregate_matches(self.source)
+
     def test_duplicate_whole_measurements_do_not_change_source_or_team_selection(self):
         self.doc["rounds"][0].update(plant_x=1, plant_y=0, plant_z=2)
         self.write()

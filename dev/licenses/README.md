@@ -21,6 +21,10 @@ The preserved copy comes from [v0.2.0](https://github.com/yakisoba0728/vrfkit/bl
 Michel Giehl's [MIT text](https://github.com/michel-giehl/ValorantReplayParser/blob/df428f6ca4ce050589f77ff0cbb545787440f341/LICENSE)
 is pinned at the implementation revision through PRs 27 and 28. Preserve
 its exact end of file. The separate public fixture source pin is `b51d6742`.
+The same MIT text covers the crosshair, footsteps and vision work through
+PR 29. The [BakaFT license](https://github.com/BakaFT/vrfkit/blob/55166e398c1e505ebc9945fcc2bc6d9972f232df/LICENSE)
+matches the project Apache-2.0 text. The [China 13.10 MIT text](https://github.com/Monesy696/ValorantReplayParser-CN/blob/a284fc7ddd071c65bbb70e4aa951a8272186be01/LICENSE)
+also credits the VECTOR contributors. Preserve it separately.
 
 The published [oozextract 0.5.4 archive](https://crates.io/crates/oozextract/0.5.4)
 matches the recorded digest. Its `.cargo_vcs_info.json` specifies
@@ -37,8 +41,10 @@ and exceptions. Use Apache-2.0 where individually selected, including
 legacy dual-license expressions. Preserve the MIT component of Arrow
 array, the shared Arrow notice, each applicable Unicode license and the
 Zstandard wrappers, bindings, native and legacy texts. The SDK lock includes
-PyO3 and its build dependencies.
-Keep all five workspace locks present during review and generation.
+PyO3 and its build dependencies. The five napi-rs archives omit the
+license file. Their recorded source revisions share the same
+[MIT notices](https://github.com/napi-rs/napi-rs/blob/f2178312d0e3e07beecc19836b91716a229107d3/LICENSE).
+Keep all six workspace locks present during review and generation.
 Every registry entry must occur in a lock, including target-specific
 dependencies. A matching name alone cannot approve an update.
 
@@ -63,7 +69,7 @@ packaging tool.
 ## Refresh after a dependency or manifest change
 
 1. Finish the locked Cargo resolutions. The root lock covers `vrfkit-wasm`.
-   Each of `vrfkit-ffi`, `vrfkit-py`, `vrf-synth-suite` and
+   Each of `vrfkit-ffi`, `vrfkit-py`, `vrfkit-node`, `vrf-synth-suite` and
    `vrf-resilience-tests` owns a separate lock in its crate directory.
    Each package must have its manifest **and** lock. The isolated
    vendor test graph uses `dev/ci/oozextract.lock`. Resolve a moved or new
@@ -91,7 +97,7 @@ python3 -B -S -W error -m vrfkit_tools docs check
 
 The CI module entry point `python3 -B -S -m vrfkit_tools.ops.notices --check`
 also requests the live comparison. The independent license audit expects
-the complete five-workspace checkout and compares both x64 release graphs.
+the complete six-workspace checkout and compares both x64 release graphs.
 
 ## Preparing package notices
 

@@ -8,10 +8,16 @@ use super::{
 };
 use serde_json::{Value, json};
 use std::convert::Infallible;
+use std::io::Cursor;
 use vrfkit::{
     CheckpointReader, Fault, MovementMode, ReadError, ReadOptions, ReplayEvent, ReplayReader,
-    ValidationVerdict, vrfview,
+    ValidationVerdict, gameplay, vrfview,
 };
+
+pub(super) enum Source<'a> {
+    Path(&'a str),
+    Bytes(&'a [u8]),
+}
 
 fn fault_status(error: Fault) -> VrfkitStatus {
     match error {
@@ -31,14 +37,79 @@ fn encode(report: Value) -> Output {
     serde_json::to_vec(&report).map_err(|_| VRFKIT_STATUS_SERIALIZATION)
 }
 
-pub(super) fn inspect(path: &str, redact: bool) -> Output {
-    let index = CheckpointReader::open(path).map_err(fault_status)?;
-    let vrfkit::Preamble { header, info, .. } = index.metadata();
+pub(super) fn inspect(source: Source<'_>, redact: bool) -> Output {
+    match source {
+        Source::Path(path) => {
+            let index = CheckpointReader::open(path).map_err(fault_status)?;
+            metadata(index.metadata(), index.checkpoints().len(), redact)
+        }
+        Source::Bytes(bytes) => {
+            let preamble = vrfkit::read_preamble_seek(&mut Cursor::new(bytes))
+                .map_err(|error| fault_status(error.into()))?;
+            let count = checkpoint_count(&bytes[preamble.remaining_offset..])
+                .ok_or(VRFKIT_STATUS_REPLAY)?;
+            metadata(&preamble, count, redact)
+        }
+    }
+}
+
+// CheckpointReader is file-only. Inspect just the outer extents and snapshot
+// envelopes, even on unknown builds or when the bodies cannot be decoded.
+fn checkpoint_count(mut rest: &[u8]) -> Option<usize> {
+    let mut count = 0;
+    while !rest.is_empty() {
+        let (kind, tail) = rest.split_first_chunk::<4>()?;
+        let (size, payload) = tail.split_first_chunk::<4>()?;
+        let (body, next) = payload.split_at_checked(u32::from_le_bytes(*size) as usize)?;
+        if vrfkit::ChunkType::from_raw(u32::from_le_bytes(*kind)) == vrfkit::ChunkType::Checkpoint {
+            if count == CheckpointReader::DEFAULT_LIMIT {
+                return None;
+            }
+            check_envelope(body)?;
+            count += 1;
+        }
+        rest = next;
+    }
+    Some(count)
+}
+
+fn check_envelope(mut body: &[u8]) -> Option<()> {
+    // Three archive FStrings, each limited to 1 MiB, followed by two
+    // timestamps and an archive length. Trailing extension bytes are legal.
+    for _ in 0..3 {
+        let (length, tail) = body.split_first_chunk::<4>()?;
+        let units = i32::from_le_bytes(*length);
+        let size = units
+            .unsigned_abs()
+            .checked_mul(if units < 0 { 2 } else { 1 })?;
+        if size > 1 << 20 {
+            return None;
+        }
+        let (text, next) = tail.split_at_checked(size as usize)?;
+        if units < 0 {
+            let words = text
+                .chunks_exact(2)
+                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]));
+            if char::decode_utf16(words).any(|ch| ch.is_err()) {
+                return None;
+            }
+        } else {
+            std::str::from_utf8(text).ok()?;
+        }
+        body = next;
+    }
+    let (size, archive) = body.get(8..)?.split_first_chunk::<4>()?;
+    archive.get(..u32::from_le_bytes(*size) as usize)?;
+    Some(())
+}
+
+fn metadata(preamble: &vrfkit::Preamble, count: usize, redact: bool) -> Output {
+    let vrfkit::Preamble { header, info, .. } = preamble;
     let version = &header.replay_version;
 
     // Redacted keys remain present. Never serialize the complete preamble.
     encode(json!({
-        "checkpoint_count": index.checkpoints().len(),
+        "checkpoint_count": count,
         "header": {
             "network_version": header.network_version,
             "replay_version": {
@@ -68,14 +139,17 @@ fn verdict(value: ValidationVerdict) -> &'static str {
     }
 }
 
-pub(super) fn validate(path: &str) -> Output {
+pub(super) fn validate(source: Source<'_>) -> Output {
     // The lighter framing-only pass omits decode errors and partial rows.
     // Keep the full walk but avoid materializing unobserved movement rows.
     let options = ReadOptions::default().with_movement(MovementMode::Counts);
     let mut discard = |_: ReplayEvent<'_>| Ok::<_, Infallible>(());
-    let summary = ReplayReader::new(options)
-        .read_path(path, &mut discard)
-        .map_err(read_status)?;
+    let reader = ReplayReader::new(options);
+    let summary = match source {
+        Source::Path(path) => reader.read_path(path, &mut discard),
+        Source::Bytes(bytes) => reader.read_seek(Cursor::new(bytes), &mut discard),
+    }
+    .map_err(read_status)?;
     encode(json!({
         "block_verdict": verdict(summary.block_verdict()),
         "decode_errors": summary.decode_error_count,
@@ -90,8 +164,16 @@ pub(super) fn validate(path: &str) -> Output {
     }))
 }
 
-pub(super) fn gameplay(path: &str) -> Output {
-    let decoded = vrfkit::gameplay::read_path(path).map_err(read_status)?;
+pub(super) fn gameplay(source: Source<'_>) -> Output {
+    let decoded = match source {
+        Source::Path(path) => gameplay::read_path(path),
+        Source::Bytes(bytes) => {
+            let options = gameplay::Options::default();
+            ReplayReader::new(options.requirements())
+                .project_seek(Cursor::new(bytes), gameplay::MatchBuilder::new(options))
+        }
+    }
+    .map_err(read_status)?;
     let game = decoded.value;
     // ABI 1 exposes only local references and the resolved round/death data.
     // The full match formatter also includes coverage and evidence details.
@@ -143,13 +225,16 @@ pub(super) fn gameplay(path: &str) -> Output {
     encode(report)
 }
 
-pub(super) fn viewer(path: &str, sample_hz: u16, gzip: bool) -> Output {
+pub(super) fn viewer(source: Source<'_>, sample_hz: u16, gzip: bool) -> Output {
     let rate = vrfview::SampleRate::try_from(sample_hz).map_err(|_| VRFKIT_STATUS_INVALID_RATE)?;
-    let bundle = vrfview::Options::default()
-        .with_sample_rate(rate)
-        .read_path(path)
-        .map_err(read_status)?
-        .value;
+    let options = vrfview::Options::default().with_sample_rate(rate);
+    let bundle = match source {
+        Source::Path(path) => options.read_path(path),
+        Source::Bytes(bytes) => ReplayReader::new(options.requirements())
+            .project_seek(Cursor::new(bytes), vrfview::Builder::new(options)),
+    }
+    .map_err(read_status)?
+    .value;
     let mut bytes = Vec::new();
     if gzip {
         bundle

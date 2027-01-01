@@ -56,10 +56,10 @@ jobs:
         with:
           toolchain: "1.86.0"
           components: rustfmt
-      - name: Check all five workspaces without compiling
+      - name: Check all six workspaces without compiling
         run: |
           cargo +1.86.0 fmt --all --check
-          for crate in vrfkit-ffi vrfkit-py vrf-synth-suite vrf-resilience-tests; do
+          for crate in vrfkit-ffi vrfkit-py vrfkit-node vrf-synth-suite vrf-resilience-tests; do
             cargo +1.86.0 fmt --manifest-path "crates/$crate/Cargo.toml" --all --check
           done
       - run: python -B -S -W error -m vrfkit_tools audit ascii

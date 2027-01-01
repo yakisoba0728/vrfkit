@@ -28,6 +28,7 @@ if (isMainThread) {
     '__wbg___wbindgen_jsval_eq', '__wbg___wbindgen_memory', '__wbg___wbindgen_number_get',
     '__wbg___wbindgen_throw', '__wbg_buffer', '__wbg_byteLength', '__wbg_byteOffset', '__wbg_call',
     '__wbg_instanceof_ArrayBuffer', '__wbg_instanceof_Uint8Array', '__wbg_length', '__wbg_new_with_length',
+    '__wbg_new_typed', '__wbg_has', '__wbg_add',
     '__wbg_prototypesetcall', '__wbg_resizable', '__wbg_set', '__wbg_subarray',
     '__wbindgen_cast', '__wbindgen_init_externref_table',
   ])
@@ -49,11 +50,16 @@ if (isMainThread) {
   let callbacks = 0
   const refuse = () => { callbacks++ }
   assert.throws(() => convert(input.length, refuse, refuse, false), e => e === 13)
-  for (const length of [0, 64 * 1024 * 1024 + 1]) {
+  for (const length of [0, 256 * 1024 * 1024 + 1]) {
     assert.throws(() => convert(length, refuse, refuse), e => e === 1)
   }
   assert.equal(callbacks, 0)
   const readAt = (offset, length) => input.slice(offset, offset + length)
+  const header = JSON.parse(api.inspect_vrf_json(input.length, readAt))
+  assert.equal(header.supported, true)
+  assert.equal(header.replay_info.friendly_name, null)
+  assert.equal(JSON.parse(api.validate_vrf_json(input.length, readAt)).verdict, 'passed')
+  assert.equal(JSON.parse(api.gameplay_vrf_json(input.length, readAt)).coverage.block_verdict, 'passed')
   for (const bad of [() => new Uint8Array(0), (_, n) => new Uint8Array(memory.buffer, 0, n),
     (_, n) => new Uint8Array(n + 1).subarray(1), (_, n) => new Uint8Array(new SharedArrayBuffer(n))]) {
     assert.throws(() => convert(input.length, bad, () => {}), e => e === 2)
@@ -82,7 +88,7 @@ if (isMainThread) {
   assert(data instanceof Uint8Array && data.buffer instanceof ArrayBuffer && data.buffer !== memory.buffer)
   assert.equal(data.byteOffset, 0)
   assert.equal(data.byteLength, data.buffer.byteLength)
-  assert(data.byteLength > 0 && data.byteLength <= 32 * 1024 * 1024)
+  assert(data.byteLength > 0 && data.byteLength <= 48 * 1024 * 1024)
   assert(pages() <= 3840)
   const bundle = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(data))
   assert.equal(bundle.format, 'vrfview')
@@ -91,6 +97,7 @@ if (isMainThread) {
   assert.equal(bundle.provenance.source, 'vrfkit')
   assert.equal(bundle.provenance.projection, 'native')
   assert.equal(bundle.provenance.sampleHz, 12)
+  assert(bundle.events.length <= 131072)
   assert(bundle.players.length && bundle.tracks.length)
   assert.notEqual(data.at(-1), 10)
   const digest = createHash('sha256').update(data).update('\n').digest('hex')

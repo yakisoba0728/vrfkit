@@ -7,12 +7,13 @@ mod input;
 mod projection;
 mod report;
 mod stream;
+mod tables;
 
 use pyo3::{
     prelude::*,
     types::{PyBytes, PyTuple},
 };
-use vrfkit::{BuildId, Route, vrfview};
+use vrfkit::{Route, SUPPORTED_BRANCHES, vrfview};
 
 #[pyfunction]
 fn supported_routes(py: Python<'_>) -> PyResult<Bound<'_, PyTuple>> {
@@ -21,7 +22,7 @@ fn supported_routes(py: Python<'_>) -> PyResult<Bound<'_, PyTuple>> {
 
 #[pyfunction]
 fn supported_builds(py: Python<'_>) -> PyResult<Bound<'_, PyTuple>> {
-    PyTuple::new(py, BuildId::ALL.into_iter().map(BuildId::branch))
+    PyTuple::new(py, SUPPORTED_BRANCHES.iter().copied())
 }
 
 #[pyfunction]
@@ -75,6 +76,14 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(inspect_json, m)?)?;
     m.add_function(wrap_pyfunction!(gameplay_json, m)?)?;
     m.add_function(wrap_pyfunction!(stream::stream_gameplay, m)?)?;
+    m.add_function(wrap_pyfunction!(tables::list_tick_fields, m)?)?;
+    m.add_function(wrap_pyfunction!(tables::list_event_tables, m)?)?;
+    m.add_function(wrap_pyfunction!(tables::parse_ticks_columns, m)?)?;
+    m.add_function(wrap_pyfunction!(tables::parse_ticks_columns_bytes, m)?)?;
+    m.add_function(wrap_pyfunction!(tables::parse_events_columns, m)?)?;
+    m.add_function(wrap_pyfunction!(tables::parse_events_columns_bytes, m)?)?;
+    m.add_function(wrap_pyfunction!(tables::parse_match_columns, m)?)?;
+    m.add_function(wrap_pyfunction!(tables::parse_match_columns_bytes, m)?)?;
     m.add_function(wrap_pyfunction!(to_vrfview_bytes, m)?)
 }
 

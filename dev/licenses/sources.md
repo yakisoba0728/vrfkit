@@ -3,8 +3,8 @@
 Copyright 2026 vrfkit contributors. The project is distributed under the
 Apache License, Version 2.0. Keep the accompanying `LICENSE` and this
 `NOTICE.md` together. The same notice covers the source tree, native CLI
-(including the Windows ZIP), Rust library, C library, Python SDK wheel and
-browser distribution. The inventory includes build tools and other targets
+(including the Windows ZIP), Rust library, C library, Python SDK wheel,
+Node addon and browser distribution. The inventory includes build tools and other targets
 so some entries will be absent from a particular binary.
 
 ## Origins
@@ -19,9 +19,22 @@ so some entries will be absent from a particular binary.
   on proximity doors and the Ascent window and
   [PR #28](https://github.com/michel-giehl/ValorantReplayParser/pull/28)
   on Oodle block validation and bounded stored writes.
+  The MIT project also informed crosshair decoding, footstep events and
+  vision effects, including Breach wall exits and projectile tracking in
+  [PR #29](https://github.com/michel-giehl/ValorantReplayParser/pull/29).
   The [MIT text at that revision](https://github.com/michel-giehl/ValorantReplayParser/blob/df428f6ca4ce050589f77ff0cbb545787440f341/LICENSE)
   follows. Public test data has its own source pin, `b51d6742`. Replays
   are excluded from the distributions.
+- **China regional transforms.** The payload profiles and boundary vectors
+  for China 13.02, 13.04, 13.05, 13.08 and 13.09 adapt
+  [BakaFT/vrfkit](https://github.com/BakaFT/vrfkit/tree/55166e398c1e505ebc9945fcc2bc6d9972f232df)
+  under [Apache-2.0](https://github.com/BakaFT/vrfkit/blob/55166e398c1e505ebc9945fcc2bc6d9972f232df/LICENSE).
+  Local changes integrate these profiles with the shared catalog and
+  main-stream and checkpoint readers.
+- **China 13.10.** The transform and test vectors follow
+  [Monesy696/ValorantReplayParser-CN](https://github.com/Monesy696/ValorantReplayParser-CN)
+  under [MIT](https://github.com/Monesy696/ValorantReplayParser-CN/blob/a284fc7ddd071c65bbb70e4aa951a8272186be01/LICENSE).
+  The notice for Michel Giehl and the VECTOR contributors follows.
 - **Portable decompressor.** `vendor/oozextract` is based on
   [oozextract 0.5.4](https://github.com/lvlvllvlvllvlvl/oozextract/tree/320dc3aeb7214c114b5475ae02d89dc2f5738df6).
   The crates.io archive SHA-256 is
@@ -43,9 +56,11 @@ Meta Platforms, Inc. The Arrow notice also credits chronoutil and
 compact-thrift. The optional Snappy feature is separate from the
 default Zstandard writer.
 
-The C distribution pairs `vrfkit.h` with a static or shared library.
+The C distribution pairs `vrfkit.h` and `vrfkit_bytes.h` with the static
+and shared libraries. Go and C# clients use this ABI. The `@vrfkit/node`
+package uses Node-API through napi-rs.
 The `vrfkit-py` wheel includes a `vrfkit._native` extension, Python wrapper,
-stubs and typing marker. The `@vrfkit/browser` assets include the Wasm
+DataFrame adapters, stubs and typing marker. The `@vrfkit/browser` assets include the Wasm
 module and JavaScript glue generated with wasm-bindgen-cli 0.2.126.
 The generator support license is reproduced below. Python, system
 libraries, separately installed analytics extras and build executables

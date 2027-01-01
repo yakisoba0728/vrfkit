@@ -1,9 +1,9 @@
 """Closed field vocabularies for gameplay v1 and the confirmed-result report."""
 
-from ..core.builds import SAMPLED_29
+from ..core.builds import SUPPORTED_BRANCHES
 from ..core.privacy import RELEASE_PREFIX
 
-BUILDS = {branch: branch.removeprefix(RELEASE_PREFIX) for branch in SAMPLED_29}
+BUILDS = {branch: branch.removeprefix(RELEASE_PREFIX) for branch in SUPPORTED_BRANCHES}
 
 G_ARRAYS = ("players", "conflicting_bodies", "rounds", "custody", "awarded", "deaths", "kill_data", "rewards")
 G_COUNTS = (

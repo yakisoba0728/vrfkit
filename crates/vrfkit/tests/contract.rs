@@ -14,6 +14,8 @@ mod facade;
 mod gameplay;
 #[path = "contract/reports.rs"]
 mod reports;
+#[path = "contract/scan.rs"]
+mod scan;
 #[cfg(feature = "vrfview")]
 #[path = "contract/vrfview.rs"]
 mod vrfview;

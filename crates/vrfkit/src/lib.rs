@@ -58,6 +58,10 @@ pub use vrf_records::{
     SchemaLimits, record::*,
 };
 
+/// Exact replay branches with registered payload transforms. Several
+/// regional releases can share one measured [BuildId] catalog column.
+pub const SUPPORTED_BRANCHES: &[&str] = vrf_net::Transform::BRANCHES;
+
 /// The error returned by the replay layer of a [ReadError].
 pub use vrf_base::Fault as ReplayError;
 #[cfg(feature = "vrfview-browser")]
@@ -82,6 +86,8 @@ mod report;
 #[cfg(not(target_arch = "wasm32"))]
 pub use cli::run_cli;
 
+#[cfg(all(feature = "export", not(target_arch = "wasm32")))]
+pub mod analytics_export;
 #[cfg(all(feature = "export", not(target_arch = "wasm32")))]
 pub mod native;
 #[cfg(all(feature = "export", not(target_arch = "wasm32")))]

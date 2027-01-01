@@ -139,9 +139,8 @@ impl CheckpointReader {
                 index,
                 count: self.entries.len(),
             })?;
-        let build = Transform::require(&self.metadata.header.replay_version.branch)
-            .map_err(Fault::from)?
-            .build();
+        let transform =
+            Transform::require(&self.metadata.header.replay_version.branch).map_err(Fault::from)?;
         let changed = || io::Error::other("replay changed since checkpoint indexing");
         if self.file.metadata()?.len() != self.len {
             return Err(changed().into());
@@ -165,7 +164,7 @@ impl CheckpointReader {
             return Err(changed().into());
         }
         let mut snapshot = Snapshot {
-            build,
+            transform,
             flags: self.metadata.header.flags,
             options,
             metadata,

@@ -10,7 +10,7 @@ use crate::{
     custody::Possession,
     events::{Activity, project_native},
     ledger::{ActorChange, DeathLedger, Ledger},
-    records::{parent, round_result_update},
+    records::parent,
     rewards::Rewards,
     roster::has_combat_rows,
     rounds::Rounds,
@@ -275,9 +275,7 @@ impl MatchBuilder {
             Target::KillData => self
                 .deaths
                 .record(parent(rows.fields, i, "KillData"), ordinal),
-            Target::Results => round_result_update(*rows, i)
-                .ok_or(MatchError::Result)
-                .and_then(|edits| self.rounds.results(row, edits)),
+            Target::Results => self.rounds.results(*rows, i, self.branch.as_deref()),
             Target::Round(field) => self.rounds.field(row, field, ordinal),
             Target::Spike(field) => self.rounds.spike.field(row, field, rows.fields[..i].last()),
         };

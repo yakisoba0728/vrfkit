@@ -1,4 +1,4 @@
-//! The measured build columns. Regional branches have distinct columns.
+//! The measured build columns. Some regional branches reuse a measured column.
 
 #[path = "versions/effects.rs"]
 mod effects;
@@ -77,9 +77,39 @@ impl BuildId {
         }
     }
 
-    /// Select by the full branch reported by a replay.
+    /// Select the catalog column for an exact replay branch. The six early
+    /// China releases share layouts with their global counterparts. Keep the
+    /// original branch for payload transforms and replay provenance.
     pub fn for_branch(branch: &str) -> Option<Self> {
-        BUILDS.binary_search(&branch).ok().map(|i| Self(i as u8))
+        Self::resolve(branch).map(|(build, _)| build)
+    }
+
+    /// Return only registered branch names, retaining regional qualifiers
+    /// even when the catalog column is shared. Safe for redacted provenance.
+    pub fn known_branch(branch: &str) -> Option<&'static str> {
+        Self::resolve(branch).map(|(_, name)| name)
+    }
+
+    /// Additional exact branches that share a global catalog column.
+    /// Their order follows the measured builds in the payload registry.
+    pub const SHARED_BRANCHES: [&'static str; 6] = [
+        "++Ares-Core+release-china-13.02",
+        "++Ares-Core+release-china-13.04",
+        "++Ares-Core+release-china-13.05",
+        "++Ares-Core+release-china-13.08",
+        "++Ares-Core+release-china-13.09",
+        "++Ares-Core+release-china-13.10",
+    ];
+
+    fn resolve(branch: &str) -> Option<(Self, &'static str)> {
+        if let Ok(i) = BUILDS.binary_search(&branch) {
+            return Some((Self(i as u8), BUILDS[i]));
+        }
+        let name = Self::SHARED_BRANCHES
+            .into_iter()
+            .find(|&name| name == branch)?;
+        let (_, version) = name.rsplit_once('-')?;
+        Some((Self::for_version(version)?, name))
     }
 
     /// Select by a short table label, for tools that already have a validated version.

@@ -3,8 +3,8 @@
 Copyright 2026 vrfkit contributors. The project is distributed under the
 Apache License, Version 2.0. Keep the accompanying `LICENSE` and this
 `NOTICE.md` together. The same notice covers the source tree, native CLI
-(including the Windows ZIP), Rust library, C library, Python SDK wheel and
-browser distribution. The inventory includes build tools and other targets
+(including the Windows ZIP), Rust library, C library, Python SDK wheel,
+Node addon and browser distribution. The inventory includes build tools and other targets
 so some entries will be absent from a particular binary.
 
 ## Origins
@@ -19,9 +19,22 @@ so some entries will be absent from a particular binary.
   on proximity doors and the Ascent window and
   [PR #28](https://github.com/michel-giehl/ValorantReplayParser/pull/28)
   on Oodle block validation and bounded stored writes.
+  The MIT project also informed crosshair decoding, footstep events and
+  vision effects, including Breach wall exits and projectile tracking in
+  [PR #29](https://github.com/michel-giehl/ValorantReplayParser/pull/29).
   The [MIT text at that revision](https://github.com/michel-giehl/ValorantReplayParser/blob/df428f6ca4ce050589f77ff0cbb545787440f341/LICENSE)
   follows. Public test data has its own source pin, `b51d6742`. Replays
   are excluded from the distributions.
+- **China regional transforms.** The payload profiles and boundary vectors
+  for China 13.02, 13.04, 13.05, 13.08 and 13.09 adapt
+  [BakaFT/vrfkit](https://github.com/BakaFT/vrfkit/tree/55166e398c1e505ebc9945fcc2bc6d9972f232df)
+  under [Apache-2.0](https://github.com/BakaFT/vrfkit/blob/55166e398c1e505ebc9945fcc2bc6d9972f232df/LICENSE).
+  Local changes integrate these profiles with the shared catalog and
+  main-stream and checkpoint readers.
+- **China 13.10.** The transform and test vectors follow
+  [Monesy696/ValorantReplayParser-CN](https://github.com/Monesy696/ValorantReplayParser-CN)
+  under [MIT](https://github.com/Monesy696/ValorantReplayParser-CN/blob/a284fc7ddd071c65bbb70e4aa951a8272186be01/LICENSE).
+  The notice for Michel Giehl and the VECTOR contributors follows.
 - **Portable decompressor.** `vendor/oozextract` is based on
   [oozextract 0.5.4](https://github.com/lvlvllvlvllvlvl/oozextract/tree/320dc3aeb7214c114b5475ae02d89dc2f5738df6).
   The crates.io archive SHA-256 is
@@ -43,9 +56,11 @@ Meta Platforms, Inc. The Arrow notice also credits chronoutil and
 compact-thrift. The optional Snappy feature is separate from the
 default Zstandard writer.
 
-The C distribution pairs `vrfkit.h` with a static or shared library.
+The C distribution pairs `vrfkit.h` and `vrfkit_bytes.h` with the static
+and shared libraries. Go and C# clients use this ABI. The `@vrfkit/node`
+package uses Node-API through napi-rs.
 The `vrfkit-py` wheel includes a `vrfkit._native` extension, Python wrapper,
-stubs and typing marker. The `@vrfkit/browser` assets include the Wasm
+DataFrame adapters, stubs and typing marker. The `@vrfkit/browser` assets include the Wasm
 module and JavaScript glue generated with wasm-bindgen-cli 0.2.126.
 The generator support license is reproduced below. Python, system
 libraries, separately installed analytics extras and build executables
@@ -115,6 +130,33 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
+### Monesy696 / ValorantReplayParser-CN / LICENSE
+
+```text
+MIT License
+
+Copyright (c) 2026 Michel Giehl
+Copyright (c) 2026 VECTOR contributors (China 13.10 adaptation)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
 ### oozextract 0.5.4 / vendor/oozextract/LICENSE
 
 ```text
@@ -160,10 +202,12 @@ The root tree includes the Wasm member. The vendor-test lock is for the isolated
 | ffi-linux | vrfkit-ffi | x86_64-unknown-linux-gnu | vrfview-gzip |
 | py-win | vrfkit-py | x86_64-pc-windows-msvc | vrfview-gzip |
 | py-linux | vrfkit-py | x86_64-unknown-linux-gnu | vrfview-gzip |
+| node-win | vrfkit-node | x86_64-pc-windows-msvc | vrfview-gzip |
+| node-linux | vrfkit-node | x86_64-unknown-linux-gnu | vrfview-gzip |
 
 | Package | Version | Declared | Selected | Locks | Targets | Texts |
 | --- | --- | --- | --- | --- | --- | --- |
-| adler2 | 2.0.1 | 0BSD OR MIT OR Apache-2.0 | Apache-2.0 | root, vrfkit-ffi, vrfkit-py, vrf-synth-suite, vrf-resilience-tests | win, linux, gzip, ffi-win, ffi-linux, py-win, py-linux | - |
+| adler2 | 2.0.1 | 0BSD OR MIT OR Apache-2.0 | Apache-2.0 | root, vrfkit-ffi, vrfkit-py, vrfkit-node, vrf-synth-suite, vrf-resilience-tests | win, linux, gzip, ffi-win, ffi-linux, py-win, py-linux, node-win, node-linux | - |
 | ahash | 0.8.17 | MIT OR Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | win, linux | - |
 | android_system_properties | 0.1.7 | MIT OR Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | - | - |
 | arrow-array | 59.1.0 | Apache-2.0 AND MIT | Apache-2.0 AND MIT | root, vrf-synth-suite, vrf-resilience-tests | win, linux | arrow-notice, arrow-chronoutil |
@@ -174,22 +218,24 @@ The root tree includes the Wasm member. The vendor-test lock is for the isolated
 | arrow-select | 59.1.0 | Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | win, linux | arrow-notice |
 | autocfg | 1.5.2 | Apache-2.0 OR MIT | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | win, linux | - |
 | base64 | 0.22.1 | MIT OR Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | win, linux | - |
-| bitflags | 2.13.3 | MIT OR Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | win, linux | - |
+| bitflags | 2.13.3 | MIT OR Apache-2.0 | Apache-2.0 | root, vrfkit-node, vrf-synth-suite, vrf-resilience-tests | win, linux, node-win, node-linux | - |
 | bumpalo | 3.20.4 | MIT OR Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | browser | - |
-| bytemuck | 1.25.2 | Zlib OR Apache-2.0 OR MIT | Apache-2.0 | root, vendor-test, vrfkit-ffi, vrfkit-py, vrf-synth-suite, vrf-resilience-tests | win, linux, core, view, gzip, portable, browser, ffi-win, ffi-linux, py-win, py-linux | - |
+| bytemuck | 1.25.2 | Zlib OR Apache-2.0 OR MIT | Apache-2.0 | root, vendor-test, vrfkit-ffi, vrfkit-py, vrfkit-node, vrf-synth-suite, vrf-resilience-tests | win, linux, core, view, gzip, portable, browser, ffi-win, ffi-linux, py-win, py-linux, node-win, node-linux | - |
 | bytes | 1.12.2 | MIT | MIT | root, vrf-synth-suite, vrf-resilience-tests | win, linux | bytes |
 | cc | 1.16.0 | MIT OR Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | win, linux | - |
-| cfg-if | 1.0.5 | MIT OR Apache-2.0 | Apache-2.0 | root, vrfkit-ffi, vrfkit-py, vrf-synth-suite, vrf-resilience-tests | win, linux, gzip, browser, ffi-win, ffi-linux, py-win, py-linux | - |
+| cfg-if | 1.0.5 | MIT OR Apache-2.0 | Apache-2.0 | root, vrfkit-ffi, vrfkit-py, vrfkit-node, vrf-synth-suite, vrf-resilience-tests | win, linux, gzip, browser, ffi-win, ffi-linux, py-win, py-linux, node-win, node-linux | - |
 | chrono | 0.4.46 | MIT OR Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | win, linux | - |
 | cityhasher | 0.1.0 | MIT OR Apache-2.0 | Apache-2.0 | root | - | - |
 | const-random | 0.1.20 | MIT OR Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | - | - |
 | const-random-macro | 0.1.18 | MIT OR Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | - | - |
+| convert_case | 0.6.0 | MIT | MIT | vrfkit-node | node-win, node-linux | convert-case |
 | core-foundation-sys | 0.8.7 | MIT OR Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | - | - |
-| crc32fast | 1.5.6 | MIT OR Apache-2.0 | Apache-2.0 | root, vrfkit-ffi, vrfkit-py, vrf-synth-suite, vrf-resilience-tests | win, linux, gzip, ffi-win, ffi-linux, py-win, py-linux | - |
+| crc32fast | 1.5.6 | MIT OR Apache-2.0 | Apache-2.0 | root, vrfkit-ffi, vrfkit-py, vrfkit-node, vrf-synth-suite, vrf-resilience-tests | win, linux, gzip, ffi-win, ffi-linux, py-win, py-linux, node-win, node-linux | - |
 | crunchy | 0.2.4 | MIT | MIT | root, vrf-synth-suite, vrf-resilience-tests | - | crunchy |
+| ctor | 0.2.9 | Apache-2.0 OR MIT | Apache-2.0 | vrfkit-node | node-win, node-linux | - |
 | find-msvc-tools | 0.1.18 | MIT OR Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | win, linux | - |
 | flatbuffers | 25.12.19 | Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | win, linux | - |
-| flate2 | 1.2.0 | MIT OR Apache-2.0 | Apache-2.0 | root, vrfkit-ffi, vrfkit-py, vrf-synth-suite, vrf-resilience-tests | win, linux, gzip, ffi-win, ffi-linux, py-win, py-linux | - |
+| flate2 | 1.2.0 | MIT OR Apache-2.0 | Apache-2.0 | root, vrfkit-ffi, vrfkit-py, vrfkit-node, vrf-synth-suite, vrf-resilience-tests | win, linux, gzip, ffi-win, ffi-linux, py-win, py-linux, node-win, node-linux | - |
 | futures-core | 0.3.34 | MIT OR Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | - | - |
 | futures-task | 0.3.34 | MIT OR Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | - | - |
 | futures-util | 0.3.34 | MIT OR Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | - | - |
@@ -199,69 +245,76 @@ The root tree includes the Wasm member. The vendor-test lock is for the isolated
 | heck | 0.5.0 | MIT OR Apache-2.0 | Apache-2.0 | vrfkit-py | py-win, py-linux | - |
 | iana-time-zone | 0.1.65 | MIT OR Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | linux | - |
 | iana-time-zone-haiku | 0.1.2 | MIT OR Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | - | - |
-| itoa | 1.0.19 | MIT OR Apache-2.0 | Apache-2.0 | root, vrfkit-ffi, vrfkit-py, vrf-synth-suite, vrf-resilience-tests | win, linux, view, gzip, browser, ffi-win, ffi-linux, py-win, py-linux | - |
+| itoa | 1.0.19 | MIT OR Apache-2.0 | Apache-2.0 | root, vrfkit-ffi, vrfkit-py, vrfkit-node, vrf-synth-suite, vrf-resilience-tests | win, linux, view, gzip, browser, ffi-win, ffi-linux, py-win, py-linux, node-win, node-linux | - |
 | jobserver | 0.1.36 | MIT OR Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | win, linux | - |
 | js-sys | 0.3.103 | MIT OR Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | browser | - |
 | libc | 0.2.192 | MIT OR Apache-2.0 | Apache-2.0 | root, vrfkit-py, vrf-synth-suite, vrf-resilience-tests | win, linux, py-win, py-linux | - |
+| libloading | 0.8.9 | ISC | ISC | vrfkit-node | node-win, node-linux | libloading |
 | libm | 0.2.16 | MIT | MIT | root, vrf-synth-suite, vrf-resilience-tests | win, linux | libm |
-| log | 0.4.35 | MIT OR Apache-2.0 | Apache-2.0 | root, vendor-test, vrfkit-ffi, vrfkit-py, vrf-synth-suite, vrf-resilience-tests | win, linux, core, view, gzip, portable, browser, ffi-win, ffi-linux, py-win, py-linux | - |
-| memchr | 2.8.4 | Unlicense OR MIT | MIT | root, vrfkit-ffi, vrfkit-py, vrf-synth-suite, vrf-resilience-tests | win, linux, view, gzip, browser, ffi-win, ffi-linux, py-win, py-linux | memchr |
-| miniz_oxide | 0.9.1 | MIT OR Zlib OR Apache-2.0 | MIT | root, vrfkit-ffi, vrfkit-py, vrf-synth-suite, vrf-resilience-tests | win, linux, gzip, ffi-win, ffi-linux, py-win, py-linux | miniz |
+| log | 0.4.35 | MIT OR Apache-2.0 | Apache-2.0 | root, vendor-test, vrfkit-ffi, vrfkit-py, vrfkit-node, vrf-synth-suite, vrf-resilience-tests | win, linux, core, view, gzip, portable, browser, ffi-win, ffi-linux, py-win, py-linux, node-win, node-linux | - |
+| memchr | 2.8.4 | Unlicense OR MIT | MIT | root, vrfkit-ffi, vrfkit-py, vrfkit-node, vrf-synth-suite, vrf-resilience-tests | win, linux, view, gzip, browser, ffi-win, ffi-linux, py-win, py-linux, node-win, node-linux | memchr |
+| miniz_oxide | 0.9.1 | MIT OR Zlib OR Apache-2.0 | MIT | root, vrfkit-ffi, vrfkit-py, vrfkit-node, vrf-synth-suite, vrf-resilience-tests | win, linux, gzip, ffi-win, ffi-linux, py-win, py-linux, node-win, node-linux | miniz |
+| napi | 2.16.17 | MIT | MIT | vrfkit-node | node-win, node-linux | napi-rs |
+| napi-build | 2.2.4 | MIT | MIT | vrfkit-node | node-win, node-linux | napi-rs |
+| napi-derive | 2.16.13 | MIT | MIT | vrfkit-node | node-win, node-linux | napi-rs |
+| napi-derive-backend | 1.0.75 | MIT | MIT | vrfkit-node | node-win, node-linux | napi-rs |
+| napi-sys | 2.4.0 | MIT | MIT | vrfkit-node | node-win, node-linux | napi-rs |
 | num-bigint | 0.4.8 | MIT OR Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | win, linux | - |
 | num-complex | 0.4.6 | MIT OR Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | win, linux | - |
 | num-integer | 0.1.47 | MIT OR Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | win, linux | - |
 | num-traits | 0.2.19 | MIT OR Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | win, linux | - |
-| once_cell | 1.21.4 | MIT OR Apache-2.0 | Apache-2.0 | root, vrfkit-py, vrf-synth-suite, vrf-resilience-tests | win, linux, browser, py-win, py-linux | - |
+| once_cell | 1.21.4 | MIT OR Apache-2.0 | Apache-2.0 | root, vrfkit-py, vrfkit-node, vrf-synth-suite, vrf-resilience-tests | win, linux, browser, py-win, py-linux, node-win, node-linux | - |
 | parquet | 59.1.0 | Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | win, linux | arrow-notice |
 | paste | 1.0.15 | MIT OR Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | win, linux | - |
 | pin-project-lite | 0.2.19 | Apache-2.0 OR MIT | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | - | - |
 | pkg-config | 0.3.34 | MIT OR Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | win, linux | - |
 | portable-atomic | 1.15.0 | Apache-2.0 OR MIT | Apache-2.0 | vrfkit-py | - | - |
-| proc-macro2 | 1.0.113 | MIT OR Apache-2.0 | Apache-2.0 | root, vrfkit-ffi, vrfkit-py, vrf-synth-suite, vrf-resilience-tests | win, linux, core, view, gzip, portable, browser, ffi-win, ffi-linux, py-win, py-linux | - |
+| proc-macro2 | 1.0.113 | MIT OR Apache-2.0 | Apache-2.0 | root, vrfkit-ffi, vrfkit-py, vrfkit-node, vrf-synth-suite, vrf-resilience-tests | win, linux, core, view, gzip, portable, browser, ffi-win, ffi-linux, py-win, py-linux, node-win, node-linux | - |
 | pyo3 | 0.29.3 | MIT OR Apache-2.0 | Apache-2.0 | vrfkit-py | py-win, py-linux | - |
 | pyo3-build-config | 0.29.3 | MIT OR Apache-2.0 | Apache-2.0 | vrfkit-py | py-win, py-linux | - |
 | pyo3-ffi | 0.29.3 | MIT OR Apache-2.0 | Apache-2.0 | vrfkit-py | py-win, py-linux | - |
 | pyo3-macros | 0.29.3 | MIT OR Apache-2.0 | Apache-2.0 | vrfkit-py | py-win, py-linux | - |
 | pyo3-macros-backend | 0.29.3 | MIT OR Apache-2.0 | Apache-2.0 | vrfkit-py | py-win, py-linux | - |
-| quote | 1.0.47 | MIT OR Apache-2.0 | Apache-2.0 | root, vrfkit-ffi, vrfkit-py, vrf-synth-suite, vrf-resilience-tests | win, linux, core, view, gzip, portable, browser, ffi-win, ffi-linux, py-win, py-linux | - |
+| quote | 1.0.47 | MIT OR Apache-2.0 | Apache-2.0 | root, vrfkit-ffi, vrfkit-py, vrfkit-node, vrf-synth-suite, vrf-resilience-tests | win, linux, core, view, gzip, portable, browser, ffi-win, ffi-linux, py-win, py-linux, node-win, node-linux | - |
 | r-efi | 7.2.0 | MIT OR Apache-2.0 OR LGPL-2.1-or-later | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | - | - |
 | rustc_version | 0.4.1 | MIT OR Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | win, linux | - |
 | rustversion | 1.0.23 | MIT OR Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | browser | - |
-| safe_arch | 0.7.4 | Zlib OR Apache-2.0 OR MIT | Apache-2.0 | root, vendor-test, vrfkit-ffi, vrfkit-py, vrf-synth-suite, vrf-resilience-tests | win, linux, core, view, gzip, portable, browser, ffi-win, ffi-linux, py-win, py-linux | - |
+| safe_arch | 0.7.4 | Zlib OR Apache-2.0 OR MIT | Apache-2.0 | root, vendor-test, vrfkit-ffi, vrfkit-py, vrfkit-node, vrf-synth-suite, vrf-resilience-tests | win, linux, core, view, gzip, portable, browser, ffi-win, ffi-linux, py-win, py-linux, node-win, node-linux | - |
 | semver | 1.0.28 | MIT OR Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | win, linux | - |
 | seq-macro | 0.3.6 | MIT OR Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | win, linux | - |
-| serde | 1.0.230 | MIT OR Apache-2.0 | Apache-2.0 | root, vrfkit-ffi, vrfkit-py, vrf-synth-suite, vrf-resilience-tests | win, linux, view, gzip, browser, ffi-win, ffi-linux, py-win, py-linux | - |
-| serde_core | 1.0.230 | MIT OR Apache-2.0 | Apache-2.0 | root, vrfkit-ffi, vrfkit-py, vrf-synth-suite, vrf-resilience-tests | win, linux, view, gzip, browser, ffi-win, ffi-linux, py-win, py-linux | - |
-| serde_derive | 1.0.230 | MIT OR Apache-2.0 | Apache-2.0 | root, vrfkit-ffi, vrfkit-py, vrf-synth-suite, vrf-resilience-tests | win, linux, view, gzip, browser, ffi-win, ffi-linux, py-win, py-linux | - |
-| serde_json | 1.0.157 | MIT OR Apache-2.0 | Apache-2.0 | root, vrfkit-ffi, vrfkit-py, vrf-synth-suite, vrf-resilience-tests | win, linux, view, gzip, browser, ffi-win, ffi-linux, py-win, py-linux | - |
+| serde | 1.0.230 | MIT OR Apache-2.0 | Apache-2.0 | root, vrfkit-ffi, vrfkit-py, vrfkit-node, vrf-synth-suite, vrf-resilience-tests | win, linux, view, gzip, browser, ffi-win, ffi-linux, py-win, py-linux, node-win, node-linux | - |
+| serde_core | 1.0.230 | MIT OR Apache-2.0 | Apache-2.0 | root, vrfkit-ffi, vrfkit-py, vrfkit-node, vrf-synth-suite, vrf-resilience-tests | win, linux, view, gzip, browser, ffi-win, ffi-linux, py-win, py-linux, node-win, node-linux | - |
+| serde_derive | 1.0.230 | MIT OR Apache-2.0 | Apache-2.0 | root, vrfkit-ffi, vrfkit-py, vrfkit-node, vrf-synth-suite, vrf-resilience-tests | win, linux, view, gzip, browser, ffi-win, ffi-linux, py-win, py-linux, node-win, node-linux | - |
+| serde_json | 1.0.157 | MIT OR Apache-2.0 | Apache-2.0 | root, vrfkit-ffi, vrfkit-py, vrfkit-node, vrf-synth-suite, vrf-resilience-tests | win, linux, view, gzip, browser, ffi-win, ffi-linux, py-win, py-linux, node-win, node-linux | - |
 | shlex | 2.0.1 | MIT OR Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | win, linux | - |
-| simd-adler32 | 0.3.10 | MIT | MIT | root, vrfkit-ffi, vrfkit-py, vrf-synth-suite, vrf-resilience-tests | win, linux, gzip, ffi-win, ffi-linux, py-win, py-linux | simd-adler32 |
+| simd-adler32 | 0.3.10 | MIT | MIT | root, vrfkit-ffi, vrfkit-py, vrfkit-node, vrf-synth-suite, vrf-resilience-tests | win, linux, gzip, ffi-win, ffi-linux, py-win, py-linux, node-win, node-linux | simd-adler32 |
 | slab | 0.4.12 | MIT | MIT | root, vrf-synth-suite, vrf-resilience-tests | - | slab |
-| smallvec | 1.16.7 | MIT OR Apache-2.0 | Apache-2.0 | root, vrfkit-ffi, vrfkit-py, vrf-synth-suite, vrf-resilience-tests | win, linux, core, view, gzip, portable, browser, ffi-win, ffi-linux, py-win, py-linux | - |
+| smallvec | 1.16.7 | MIT OR Apache-2.0 | Apache-2.0 | root, vrfkit-ffi, vrfkit-py, vrfkit-node, vrf-synth-suite, vrf-resilience-tests | win, linux, core, view, gzip, portable, browser, ffi-win, ffi-linux, py-win, py-linux, node-win, node-linux | - |
 | snap | 1.1.2 | BSD-3-Clause | BSD-3-Clause | root | - | snap |
-| syn | 2.0.119 | MIT OR Apache-2.0 | Apache-2.0 | root, vrfkit-py, vrf-synth-suite, vrf-resilience-tests | win, linux, browser, py-win, py-linux | - |
-| syn | 3.0.12 | MIT OR Apache-2.0 | Apache-2.0 | root, vrfkit-ffi, vrfkit-py, vrf-synth-suite, vrf-resilience-tests | win, linux, core, view, gzip, portable, browser, ffi-win, ffi-linux, py-win, py-linux | - |
+| syn | 2.0.119 | MIT OR Apache-2.0 | Apache-2.0 | root, vrfkit-py, vrfkit-node, vrf-synth-suite, vrf-resilience-tests | win, linux, browser, py-win, py-linux, node-win, node-linux | - |
+| syn | 3.0.12 | MIT OR Apache-2.0 | Apache-2.0 | root, vrfkit-ffi, vrfkit-py, vrfkit-node, vrf-synth-suite, vrf-resilience-tests | win, linux, core, view, gzip, portable, browser, ffi-win, ffi-linux, py-win, py-linux, node-win, node-linux | - |
 | target-lexicon | 0.13.6 | Apache-2.0 WITH LLVM-exception | Apache-2.0 WITH LLVM-exception | vrfkit-py | py-win, py-linux | llvm-exception |
-| thiserror | 2.0.27 | MIT OR Apache-2.0 | Apache-2.0 | root, vrfkit-ffi, vrfkit-py, vrf-synth-suite, vrf-resilience-tests | win, linux, core, view, gzip, portable, browser, ffi-win, ffi-linux, py-win, py-linux | - |
-| thiserror-impl | 2.0.27 | MIT OR Apache-2.0 | Apache-2.0 | root, vrfkit-ffi, vrfkit-py, vrf-synth-suite, vrf-resilience-tests | win, linux, core, view, gzip, portable, browser, ffi-win, ffi-linux, py-win, py-linux | - |
+| thiserror | 2.0.27 | MIT OR Apache-2.0 | Apache-2.0 | root, vrfkit-ffi, vrfkit-py, vrfkit-node, vrf-synth-suite, vrf-resilience-tests | win, linux, core, view, gzip, portable, browser, ffi-win, ffi-linux, py-win, py-linux, node-win, node-linux | - |
+| thiserror-impl | 2.0.27 | MIT OR Apache-2.0 | Apache-2.0 | root, vrfkit-ffi, vrfkit-py, vrfkit-node, vrf-synth-suite, vrf-resilience-tests | win, linux, core, view, gzip, portable, browser, ffi-win, ffi-linux, py-win, py-linux, node-win, node-linux | - |
 | tiny-keccak | 2.0.2 | CC0-1.0 | CC0-1.0 | root, vrf-synth-suite, vrf-resilience-tests | - | tiny-keccak |
 | twox-hash | 2.1.5 | MIT | MIT | root, vrf-synth-suite, vrf-resilience-tests | win, linux | twox-hash |
-| unicode-ident | 1.0.27 | (MIT OR Apache-2.0) AND Unicode-3.0 | Apache-2.0 AND Unicode-3.0 | root, vrfkit-ffi, vrfkit-py, vrf-synth-suite, vrf-resilience-tests | win, linux, core, view, gzip, portable, browser, ffi-win, ffi-linux, py-win, py-linux | unicode-ident |
+| unicode-ident | 1.0.27 | (MIT OR Apache-2.0) AND Unicode-3.0 | Apache-2.0 AND Unicode-3.0 | root, vrfkit-ffi, vrfkit-py, vrfkit-node, vrf-synth-suite, vrf-resilience-tests | win, linux, core, view, gzip, portable, browser, ffi-win, ffi-linux, py-win, py-linux, node-win, node-linux | unicode-ident |
+| unicode-segmentation | 1.14.0 | MIT OR Apache-2.0 | Apache-2.0 | vrfkit-node | node-win, node-linux | - |
 | version_check | 0.9.5 | MIT/Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | win, linux | - |
 | wasm-bindgen | 0.2.126 | MIT OR Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | browser | - |
 | wasm-bindgen-macro | 0.2.126 | MIT OR Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | browser | - |
 | wasm-bindgen-macro-support | 0.2.126 | MIT OR Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | browser | - |
 | wasm-bindgen-shared | 0.2.126 | MIT OR Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | browser | - |
-| wide | 0.7.33 | Zlib OR Apache-2.0 OR MIT | Zlib | root, vendor-test, vrfkit-ffi, vrfkit-py, vrf-synth-suite, vrf-resilience-tests | win, linux, core, view, gzip, portable, browser, ffi-win, ffi-linux, py-win, py-linux | wide |
+| wide | 0.7.33 | Zlib OR Apache-2.0 OR MIT | Zlib | root, vendor-test, vrfkit-ffi, vrfkit-py, vrfkit-node, vrf-synth-suite, vrf-resilience-tests | win, linux, core, view, gzip, portable, browser, ffi-win, ffi-linux, py-win, py-linux, node-win, node-linux | wide |
 | windows-core | 0.62.2 | MIT OR Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | - | - |
 | windows-implement | 0.60.2 | MIT OR Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | - | - |
 | windows-interface | 0.59.3 | MIT OR Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | - | - |
-| windows-link | 0.2.1 | MIT OR Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | win | - |
+| windows-link | 0.2.1 | MIT OR Apache-2.0 | Apache-2.0 | root, vrfkit-node, vrf-synth-suite, vrf-resilience-tests | win, node-win | - |
 | windows-result | 0.4.1 | MIT OR Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | - | - |
 | windows-strings | 0.5.1 | MIT OR Apache-2.0 | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | - | - |
 | zerocopy | 0.8.66 | BSD-2-Clause OR Apache-2.0 OR MIT | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | win, linux | - |
 | zerocopy-derive | 0.8.66 | BSD-2-Clause OR Apache-2.0 OR MIT | Apache-2.0 | root, vrf-synth-suite, vrf-resilience-tests | win, linux | - |
-| zmij | 1.0.23 | MIT | MIT | root, vrfkit-ffi, vrfkit-py, vrf-synth-suite, vrf-resilience-tests | win, linux, view, gzip, browser, ffi-win, ffi-linux, py-win, py-linux | zmij |
+| zmij | 1.0.23 | MIT | MIT | root, vrfkit-ffi, vrfkit-py, vrfkit-node, vrf-synth-suite, vrf-resilience-tests | win, linux, view, gzip, browser, ffi-win, ffi-linux, py-win, py-linux, node-win, node-linux | zmij |
 | zstd | 0.13.6 | BSD-3-Clause | BSD-3-Clause | root, vrf-synth-suite, vrf-resilience-tests | win, linux | zstd-rs |
 | zstd-safe | 7.4.2 | BSD-3-Clause | BSD-3-Clause | root, vrf-synth-suite, vrf-resilience-tests | win, linux | zstd-rs |
 | zstd-sys | 2.2.1+zstd.1.6.0 | BSD-3-Clause AND BSD-2-Clause | BSD-3-Clause AND BSD-2-Clause | root, vrf-synth-suite, vrf-resilience-tests | win, linux | zstd-rs, zstd-legacy, zstd-bindings, zstd-native |
@@ -372,6 +425,32 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
+### convert-case / convert_case 0.6.0 / LICENSE
+
+```text
+MIT License
+
+Copyright (c) 2020 David Purdum
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
 ### crunchy / crunchy 0.2.4 / LICENSE
 
 ```text
@@ -396,6 +475,23 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+```
+
+### libloading / libloading 0.8.9 / LICENSE
+
+```text
+Copyright © 2015, Simonas Kazlauskas
+
+Permission to use, copy, modify, and/or distribute this software for any purpose with or without
+fee is hereby granted, provided that the above copyright notice and this permission notice appear
+in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH REGARD TO THIS
+SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE
+AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT,
+NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF
+THIS SOFTWARE.
 ```
 
 ### libm / libm 0.2.16 / LICENSE.txt
@@ -717,6 +813,54 @@ Copyright 2010-2014 Rich Geldreich and Tenacious Software LLC
 Copyright (c) 2017 Frommi
 Copyright (c) 2017-2024 oyvindln
 
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+### napi-rs / napi-rs / LICENSE (MIT notices for LongYinan and GitHub)
+
+```text
+MIT License
+
+Copyright (c) 2020-present LongYinan
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+MIT License
+
+Copyright (c) 2018 GitHub
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

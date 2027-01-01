@@ -11,7 +11,10 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
+use vrf_data::{BuildId, Scope};
 pub use vrf_decode::structs::{AresRoundOutcome, AresTeamRole, EliminatedTeam};
+use vrf_decode::{Route, structs::RoundResultLayout};
+use vrf_engine::ReplayRecords;
 use vrf_records::{ActorRecord, FieldRecord};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -313,11 +316,114 @@ const PHASE_CALLS: [(RoundPhase, &str, u32); 4] = [
     (RoundPhase::SideSwitch, "Multicast Side Switch Event", 2),
 ];
 
+// Skirmish inherits the expanded team array but is not a receiver in the
+// Bomb wire route. Verify its live declarations before decoding the parent.
+fn skirmish_results(
+    rows: ReplayRecords<'_>,
+    index: usize,
+    branch: &str,
+) -> Option<Projection<RoundResultEvent>> {
+    let row = &rows.fields[index];
+    let build = BuildId::for_branch(branch)?;
+    let layout = RoundResultLayout::from(build);
+    if build.version() != "13.11"
+        || row.handle != layout.parent()
+        || !row.value.is_none()
+        || crate::records::parent(rows.fields, index, "RoundResults").len() != 1
+    {
+        return None;
+    }
+    if rows.wire_routes.contains(Route::RoundResults) {
+        // Only the missing receiver declaration is expected. A refused
+        // payload or a competing expansion must never be reinterpreted.
+        let obs = rows.wire_at(index)?;
+        if obs.route != Route::RoundResults
+            || obs.fields != (index..index + 1)
+            || !matches!(obs.value, Err(vrf_decode::Error::Declaration))
+        {
+            return None;
+        }
+    }
+    let profile = Route::RoundResults.admission(build, Scope::Main);
+    let declared = |requirements: &[vrf_data::routes::Requirement]| {
+        requirements
+            .iter()
+            .filter(|r| r.group.matches(groups::STATE))
+            .all(|r| rows.schema.field(groups::SKIRMISH_STATE, r.handle) == Some((r.name, r.crc)))
+    };
+    if !profile.enabled || !declared(profile.required) {
+        return None;
+    }
+    let writes = layout
+        .decode(row.raw_bits.as_deref()?, row.bit_count)
+        .ok()?;
+    let mut edits = Projection::default();
+    for write in writes {
+        let result = write.result;
+        if let Some(removed) = &write.eliminated_teams {
+            let winner = Team::from_label(result.winning_team.as_deref()?)?;
+            if !declared(profile.watch)
+                || removed.len() != 1
+                || Team::from_component(
+                    rows.schema,
+                    row.actor_net_guid,
+                    removed[0].component_net_guid,
+                ) != Some(winner.other())
+            {
+                return None;
+            }
+        }
+        edits.items.push(RoundResultEvent {
+            source: RecordProvenance::of(row),
+            index: result.round_number as usize,
+            round_number: Some(result.round_number.into()),
+            result: result.round_result.map(|r| r.as_str().into()),
+            winning_team: result.winning_team,
+            winning_team_role: result.winning_team_role.map(|r| r.as_str().into()),
+            winning_team_mode: result.winning_team_mode.map(i64::from),
+            teams: result
+                .team_results?
+                .into_iter()
+                .map(|side| TeamResult {
+                    index: side.index as usize,
+                    team_name: side.team_name,
+                    team_number: side.team_number.map(i64::from),
+                    team_role: side.team_role.map(|r| r.as_str().into()),
+                    team_outcome: side.team_outcome.map(i64::from),
+                })
+                .collect(),
+            eliminated_teams: write.eliminated_teams,
+        });
+    }
+    Some(edits)
+}
+
+fn skirmish_phase(row: &FieldRecord) -> Result<RoundPhase, crate::GameplayError> {
+    use crate::GameplayError;
+    if row.handle != 22 || row.compatible_checksum != Some(3_954_716_686) {
+        return Err(GameplayError::PhaseIdentity);
+    }
+    let code = row
+        .value_i64()
+        .and_then(|n| u8::try_from(n).ok())
+        .ok_or(GameplayError::PhaseValue)?;
+    if row.bit_count != 8 || row.raw_bits.as_deref() != Some(&[code][..]) {
+        return Err(GameplayError::PhaseRawValue);
+    }
+    Ok(RoundPhase::from_wire(code))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RoundMode {
+    Bomb,
+    Skirmish,
+}
+
 #[derive(Default)]
 pub(crate) struct Rounds {
     pub table: RoundTable,
     pub spike: spike_summary::Signals,
-    game: Option<u32>,
+    game: Option<(u32, RoundMode)>,
     results: BTreeMap<u32, RoundWin>,
     calls: [Vec<u32>; 4],
     ceremonies: Vec<(u32, u32)>,
@@ -343,28 +449,37 @@ impl Rounds {
         }
     }
 
-    fn bind(&mut self, row: &FieldRecord, rpc: bool) -> Result<(), MatchError> {
-        let path = row.group_path.as_ref();
-        let valid = if rpc {
-            matches!(path, groups::STATE_RPC | groups::SWIFT_RPC)
-        } else {
-            vrf_decode::canonical_group(path) == groups::STATE
+    fn bind(&mut self, row: &FieldRecord, rpc: bool) -> Result<RoundMode, MatchError> {
+        let mode = match (rpc, vrf_decode::canonical_group(&row.group_path)) {
+            (true, groups::STATE_RPC | groups::SWIFT_RPC) | (false, groups::STATE) => {
+                RoundMode::Bomb
+            }
+            (true, groups::SKIRMISH_RPC) | (false, groups::SKIRMISH_STATE) => RoundMode::Skirmish,
+            _ => return Err(MatchError::Field("BombGameState")),
         };
-        if !valid
-            || row.object_net_guid.is_some()
+        let game = (row.actor_net_guid, mode);
+        if row.object_net_guid.is_some()
             || row.actor_net_guid == 0
-            || self.game.get_or_insert(row.actor_net_guid) != &row.actor_net_guid
+            || *self.game.get_or_insert(game) != game
         {
             return Err(MatchError::Field("BombGameState"));
         }
-        Ok(())
+        Ok(mode)
     }
 
     pub fn results(
         &mut self,
-        row: &FieldRecord,
-        edits: Projection<RoundResultEvent>,
+        rows: ReplayRecords<'_>,
+        index: usize,
+        branch: Option<&str>,
     ) -> Result<(), MatchError> {
+        let row = &rows.fields[index];
+        let edits = if row.group_path.as_ref() == groups::SKIRMISH_STATE {
+            skirmish_results(rows, index, branch.ok_or(MatchError::Incomplete)?)
+        } else {
+            crate::round_result_update(rows, index)
+        }
+        .ok_or(MatchError::Result)?;
         self.bind(row, false)?;
         if row.compatible_checksum != Some(1_690_573_007)
             || edits.items.is_empty()
@@ -393,9 +508,12 @@ impl Rounds {
         let time = row.time_ms;
         match field {
             RoundField::Phase => {
-                self.bind(row, true)?;
+                let phase = match self.bind(row, true)? {
+                    RoundMode::Bomb => decode_phase(row)?,
+                    RoundMode::Skirmish => skirmish_phase(row)?,
+                };
                 self.phase(PhaseTransition {
-                    phase: decode_phase(row)?,
+                    phase,
                     time_ms: time,
                     field_row_ordinal: ordinal,
                 });
@@ -412,9 +530,13 @@ impl Rounds {
                 }
             }
             RoundField::Call(marker) => {
-                self.bind(row, true)?;
                 let i = marker as usize;
-                let (_, rpc, handle) = PHASE_CALLS[i];
+                let (_, rpc, bomb_handle) = PHASE_CALLS[i];
+                let handle = match (self.bind(row, true)?, marker) {
+                    (RoundMode::Bomb, _) => bomb_handle,
+                    (RoundMode::Skirmish, Marker::Reset) => 10,
+                    (RoundMode::Skirmish, _) => return Err(MatchError::Field(rpc)),
+                };
                 if row.handle != handle || row.bit_count != 0 || row.compatible_checksum.is_some() {
                     return Err(MatchError::Field(rpc));
                 }
@@ -452,6 +574,11 @@ impl Rounds {
     fn boundaries(&mut self) -> Result<(), MatchError> {
         let played = &mut self.table.played;
         for ((phase, name, _), calls) in PHASE_CALLS.into_iter().zip(&self.calls) {
+            // Skirmish only declares ClientResetRound. Start and buy end
+            // come directly from MulticastSetPhase, without named mirrors.
+            if matches!(self.game, Some((_, RoundMode::Skirmish))) && phase != RoundPhase::Reset {
+                continue;
+            }
             if !played
                 .iter()
                 .filter_map(|r| r.phase_time(phase))

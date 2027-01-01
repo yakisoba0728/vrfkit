@@ -26,7 +26,7 @@ from typing import Any
 
 from .release import ROOT, PathLike, workspace_version
 
-COMMANDS = ("inspect", "validate", "diag", "gameplay", "vrfview", "export")
+COMMANDS = ("scan", "inspect", "validate", "diag", "gameplay", "vrfview", "export")
 PUBLIC_REPLAYS = (
     "https://raw.githubusercontent.com/michel-giehl/ValorantReplayParser/"
     "b51d67423b7b4952d59051cf91e55efa1c42da05/tests/Test.Integration/Replays"
@@ -136,18 +136,33 @@ def _run(exe: Path, *arguments: PathLike, code: int = 0, timeout: int = 180,
 
 
 def smoke_executable(executable: PathLike, version: str) -> None:
-    """Check all six command dispatches, redacted failures and UTF-8 paths."""
+    """Check each command dispatch, redacted failures and UTF-8 paths."""
     exe = Path(executable).resolve(strict=True)
     if _run(exe, "--version").splitlines() != [f"vrfkit {version}".encode()]:
         raise ValueError("wrong CLI version")
     for verb in ("", *COMMANDS):
         usage = _run(exe, *((verb,) if verb else ()), "--help").decode()
         for name in (verb,) if verb else COMMANDS:
-            if not re.search(rf"(?m)^\s*vrfkit\s+{name}\s+<file\.vrf>(?:\s|$)", usage):
+            operand = r"\[DIR\]" if name == "scan" else r"<file\.vrf>"
+            if not re.search(rf"(?m)^\s*vrfkit\s+{name}\s+{operand}(?:\s|$)", usage):
                 raise ValueError("missing command usage")
-        if verb and _run(exe, verb, code=1).splitlines() != [f"error: {verb} requires <file.vrf>".encode()]:
-            raise ValueError("unexpected missing input error")
+        if verb and verb != "scan":
+            expected_error = f"error: {verb} requires <file.vrf>".encode()
+            if _run(exe, verb, code=1).splitlines() != [expected_error]:
+                raise ValueError("unexpected missing input error")
     canary = "vrfkit-canary"
+    # Always supply an isolated directory. The system default can contain real recordings.
+    with tempfile.TemporaryDirectory() as folder:
+        root = Path(folder).resolve()
+        (root / canary).mkdir()
+        (root / canary / "sample.vrf").touch()
+        raw = _run(exe, "scan", "--recursive", "--json", "--redact", "--", root)
+        inventory = _object(raw)
+        rows = inventory.get("files")
+        if (inventory.get("schema_version") != 1 or not isinstance(rows, list) or len(rows) != 1
+                or not isinstance(rows[0], dict) or rows[0].get("path") != "#1"
+                or rows[0].get("status") != "invalid" or canary.encode() in raw):
+            raise ValueError("unexpected or unredacted scan inventory")
     missing = exe.parent / (canary + " \ud55c\uae00 \U0001f310") / "missing.vrf"
     error = _run(exe, "vrfview", missing, "--sample-hz", "1001", code=1)
     if canary.encode() in error or b"--sample-hz requires an integer in 0..=1000" not in error:

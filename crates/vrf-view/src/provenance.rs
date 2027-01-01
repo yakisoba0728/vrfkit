@@ -260,7 +260,7 @@ impl Timeline {
         if let Ok(ms) = u64::try_from(replay.metadata.info.length_in_ms) {
             manifest.insert("duration_ms", ms);
         }
-        let build = BuildId::for_branch(&replay.metadata.header.replay_version.branch);
+        let build = BuildId::known_branch(&replay.metadata.header.replay_version.branch);
         Bundle {
             format: "vrfview",
             version: 1,
@@ -273,7 +273,7 @@ impl Timeline {
             provenance: Provenance {
                 source: "vrfkit",
                 projection: "native",
-                build: build.map(BuildId::branch),
+                build,
                 vrfkit_version: env!("CARGO_PKG_VERSION"),
                 redacted: true,
                 sample_hz: hz,

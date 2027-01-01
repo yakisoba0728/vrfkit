@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import json
 import subprocess
 import tarfile
 import tomllib
@@ -39,13 +40,15 @@ class Ledger(unittest.TestCase):
     def test_origins_and_additional_terms_match_preserved_bytes(self):
         root = notices.ROOT
         data = (root / "NOTICE.md").read_bytes()
-        for key in ("valorant-replay-parser", "vrfkit-mit", "arrow-chronoutil", "arrow-notice",
+        for key in ("valorant-replay-parser", "valorant-replay-parser-cn", "vrfkit-mit",
+                    "napi-rs", "libloading", "convert-case", "arrow-chronoutil", "arrow-notice",
                     "libm", "bindgen-glue", "rust-compiler-builtins", "zstd-legacy", "zstd-native"):
             expected = (root / notices.LEDGER / "texts" / (key + ".txt")).read_bytes()
             self.assertIn(expected, data)
         self.assertIn((root / "vendor/oozextract/LICENSE").read_bytes(), data)
         for text in ("Michel Giehl", "df428f6ca4ce050589f77ff0cbb545787440f341",
-                     "PR #27", "PR #28", "b51d6742", "oozextract 0.5.4", "Windows ZIP"):
+                     "PR #27", "PR #28", "PR #29", "BakaFT/vrfkit", "Monesy696/ValorantReplayParser-CN",
+                     "b51d6742", "oozextract 0.5.4", "Windows ZIP"):
             self.assertIn(text.encode(), data)
         mit = (root / notices.LEDGER / "texts/valorant-replay-parser.txt").read_bytes()
         self.assertEqual(hashlib.sha256(mit).hexdigest(),
@@ -63,6 +66,9 @@ class Ledger(unittest.TestCase):
         self.assertNotIn("parquet", names["core"])
         self.assertNotIn("flate2", names["browser"])
         self.assertIn("wasm-bindgen", names["browser"])
+        for tag in ("node-win", "node-linux"):
+            self.assertLessEqual({"napi", "napi-build", "napi-derive", "flate2"}, names[tag])
+            self.assertNotIn("parquet", names[tag])
         self.assertEqual(resolution.graphs["core"].flags(), ["--no-default-features"])
         self.assertEqual(resolution.graphs["gzip"].flags()[-1], "vrfview-gzip")
         self.assertNotIn("flate2", names["view"])
@@ -82,6 +88,35 @@ class Ledger(unittest.TestCase):
             launch.return_value.stdout = b"unexpected-line"
             with self.assertRaises(notices.NoticeError):
                 notices._cargo_tree(notices.ROOT, graph)
+
+    def test_windows_inventory_adds_only_cross_host_build_dependencies(self):
+        graph = notices.Graph("root", "vrfkit", notices.WINDOWS)
+
+        def resolve(args, **kwargs):
+            self.assertIn("--locked", args)
+            if args[2] == "tree":
+                return subprocess.CompletedProcess(args, 0, b"vrfkit v1\ntool v1\nhelper v1\nwin v1\n")
+            self.assertEqual(args[2], "metadata")
+            host = args[args.index("--filter-platform") + 1]
+            self.assertIn(host, (notices.LINUX, notices.WINDOWS))
+            platform = "unix" if host == notices.LINUX else "win"
+            # Only the active build tool's host-specific input should be added.
+            edges = {
+                "vrfkit": [("tool", "build"), ("inactive", "build"), (platform + "-runtime", None)],
+                "tool": [("helper", None), (platform + "-test", "dev")],
+                "helper": [(platform, None), ("common", None)],
+                "inactive": [(platform + "-extra", None)],
+            }
+            names = set(edges) | {p for deps in edges.values() for p, _ in deps}
+            nodes = [{"id": n, "deps": [{"pkg": p, "dep_kinds": [{"kind": k}]}
+                                         for p, k in edges.get(n, [])]} for n in names]
+            data = {"packages": [{"id": n, "name": n, "version": "1"} for n in names],
+                    "resolve": {"nodes": nodes}}
+            return subprocess.CompletedProcess(args, 0, json.dumps(data).encode())
+
+        with patch.object(notices.sys, "platform", "win32"), patch.object(subprocess, "run", resolve):
+            self.assertEqual(notices._cargo_tree(notices.ROOT, graph),
+                             {(name, "1") for name in ("vrfkit", "tool", "helper", "win", "unix")})
 
 
 class Mismatch(Checkout):
@@ -123,7 +158,7 @@ class Mismatch(Checkout):
             notices.check(self.root)
             final = notices._resolution(self.root, review)
             self.assertTrue(set(notices.STANDALONE) <= final.locked.keys())
-            for tag in ("py-win", "py-linux", "ffi-win", "ffi-linux"):
+            for tag in ("py-win", "py-linux", "ffi-win", "ffi-linux", "node-win", "node-linux"):
                 self.assertIn(tag, final.graphs)
                 self.assertIn(f"| {tag} | ", (self.root / "NOTICE.md").read_text(encoding="utf-8"))
             python = final.graphs["py-linux"]
@@ -267,7 +302,7 @@ class Distribution(Checkout):
 
     def test_wheel_requires_the_abi_and_license_location(self):
         contents = {f"vrfkit_py.dist-info/licenses/{key}": value for key, value in self.pair.items()}
-        for item in ("__init__.py", "__init__.pyi", "py.typed", "_native.abi3.so"):
+        for item in ("__init__.py", "__init__.pyi", "dataframes.py", "py.typed", "_native.abi3.so"):
             contents[f"vrfkit/{item}"] = b"source"
         notices.verify_artifact(self.zip("sdk.whl", contents), self.root)
         for key in contents:

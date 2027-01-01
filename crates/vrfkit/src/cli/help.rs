@@ -7,6 +7,7 @@ pub(super) fn usage() -> String {
         "vrfkit -- VALORANT replay (.vrf) toolkit
 
 USAGE:
+    vrfkit scan     [DIR] [--recursive] [--json] [--redact]
     vrfkit inspect  <file.vrf> [--redact-identifiers] [--json]
     vrfkit validate <file.vrf> [--diagnostics | --redact-identifiers]
     vrfkit gameplay <file.vrf> [--json]
@@ -25,6 +26,14 @@ USAGE:
     vrfkit --version | -V    Print the vrfkit version (also after a subcommand)
 
 SUBCOMMANDS:
+    scan      List replay headers without decompressing replay data.
+              DIR defaults to %LOCALAPPDATA%\\VALORANT\\Saved\\Demos on Windows
+              and the current directory elsewhere.
+              CE marks compressed and encrypted files. H/D/C/E/U counts
+              header, ReplayData, checkpoint, event and unknown chunks.
+              --recursive  Include subdirectories
+              --json       Print a schema version 1 file list
+              --redact     Replace paths with indices and omit private labels
     inspect   Print replay info, header, branch, and chunk summary
               --redact-identifiers  Hide friendly name, session GUID and timestamp
               --json  Print every header and info field as one JSON document

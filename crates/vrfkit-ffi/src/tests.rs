@@ -102,11 +102,17 @@ fn inspection_exposes_only_the_requested_identifiers() {
             }
         }
     });
-    assert_eq!(document(replay::inspect(path, false)), expected);
+    assert_eq!(
+        document(replay::inspect(Source::Path(path), false)),
+        expected
+    );
     expected["replay_info"]["friendly_name"] = Value::Null;
     expected["replay_info"]["timestamp_ticks"] = Value::Null;
     expected["header"]["replay_version"]["branch"] = Value::Null;
-    assert_eq!(document(replay::inspect(path, true)), expected);
+    assert_eq!(
+        document(replay::inspect(Source::Path(path), true)),
+        expected
+    );
 }
 
 #[test]
@@ -121,7 +127,7 @@ fn validation_returns_a_report_for_each_verdict() {
         let mut input = Replay::default();
         input.data(0, 1000, &frame(1.0, &[], 0, &packets[..count]));
         fs::write(path, input.finish()).unwrap();
-        let report = document(replay::validate(path));
+        let report = document(replay::validate(Source::Path(path)));
         assert_eq!(report["block_verdict"], expected);
         assert_eq!(report["packets"], count);
         assert_eq!(report["frames"], 1);
@@ -134,7 +140,7 @@ fn movement_and_roster_data_are_excluded_from_the_validation_projection() {
     let path = dir.join("synthetic.vrf");
     fs::write(&path, viewer_replay(Build::V1311)).unwrap();
     assert_eq!(
-        document(replay::validate(path.to_str().unwrap())),
+        document(replay::validate(Source::Path(path.to_str().unwrap()))),
         json!({
             "schema_version": 1, "block_verdict": "passed",
             "decode_errors": 0, "partial_rows": 0, "packets": 2, "frames": 2,
@@ -173,7 +179,7 @@ fn main_stream_counts_include_overlay_errors_and_final_partial_drain() {
         .event(&EventKind::SpikePlanted.at(1001));
     fs::write(&path, input.finish()).unwrap();
     assert_eq!(
-        document(replay::validate(path.to_str().unwrap())),
+        document(replay::validate(Source::Path(path.to_str().unwrap()))),
         json!({
             "schema_version": 1, "block_verdict": "failed",
             "decode_errors": 1, "partial_rows": 1, "packets": 2, "frames": 1,
@@ -191,8 +197,11 @@ fn inspection_checks_checkpoint_headers_while_validation_skips_them() {
     let mut input = Replay::default();
     input.push_chunk(2, &[1]);
     fs::write(path, input.finish()).unwrap();
-    assert_eq!(replay::inspect(path, true), Err(VRFKIT_STATUS_REPLAY));
-    let report = document(replay::validate(path));
+    assert_eq!(
+        replay::inspect(Source::Path(path), true),
+        Err(VRFKIT_STATUS_REPLAY)
+    );
+    let report = document(replay::validate(Source::Path(path)));
     assert_eq!(report["skipped_checkpoints"], 1);
     assert_eq!(report["block_verdict"], "no_content_blocks");
 }
@@ -205,22 +214,37 @@ fn invalid_rates_precede_open_and_well_formed_options_preserve_input_errors() {
     for gzip in [false, true] {
         for hz in [1001, u16::MAX] {
             assert_eq!(
-                replay::viewer(path, hz, gzip),
+                replay::viewer(Source::Path(path), hz, gzip),
                 Err(VRFKIT_STATUS_INVALID_RATE)
             );
         }
         for hz in [0, 1, 12, 1000] {
-            assert_eq!(replay::viewer(path, hz, gzip), Err(VRFKIT_STATUS_IO));
+            assert_eq!(
+                replay::viewer(Source::Path(path), hz, gzip),
+                Err(VRFKIT_STATUS_IO)
+            );
         }
     }
-    assert_eq!(replay::inspect(path, false), Err(VRFKIT_STATUS_IO));
-    assert_eq!(replay::validate(path), Err(VRFKIT_STATUS_IO));
-    assert_eq!(replay::gameplay(path), Err(VRFKIT_STATUS_IO));
+    assert_eq!(
+        replay::inspect(Source::Path(path), false),
+        Err(VRFKIT_STATUS_IO)
+    );
+    assert_eq!(replay::validate(Source::Path(path)), Err(VRFKIT_STATUS_IO));
+    assert_eq!(replay::gameplay(Source::Path(path)), Err(VRFKIT_STATUS_IO));
     fs::write(path, [0; 8]).unwrap();
-    assert_eq!(replay::gameplay(path), Err(VRFKIT_STATUS_REPLAY));
-    assert_eq!(replay::viewer(path, 12, true), Err(VRFKIT_STATUS_REPLAY));
+    assert_eq!(
+        replay::gameplay(Source::Path(path)),
+        Err(VRFKIT_STATUS_REPLAY)
+    );
+    assert_eq!(
+        replay::viewer(Source::Path(path), 12, true),
+        Err(VRFKIT_STATUS_REPLAY)
+    );
     fs::write(path, Replay::default().finish()).unwrap();
-    assert_eq!(replay::viewer(path, 12, false), Err(VRFKIT_STATUS_REPLAY));
+    assert_eq!(
+        replay::viewer(Source::Path(path), 12, false),
+        Err(VRFKIT_STATUS_REPLAY)
+    );
 }
 
 #[test]
@@ -229,7 +253,7 @@ fn compact_gameplay_keeps_only_abi_one_fields() {
     let path = dir.join("synthetic.vrf");
     fs::write(&path, viewer_replay(Build::V1311)).unwrap();
     assert_eq!(
-        document(replay::gameplay(path.to_str().unwrap())),
+        document(replay::gameplay(Source::Path(path.to_str().unwrap()))),
         json!({
             "schema_version": 1,
             "block_verdict": "passed",
@@ -287,7 +311,7 @@ fn compact_round_and_death_do_not_expose_raw_actor_references() {
         "awarded_rounds": 0,
         "unknown_events": 1,
     });
-    let actual = replay::gameplay(path.to_str().unwrap()).unwrap();
+    let actual = replay::gameplay(Source::Path(path.to_str().unwrap())).unwrap();
     assert_eq!(std::str::from_utf8(&actual).unwrap(), expected.to_string());
 }
 
@@ -307,11 +331,97 @@ fn viewer_matches_the_native_writers_without_an_extra_terminator() {
             .value;
         let mut expected = Vec::new();
         native.write_json(&mut expected).unwrap();
-        let plain = replay::viewer(path, hz, false);
+        let plain = replay::viewer(Source::Path(path), hz, false);
         assert_eq!(plain.as_ref().unwrap(), &expected);
         assert_eq!(document(plain)["provenance"]["sampleHz"], hz);
         expected.clear();
         native.write_gzip(&mut expected).unwrap();
-        assert_eq!(replay::viewer(path, hz, true).unwrap(), expected);
+        assert_eq!(
+            replay::viewer(Source::Path(path), hz, true).unwrap(),
+            expected
+        );
     }
+}
+
+#[test]
+fn synthetic_binding_input_matches_testkit_and_all_reports() {
+    let data: Vec<u8> = include_str!("../tests/viewer.txt")
+        .split_ascii_whitespace()
+        .map(|word| u8::from_str_radix(word, 16).unwrap())
+        .collect();
+    assert_eq!(data, viewer_replay(Build::V1311));
+    let dir = TestDir::temp();
+    let path = dir.join("synthetic.vrf");
+    fs::write(&path, &data).unwrap();
+    let file = || Source::Path(path.to_str().unwrap());
+    let memory = || Source::Bytes(&data);
+    for redact in [false, true] {
+        assert_eq!(
+            replay::inspect(file(), redact).unwrap(),
+            replay::inspect(memory(), redact).unwrap()
+        );
+    }
+    assert_eq!(
+        replay::validate(file()).unwrap(),
+        replay::validate(memory()).unwrap()
+    );
+    assert_eq!(
+        replay::gameplay(file()).unwrap(),
+        replay::gameplay(memory()).unwrap()
+    );
+    for hz in [0, 1, 12, 1000] {
+        for gzip in [false, true] {
+            assert_eq!(
+                replay::viewer(file(), hz, gzip).unwrap(),
+                replay::viewer(memory(), hz, gzip).unwrap()
+            );
+        }
+    }
+}
+
+#[test]
+fn memory_inspection_checks_each_checkpoint_extent_and_encoding_like_the_file_index() {
+    let dir = TestDir::temp();
+    let file = dir.join("synthetic.vrf");
+    let compare = |input: &[u8]| {
+        fs::write(&file, input).unwrap();
+        let expected = replay::inspect(Source::Path(file.to_str().unwrap()), true);
+        let actual = replay::inspect(Source::Bytes(input), true);
+        assert_eq!(actual, expected);
+        actual
+    };
+    let mut replay = Replay::default();
+    replay.checkpoint(0, 1, &[1, 2]).checkpoint(1, 2, &[]);
+    let bytes = replay.finish();
+    assert_eq!(document(compare(&bytes))["checkpoint_count"], 2);
+    let start = vrfkit::preamble(&bytes).unwrap().remaining_offset;
+    for end in start..bytes.len() {
+        let _ = compare(&bytes[..end]);
+    }
+    // Keep the outer extent correct while varying the inner envelope.
+    let envelope = |prefix: &[u8], archive_size: i32| {
+        let mut body = prefix.to_vec();
+        body.extend([0; 16]); // two empty strings and two timestamps
+        body.extend(archive_size.to_le_bytes());
+        body.extend([1, 2]);
+        let mut replay = Replay::default();
+        replay.push_chunk(2, &body);
+        compare(&replay.finish())
+    };
+    let wide = [0xff, 0xff, 0xff, 0xff, b'a', 0];
+    assert_eq!(document(envelope(&wide, 1))["checkpoint_count"], 1);
+    for size in [-1, 3, i32::MAX] {
+        assert_eq!(envelope(&wide, size), Err(VRFKIT_STATUS_REPLAY));
+    }
+    for prefix in [
+        &[1, 0, 0, 0, 0xff][..],
+        &[0xff, 0xff, 0xff, 0xff, 0, 0xd8],
+        &i32::MIN.to_le_bytes(),
+        &i32::MAX.to_le_bytes(),
+    ] {
+        assert_eq!(envelope(prefix, 0), Err(VRFKIT_STATUS_REPLAY));
+    }
+    let mut long = ((1_i32 << 20) + 1).to_le_bytes().to_vec();
+    long.resize(4 + (1 << 20) + 1, b'a');
+    assert_eq!(envelope(&long, 0), Err(VRFKIT_STATUS_REPLAY));
 }

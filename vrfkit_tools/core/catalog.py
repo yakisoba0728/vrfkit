@@ -17,6 +17,7 @@ from pathlib import Path, PurePosixPath
 from types import MappingProxyType
 from typing import Any
 
+from .builds import SHARED_BRANCHES
 from .errors import InvalidInput, require
 from .json_io import PathArg, strict_json_loads
 from .privacy import unsigned
@@ -423,7 +424,11 @@ def _check_domains(routes: Mapping, enums: Mapping[int, EnumSpec]) -> None:
 
 
 def _check_browser(data: Mapping, builds: tuple) -> None:
-    require(tuple(_list(data["builds"])) == builds, "inconsistent browser builds")
+    # Original v1 snapshots contain just the measured columns. Extended
+    # policies append every registered regional name for those columns.
+    shared = tuple(name for name in sorted(SHARED_BRANCHES)
+                   if name.replace("china-", "") in builds and name not in builds)
+    require(tuple(_list(data["builds"])) in (builds, builds + shared), "inconsistent browser builds")
     require(all(_uint(data[k]) == 1 for k in ("abi", "bundleVersion", "schema")))
     require(data["redacted"] is True and 0 <= _uint(data["sampleHz"]) <= 1000)
     for key in (

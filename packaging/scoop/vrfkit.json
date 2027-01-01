@@ -1,0 +1,24 @@
+{
+    "version": "0.10.0",
+    "description": "Decode VALORANT replay files and export gameplay data",
+    "homepage": "https://github.com/yakisoba0728/vrfkit",
+    "license": "Apache-2.0",
+    "architecture": {
+        "64bit": {
+            "url": "https://github.com/yakisoba0728/vrfkit/releases/download/v0.10.0/vrfkit-v0.10.0-windows-x64.zip",
+            "hash": "0000000000000000000000000000000000000000000000000000000000000000"
+        }
+    },
+    "bin": "vrfkit.exe",
+    "checkver": "github",
+    "autoupdate": {
+        "architecture": {
+            "64bit": {
+                "url": "https://github.com/yakisoba0728/vrfkit/releases/download/v$version/vrfkit-v$version-windows-x64.zip",
+                "hash": {
+                    "url": "$url.sha256"
+                }
+            }
+        }
+    }
+}

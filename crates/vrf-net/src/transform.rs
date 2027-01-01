@@ -25,7 +25,7 @@ impl fmt::Display for UnsupportedBranch {
             out,
             "no payload transform is registered for replay branch '{}'; known branches: {}",
             self.branch,
-            BUILDS.join(", ")
+            Transform::BRANCHES.join(", ")
         )
     }
 }
@@ -42,19 +42,37 @@ impl From<UnsupportedBranch> for Fault {
     }
 }
 
-/// A validated build, safe to reuse across all blocks in the stream.
+/// A validated payload profile and its measured decoding column.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct Transform(BuildId);
+pub struct Transform {
+    build: BuildId,
+    profile: u8,
+}
 
 impl Transform {
+    /// Select the canonical transform for a measured column. For replay
+    /// headers use [Self::from_branch] to retain regional payload semantics.
     #[must_use]
     pub const fn from_build(build: BuildId) -> Self {
-        Self(build)
+        Self {
+            build,
+            profile: build.index() as u8,
+        }
     }
 
     #[must_use]
     pub fn from_branch(branch: &str) -> Option<Self> {
-        BuildId::for_branch(branch).map(Self)
+        let build = BuildId::for_branch(branch)?;
+        if build.branch() == branch {
+            return Some(Self::from_build(build));
+        }
+        let extra = Self::BRANCHES[BUILDS.len()..]
+            .iter()
+            .position(|&b| b == branch)?;
+        Some(Self {
+            build,
+            profile: (BUILDS.len() + extra) as u8,
+        })
     }
 
     pub fn require(branch: &str) -> Result<Self, UnsupportedBranch> {
@@ -63,14 +81,15 @@ impl Transform {
         })
     }
 
+    /// The measured catalog column, which may be shared by several branches.
     #[must_use]
     pub const fn build(self) -> BuildId {
-        self.0
+        self.build
     }
 
     #[must_use]
     pub const fn branch(self) -> &'static str {
-        self.0.branch()
+        Self::BRANCHES[self.profile as usize]
     }
 
     #[must_use]
@@ -86,7 +105,7 @@ impl Transform {
             requested: bits as u64,
             available,
         })?;
-        RUN[self.0.index()](window, bits, seed);
+        RUN[self.profile as usize](window, bits, seed);
         Ok(())
     }
 
@@ -102,7 +121,7 @@ impl Transform {
         output: &mut [u8],
     ) -> Result<(), Fault> {
         input.copy_bits_to(output, bits as u64)?;
-        RUN[self.0.index()](&mut output[..Self::output_byte_count(bits)], bits, seed);
+        RUN[self.profile as usize](&mut output[..Self::output_byte_count(bits)], bits, seed);
         Ok(())
     }
 }
@@ -240,6 +259,11 @@ macro_rules! width {
                 Self(self.0 ^ if <$ty>::BITS == 64 { !op } else { op }, self.1)
             }
             #[inline(always)]
+            fn xorc(self, k: u32) -> Self {
+                // China 13.04 complements the short operands only.
+                self.xor(k).flip()
+            }
+            #[inline(always)]
             fn left(self, k: u32) -> Self {
                 Self(
                     self.0.rotate_left(rotation(self.operand(k), <$ty>::BITS)),
@@ -317,7 +341,12 @@ type Kernel = fn(&mut [u8], usize, u32);
 
 macro_rules! programs {
     ($($version:literal $addend:literal => $($op:ident($($index:expr)?)).+;)+) => {
-        const RUN: [Kernel; BUILDS.len()] = [$(
+        impl Transform {
+            /// Exact payload branches, with the measured columns first.
+            pub const BRANCHES: &'static [&'static str] = &[$(concat!("++Ares-Core+release-", $version)),+];
+        }
+
+        const RUN: [Kernel; Transform::BRANCHES.len()] = [$(
             |dst, bits, seed| run(dst, bits, seed, $addend,
                 |x, key| Word::<u64>(x, key)$(.$op($($index)?))+.0,
                 |x, key| Word::<u32>(x, key)$(.$op($($index)?))+.0,
@@ -326,7 +355,11 @@ macro_rules! programs {
 
         #[test]
         fn profiles_follow_the_build_registry() {
-            assert_eq!([$($version,)+], vrf_data::VERSIONS);
+            assert_eq!(&Transform::BRANCHES[..BUILDS.len()], BUILDS);
+            assert_eq!(&Transform::BRANCHES[BUILDS.len()..], BuildId::SHARED_BRANCHES);
+            for (i, branch) in Transform::BRANCHES.iter().enumerate() {
+                assert_eq!(Transform::require(branch).unwrap().profile as usize, i);
+            }
         }
     }
 }
@@ -361,4 +394,14 @@ programs! {
     "13.10" 0x2c24_9eb3 => sub(8).flip().left(6).pairs().xor(3).flip().sub(1);
     "13.11" 0x1a9c_e28d => pairs().left(6).left(5).sub(4).left(3).pairs();
     "china-13.11" 0x801d_636c => xor(8).sub(7).left(6).add(5).lookup(bytes!(Map)).sub(3).xor(2).pairs();
+
+    // Regional profiles from BakaFT/vrfkit (china-release-support).
+    "china-13.02" 0x9e70_cf19 => left(7).right(8).lookup(bytes!(Map, Pairs, Rev)).add(1);
+    "china-13.04" 0xe920_64a1 => rev().xorc(6).add(4).add(3).add(2).xorc(1);
+    "china-13.05" 0xf677_61c9 => add(8).left(4).left(6).right(2).right(7).sub(1);
+    "china-13.08" 0x4a67_f535 => flip().pairs().add(5).sub(7).lookup(bytes!(Map)).xor(3);
+    "china-13.09" 0x350f_7d3f => flip().sub(6).rev().add(4).lookup(bytes!(Rev, Map));
+
+    // ValorantReplayParser, ValorantSeededTransformChina13_10.cs (MIT).
+    "china-13.10" 0x6ed9_9667 => right(7).pairs().sub(5).rev().sub(3);
 }

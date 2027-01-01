@@ -208,7 +208,7 @@ mod tests {
         let mut bundle = crate::Options::default().read(&input).unwrap().value;
         let label = std::str::from_utf8(&[b'A'; 4096]).unwrap();
         // Share the label to exercise the complete serializer without
-        // allocating a 32 MiB input string or output buffer.
+        // allocating a 48 MiB input string or output buffer.
         bundle.states = (0..MAX_OUTPUT_BYTES / label.len() as u32)
             .map(|t| State {
                 t,

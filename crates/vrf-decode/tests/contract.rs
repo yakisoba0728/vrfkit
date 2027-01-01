@@ -15,6 +15,8 @@ mod catalog;
 mod combat;
 #[path = "contract/combat_projection.rs"]
 mod combat_projection;
+#[path = "contract/corpus_1311_expansion.rs"]
+mod corpus_1311_expansion;
 #[path = "contract/corpus_downed_combat.rs"]
 mod corpus_downed_combat;
 #[path = "contract/corpus_masks.rs"]

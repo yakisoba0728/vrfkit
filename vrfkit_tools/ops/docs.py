@@ -22,10 +22,10 @@ ROOT = Path(__file__).resolve().parents[2]
 INVENTORY = (
     "README.md", "CLAUDE.md", "CONTRIBUTING.md", "CHANGELOG.md", "NOTICE.md", "llms.txt",
     "docs/USAGE.md", "docs/RUST_API.md", "docs/REVIEW_V1.md", "docs/PATCH_ONBOARDING.md",
-    "docs/AI_GUIDE.md", "dev/licenses/README.md",
+    "docs/AI_GUIDE.md", "docs/AGENT_SKILL.md", "docs/RELEASE.md", "dev/licenses/README.md",
 )
 _MAIN = "https://github.com/yakisoba0728/vrfkit/blob/main/"
-_NATIVE = {"inspect", "validate", "diag", "gameplay", "vrfview", "export"}
+_NATIVE = {"scan", "inspect", "validate", "diag", "gameplay", "vrfview", "export"}
 _PYTHON = {
     "aggregate", "tactical", "card", "export-formats", "diff", "map", "session",
     "extract", "match-report", "jsonl", "valplay", "export-replays", "review",
@@ -318,7 +318,7 @@ def _sdk_api(source: bytes) -> None:
 
 
 def _contracts(root: Path, pages: dict[str, str], *, integrated: bool) -> None:
-    from ..core.builds import SAMPLED_29
+    from ..core.builds import SAMPLED_29, SHARED_BRANCHES
     from ..review import FAMILIES, SPATIAL
 
     usage = pages["docs/USAGE.md"]
@@ -345,10 +345,12 @@ def _contracts(root: Path, pages: dict[str, str], *, integrated: bool) -> None:
         _require(list(catalog.builds) == builds and len(tables) == 20
                  and all("dormant.tsv" not in table["path"] for table in tables),
                  "catalog differs from documented scope")
+        _require(list(catalog.snapshot["browser_policy"]["builds"]) == builds + sorted(SHARED_BRANCHES),
+                 "browser policy differs from supported branches")
 
-    header = root / "crates/vrfkit-ffi/include/vrfkit.h"
-    if integrated or header.is_file():
-        audit.check_header(header.read_text(encoding="ascii"))
+    include = root / "crates/vrfkit-ffi/include"
+    if integrated or include.is_dir():
+        audit.check_headers(include)
     stub = root / "crates/vrfkit-py/python/vrfkit/__init__.pyi"
     if integrated or stub.is_file():
         _sdk_api(stub.read_bytes())

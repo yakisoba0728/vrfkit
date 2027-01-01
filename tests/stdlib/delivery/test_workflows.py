@@ -125,7 +125,8 @@ class WorkflowPolicy(unittest.TestCase):
                 if "uses" in job:
                     self.assertEqual((name, job["uses"]), ("verify", "./.github/workflows/ci.yml"))
                     continue
-                self.assertIn(job["runs-on"], (*gate.OS, "$" + "{{ matrix.os }}"))
+                runners = gate.OS if flow is self.ci else ("ubuntu-latest",)
+                self.assertIn(job["runs-on"], (*runners, "$" + "{{ matrix.os }}"))
                 self.assertGreater(job["timeout-minutes"], 0)
                 self.assertTrue(job["steps"])
                 self.assertNotIn("continue-on-error", job)
@@ -141,7 +142,7 @@ class WorkflowPolicy(unittest.TestCase):
                         self.assertIs(step["with"]["persist-credentials"], False)
         self.assertEqual(set(actions), {
             "actions/checkout", "actions/setup-python", "dtolnay/rust-toolchain", "Swatinem/rust-cache",
-            "actions/upload-artifact", "actions/download-artifact", "ilammy/msvc-dev-cmd",
+            "softprops/action-gh-release", "actions/upload-artifact", "actions/download-artifact", "ilammy/msvc-dev-cmd",
         })
 
     def test_triggers_and_permissions(self):
@@ -152,23 +153,96 @@ class WorkflowPolicy(unittest.TestCase):
         self.assertIn("github.run_id", self.ci["concurrency"]["group"])
         self.assertIn("github.ref_type == 'branch'", self.ci["concurrency"]["cancel-in-progress"])
         self.assertIn("github.ref != 'refs/heads/main'", self.ci["concurrency"]["cancel-in-progress"])
-        self.assertEqual(self.release["on"], {"push": {"tags": ["v*"]}})
+        self.assertEqual(set(self.release["on"]), {"push", "workflow_dispatch"})
+        self.assertEqual(self.release["on"]["push"], {"tags": ["v*"]})
+        dry = self.release["on"]["workflow_dispatch"]["inputs"]["dry_run"]
+        self.assertEqual(dry["type"], "boolean")
+        self.assertIs(dry["default"], True)
         self.assertIs(self.release["concurrency"]["cancel-in-progress"], False)
         for job in self.jobs.values():
             self.assertNotIn("permissions", job)
         jobs = self.release["jobs"]
         self.assertEqual({k: j["permissions"] for k, j in jobs.items() if "permissions" in j},
-                         {"publish": {"contents": "write"}})
-        self.assertEqual(jobs["publish"]["environment"], "release")
-        self.assertEqual(set(jobs["publish"]["needs"]), {"verify", "policy"})
+                         {"release": {"contents": "write"}})
+        release = jobs["release"]
+        self.assertIn("github.event_name == 'push' && 'release'", release["environment"])
+        self.assertCountEqual(release["needs"], [
+            "policy", "build-cli", "build-ffi", "build-python-wheels", "build-wasm-pkg",
+        ])
         self.assertEqual(jobs["policy"]["needs"], "verify")
         for item in ("merge-base --is-ancestor", "origin/main", "git/ref/tags/", "^{commit}",
                      "validate_identity", "release verify", "--expected-sha256"):
             self.assertIn(item, commands(jobs["policy"]))
-        for item in ("gh release create", "--verify-tag", "git/ref/tags/", "compare/", "--prerelease",
-                     "sha256sum --strict --check", "REMOTE_OBJECT"):
-            self.assertIn(item, commands(jobs["publish"]))
-        self.assertNotIn("cargo ", commands(jobs["publish"]))
+        for item in ("git/ref/tags/", "compare/", "sha256sum --strict --check", "REMOTE_OBJECT"):
+            self.assertIn(item, commands(release))
+        self.assertNotIn("cargo ", commands(release))
+        self.assertFalse(any(s.get("uses", "").startswith("actions/checkout@") for s in release["steps"]))
+        publish = release["steps"][-1]
+        self.assertTrue(publish["uses"].startswith("softprops/action-gh-release@"))
+        self.assertIn("needs.policy.outputs.prerelease", publish["with"]["prerelease"])
+        self.assertIs(publish["with"]["overwrite_files"], False)
+        self.assertIs(publish["with"]["fail_on_unmatched_files"], True)
+        guard = ("github.event_name == 'push' && github.ref_type == 'tag' && "
+                 "startsWith(github.ref, 'refs/tags/v') && !inputs.dry_run")
+        self.assertEqual(publish["if"], guard)
+        self.assertEqual(release["steps"][-2]["if"], guard)
+        check = jobs["check-secrets"]
+        self.assertEqual(check["needs"], "release")
+        self.assertEqual(check["if"], guard)
+        for registry, secret in (("crates", "CARGO_REGISTRY_TOKEN"), ("pypi", "PYPI_API_TOKEN"), ("npm", "NPM_TOKEN")):
+            job = jobs["publish-" + registry]
+            self.assertEqual(job["environment"], "release")
+            self.assertTrue({"check-secrets", "release"}.issubset(job["needs"]))
+            self.assertEqual(job["if"], f"needs.check-secrets.outputs.{registry} == 'true'")
+            self.assertIn(f"secrets.{secret} != ''", check["steps"][0]["env"][registry.upper()])
+            if registry != "crates":
+                self.assertIn("sha256sum --strict --check SHA256SUMS.txt", commands(job))
+
+    def test_release_targets_and_templates(self):
+        jobs = self.release["jobs"]
+        triples = {
+            "linux-x64": ("ubuntu-latest", "x86_64-unknown-linux-gnu"),
+            "linux-arm64": ("ubuntu-24.04-arm", "aarch64-unknown-linux-gnu"),
+            "macos-arm64": ("macos-15", "aarch64-apple-darwin"),
+            "macos-x64": ("macos-15-intel", "x86_64-apple-darwin"),
+            "windows-x64": ("windows-latest", "x86_64-pc-windows-msvc"),
+        }
+        for name in ("build-cli", "build-ffi", "build-python-wheels"):
+            rows = jobs[name]["strategy"]["matrix"]["include"]
+            platforms = triples if name == "build-cli" else ("linux-x64", "macos-arm64", "windows-x64")
+            self.assertCountEqual([r["platform"] for r in rows], platforms)
+            for row in rows:
+                self.assertEqual((row["os"], row["target"]), triples[row["platform"]])
+        for name in ("build-cli", "build-ffi", "build-python-wheels", "build-wasm-pkg"):
+            self.assertIn(".sha256", commands(jobs[name]))
+            for step in jobs[name]["steps"]:
+                if step.get("shell") == "python":
+                    compile(step["run"], name, "exec")
+        self.assertIn("--version", commands(jobs["build-cli"]))
+        self.assertIn("verify_package", commands(jobs["build-cli"]))
+        self.assertIn("include/vrfkit.h", commands(jobs["build-ffi"]))
+        self.assertIn("include/vrfkit_bytes.h", commands(jobs["build-ffi"]))
+        self.assertIn("manylinux_2_28", commands(jobs["build-python-wheels"]))
+        # npm treats a bare dist/name as GitHub shorthand, even for tarballs.
+        for name in ("build-wasm-pkg", "publish-npm"):
+            command, = (line for line in commands(jobs[name]).splitlines() if line.startswith("npm publish "))
+            self.assertIn('"./dist/vrfkit-browser-', command)
+            self.assertEqual("--dry-run" in command, name == "build-wasm-pkg")
+        root = ROOT / "packaging"
+        scoop = json.loads((root / "scoop/vrfkit.json").read_text(encoding="ascii"))
+        windows = scoop["architecture"]["64bit"]
+        update = scoop["autoupdate"]["architecture"]["64bit"]
+        self.assertEqual(windows["url"], update["url"].replace("$version", scoop["version"]))
+        self.assertTrue(windows["url"].endswith(f'/v{scoop["version"]}/vrfkit-v{scoop["version"]}-windows-x64.zip'))
+        self.assertEqual(update["hash"]["url"], "$url.sha256")
+        winget = (root / "winget/yakisoba0728.vrfkit.yaml").read_text(encoding="ascii")
+        self.assertIn("InstallerUrl: " + windows["url"], winget)
+        self.assertIn("RelativeFilePath: " + scoop["bin"], winget)
+        self.assertIn('InstallerSha256: "' + windows["hash"] + '"', winget)
+        formula = (root / "homebrew/vrfkit.rb").read_text(encoding="ascii")
+        for platform in triples.keys() - {"windows-x64"}:
+            self.assertIn("vrfkit-v#{version}-" + platform + ".tar.gz", formula)
+        self.assertEqual(len(re.findall(r'sha256 "[a-f0-9]{64}"', formula)), 4)
 
     def test_job_dependencies_and_matrix_population(self):
         self.assertEqual(set(self.jobs), gate.REQUIRED | {"ci-complete"})
@@ -269,6 +343,7 @@ class WorkflowPolicy(unittest.TestCase):
 
     def test_sdk_audits_the_new_wheel_before_replacing_any_installed_copy(self):
         with patch.object(build, "tree"), patch("vrfkit_tools.ops.smoke.public_fixture"), \
+                patch("vrfkit_tools.ops.notices.verify_artifact") as notices, \
                 patch.object(bindings.subprocess, "run") as run:
             def build_wheel(args, **kwargs):
                 if "maturin" in args:
@@ -276,6 +351,7 @@ class WorkflowPolicy(unittest.TestCase):
                     self.assertIn("--remap-path-prefix=", kwargs["env"]["CARGO_ENCODED_RUSTFLAGS"])
                     (args[-1] / "sdk.whl").touch()
                 if "install" in args:
+                    notices.assert_called_once_with(args[-1])
                     raise subprocess.CalledProcessError(1, args)
 
             run.side_effect = build_wheel

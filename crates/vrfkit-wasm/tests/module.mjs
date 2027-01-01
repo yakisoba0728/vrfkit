@@ -16,8 +16,11 @@ assert(pkg.name === '@vrfkit/browser' && pkg.private === true && pkg.type === 'm
 assert(pkg.version === build.version && pkg.version === policy.vrfkitVersion)
 assert(build.abi === 1 && build.memoryMaxPages === 4096 && policy.abi === 1)
 assert(build.policyVersion === 1 && policy.schema === 1 && policy.projection === 'native')
-assert(policy.builds.length === 29 && policy.notes.length === 3 && policy.maps.length === 14)
+assert(policy.builds.length === 35 && policy.notes.length === 3 && policy.maps.length === 14)
+assert.equal(policy.builds.filter(branch => branch.includes('release-china-')).length, 7)
 assert(policy.agents.length === 30 && policy.weapons.length === 38 && policy.armor.length === 3)
+assert(policy.limits.inputBytes === 256 * 1024 * 1024 && policy.limits.windowBytes === 256 * 1024)
+assert(policy.limits.outputBytes === 48 * 1024 * 1024 && policy.limits.events === 131072)
 assert(policy.limits.memoryMaxPages === 4096 && policy.limits.memorySoftPages === 3840)
 assert(build.wasmBindgen === '0.2.126' && build.wasmBindgenCli === build.wasmBindgen && build.binaryen === '123')
 checkPolicy(policy)
@@ -59,7 +62,7 @@ const required = [
     .map(s => '__wbg___wbindgen_' + s),
   ...'buffer buffer byteLength byteOffset call call instanceof_ArrayBuffer instanceof_Uint8Array length prototypesetcall resizable'
     .split(' ').map(s => '__wbg_' + s),
-  '__wbg_new_with_length', '__wbg_set', '__wbg_subarray',
+  '__wbg_new_typed', '__wbg_has', '__wbg_add', '__wbg_new_with_length', '__wbg_set', '__wbg_subarray',
   '__wbindgen_init_externref_table', '__wbindgen_cast'
 ]
 assert.deepEqual(names.sort(), required.sort())

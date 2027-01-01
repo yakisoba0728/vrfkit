@@ -1,0 +1,31 @@
+{
+  "name": "@vrfkit/node",
+  "version": "0.10.0",
+  "description": "Native, asynchronous VALORANT replay decoding for Node.js",
+  "license": "Apache-2.0",
+  "type": "commonjs",
+  "main": "./index.js",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "default": "./index.js"
+    }
+  },
+  "files": [
+    "index.js",
+    "index.d.ts",
+    "vrfkit-node.node",
+    "NOTICE.node.md",
+    "licenses/Apache-2.0.txt",
+    "licenses/NOTICE.md"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "test": "node --test test/addon.test.mjs",
+    "prepack": "node scripts/prepack.mjs"
+  }
+}

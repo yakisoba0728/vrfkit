@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import argparse
 import ast
+import json
 import re
+import runpy
 import shlex
 import tomllib
 import unittest
 
 from tests.stdlib.docs.support import run
 from vrfkit_tools.cli import bridge, build_parser
-from vrfkit_tools.core.builds import SAMPLED_29
+from vrfkit_tools.core.builds import SAMPLED_29, SUPPORTED_BRANCHES
 from vrfkit_tools.core.mode_evidence import OBSERVED
 from vrfkit_tools.extract import _views
 from vrfkit_tools.ops import audit, docs
@@ -92,7 +94,7 @@ class CommandGuide(unittest.TestCase):
         source = read("crates/vrfkit/src/cli/help.rs").split("SUBCOMMANDS:")[0]
         usage = re.sub(r"\n +(?=\[--)", " ", source)
         expected = {name: flags(body) for name, body in
-                    re.findall(r"vrfkit (\w+)\s+<file\.vrf>(.*)", usage)}
+                    re.findall(r"vrfkit (\w+)\s+(?:<file\.vrf>|\[DIR\])(.*)", usage)}
         self.assertEqual(expected.keys(), docs._NATIVE)
         intro, *sections = re.split(r"(?m)^### (\w+)\n", self.native)
         self.assertCountEqual(sections[::2], expected.keys())
@@ -169,9 +171,9 @@ class BindingReference(unittest.TestCase):
         self.assertIn("default-features = false", section)
 
     def test_c_prototypes_match_the_shipping_header(self):
-        header = read("crates/vrfkit-ffi/include/vrfkit.h")
-        audit.check_header(header)
-        header = re.sub(r"/\*.*?\*/", "", header, flags=re.DOTALL)
+        headers = [read("crates/vrfkit-ffi/include/" + name) for name in audit.HEADERS]
+        audit.check_header(*headers)
+        header = re.sub(r"/\*.*?\*/", "", "\n".join(headers), flags=re.DOTALL)
         prototypes = re.findall(r"(?m)^[\w *]+\bvrfkit_\w+\([^;]*\);", header)
         example, = (text for text in self.declarations if "vrfkit_abi_version" in text)
         self.assertCountEqual(re.findall(r"\b(vrfkit_\w+)\(", example), audit.SYMBOLS)
@@ -191,6 +193,16 @@ class BindingReference(unittest.TestCase):
 
         self.assertCountEqual(signatures(example), signatures(types) + ["export function abi_version(): number"])
 
+    def test_browser_policy_matches_the_portable_contract(self):
+        version = tomllib.loads(read("Cargo.toml"))["workspace"]["package"]["version"]
+        make_policy = runpy.run_path(str(docs.ROOT / "crates/vrfkit-wasm/policy.py"))["browser_policy"]
+        contract = json.loads(read("vrfkit_tools/contracts/routes.v1.json"))
+        policy = make_policy(version)
+        self.assertEqual(policy, contract["browser_policy"])
+        self.assertEqual(len(contract["builds"]), 29)
+        self.assertEqual(len(policy["builds"]), 35)
+        self.assertEqual(set(policy["builds"]), SUPPORTED_BRANCHES)
+
     def test_sdk_exports_defaults_and_stub_returns(self):
         base = "crates/vrfkit-py/python/vrfkit/__init__."
         runtime, stub = (ast.parse(read(base + suffix)) for suffix in ("py", "pyi"))
@@ -204,10 +216,11 @@ class BindingReference(unittest.TestCase):
 
         calls = {n.name: n for n in runtime.body if isinstance(n, ast.FunctionDef) and n.name in public}
         declared = {n.name: n for n in stub.body if isinstance(n, ast.FunctionDef)}
-        # supported_routes is imported directly from the compiled extension.
-        self.assertEqual(declared.keys() - calls.keys(), {"supported_routes"})
+        # The registry functions are imported directly from the compiled extension.
+        self.assertEqual(declared.keys() - calls.keys(), {"supported_routes", "supported_builds"})
         native = read("crates/vrfkit-py/src/lib.rs")
-        self.assertRegex(native, r"wrap_pyfunction!\(\s*supported_routes\s*,")
+        for name in ("supported_routes", "supported_builds"):
+            self.assertRegex(native, rf"wrap_pyfunction!\(\s*{name}\s*,")
         self.assertCountEqual(public, [*declared, "MAX_INPUT_BYTES",
                                       *(n.name for n in stub.body if isinstance(n, ast.ClassDef))])
         signatures = []

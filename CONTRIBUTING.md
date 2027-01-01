@@ -31,12 +31,13 @@ The remaining members are `crates/vrfkit-wasm`, `dev/vrf-testkit` and
 `dev/extract_component_classes` (package `extract-component-classes`).
 Bindings consume the facade. The
 dependency-free testkit stays in development dependencies.
-The **four excluded standalone packages** each own a workspace and lock.
+The **five standalone packages** each own a workspace and lock.
 
 | Path under `crates/` | Purpose |
 | --- | --- |
 | `vrfkit-ffi` | C ABI 1, static and dynamic libraries |
 | `vrfkit-py` | PyO3 native ABI3 wheel, module `vrfkit._native` |
+| `vrfkit-node` | Node-API 8 addon for `@vrfkit/node` |
 | `vrf-synth-suite` | Synthetic conformance and benchmark driver |
 | `vrf-resilience-tests` | Resource-bounded malformed-input tests |
 
@@ -53,11 +54,11 @@ remain compatibility entry points.
   TSV files. Never admit `reflection/tests/dormant.tsv` into the runtime.
   Retain the original build order, scope and route precedence.
 - Require `#![forbid(unsafe_code)]` in every authored Rust crate root,
-  binary, build script, example and test target, including Wasm, PyO3 and
+  binary, build script, example and test target, including Wasm, PyO3, Node and
   both standalone test suites. Workspace members inherit workspace lints.
 - Only `crates/vrfkit-ffi/src/lib.rs` may contain unsafe code. It must deny
   `unsafe_op_in_unsafe_fn` and `clippy::undocumented_unsafe_blocks`. Limit
-  the boundary to the eight ABI exports, documented pointer preconditions,
+  the boundary to the 12 ABI exports, documented pointer preconditions,
   output slots and allocation transfer. Safe submodules forbid unsafe.
   Review every block and check real C11 and C++17 callers. No CXX or CMake
   implementation layer.

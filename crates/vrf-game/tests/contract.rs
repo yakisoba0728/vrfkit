@@ -4,12 +4,16 @@
 
 #[path = "contract/abilities.rs"]
 mod abilities;
+#[path = "contract/agent_mechanics.rs"]
+mod agent_mechanics;
 #[path = "contract/arena.rs"]
 mod arena;
 #[path = "contract/attached.rs"]
 mod attached;
 #[path = "contract/balances.rs"]
 mod balances;
+#[path = "contract/buy_requests_loot.rs"]
+mod buy_requests_loot;
 #[path = "contract/catalog.rs"]
 mod catalog;
 #[path = "contract/connections.rs"]
@@ -18,16 +22,24 @@ mod connections;
 mod consumer;
 #[path = "contract/contacts.rs"]
 mod contacts;
+#[path = "contract/crosshair.rs"]
+mod crosshair;
 #[path = "contract/custody.rs"]
 mod custody;
 #[path = "contract/doors.rs"]
 mod doors;
 #[path = "contract/evidence.rs"]
 mod evidence;
+#[path = "contract/footsteps.rs"]
+mod footsteps;
+#[path = "contract/gadgets.rs"]
+mod gadgets;
 #[path = "contract/grouping.rs"]
 mod grouping;
 #[path = "contract/lineage.rs"]
 mod lineage;
+#[path = "contract/match_flow_mechanics.rs"]
+mod match_flow_mechanics;
 #[path = "contract/match_ledger.rs"]
 mod match_ledger;
 #[path = "contract/match_rounds.rs"]
@@ -36,6 +48,8 @@ mod match_rounds;
 mod movement;
 #[path = "contract/observations.rs"]
 mod observations;
+#[path = "contract/optional_histories.rs"]
+mod optional_histories;
 #[path = "contract/phases.rs"]
 mod phases;
 #[path = "contract/review.rs"]
@@ -44,12 +58,26 @@ mod review;
 mod rewards;
 #[path = "contract/saved.rs"]
 mod saved;
+#[path = "contract/skirmish.rs"]
+mod skirmish;
+#[path = "contract/spike_actions.rs"]
+mod spike_actions;
+#[path = "contract/spotting.rs"]
+mod spotting;
+#[path = "contract/statuses.rs"]
+mod statuses;
 #[path = "contract/stream.rs"]
 mod stream;
 #[path = "contract/support.rs"]
 mod support;
+#[path = "contract/timeline.rs"]
+mod timeline;
 #[path = "contract/ultimates.rs"]
 mod ultimates;
+#[path = "contract/vision_effects.rs"]
+mod vision_effects;
+#[path = "contract/voice_cosmetics.rs"]
+mod voice_cosmetics;
 #[path = "contract/walls.rs"]
 mod walls;
 

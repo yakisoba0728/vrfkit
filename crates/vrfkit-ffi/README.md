@@ -1,7 +1,8 @@
 # vrfkit C ABI 1
 
 This standalone Rust package builds a shared library, a static library and an
-rlib. The C11 and C++17 declarations are in [vrfkit.h](include/vrfkit.h).
+rlib. Include [vrfkit.h](include/vrfkit.h) from C11 or C++17. Distribute it
+with [vrfkit_bytes.h](include/vrfkit_bytes.h), which it includes.
 The binding selects only the facade's `vrfview-gzip` feature. It has no
 Arrow, Parquet or Zstd dependency.
 
@@ -61,6 +62,33 @@ bytes before release if you need to retain them. The caller's stale copy
 must never be freed again. Status messages are borrowed NUL-terminated ASCII
 strings and remain valid until the library unloads.
 
+## Borrow a replay from memory
+
+The four additive entry points replace the path argument with
+`const uint8_t *data, size_t len`. Options, status values, redaction, JSON,
+gzip and output ownership match the corresponding file calls.
+
+```c
+VrfkitBuffer out;
+VrfkitStatus code = vrfkit_inspect_bytes(data, len, true, &out);
+if (code == VRFKIT_STATUS_OK) {
+    /* Consume out.ptr[0..out.len) here. */
+    vrfkit_buffer_free(out);
+}
+```
+
+Use `vrfkit_validate_bytes`, `vrfkit_gameplay_bytes` or
+`vrfkit_vrfview_bytes` for the other reports. Keep one initialized,
+immutable allocation alive and disjoint from the output until return.
+Null input or output yields `VRFKIT_STATUS_NULL_POINTER`. The inclusive
+input limit is `VRFKIT_MAX_INPUT_BYTES` (256 MiB). Larger lengths return
+`VRFKIT_STATUS_REPLAY` before any input access. A non-null empty buffer is
+a malformed replay. The cap does not constrain file reads or output size.
+
+ABI version 1 also covers older libraries with only file readers. Use a
+build exporting all twelve symbols for the [Go](../../bindings/go/README.md)
+or [C#](../../bindings/csharp/README.md) wrappers.
+
 ## Reports and errors
 
 The version call returns the UTF-8 package version. Inspection, validation
@@ -93,13 +121,44 @@ aborts are outside this recovery mechanism.
 
 ```sh
 cargo +1.86.0 test --manifest-path crates/vrfkit-ffi/Cargo.toml --locked
-python3 -B -S -W error -m dev.ci.bindings ffi
+cargo +1.86.0 build --manifest-path crates/vrfkit-ffi/Cargo.toml --locked
+lib="${CARGO_TARGET_DIR:-$PWD/crates/vrfkit-ffi/target}/debug"
+cc -std=c11 -Wall -Wextra -Werror -Icrates/vrfkit-ffi/include \
+  crates/vrfkit-ffi/tests/c_smoke.c -L"$lib" -lvrfkit_ffi -Wl,-rpath,"$lib" -o "$lib/smoke"
+"$lib/smoke"
 ```
 
-The Rust tests exercise report projections and unwinding. The second command
-checks the dependency graph, header and eight shared exports, then builds and
-runs [one client](tests/c_smoke.c) as C11 with both link modes and as C++17
-with dynamic linkage. It generates its own synthetic input in the build
-directory. To exercise successful viewer conversion, run each client again
-with a replay containing an identified player and movement as its sole
-argument. On Windows run from an MSVC developer shell.
+The Linux example tests shared linkage. The [client](tests/c_smoke.c) also
+supports static linkage and C++17. It creates its own minimal synthetic
+input in the working directory. Pass a stable replay containing an identified
+player and movement as its sole argument for viewer JSON and gzip parity.
+[viewer.txt](tests/viewer.txt) is a hexadecimal rendering of the synthetic
+`vrf_testkit::movement::viewer_replay(Build::V1311)` data shared by both
+wrapper suites. Rust tests check the fixture against the builder.
+
+### Windows x64
+
+After the release build, run these commands from the repository root in
+x64 Developer PowerShell for Visual Studio. Check for twelve undecorated
+exports, including the four `_bytes` readers. Both clients link the import
+library and run beside the DLL.
+
+```powershell
+$crate = (Resolve-Path crates/vrfkit-ffi).Path
+$target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { "$crate\target" }
+Push-Location -LiteralPath "$target\release" -ErrorAction Stop
+try {
+    dumpbin /nologo /exports vrfkit_ffi.dll
+    $flags = @('/nologo', '/W4', '/WX', '/MD', "/I$crate\include", 'vrfkit_ffi.dll.lib')
+    cl @flags /std:c11 "/Tc$crate\tests\c_smoke.c" /Fe:smoke-c.exe
+    if ($LASTEXITCODE) { throw 'C11 build failed' }
+    .\smoke-c.exe
+    if ($LASTEXITCODE) { throw 'C11 smoke failed' }
+    cl @flags /std:c++17 /EHsc "/Tp$crate\tests\c_smoke.c" /Fe:smoke-cpp.exe
+    if ($LASTEXITCODE) { throw 'C++17 build failed' }
+    .\smoke-cpp.exe
+    if ($LASTEXITCODE) { throw 'C++17 smoke failed' }
+} finally {
+    Pop-Location
+}
+```

@@ -1,14 +1,15 @@
 """Public ABI 1 vocabulary. Extend only after reviewing producer and consumer."""
 
+import json
 from pathlib import Path
 import re
 
 MIB = 1 << 20
 LIMITS = dict(
-    inputBytes=64 * MIB, windowBytes=256 << 10, confirmBytes=48 * MIB,
-    memorySoftPages=3840, memoryMaxPages=4096, outputBytes=32 * MIB,
+    inputBytes=256 * MIB, windowBytes=256 << 10, confirmBytes=48 * MIB,
+    memorySoftPages=3840, memoryMaxPages=4096, outputBytes=48 * MIB,
     players=64, rounds=256, pendingMoves=8192, samples=384000,
-    events=65536, loadouts=16384, states=128000, gaps=4096,
+    events=131072, loadouts=16384, states=128000, gaps=4096,
 )
 
 # Wire order is part of the policy snapshot, including optional properties.
@@ -68,15 +69,16 @@ NOTES = (
 
 
 def branches():
-    source = Path(__file__).resolve().parents[1] / "vrf-data/src/versions.rs"
-    text = source.read_text(encoding="ascii")
-    declaration = re.search(r"(?ms)^releases!\((.*?)^\);", text)
-    if not declaration or 'concat!("++Ares-Core+release-", $version)' not in text:
-        raise ValueError("Cannot verify the public branch catalog")
-    labels = re.findall(r'"((?:china-)?\d{2}\.\d{2})"', declaration[1])
-    if len(labels) != len(set(labels)) or len(labels) != 29:
+    # The generated contract separates the 29 coverage columns from the
+    # exact branch names permitted in redacted browser provenance.
+    source = Path(__file__).resolve().parents[2] / "vrfkit_tools/contracts/routes.v1.json"
+    catalog = json.loads(source.read_bytes())
+    names = catalog["browser_policy"]["builds"]
+    if (len(names) != 35 or len(set(names)) != 35 or names[:29] != catalog["builds"]
+            or not all(re.fullmatch(r"\+\+Ares-Core\+release-(?:china-)?[0-9]{2}\.[0-9]{2}", n)
+                       for n in names)):
         raise ValueError("Review changed build support")
-    return ["++Ares-Core+release-" + label for label in labels]
+    return names
 
 
 def browser_policy(version):
