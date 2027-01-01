@@ -10,6 +10,8 @@ mod arena;
 mod attached;
 #[path = "contract/balances.rs"]
 mod balances;
+#[path = "contract/buy_requests_loot.rs"]
+mod buy_requests_loot;
 #[path = "contract/catalog.rs"]
 mod catalog;
 #[path = "contract/connections.rs"]
