@@ -5,6 +5,7 @@
 #endif
 #include <assert.h>
 #include <string.h>
+#include <stdlib.h>
 #include "synthetic.h"
 
 #ifdef __cplusplus
@@ -77,6 +78,32 @@ static void check_paths(const char *path, VrfkitStatus expected) {
     failure(vrfkit_vrfview_path(path, 12, true, &out), expected, &out);
 }
 
+static void check_bad_input(const uint8_t *data, size_t len, VrfkitStatus expected) {
+    VrfkitBuffer out = dirty;
+    assert(vrfkit_inspect_bytes(data, len, true, NULL) == VRFKIT_STATUS_NULL_POINTER);
+    assert(vrfkit_validate_bytes(data, len, NULL) == VRFKIT_STATUS_NULL_POINTER);
+    assert(vrfkit_gameplay_bytes(data, len, NULL) == VRFKIT_STATUS_NULL_POINTER);
+    assert(vrfkit_vrfview_bytes(data, len, 12, false, NULL) == VRFKIT_STATUS_NULL_POINTER);
+    failure(vrfkit_inspect_bytes(data, len, true, &out), expected, &out);
+    failure(vrfkit_validate_bytes(data, len, &out), expected, &out);
+    failure(vrfkit_gameplay_bytes(data, len, &out), expected, &out);
+    failure(vrfkit_vrfview_bytes(data, len, 12, false, &out), expected, &out);
+}
+
+static void check_buffers(void) {
+    VrfkitBuffer out = dirty;
+    assert(VRFKIT_MAX_INPUT_BYTES == 268435456u);
+    check_bad_input(NULL, 0, VRFKIT_STATUS_NULL_POINTER);
+    check_bad_input(NULL, 1, VRFKIT_STATUS_NULL_POINTER);
+    check_bad_input(&marker, 0, VRFKIT_STATUS_REPLAY);
+    check_bad_input(&marker, 1, VRFKIT_STATUS_REPLAY);
+    check_bad_input(&marker, VRFKIT_MAX_INPUT_BYTES + 1, VRFKIT_STATUS_REPLAY);
+    check_bad_input(&marker, SIZE_MAX, VRFKIT_STATUS_REPLAY);
+    failure(vrfkit_vrfview_bytes(NULL, 1, 1001, false, &out), VRFKIT_STATUS_NULL_POINTER, &out);
+    failure(vrfkit_vrfview_bytes(&marker, 1, 1001, true, &out), VRFKIT_STATUS_INVALID_RATE, &out);
+    failure(vrfkit_vrfview_bytes(&marker, SIZE_MAX, 1001, true, &out), VRFKIT_STATUS_REPLAY, &out);
+}
+
 static void check_rates(void) {
     const char bad[] = "\xff";
     VrfkitBuffer out = dirty;
@@ -105,47 +132,21 @@ static bool contains(const VrfkitBuffer *doc, const char *token) {
     return false;
 }
 
-static void check_reports(void) {
-    char path[64];
-    create_input(path, sizeof(path), false);
-    check_paths(path, VRFKIT_STATUS_REPLAY);
-    assert(remove(path) == 0);
-
-    create_input(path, sizeof(path), true);
-    VrfkitBuffer full, redacted, report, game, empty = dirty;
-    assert(vrfkit_inspect_path(path, false, &full) == VRFKIT_STATUS_OK);
-    assert(vrfkit_inspect_path(path, true, &redacted) == VRFKIT_STATUS_OK);
-    assert(vrfkit_validate_path(path, &report) == VRFKIT_STATUS_OK);
-    assert(vrfkit_gameplay_path(path, &game) == VRFKIT_STATUS_OK);
-    failure(vrfkit_vrfview_path(path, 12, false, &empty), VRFKIT_STATUS_REPLAY, &empty);
-    assert(remove(path) == 0);
-    assert(contains(&game, "\"block_verdict\":\"no_content_blocks\""));
-    assert(contains(&game, "\"players\":[]"));
-    assert(contains(&game, "\"rounds\":[]"));
-    assert(contains(&game, "\"deaths\":[]"));
-    assert(!contains(&game, "Synthetic"));
-    vrfkit_buffer_free(game);
-    assert(contains(&full, "\"friendly_name\":\"Synthetic\""));
-    assert(contains(&full, "\"timestamp_ticks\":42"));
-    assert(contains(&full, "\"branch\":\"++Ares-Core+release-12.10\""));
-    assert(contains(&redacted, "\"friendly_name\":null"));
-    assert(contains(&redacted, "\"timestamp_ticks\":null"));
-    assert(contains(&redacted, "\"branch\":null"));
-    assert(!contains(&redacted, "Synthetic"));
-    assert(contains(&report, "\"block_verdict\":\"no_content_blocks\""));
-    assert(contains(&report, "\"decode_errors\":0"));
-    assert(contains(&report, "\"partial_rows\":0"));
-    vrfkit_buffer_free(redacted);
-    vrfkit_buffer_free(report);
-    vrfkit_buffer_free(full);
+static void same_output(const VrfkitBuffer *file, VrfkitBuffer memory) {
+    assert(memory.ptr && memory.ptr != file->ptr && memory.len == file->len);
+    assert(memcmp(memory.ptr, file->ptr, file->len) == 0);
+    vrfkit_buffer_free(memory);
 }
 
 /* Supply a replay with a known roster and motion for the positive viewer path. */
-static void check_projection(const char *path) {
-    VrfkitBuffer game, plain, gzip;
-    assert(vrfkit_gameplay_path(path, &game) == VRFKIT_STATUS_OK);
+static void check_projection(const char *path, const uint8_t *data, size_t len, VrfkitBuffer game) {
+    VrfkitBuffer plain, gzip, memory;
     assert(vrfkit_vrfview_path(path, 12, false, &plain) == VRFKIT_STATUS_OK);
+    assert(vrfkit_vrfview_bytes(data, len, 12, false, &memory) == VRFKIT_STATUS_OK);
+    same_output(&plain, memory);
     assert(vrfkit_vrfview_path(path, 12, true, &gzip) == VRFKIT_STATUS_OK);
+    assert(vrfkit_vrfview_bytes(data, len, 12, true, &memory) == VRFKIT_STATUS_OK);
+    same_output(&gzip, memory);
     assert(contains(&game, "\"player_state\":"));
     assert(contains(&game, "\"awarded_rounds\":"));
     assert(!contains(&game, "\"coverage\":"));
@@ -161,7 +162,74 @@ static void check_projection(const char *path) {
     assert(uncompressed == (uint32_t)(plain.len + 1));
     vrfkit_buffer_free(plain);
     vrfkit_buffer_free(gzip);
+}
+
+static void check_parity(const char *path, bool viewer) {
+    FILE *file = NULL;
+#ifdef _MSC_VER
+    assert(fopen_s(&file, path, "rb") == 0);
+#else
+    file = fopen(path, "rb");
+#endif
+    assert(file && fseek(file, 0, SEEK_END) == 0);
+    long length = ftell(file);
+    assert(length > 0 && (size_t)length <= VRFKIT_MAX_INPUT_BYTES);
+    size_t len = (size_t)length;
+    uint8_t *data = (uint8_t *)malloc(len);
+    assert(data && fseek(file, 0, SEEK_SET) == 0);
+    assert(fread(data, 1, len, file) == len);
+    assert(fclose(file) == 0);
+
+    VrfkitBuffer full, redacted, report, game, memory;
+    assert(vrfkit_inspect_path(path, false, &full) == VRFKIT_STATUS_OK);
+    assert(vrfkit_inspect_bytes(data, len, false, &memory) == VRFKIT_STATUS_OK);
+    same_output(&full, memory);
+    assert(vrfkit_inspect_path(path, true, &redacted) == VRFKIT_STATUS_OK);
+    assert(vrfkit_inspect_bytes(data, len, true, &memory) == VRFKIT_STATUS_OK);
+    same_output(&redacted, memory);
+    assert(vrfkit_validate_path(path, &report) == VRFKIT_STATUS_OK);
+    assert(vrfkit_validate_bytes(data, len, &memory) == VRFKIT_STATUS_OK);
+    same_output(&report, memory);
+    assert(vrfkit_gameplay_path(path, &game) == VRFKIT_STATUS_OK);
+    assert(vrfkit_gameplay_bytes(data, len, &memory) == VRFKIT_STATUS_OK);
+    same_output(&game, memory);
+    if (viewer) {
+        check_projection(path, data, len, game);
+    } else {
+        failure(vrfkit_vrfview_path(path, 12, false, &memory), VRFKIT_STATUS_REPLAY, &memory);
+        failure(vrfkit_vrfview_bytes(data, len, 12, false, &memory), VRFKIT_STATUS_REPLAY, &memory);
+        assert(contains(&game, "\"block_verdict\":\"no_content_blocks\""));
+        assert(contains(&game, "\"players\":[]"));
+        assert(contains(&game, "\"rounds\":[]"));
+        assert(contains(&game, "\"deaths\":[]"));
+        assert(!contains(&game, "Synthetic"));
+        assert(contains(&full, "\"friendly_name\":\"Synthetic\""));
+        assert(contains(&full, "\"timestamp_ticks\":42"));
+        assert(contains(&full, "\"branch\":\"++Ares-Core+release-12.10\""));
+        assert(contains(&redacted, "\"friendly_name\":null"));
+        assert(contains(&redacted, "\"timestamp_ticks\":null"));
+        assert(contains(&redacted, "\"branch\":null"));
+        assert(!contains(&redacted, "Synthetic"));
+        assert(contains(&report, "\"block_verdict\":\"no_content_blocks\""));
+        assert(contains(&report, "\"decode_errors\":0"));
+        assert(contains(&report, "\"partial_rows\":0"));
+    }
+    free(data);
     vrfkit_buffer_free(game);
+    vrfkit_buffer_free(redacted);
+    vrfkit_buffer_free(report);
+    vrfkit_buffer_free(full);
+}
+
+static void check_reports(void) {
+    char path[64];
+    create_input(path, sizeof(path), false);
+    check_paths(path, VRFKIT_STATUS_REPLAY);
+    assert(remove(path) == 0);
+
+    create_input(path, sizeof(path), true);
+    check_parity(path, false);
+    assert(remove(path) == 0);
 }
 
 int main(int argc, char **argv) {
@@ -169,7 +237,8 @@ int main(int argc, char **argv) {
     check_messages();
     check_ownership();
     check_rates();
+    check_buffers();
     check_reports();
-    if (argc == 2) check_projection(argv[1]);
+    if (argc == 2) check_parity(argv[1], true);
     return 0;
 }

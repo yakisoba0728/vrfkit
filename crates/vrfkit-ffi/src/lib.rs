@@ -8,11 +8,14 @@ mod replay;
 #[cfg(test)]
 mod tests;
 
+use replay::Source;
 use std::ffi::{CStr, c_char};
 use std::panic::{UnwindSafe, catch_unwind};
 use std::ptr;
 
 pub const VRFKIT_ABI_VERSION: u32 = 1;
+/// Maximum input size accepted by the in-memory entry points.
+pub const VRFKIT_MAX_INPUT_BYTES: usize = 256 << 20;
 
 /// An integer so that even an unknown value is valid across the ABI.
 pub type VrfkitStatus = u32;
@@ -91,7 +94,7 @@ unsafe fn output(
 unsafe fn path_output(
     path: *const c_char,
     out: *mut VrfkitBuffer,
-    read: impl FnOnce(&str) -> Output + UnwindSafe,
+    read: impl FnOnce(Source<'_>) -> Output + UnwindSafe,
 ) -> VrfkitStatus {
     let produce = || {
         if path.is_null() {
@@ -99,14 +102,42 @@ unsafe fn path_output(
         }
         // SAFETY: The caller keeps the string alive through the synchronous read.
         let name = unsafe { CStr::from_ptr(path) };
-        read(name.to_str().map_err(|_| VRFKIT_STATUS_INVALID_UTF8)?)
+        read(Source::Path(
+            name.to_str().map_err(|_| VRFKIT_STATUS_INVALID_UTF8)?,
+        ))
     };
     // SAFETY: The slot contract is identical and produce cannot access it.
     unsafe { output(out, produce) }
 }
 
-// SAFETY: The eight unmangled names below are reserved for this library.
-// The header and the dynamic symbol table are checked independently in CI.
+/// # Safety
+/// The slot follows [output]. For an accepted length, a non-null input must
+/// cover one immutable, initialized allocation disjoint from the output.
+unsafe fn bytes_output(
+    data: *const u8,
+    len: usize,
+    out: *mut VrfkitBuffer,
+    read: impl FnOnce(Source<'_>) -> Output + UnwindSafe,
+) -> VrfkitStatus {
+    let produce = || {
+        if data.is_null() {
+            return Err(VRFKIT_STATUS_NULL_POINTER);
+        }
+        // As for ReadError::InputLimit, report a replay error. Reject before
+        // constructing a slice, including for unrepresentable lengths.
+        if len > VRFKIT_MAX_INPUT_BYTES {
+            return Err(VRFKIT_STATUS_REPLAY);
+        }
+        // SAFETY: The caller provides the live range, u8 has alignment one,
+        // and the cap is below isize::MAX on supported native platforms.
+        let bytes = unsafe { std::slice::from_raw_parts(data, len) };
+        read(Source::Bytes(bytes))
+    };
+    // SAFETY: The caller provides a valid slot or null, disjoint from data.
+    unsafe { output(out, produce) }
+}
+
+// SAFETY: The unmangled names below are reserved for this library.
 
 /// Return the revision of the C interface.
 #[unsafe(no_mangle)]
@@ -156,7 +187,7 @@ pub unsafe extern "C" fn vrfkit_inspect_path(
     redact_identifiers: bool,
     out: *mut VrfkitBuffer,
 ) -> VrfkitStatus {
-    let inspect = |path: &str| replay::inspect(path, redact_identifiers);
+    let inspect = |source: Source<'_>| replay::inspect(source, redact_identifiers);
     // SAFETY: The caller guarantees both path and slot requirements.
     unsafe { path_output(path_utf8, out, inspect) }
 }
@@ -198,9 +229,78 @@ pub unsafe extern "C" fn vrfkit_vrfview_path(
     gzip: bool,
     out: *mut VrfkitBuffer,
 ) -> VrfkitStatus {
-    let viewer = |path: &str| replay::viewer(path, sample_hz, gzip);
+    let viewer = |source: Source<'_>| replay::viewer(source, sample_hz, gzip);
     // SAFETY: Neither scalar option changes the path or slot preconditions.
     unsafe { path_output(path_utf8, out, viewer) }
+}
+
+/// Inspect a borrowed replay with the same redaction as [vrfkit_inspect_path].
+///
+/// # Safety
+/// The output follows [vrfkit_version]. For len <= [VRFKIT_MAX_INPUT_BYTES],
+/// non-null data must be readable for len initialized bytes in one allocation,
+/// immutable and disjoint from out until return. Null data is always rejected.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vrfkit_inspect_bytes(
+    data: *const u8,
+    len: usize,
+    redact_identifiers: bool,
+    out: *mut VrfkitBuffer,
+) -> VrfkitStatus {
+    // SAFETY: The caller guarantees the input range and output slot.
+    unsafe {
+        bytes_output(data, len, out, |source| {
+            replay::inspect(source, redact_identifiers)
+        })
+    }
+}
+
+/// Return the same main-stream report as [vrfkit_validate_path].
+///
+/// # Safety
+/// The buffer and output must satisfy [vrfkit_inspect_bytes].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vrfkit_validate_bytes(
+    data: *const u8,
+    len: usize,
+    out: *mut VrfkitBuffer,
+) -> VrfkitStatus {
+    // SAFETY: The caller guarantees the input range and output slot.
+    unsafe { bytes_output(data, len, out, replay::validate) }
+}
+
+/// Return the same gameplay projection as [vrfkit_gameplay_path].
+///
+/// # Safety
+/// The buffer and output must satisfy [vrfkit_inspect_bytes].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vrfkit_gameplay_bytes(
+    data: *const u8,
+    len: usize,
+    out: *mut VrfkitBuffer,
+) -> VrfkitStatus {
+    // SAFETY: The caller guarantees the input range and output slot.
+    unsafe { bytes_output(data, len, out, replay::gameplay) }
+}
+
+/// Return JSON or gzip with the same options as [vrfkit_vrfview_path].
+///
+/// # Safety
+/// The buffer and output must satisfy [vrfkit_inspect_bytes].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vrfkit_vrfview_bytes(
+    data: *const u8,
+    len: usize,
+    sample_hz: u16,
+    gzip: bool,
+    out: *mut VrfkitBuffer,
+) -> VrfkitStatus {
+    // SAFETY: The caller guarantees the input range and output slot.
+    unsafe {
+        bytes_output(data, len, out, |source| {
+            replay::viewer(source, sample_hz, gzip)
+        })
+    }
 }
 
 /// Release an output by value. A null pointer or zero length is inert.
@@ -255,4 +355,26 @@ fn a_panicking_reader_cannot_unwind_through_the_c_abi() {
     };
     assert_eq!(probe(&mut out), VRFKIT_STATUS_INTERNAL_PANIC);
     assert!(out.ptr.is_null() && out.len == 0);
+}
+
+#[test]
+fn bytes_boundary_checks_size_before_borrow_and_contains_panics() {
+    let mut out = VrfkitBuffer::default();
+    let data = [0u8];
+    // SAFETY: Oversized inputs require no backing bytes. The final call
+    // uses the actual array length. All calls have an exclusive output.
+    unsafe {
+        for len in [VRFKIT_MAX_INPUT_BYTES + 1, usize::MAX] {
+            assert_eq!(
+                bytes_output(data.as_ptr(), len, &mut out, |_| panic!("unexpected read")),
+                VRFKIT_STATUS_REPLAY
+            );
+            assert!(out.ptr.is_null() && out.len == 0);
+        }
+        assert_eq!(
+            bytes_output(data.as_ptr(), data.len(), &mut out, |_| panic!("reader")),
+            VRFKIT_STATUS_INTERNAL_PANIC
+        );
+        assert!(out.ptr.is_null() && out.len == 0);
+    }
 }
