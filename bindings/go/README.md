@@ -18,6 +18,24 @@ cd bindings/go
 go test -count=1 ./...
 ```
 
+On Windows x64, use the MSVC Rust toolchain and put x64 MinGW-w64 GCC on
+`PATH` for cgo. Run in PowerShell from the repository root.
+
+```powershell
+if (!$env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR = "$PWD\target\ffi" }
+cargo +1.86.0 build --manifest-path crates/vrfkit-ffi/Cargo.toml --release --locked
+$lib = (Resolve-Path "$env:CARGO_TARGET_DIR\release").Path
+$env:CGO_ENABLED = '1'
+$env:CGO_LDFLAGS = '"-L' + $lib.Replace('\', '/') + '"'
+$env:PATH = "$lib;$env:PATH"
+go -C bindings/go test -count=1 ./...
+```
+
+MinGW uses `-lvrfkit_ffi.dll` to find the MSVC import library
+`vrfkit_ffi.dll.lib` at link time. Keep it in the directory named by `-L`.
+At run time Windows needs `vrfkit_ffi.dll` beside the executable or on `PATH`.
+The same Cargo build also produces `vrfkit_ffi.lib`, a static archive.
+
 The checkout supplies the include directory. For use from a downloaded Go
 module, install both `vrfkit.h` and `vrfkit_bytes.h` in the compiler search
 path or set `CGO_CFLAGS="-I/path/to/include"`. Make the matching shared

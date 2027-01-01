@@ -17,6 +17,18 @@ dotnet test Vrfkit.Net.Tests -c Release
 dotnet pack Vrfkit.Net -c Release
 ```
 
+On Windows x64, run in PowerShell from the repository root with the MSVC
+Rust toolchain and the .NET 8 SDK. The test host needs the .NET 8 runtime
+even if a newer SDK is installed.
+
+```powershell
+if (!$env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR = "$PWD\target\ffi" }
+cargo +1.86.0 build --manifest-path crates/vrfkit-ffi/Cargo.toml --release --locked
+$lib = (Resolve-Path "$env:CARGO_TARGET_DIR\release").Path
+$env:PATH = "$lib;$env:PATH"
+dotnet test bindings/csharp/Vrfkit.Net.Tests -c Release
+```
+
 The NuGet package contains the managed library and XML documentation.
 Put `libvrfkit_ffi.so`, `libvrfkit_ffi.dylib` or `vrfkit_ffi.dll` beside the
 application or in the platform's native library search path. Match the

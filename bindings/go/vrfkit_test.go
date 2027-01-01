@@ -59,7 +59,8 @@ func TestProjectionParity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	path := filepath.Join(t.TempDir(), "test-\uac00")
+	// Exercise a space and both BMP and supplementary characters on Windows.
+	path := filepath.Join(t.TempDir(), "test \uac00-\U0001F3AE")
 	if err := os.WriteFile(path, data, 0600); err != nil {
 		t.Fatal(err)
 	}

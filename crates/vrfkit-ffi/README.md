@@ -135,3 +135,30 @@ player and movement as its sole argument for viewer JSON and gzip parity.
 [viewer.txt](tests/viewer.txt) is a hexadecimal rendering of the synthetic
 `vrf_testkit::movement::viewer_replay(Build::V1311)` data shared by both
 wrapper suites. Rust tests check the fixture against the builder.
+
+### Windows x64
+
+After the release build, run these commands from the repository root in
+x64 Developer PowerShell for Visual Studio. Check for twelve undecorated
+exports, including the four `_bytes` readers. Both clients link the import
+library and run beside the DLL.
+
+```powershell
+$crate = (Resolve-Path crates/vrfkit-ffi).Path
+$target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { "$crate\target" }
+Push-Location -LiteralPath "$target\release" -ErrorAction Stop
+try {
+    dumpbin /nologo /exports vrfkit_ffi.dll
+    $flags = @('/nologo', '/W4', '/WX', '/MD', "/I$crate\include", 'vrfkit_ffi.dll.lib')
+    cl @flags /std:c11 "/Tc$crate\tests\c_smoke.c" /Fe:smoke-c.exe
+    if ($LASTEXITCODE) { throw 'C11 build failed' }
+    .\smoke-c.exe
+    if ($LASTEXITCODE) { throw 'C11 smoke failed' }
+    cl @flags /std:c++17 /EHsc "/Tp$crate\tests\c_smoke.c" /Fe:smoke-cpp.exe
+    if ($LASTEXITCODE) { throw 'C++17 build failed' }
+    .\smoke-cpp.exe
+    if ($LASTEXITCODE) { throw 'C++17 smoke failed' }
+} finally {
+    Pop-Location
+}
+```

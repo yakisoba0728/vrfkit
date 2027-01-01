@@ -45,7 +45,8 @@ public sealed class ReplayTests
         var dir = Directory.CreateTempSubdirectory();
         try
         {
-            var path = Path.Combine(dir.FullName, "test-\uac00");
+            // A valid surrogate pair must survive UTF-8 marshaling on Windows.
+            var path = Path.Combine(dir.FullName, "test \uac00-\U0001F3AE");
             File.WriteAllBytes(path, data);
             foreach (var redact in new[] { true, false })
             {

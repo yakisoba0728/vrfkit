@@ -4,7 +4,9 @@ package vrfkit
 
 /*
 #cgo CFLAGS: -I${SRCDIR}/../../crates/vrfkit-ffi/include
-#cgo LDFLAGS: -lvrfkit_ffi
+#cgo !windows LDFLAGS: -lvrfkit_ffi
+// Select the DLL import library. Plain -lvrfkit_ffi can pick MSVC's static vrfkit_ffi.lib.
+#cgo windows LDFLAGS: -lvrfkit_ffi.dll
 #include <stdlib.h>
 #include <vrfkit.h>
 */
