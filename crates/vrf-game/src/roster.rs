@@ -208,6 +208,7 @@ pub(crate) fn has_combat_rows(branch: &str) -> bool {
 pub struct RosterBuilder {
     coverage: TeamCoverage,
     reporters: Actors,
+    skirmish: bool,
     reports: BTreeMap<Subject, Vec<TeamReport>>,
     states: BTreeMap<u32, Player>,
     fields: u64,
@@ -251,6 +252,11 @@ impl RosterBuilder {
     pub(crate) fn actors(&mut self, actors: &[vrf_records::ActorRecord]) {
         if self.coverage.supported {
             for actor in actors {
+                if actor.event == "open"
+                    && actor.class_path.as_deref() == Some(groups::SKIRMISH_STATE)
+                {
+                    self.skirmish = true;
+                }
                 self.reporters.observe(actor, |name| name == groups::INFO);
             }
         }
@@ -265,14 +271,14 @@ impl RosterBuilder {
         let row = &fields[offset];
         let subject = match row.field_name.as_deref() {
             Some("Rounds")
-                if self.coverage.supported && row.group_path.as_ref() == groups::REPORT =>
+                if self.coverage.supported
+                    && (row.group_path.as_ref() == groups::REPORT
+                        || self.skirmish && row.group_path.as_ref() == groups::BASE_REPORT) =>
             {
                 self.participants(parent(fields, offset, "Rounds"), ordinal)?;
                 return Ok(());
             }
-            Some("Subject") if vrf_decode::canonical_group(&row.group_path) == groups::PLAYER => {
-                true
-            }
+            Some("Subject") if groups::player_state(&row.group_path) => true,
             Some("SpawnedCharacter") => false,
             _ => return Ok(()),
         };
@@ -297,7 +303,15 @@ impl RosterBuilder {
                 return Err(RosterError::Conflict);
             }
             player.subject = Some(account);
-        } else if let Some(body) = spawned_character_observation(row)? {
+        } else {
+            let body = if row.group_path.as_ref() == groups::SKIRMISH_PLAYER {
+                skirmish_spawn(row)?
+            } else {
+                let Some(body) = spawned_character_observation(row)? else {
+                    return Ok(());
+                };
+                body.character.net_guid
+            };
             if player
                 .history
                 .last()
@@ -308,7 +322,7 @@ impl RosterBuilder {
             player.history.push(BodyWrite {
                 time_ms: row.time_ms,
                 packet_id: row.packet_id,
-                character_net_guid: body.character.net_guid,
+                character_net_guid: body,
             });
         }
         Ok(())
@@ -410,6 +424,21 @@ impl RosterBuilder {
             team_coverage: self.coverage,
         })
     }
+}
+
+pub(crate) fn skirmish_spawn(row: &FieldRecord) -> Result<u32, IdentityError> {
+    if row.actor_net_guid == 0
+        || row.object_net_guid.is_some()
+        || row.handle != 198
+        || row.compatible_checksum != Some(crate::identity::SPAWN_CHECKSUM)
+    {
+        return Err(IdentityError::FieldIdentity);
+    }
+    let body = crate::identity::checked_guid(row)?;
+    if body == row.actor_net_guid {
+        return Err(IdentityError::FieldIdentity);
+    }
+    Ok(body)
 }
 
 fn interaction(mut text: &str) -> Option<([usize; 3], &str)> {

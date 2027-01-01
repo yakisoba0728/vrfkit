@@ -69,10 +69,21 @@ impl Layout {
             min = index + 1;
             writes.push(self.blind(&mut r, index)?);
         }
-        if capacity == 4
-            && !matches!(writes.as_slice(),[v] if v.index==3 && v.leaf_count()==9 && v.causing_actor_net_guid!=Some(0))
-        {
-            return Err(Error::Framing);
+        if capacity == 4 {
+            // The fourth slot is measured only for append-only tails:
+            // one new blind at index 3, or a pair at indices 2 and 3.
+            let start = match writes.len() {
+                1 => 3,
+                2 => 2,
+                _ => return Err(Error::Framing),
+            };
+            if !writes.iter().zip(start..).all(|(write, index)| {
+                write.index == index
+                    && write.leaf_count() == 9
+                    && write.causing_actor_net_guid != Some(0)
+            }) {
+                return Err(Error::Framing);
+            }
         }
         let trailing_zero = capacity != 0 && writes.is_empty();
         if trailing_zero {

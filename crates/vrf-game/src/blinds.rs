@@ -137,7 +137,7 @@ struct Population {
     counts: RouteCounts,
     components: FxHashMap<u32, Component>,
     history: History,
-    refreshes: Vec<usize>,
+    refreshes: Vec<(usize, classes::Agent)>,
 }
 
 const PATH: &str = "/Script/ShooterGame.BlindManagerComponent";
@@ -184,13 +184,16 @@ impl Population {
                     if let Some(config) =
                         component.apply(&mut self.history, position, delta, checkpoint)?
                     {
-                        if self.stream.branch.as_deref() != Some("++Ares-Core+release-13.11")
-                            || rows.schema.guid(config).map(|item| item.0)
-                                != Some("BlindConfig_Guide_E_Flash_C")
-                        {
+                        if self.stream.branch.as_deref() != Some("++Ares-Core+release-13.11") {
                             return Err(Error::Baseline);
                         }
-                        self.refreshes.push(update);
+                        let agent = match rows.schema.guid(config).map(|item| item.0) {
+                            Some("BlindConfig_Guide_E_Flash_C") => classes::Agent::Guide,
+                            Some("BlindConfig_Phoenix_E_Flash_C") => classes::Agent::Phoenix,
+                            Some("BlindConfig_Stealth_Q_Flash_C") => classes::Agent::Stealth,
+                            _ => return Err(Error::Baseline),
+                        };
+                        self.refreshes.push((update, agent));
                     }
                 }
                 _ => {}
@@ -250,22 +253,30 @@ impl Population {
                 .filter(|a| a.active(life.first.source))
                 .and_then(|a| classes::lookup(&a.class));
         }
-        for i in self.refreshes {
+        for (i, agent) in self.refreshes {
             let update = &self.history.updates[i];
             let life = &self.history.lifetimes[update.slots[0].lifetime];
             let prior = &self.history.lifetimes[life.inherited_from.ok_or(Error::Baseline)?];
-            let class = life.causing_class.ok_or(Error::Baseline)?;
-            let guide = classes::Ability {
-                agent: classes::Agent::Guide,
-                slot: classes::Slot::Ability2,
+            let same_source =
+                life.values.causing_actor_net_guid == prior.values.causing_actor_net_guid;
+            let (category, slot) = match agent {
+                classes::Agent::Guide if same_source => {
+                    (classes::Category::Effect, classes::Slot::Ability2)
+                }
+                classes::Agent::Phoenix => (classes::Category::Projectile, classes::Slot::Ability2),
+                classes::Agent::Stealth if same_source => {
+                    (classes::Category::Projectile, classes::Slot::Ability1)
+                }
+                _ => return Err(Error::Baseline),
             };
-            if class.category != classes::Category::Effect
-                || class.ability != Some(guide)
-                || prior.causing_class != Some(class)
-            {
-                return Err(Error::Baseline);
+            let expected = classes::Ability { agent, slot };
+            for entry in [prior, life] {
+                let class = entry.causing_class.ok_or(Error::Baseline)?;
+                if class.category != category || class.ability != Some(expected) {
+                    return Err(Error::Baseline);
+                }
             }
-            if update.reported_longest != Some(life.values.initial_duration) {
+            if same_source && update.reported_longest != Some(life.values.initial_duration) {
                 return Err(Error::Duration);
             }
         }

@@ -34,8 +34,8 @@ impl Values {
             } == other
     }
 
-    /// The two observed sparse replacements at a one-slot boundary.
-    /// Return true when Guide corroboration is still required.
+    /// Return true when the inherited configuration and both causers
+    /// require independent corroboration at the one-slot boundary.
     fn replacement(self, next: Self, patch: BlindWrite) -> Result<bool, Error> {
         if next.effect_id == self.effect_id {
             return Err(Error::Baseline);
@@ -58,9 +58,21 @@ impl Values {
         {
             return Ok(false);
         }
+        // A second projectile can replace an integral-duration flash on
+        // the first tick strictly after expiry, inheriting its duration.
+        if patch.handles().eq([3, 4, 9, 11])
+            && self.causing_actor_net_guid != 0
+            && next.causing_actor_net_guid != 0
+            && next.causing_actor_net_guid != self.causing_actor_net_guid
+            && ticks.fract() == 0.0
+            && elapsed == ticks + 1.0
+        {
+            return Ok(true);
+        }
+        // A same-source refresh can change duration in either direction.
         if patch.handles().eq([3, 4, 8, 9])
             && self.causing_actor_net_guid != 0
-            && next.initial_duration > self.initial_duration
+            && next.initial_duration != self.initial_duration
             && elapsed > 0.0
             && elapsed == ticks.floor()
             && ticks.fract() != 0.0
