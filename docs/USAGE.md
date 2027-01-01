@@ -40,7 +40,8 @@ List regular `.vrf` files in path order without decompressing replay data.
 The default directory is `%LOCALAPPDATA%\VALORANT\Saved\Demos` on Windows
 and the current directory elsewhere. `--recursive` includes subdirectories.
 `--redact` replaces paths with indices and suppresses unrecognized map
-names and branch strings outside the release naming pattern.
+names and branch strings outside the release naming pattern. A branch
+that matches the pattern can still be absent from the registry.
 
 The text table marks compression and encryption with `CE`. `H/D/C/E/U`
 counts headers, ReplayData, checkpoints, events and unknown chunks.
@@ -57,9 +58,27 @@ vrfkit inspect --redact-identifiers --json -- match.vrf > header.json
 
 Read replay information, header, version branch and chunk inventory without
 decoding gameplay. Text is the default. `--json` emits a document to stdout.
-Redaction hides the friendly name, timestamp and session identifier. Build
-and protocol information remains useful for [patch analysis](PATCH_ONBOARDING.md).
-Treat unredacted inspection as private.
+Redaction hides the friendly name, timestamp and session identifier.
+The CLI keeps the input branch and platform even for an unknown build.
+Treat these strings as untrusted and keep raw reports local.
+
+#### Redacted inspection by API
+
+The value of `header.replay_version.branch` depends on the reader.
+The [35 registered branches](PATCH_ONBOARDING.md#build-and-scope)
+include regional names that share a measured column.
+
+| Redacted call | Registered branch | Unregistered branch |
+| --- | --- | --- |
+| CLI `inspect --json --redact-identifiers` | Input string | Input string |
+| Python SDK `inspect` or `inspect_json` (default) | Exact registered name | `None` in Python, `null` in JSON |
+| WASM `inspect_vrf_json` | Exact registered name | `null` with `supported: false` |
+| Node `inspectPath` or `inspectBytes`, including sync forms (default) | `null` | `null` |
+| C `vrfkit_inspect_path` or `vrfkit_inspect_bytes` with redaction set to `true` | `null` | `null` |
+
+Go and .NET follow the C rule. Pass `true` in Go. .NET defaults to
+redaction. Use [scan](#scan) for a directory inventory and
+[validate](#validate) for framing. Each command filters different fields.
 
 ### validate
 
@@ -286,8 +305,11 @@ the client's JSON-RPC messages.
 python3 -B -S -W error -m vrfkit_tools.mcp_server --root "$ROOT" --vrfkit-bin "$VRFKIT"
 ```
 
-The [agent guide](AGENT_SKILL.md) covers initialization, read-only tools,
-input limits and privacy. Keep paths and raw diagnostics out of chat.
+The server takes a directory snapshot at startup. `vrf_list_replays`
+pages through that snapshot. Restart the server and list the new slots
+to see files added later. The [agent guide](AGENT_SKILL.md) covers
+initialization, read-only tools, input limits and privacy. Keep paths
+and raw diagnostics out of chat.
 
 ### Extraction, conversion and batch work
 
@@ -399,9 +421,9 @@ python3 -B -S -m vrfkit_tools audit shims --check
 
 | Route | Contract |
 | --- | --- |
-| `docs check` | Check the Markdown inventory, internal links and anchors, privacy, code fences and reviewed notices offline. `--integrated` also requires the complete tool routes, adapters, catalog, C header and Python stubs, then [checks examples with native tools](../CONTRIBUTING.md#verification). |
+| `docs check` | Check the Markdown inventory, history and ABI counts, privacy, code fences and reviewed notices offline. Link and anchor checks include crate and binding READMEs. `--integrated` also requires the complete tool routes, adapters, catalog, C headers and Python stubs, then [checks examples with native tools](../CONTRIBUTING.md#verification). |
 | `docs build` | Run the same checks, optionally with `--integrated`, and stage a portable Markdown copy in a new `--out DIR`. Default `build/docs`. |
-| `notices check` | Check review pins, lock identities, recorded target graphs and `NOTICE.md`. Add `--trees` for a locked Cargo comparison. `--artifact PATH` accepts a directory containing `LICENSE` and `NOTICE.md`, a Windows ZIP, an SDK wheel or a browser tarball. For Linux CLI archives use `release verify`. |
+| `notices check` | Check review pins, lock identities, recorded target graphs and `NOTICE.md`. Add `--trees` for a locked Cargo comparison. `--artifact PATH` accepts a directory containing `LICENSE` and `NOTICE.md`, a Windows ZIP, an SDK wheel or a browser tarball. Use `release verify` for a local Linux CLI archive from `release create`. |
 | `notices generate` | Refresh the recorded target graphs and root notice after review. `--bundle DIR` instead copies the current verified `LICENSE` and `NOTICE.md` into a new directory. See the [review ledger](../dev/licenses/README.md). |
 | `audit ascii` | Check authored Rust source for non-ASCII bytes. |
 | `audit privacy` | Scan indexed paths and content for private data. |
@@ -414,8 +436,14 @@ python3 -B -S -m vrfkit_tools audit shims --check
 
 ### Release packages
 
-See the [release guide](RELEASE.md) for the multi-platform artifact list,
-checksums, optional publishers and Homebrew, Scoop and Winget templates.
+For **final GitHub Release downloads**, check `SHA256SUMS.txt` against
+the approved workflow summary and verify the downloaded files as shown
+in the [release guide](RELEASE.md#verify-the-github-release).
+
+`vrfkit_tools release verify` checks **local producer archives** made by
+`release create`. It requires the original four entries, including
+`build-info.json`. Final CLI archives include a README and have a
+different layout, even when the filenames match.
 
 From the checkout, set `TAG`, `COMMIT` and `EXE` for the Windows build.
 Before the verification command, set `DIGEST` to the archive SHA-256

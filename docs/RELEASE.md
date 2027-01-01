@@ -1,18 +1,56 @@
 # Releasing vrfkit
 
+## Prepare the version bump
+
+Use the version in the root `Cargo.toml` for the engine, CLI and browser
+package. Align these declarations in the same change.
+
+| Package | Version source |
+| --- | --- |
+| `vrfkit-tools` | `pyproject.toml` (equivalent Python distribution version) |
+| C ABI | `crates/vrfkit-ffi/Cargo.toml` |
+| Node addon | `crates/vrfkit-node/Cargo.toml` and `crates/vrfkit-node/package.json` |
+| .NET | `bindings/csharp/Vrfkit.Net/Vrfkit.Net.csproj` |
+
+The `vrfkit-py` SDK has an **independent version** in
+`crates/vrfkit-py/Cargo.toml`. Bump it for each new PyPI upload. Check
+the installed wheel's distribution version against `vrfkit.version()`.
+Use Python-compatible prereleases such as `1.2.3-rc.1`, omit SemVer build
+metadata and check that all intended registry versions are unused.
+
+Review the expected CLI and producer versions in
+`crates/vrfkit/tests/contract/arguments.rs` and
+`crates/vrf-export/tests/contract/manifest.rs`. When bumping the SDK,
+update its expected distribution version in `crates/vrfkit-py/tests/test_sdk.py`.
+
+After editing versions, refresh the root Cargo lockfile and the five
+standalone lockfiles listed in the [license ledger](../dev/licenses/README.md#refresh-after-a-dependency-or-manifest-change).
+Review any dependency changes. Then run these commands **in order** from
+the repository root, checking each result before continuing.
+
+```sh
+python3 -B -S -m vrfkit_tools notices generate
+cargo +1.86.0 run --locked -q -p vrf-decode --example export_contract -- --out vrfkit_tools/contracts/routes.v1.json
+python3 -B -S dev/ci/build.py contract
+python3 -B -S -m vrfkit_tools audit shims --write
+python3 -B -S -m vrfkit_tools audit shims --check
+```
+
+Review the notice and graph changes and keep `crates/vrfkit-py/NOTICE.md`
+in sync with the root notice. Review the [route snapshot](PATCH_ONBOARDING.md#the-route-contract)
+even for a version-only bump. Its browser policy embeds `vrfkitVersion`.
+Investigate any other differences before regenerating the 24 adapters,
+which pin the entire tools package including that snapshot. Run the
+[wheel and bridge checks](../CONTRIBUTING.md#verification) on the result.
+
 ## Rehearse and tag
 
-1. Use a reviewed commit on `main`. Align the workspace, FFI and
-   `vrfkit-tools` versions. The `vrfkit-py` SDK has its own version in
-   `crates/vrfkit-py/Cargo.toml`. Bump it for each new PyPI upload.
-   Use Python-compatible prereleases such as `1.2.3-rc.1` and omit SemVer
-   build metadata. Check that all intended registry versions are unused.
-2. Protect the `release` environment and restrict who can push `v*` tags.
+1. Protect the `release` environment and restrict who can push `v*` tags.
    Run **Actions > Release > Run workflow** on the candidate branch.
    The default `dry_run` checks CI, builds every target and validates the
    inventory. Clear it to also retain a combined `release-bundle` artifact.
    Manual runs never publish, even on a tag. Individual builds use `ship-*`.
-3. From a clean checkout of the reviewed commit, run the following commands.
+2. From a clean checkout of the reviewed commit on `main`, run the following commands.
    Verify the printed tag and commit before pushing.
 
 ```sh
@@ -31,13 +69,14 @@ marks SemVer prereleases on GitHub. Never move a published tag.
 
 ## Verify the GitHub release
 
-Download into an empty directory. Compare the digest of the checksum list
+Set `tag` to the release name, including its leading `v`. Download into
+an empty directory. Compare the digest of the checksum list
 with the digest in the approved workflow summary. The list covers all 14
 distributions. Each also has a matching `.sha256` sidecar.
 
 ```sh
 mkdir "$tag"
-gh release download "$tag" --dir "$tag"
+gh release download "$tag" --repo yakisoba0728/vrfkit --dir "$tag"
 (
   cd "$tag" || exit 1
   sha256sum SHA256SUMS.txt
@@ -56,13 +95,25 @@ On macOS use `shasum -a 256 -c SHA256SUMS.txt`. On Windows compare
 | Python tools | `vrfkit_tools-*-py3-none-any.whl` and `vrfkit_tools-*.tar.gz` |
 | Browser | `vrfkit-browser-<tag>.tgz` with JS, types, optimized WASM, policy, build receipt and notices |
 
+The Node addon, Go module and .NET wrapper are **source-only bindings**
+in this release workflow. CI builds and tests them. The 14 release
+artifacts exclude Node tarballs, Go binaries and NuGet packages. The npm
+publisher ships only `@vrfkit/browser`. Go and .NET consumers need a
+matching native shared library from the C ABI package or a local build.
+
 Extract the CLI on its native host and run `vrfkit --version`. Expect the
 workspace version plus `LICENSE`, `NOTICE.md` and `README.md` in the archive.
-CI's `release verify` checks the original Windows producer ZIP before the
-packaging job adds the README. Verify final downloads with the release
-checksums. FFI packages include both libraries, `include/vrfkit.h`,
+The [local producer verifier](USAGE.md#release-packages) checks archives
+from `release create`. CI uses it on the original Windows ZIP before adding
+the README. Final Linux and macOS archives omit `build-info.json`. Use
+`SHA256SUMS.txt` for the final downloads on every platform.
+
+FFI packages include both libraries, `include/vrfkit.h`,
 `include/vrfkit_bytes.h`, the license and notice, and the MSVC import
-library on Windows. Keep both headers together and check ABI 1.
+library on Windows. Before upload the workflow unpacks each archive,
+verifies both headers and all 12 shared exports, and runs C11 static and
+shared clients and a C++17 shared client. Keep both headers together.
+Older ABI 1 libraries may lack the four byte readers.
 See the [C linking guide](https://github.com/yakisoba0728/vrfkit/blob/main/crates/vrfkit-ffi/README.md).
 
 ## Enable optional registries

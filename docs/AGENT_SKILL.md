@@ -33,14 +33,19 @@ at 16 MiB and CLI runs at 120 seconds. Use at most 100,000 directory entries.
 
 1. Call `vrf_list_replays` with `{}`. Pass each non-null `next_offset`
    back as `offset` (for example, `{"offset":100}`).
-   The startup snapshot covers direct regular .vrf children only. Links are
-   excluded. Restart to refresh. Slots are stable within this process.
+   The server scans the directory once at startup. Its snapshot includes
+   only direct regular `.vrf` children and excludes links. Added files
+   remain invisible and changed or removed files can leave unusable slots.
+   Restart the server and list the new slots after directory changes.
 2. Use `{"slot":"SLOT"}` with the exact selected slot for `vrf_inspect`,
    `vrf_validate` and `vrf_gameplay_summary`. Never send a path. If selection
-   is ambiguous, ask for a slot. Catalog membership describes a build, while
-   validation checks main-stream block framing. Check coverage separately.
+   is ambiguous, ask for a slot. A release-shaped `build` label can appear
+   even for an unregistered branch. Check `compatibility` for catalog
+   membership, validation for main-stream block framing and coverage
+   separately.
 3. Call `vrf_round_breakdown` with `{"slot":"SLOT","round":1}` for the first
-   played round. Use one-based summary positions. Cite milliseconds and
+   played round. The argument is a one-based summary position. The round
+   number declared in the replay can differ. Cite milliseconds and
    replay-local P1, P2 aliases. Keep awards separate from played rounds.
    Missing values are unknown. An unresolved round cannot establish zero
    kills. Credit observations use the reward's first timestamp and final
@@ -53,6 +58,10 @@ For authorized shell work, use an absolute `REPLAY` input and a fresh private
 local. Run commands individually and check status before consuming output.
 Validation exits 0 on pass, 1 on failure and 2 for no classified blocks when
 an oracle verdict is present. Missing verdicts mean execution failed.
+Redacted CLI inspection keeps the input branch and platform, including
+unrecognized text. Keep both private. Python and WASM inspection keep
+registered branch names only. Redacted Node and C inspection always
+return a null branch.
 
 ```sh
 umask 077

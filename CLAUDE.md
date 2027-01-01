@@ -8,7 +8,8 @@ a finished match, a subscription and record-level evidence.
   decoder and 21 empirical TSV files unchanged. The dormant reflection
   fixture stays outside runtime data.
 - Forbid unsafe code in authored Rust targets. Only the standalone C
-  library root owns the eight-export ABI boundary. Use ASCII Rust and LF.
+  library root owns the 12-export C ABI 1 boundary (8 base functions and
+  4 byte readers). Use ASCII Rust and LF.
 - Work within the assigned paths and use a separate Cargo target directory.
   Keep real recordings, identities, paths and private results out of Git
   and shared messages. Use synthetic fixtures.

@@ -33,7 +33,8 @@ uploaded to a third party.
 
 For a directory inventory, start with `vrfkit scan --redact --json`.
 For an agent client, the [local MCP setup](AGENT_SKILL.md) exposes
-read-only tools under one approved root. Use a
+read-only tools under one approved root. The server lists a startup
+snapshot. Restart it and request new slots after adding files. Use a
 [filtered timeline](RUST_API.md#opt-in-gameplay-histories) to correlate
 multiple event categories from one read.
 
@@ -56,6 +57,12 @@ coverage separately for each gameplay route. In CLI and SDK gameplay
 reports use `coverage.block_verdict`. In the SDK validation result check
 `verdict` and `exit_code`. The C validation and gameplay reports have a
 top-level `block_verdict`. Keep the underlying evidence out of shared logs.
+
+When identifying a patch, check the [inspection redaction rules](USAGE.md#redacted-inspection-by-api).
+The CLI retains even an unregistered branch string. Python and WASM keep
+only registered names. Redacted Node and C reports always return a null
+branch, so a null value alone cannot establish an unsupported build.
+Treat branch and platform strings from the CLI as untrusted input.
 
 ```python
 import json

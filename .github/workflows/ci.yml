@@ -352,6 +352,104 @@ jobs:
         run: python -B -S -W error -m dev.ci.bindings ffi
       - *record
 
+  node-addon:
+    strategy: *both
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    env:
+      CARGO_WORKSPACES: crates/vrfkit-node
+      CACHE_VARIANT: native-test-release-node-addon
+    outputs: *two
+    steps:
+      - *checkout
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      - *clippy
+      - *rust-cache
+      - run: cargo +1.86.0 clippy --locked --all-targets -- -D warnings
+        working-directory: crates/vrfkit-node
+      - run: cargo +1.86.0 test --locked
+        working-directory: crates/vrfkit-node
+      - run: npm run build
+        working-directory: crates/vrfkit-node
+      - run: npm test
+        working-directory: crates/vrfkit-node
+      - name: Load the packed addon from a clean TypeScript, ESM and CommonJS consumer
+        working-directory: crates/vrfkit-node
+        shell: bash
+        run: |
+          consumer=$(mktemp -d)
+          npm pack --pack-destination "$consumer"
+          cd "$consumer"
+          npm install --ignore-scripts --no-audit --no-fund ./vrfkit-node-*.tgz typescript@5.9.3 @types/node@24.10.1
+          cat > consumer.mts <<'TS'
+          import { strict as assert } from "node:assert"
+          import { createRequire } from "node:module"
+          import { abiVersion, inspectBytes, version } from "@vrfkit/node"
+          const cjs = createRequire(import.meta.url)("@vrfkit/node")
+          const abi: number = abiVersion()
+          const inspect: (data: Uint8Array) => Promise<string> = inspectBytes
+          assert.equal(abi, 1)
+          assert.equal(cjs.version(), version())
+          assert.equal(cjs.inspectBytes, inspect)
+          TS
+          node node_modules/typescript/bin/tsc --strict --module NodeNext consumer.mts
+          node consumer.mjs
+      - *record
+
+  go-cgo:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CARGO_WORKSPACES: crates/vrfkit-ffi -> ../../target/ffi
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target/ffi
+      CACHE_VARIANT: native-release-ffi-go-cgo
+    steps:
+      - *checkout
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27"
+          cache: false
+      - *msrv
+      - *rust-cache
+      - &build-ffi
+        run: cargo +1.86.0 build --manifest-path crates/vrfkit-ffi/Cargo.toml --release --locked
+      - name: Test cgo against the release shared library
+        working-directory: bindings/go
+        env:
+          CGO_ENABLED: "1"
+          CGO_LDFLAGS: -L${{ env.CARGO_TARGET_DIR }}/release
+          LD_LIBRARY_PATH: ${{ env.CARGO_TARGET_DIR }}/release
+        run: go test -count=1 ./...
+
+  dotnet:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CARGO_WORKSPACES: crates/vrfkit-ffi -> ../../target/ffi
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target/ffi
+      CACHE_VARIANT: native-release-ffi-dotnet
+    steps:
+      - *checkout
+      - id: dotnet
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: "8.0.x"
+      - *msrv
+      - *rust-cache
+      - *build-ffi
+      - name: Select the .NET 8 SDK and test P/Invoke against the release shared library
+        working-directory: bindings/csharp
+        env:
+          SDK_VERSION: ${{ steps.dotnet.outputs.dotnet-version }}
+          LD_LIBRARY_PATH: ${{ env.CARGO_TARGET_DIR }}/release
+        run: |
+          dotnet new globaljson --sdk-version "$SDK_VERSION" --roll-forward disable
+          dotnet test Vrfkit.Net.Tests -c Release
+          dotnet pack Vrfkit.Net -c Release --no-build
+
   python-sdk:
     strategy: *both
     runs-on: ${{ matrix.os }}
@@ -375,6 +473,16 @@ jobs:
       - run: cargo +1.86.0 test --manifest-path crates/vrfkit-py/Cargo.toml --locked
       - name: Build with maturin, install ABI3 wheel and test stream_gameplay outside checkout
         run: python -B -W error -m dev.ci.bindings sdk
+      - name: Require all four DataFrame converters and strict types on the installed wheel
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          python -m pip install --only-binary=":all:" -r dev/ci/python-3.12.txt pandas==3.1.2 polars==2.2.0 duckdb==2.0.1 mypy==2.5.0
+          python -m pip check
+          cd "$RUNNER_TEMP"
+          tests="$GITHUB_WORKSPACE/crates/vrfkit-py/tests"
+          python -I -B -W error -m unittest discover -s "$tests" 2>&1 | python -B -S "$GITHUB_WORKSPACE/dev/ci/suite.py"
+          python -I -B -m mypy --strict "$tests/typing_contract.py"
       - *record
 
   wasm-browser:
@@ -531,6 +639,9 @@ jobs:
       - synth-suite
       - resilience-tests
       - ffi-c-abi
+      - node-addon
+      - go-cgo
+      - dotnet
       - python-sdk
       - wasm-browser
       - vendor-oozextract
