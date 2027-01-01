@@ -58,6 +58,8 @@ mod saved;
 mod spike_actions;
 #[path = "contract/statuses.rs"]
 mod statuses;
+#[path = "contract/spotting.rs"]
+mod spotting;
 #[path = "contract/stream.rs"]
 mod stream;
 #[path = "contract/support.rs"]
