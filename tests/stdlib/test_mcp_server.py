@@ -103,7 +103,58 @@ else:
 '''
 
 
-@unittest.skipUnless(os.name == "posix", "requires a POSIX descriptor filesystem")
+class PlatformAndProtocol(unittest.TestCase):
+    def exchange(self, wire):
+        out = io.BytesIO()
+        with patch.object(mcp, "_scan", return_value={}):
+            mcp.serve(0, "vrfkit", io.BytesIO(wire), out)
+        data = out.getvalue()
+        for needle in (b"PRIVATE", b"888888", b"777777"):
+            self.assertNotIn(needle, data)
+        return data
+
+    def replies(self, wire):
+        return [json.loads(raw) for raw in self.exchange(wire).splitlines()]
+
+    def test_cross_platform_handshake_framing_and_errors(self):
+        init = request("initialize", {"protocolVersion": "2024-11-05"})
+        notice = {"jsonrpc": "2.0", "method": "notifications/initialized"}
+        hello, listing, pong = self.replies(b"".join(map(line, (init, notice, request("tools/list"), PING))))
+        self.assertEqual(hello["result"]["protocolVersion"], "2024-11-05")
+        self.assertEqual({t["name"] for t in listing["result"]["tools"]},
+                         {LIST, INSPECT, VALIDATE, SUMMARY, BREAKDOWN})
+        self.assertEqual(pong, {"jsonrpc": "2.0", "id": 0, "result": {}})
+        bad, ok = self.replies(b"{\n" + line(PING))
+        self.assertEqual(bad["error"]["code"], -32700)
+        self.assertEqual(ok["result"], {})
+        raw = json.dumps(dict(PING, id="\u2603"), ensure_ascii=False).encode()
+        wire = io.BytesIO(self.exchange(frame(raw)))
+        header = wire.readline()
+        self.assertRegex(header, rb"^Content-Length: [0-9]+\r\n$")
+        self.assertEqual(wire.readline(), b"\r\n")
+        self.assertEqual(json.loads(wire.read(int(header.split()[1])))["id"], "\u2603")
+
+    def test_cross_platform_projections_and_refusal(self):
+        data = dict(schema_version=1, players=[], awarded=[], coverage={"block_verdict": "passed"},
+                    rounds=[{"round_number": 0, "open_ms": 10}] * 2, rewards=[],
+                    deaths=[dict(round_number=0, time_ms=20, killer={}, victim={})])
+        result = mcp._gameplay(data, 1)
+        self.assertFalse(result["round_resolved"])
+        self.assertIsNone(result["deaths"])
+        self.assertEqual(result["kills"], [])
+        if os.name != "posix":
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory) / "PRIVATE"
+                root.mkdir()
+                cmd = [sys.executable, "-B", "-S", "-W", "error", "-m", "vrfkit_tools.mcp_server",
+                       "--root", str(root)]
+                refused = subprocess.run(cmd, input=b"", capture_output=True, timeout=10)
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertEqual(refused.stdout, b"")
+                self.assertNotIn(b"PRIVATE", refused.stderr)
+                self.assertIn(b"POSIX", refused.stderr)
+
+
 class Server(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -325,3 +376,7 @@ class Server(unittest.TestCase):
             self.assertTrue(self.run_tool(INSPECT, "timeout")["result"]["isError"])
         with patch.object(mcp, "MAX_MESSAGE", 256):
             self.assertEqual(self.run_tool(SUMMARY)["error"]["code"], -32000)
+
+
+if os.name != "posix":
+    del Server
