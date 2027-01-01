@@ -73,8 +73,9 @@ def ffi() -> None:
         if msvc:
             flag = "/Tc" if language == "c" else "/Tp"
             standard = ["/std:c11"] if language == "c" else ["/std:c++17", "/EHsc"]
-            cmd = ["cl.exe", "/nologo", "/W4", "/WX", "/MD", *standard, "/I", crate / "include",
-                   f"{flag}{source}", *linked, "/Fe:" + str(binary)]
+            # /WX alone lets cl ignore linker switches such as rustc's /defaultlib:msvcrt.
+            cmd = ["cl.exe", "/nologo", "/options:strict", "/W4", "/WX", "/MD", *standard,
+                   "/I", crate / "include", f"{flag}{source}", "/Fe:" + str(binary), "/link", *linked]
         else:
             standard = ["cc", "-std=c11"] if language == "c" else ["c++", "-std=c++17", "-x", "c++"]
             cmd = [*standard, "-Wall", "-Wextra", "-Werror", "-I", crate / "include", source, "-x", "none",
