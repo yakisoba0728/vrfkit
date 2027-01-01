@@ -88,6 +88,8 @@ pub mod health;
 pub mod items;
 pub mod lives;
 pub mod pings;
+pub mod match_flow;
+pub mod mechanics;
 pub mod records;
 pub mod review;
 pub mod scores;

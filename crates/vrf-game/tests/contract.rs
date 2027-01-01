@@ -34,6 +34,8 @@ mod gadgets;
 mod grouping;
 #[path = "contract/lineage.rs"]
 mod lineage;
+#[path = "contract/match_flow_mechanics.rs"]
+mod match_flow_mechanics;
 #[path = "contract/match_ledger.rs"]
 mod match_ledger;
 #[path = "contract/match_rounds.rs"]
