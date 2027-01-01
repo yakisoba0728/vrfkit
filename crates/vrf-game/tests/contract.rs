@@ -10,6 +10,8 @@ mod agent_mechanics;
 mod arena;
 #[path = "contract/attached.rs"]
 mod attached;
+#[path = "contract/awards_resource_seed.rs"]
+mod awards_resource_seed;
 #[path = "contract/balances.rs"]
 mod balances;
 #[path = "contract/buy_requests_loot.rs"]
