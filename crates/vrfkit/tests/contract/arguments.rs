@@ -21,7 +21,7 @@ fn program_name_is_required_and_information_requests_obey_option_boundaries() {
         assert_eq!(error.to_string() + "\n", help.out);
     }
     for command in [
-        "inspect", "validate", "diag", "gameplay", "vrfview", "export",
+        "inspect", "validate", "diag", "gameplay", "timeline", "vrfview", "export",
     ] {
         if !cfg!(feature = "export") && matches!(command, "vrfview" | "export") {
             assert_eq!(
@@ -45,6 +45,14 @@ fn program_name_is_required_and_information_requests_obey_option_boundaries() {
         );
     }
     assert_eq!(invoke(&["inspect", "--json", "-h"]).out, help.out);
+    assert_eq!(invoke(&["validate", "--json", "-h"]).out, help.out);
+    assert_eq!(
+        invoke(&["timeline", "--categories", "-V", "--help"]).out,
+        help.out
+    );
+    for category in vrfkit::gameplay::timeline::Category::ALL {
+        assert!(help.out.contains(category.as_str()));
+    }
     assert_eq!(
         invoke(&["diag", "--json", "--", "-h"]).error(),
         "--json requires a file path"
@@ -81,6 +89,37 @@ fn option_errors_are_deterministic_and_escaped() {
         ),
         (&["inspect", "--"], "inspect requires <file.vrf>"),
         (
+            &["validate", "f", "--json", "--diagnostics"],
+            "--json conflicts with --diagnostics",
+        ),
+        (
+            &["validate", "--json", "f", "--json"],
+            "duplicate option: --json",
+        ),
+        (
+            &["timeline", "--categories", "all", "f"],
+            "timeline requires --json",
+        ),
+        (
+            &["timeline", "--json", "f"],
+            "timeline requires --categories <csv>",
+        ),
+        (
+            &["timeline", "--json", "f", "--categories", "--"],
+            "--categories requires a comma-separated list",
+        ),
+        (
+            &[
+                "timeline",
+                "--json",
+                "f",
+                "--categories",
+                "all",
+                "--categories=everything",
+            ],
+            "duplicate option: --categories",
+        ),
+        (
             &["validate", "f", HIDE, "--diagnostics"],
             "--redact-identifiers conflicts with --diagnostics",
         ),
@@ -113,6 +152,8 @@ fn redaction_includes_failed_parsing_and_the_underlying_error() {
         vec!["inspect", "--json", HIDE],
         vec!["diag", HIDE],
         vec!["validate", HIDE],
+        vec!["validate", "--json"],
+        vec!["timeline", "--json", "--categories", "all"],
         vec!["gameplay", "--json"],
     ];
     if cfg!(feature = "export") {
@@ -198,8 +239,14 @@ impl Write for Closed {
 fn stderr_is_best_effort_but_stdout_failure_propagates_without_a_private_cause() {
     let root = TestDir::temp();
     let file = replay(&root);
-    for command in ["inspect", "validate", "diag"] {
-        let args = argv(&[command, name(&file), HIDE]);
+    for command in [
+        &["inspect", HIDE][..],
+        &["validate", HIDE],
+        &["diag", HIDE],
+        &["validate", "--json"],
+        &["timeline", "--json", "--categories", "all"],
+    ] {
+        let args = argv(&[command, &[name(&file)]].concat());
         let mut out = Vec::new();
         assert_eq!(
             cli::run(&args, &mut out, &mut Closed).unwrap(),

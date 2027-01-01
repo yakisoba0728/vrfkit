@@ -6,6 +6,62 @@ use std::io::{self, Write};
 use std::time::Instant;
 use vrf_net::stats::{DiagnosticEvent, SkipReason};
 
+// JSON is a public, deterministic report. Never include elapsed time, paths,
+// replay metadata, or raw diagnostics. Score only classified content blocks,
+// exactly as in the text report. Other framing failures can still fail a file.
+#[inline(never)]
+pub(super) fn json(file: &str, out: &mut dyn Write) -> Result<u8, CommandError> {
+    let input = crate::command::open(std::path::Path::new(file))?;
+    let summary = input.validate(ReadOptions::default())?;
+    let verdict = summary.block_verdict();
+    let label = match verdict {
+        ValidationVerdict::Passed => "passed",
+        ValidationVerdict::ValidationFailed => "failed",
+        ValidationVerdict::NoContentBlocks => "no_content_blocks",
+    };
+    let net = &summary.network;
+    let total = net.classified_content_blocks();
+    let lost = net.lost_content_blocks();
+    writeln!(
+        out,
+        concat!(
+            r#"{{"schema_version":1,"verdict":"{}","passed":{},"exit_code":{},"#,
+            r#""passed_blocks":{},"total_blocks":{},"lost_content_blocks":{},"#,
+            r#""content_blocks":{},"rep_layout_blocks":{},"class_net_cache_blocks":{},"#,
+            r#""replay_data_chunks":{},"replay_data_trailing_bytes":{},"#,
+            r#""skipped_checkpoints":{},"unknown_chunks":{},"frames":{},"packets":{},"#,
+            r#""malformed_packets":{},"unfinished_partials":{},"partial_errors":{},"#,
+            r#""channel_state_limit_failures":{},"partial_resource_limit_failures":{},"#,
+            r#""bunch_header_failures":{},"bunches_on_unopened_channel":{},"package_map_exports":{}}}"#,
+        ),
+        label,
+        verdict == ValidationVerdict::Passed,
+        verdict.exit_code(),
+        total.saturating_sub(lost),
+        total,
+        lost,
+        net.content_blocks,
+        net.rep_layout_blocks,
+        net.class_net_cache_blocks,
+        summary.replay_data_chunks,
+        summary.replay_data_trailing_bytes,
+        summary.skipped_checkpoint_chunks,
+        summary.unknown_chunks,
+        summary.frames,
+        net.packets,
+        net.malformed_packets,
+        net.unfinished_partials,
+        net.partial_errors,
+        net.channel_state_limit_failures,
+        net.partial_resource_limit_failures,
+        net.bunch_header_failures,
+        net.bunches_on_unopened_channel,
+        net.package_map_exports,
+    )?;
+    out.flush()?;
+    Ok(verdict.exit_code())
+}
+
 #[inline(never)]
 pub(super) fn run(
     file: &str,

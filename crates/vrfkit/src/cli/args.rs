@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use super::{CommandError, help::usage};
-use crate::command::safe;
+use crate::{command::safe, gameplay::timeline::EventMask};
 use CommandError::Usage;
 
 const REDACT: &str = "--redact-identifiers";
@@ -50,6 +50,12 @@ pub(super) enum Command<'a> {
     Validate {
         file: &'a str,
         mode: Mode,
+        json: bool,
+    },
+    Timeline {
+        file: &'a str,
+        mask: EventMask,
+        partial: bool,
     },
     Diag {
         file: &'a str,
@@ -84,7 +90,7 @@ impl<'a> Command<'a> {
         match name {
             "help" | "-h" | "--help" => return Ok(Self::Help),
             "-V" | "--version" => return Ok(Self::Version),
-            "scan" | "inspect" | "validate" | "diag" | "gameplay" => {}
+            "scan" | "inspect" | "validate" | "diag" | "gameplay" | "timeline" => {}
             "export" | "vrfview" => {
                 #[cfg(not(feature = "export"))]
                 return Err(Usage(format!(
@@ -119,9 +125,34 @@ impl<'a> Command<'a> {
                 Self::Inspect { file, redact, json }
             }
             "validate" => {
-                let (file, [hide, detail], []) = args.parse([REDACT, "--diagnostics"], [])?;
+                let (file, [hide, detail, json], []) =
+                    args.parse([REDACT, "--diagnostics", "--json"], [])?;
                 let mode = Mode::for_report(hide, detail, "--diagnostics")?;
-                Self::Validate { file, mode }
+                if json && detail {
+                    return Err(Usage("--json conflicts with --diagnostics".into()));
+                }
+                Self::Validate { file, mode, json }
+            }
+            "timeline" => {
+                let (file, [json, partial], [selection]) = args.parse(
+                    ["--json", "--partial"],
+                    [(
+                        "--categories",
+                        "--categories requires a comma-separated list",
+                    )],
+                )?;
+                if !json {
+                    return Err(Usage("timeline requires --json".into()));
+                }
+                let mask = selection
+                    .ok_or_else(|| Usage("timeline requires --categories <csv>".into()))?
+                    .parse::<EventMask>()
+                    .map_err(|e| Usage(format!("invalid --categories: {e}")))?;
+                Self::Timeline {
+                    file,
+                    mask,
+                    partial,
+                }
             }
             "diag" => {
                 let (file, [hide, detail], [json]) = args.parse(
@@ -201,7 +232,8 @@ fn info(name: &str, tail: &[String]) -> Option<Command<'static>> {
             "-h" | "--help" => return Some(Command::Help),
             "--out" => skip = true,
             "--cancel-file" => skip = name != "vrfview",
-            "--json" => skip = matches!(name, "diag" | "validate" | "export"),
+            "--json" => skip = matches!(name, "diag" | "export"),
+            "--categories" => skip = name == "timeline",
             "--sample-hz" => skip = name == "vrfview",
             _ => {}
         }
@@ -280,9 +312,10 @@ impl<'a> Arguments<'a> {
         // Scan the entire tail, including a redaction flag following a typo.
         let private = match self.name {
             "scan" => self.tail.iter().any(|arg| arg == "--redact"),
-            "vrfview" => true,
+            "vrfview" | "timeline" => true,
             "gameplay" => self.tail.iter().any(|arg| arg == "--json"),
-            "inspect" | "validate" | "diag" => self.tail.iter().any(|arg| arg == REDACT),
+            "validate" => self.tail.iter().any(|arg| arg == REDACT || arg == "--json"),
+            "inspect" | "diag" => self.tail.iter().any(|arg| arg == REDACT),
             _ => false,
         };
         let mut text = format!("unknown {} option or surplus argument", self.name);

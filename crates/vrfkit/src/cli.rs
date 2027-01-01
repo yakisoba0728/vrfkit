@@ -64,8 +64,18 @@ fn dispatch(
         Command::Inspect { file, redact, json } => {
             protect(redact, inspect::run(Path::new(file), redact, json, out))?;
         }
-        Command::Validate { file, mode } => {
+        Command::Validate { file, mode, json } => {
+            if json {
+                return protect(true, validate::json(file, out));
+            }
             return protect(mode == Mode::Redacted, validate::run(file, mode, out, err));
+        }
+        Command::Timeline {
+            file,
+            mask,
+            partial,
+        } => {
+            protect(true, hooks::timeline(file, mask, partial, out, err))?;
         }
         Command::Diag { file, mode, json } => {
             protect(
