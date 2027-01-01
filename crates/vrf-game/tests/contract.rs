@@ -52,6 +52,8 @@ mod observations;
 mod optional_histories;
 #[path = "contract/phases.rs"]
 mod phases;
+#[path = "contract/regions_melee_perf.rs"]
+mod regions_melee_perf;
 #[path = "contract/review.rs"]
 mod review;
 #[path = "contract/rewards.rs"]
