@@ -53,6 +53,14 @@ fn mixed() -> Vec<u8> {
 }
 
 #[test]
+fn legacy_all_is_byte_stable() {
+    // Synthetic mixed replay, captured before adding the opt-in histories.
+    assert_eq!(EventMask::ALL.bits(), 0x7f_ffff);
+    let report = read_timeline(&mixed(), EventMask::ALL).unwrap();
+    assert_eq!(report.to_json(), include_str!("timeline/legacy.json"));
+}
+
+#[test]
 fn masks_compose_routes_without_activating_hidden_outputs() {
     let options = |mask| Builder::new(mask).requirements();
     let empty = options(EventMask::NONE);
