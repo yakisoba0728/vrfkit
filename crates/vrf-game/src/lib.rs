@@ -102,6 +102,7 @@ pub mod spotting;
 pub mod targets;
 pub mod ultimates;
 pub mod vision_effects;
+pub mod voice_cosmetics;
 pub mod weapons;
 pub mod world;
 pub mod zoom;

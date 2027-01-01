@@ -70,6 +70,8 @@ mod support;
 mod ultimates;
 #[path = "contract/vision_effects.rs"]
 mod vision_effects;
+#[path = "contract/voice_cosmetics.rs"]
+mod voice_cosmetics;
 #[path = "contract/walls.rs"]
 mod walls;
 
