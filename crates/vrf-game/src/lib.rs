@@ -72,6 +72,7 @@ mod streaming;
 mod summary;
 
 pub mod abilities;
+pub mod ability_casts;
 pub mod arenas;
 pub mod blinds;
 pub mod classes;
@@ -85,6 +86,7 @@ pub mod footsteps;
 pub mod health;
 pub mod items;
 pub mod lives;
+pub mod pings;
 pub mod records;
 pub mod review;
 pub mod scores;
@@ -94,6 +96,7 @@ pub mod ultimates;
 pub mod vision_effects;
 pub mod weapons;
 pub mod world;
+pub mod zoom;
 
 pub use association::{Association, Associations};
 pub use checkpoint::CheckpointVisitor;

@@ -40,6 +40,8 @@ mod match_rounds;
 mod movement;
 #[path = "contract/observations.rs"]
 mod observations;
+#[path = "contract/optional_histories.rs"]
+mod optional_histories;
 #[path = "contract/phases.rs"]
 mod phases;
 #[path = "contract/review.rs"]
