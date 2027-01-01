@@ -1,7 +1,6 @@
 """Resource windows require matching declarations, component paths and live item owners."""
 from __future__ import annotations
 
-import math
 from collections import defaultdict
 
 from ..wire import InputError, WireError, field_scope, same_coordinates

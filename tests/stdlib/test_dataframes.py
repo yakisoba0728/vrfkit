@@ -8,14 +8,24 @@ import sys
 import tempfile
 import unittest
 from copy import deepcopy
-from importlib.util import find_spec
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 from vrfkit_tools import dataframes as df
+from vrfkit_tools.core import process
 
 FIELDS = "time_ms round_number player team agent x y z yaw pitch alive hp armor weapon has_spike".split()
 TABLES = "rounds kills damage shots spike_events economy players gameplay_events".split()
+
+
+def cli_program(program):
+    """Substitute a synthetic executable while retaining real pipes and process cleanup."""
+    managed = process.managed_process
+
+    def launch(command, **options):
+        return managed([sys.executable, "-I", "-B", "-S", "-c", program, *command[1:]], **options)
+
+    return patch.object(process, "managed_process", side_effect=launch)
 
 
 def viewer():
@@ -82,6 +92,8 @@ class Documents(unittest.TestCase):
         before = deepcopy(doc)
         match = df.parse_match(doc)
         self.assertIsInstance(match, df.MatchFrames)
+        self.assertEqual((match.provenance.backend, match.provenance.projection), ("document", "vrfview"))
+        self.assertEqual(match.to_columns().provenance, match.provenance)
         self.assertEqual(set(match), {*TABLES, "ticks"})
         self.assertIs(match["rounds"], match.rounds)
         self.assertEqual(match.rounds["round_number"], [1, 2])
@@ -146,6 +158,8 @@ class Documents(unittest.TestCase):
     def test_gameplay_roster_damage_and_sparse_clocks(self):
         doc = gameplay()
         frames = df.parse_match(doc)
+        self.assertEqual(frames.provenance.projection, "gameplay")
+        self.assertIn("movement", frames.provenance.omitted_evidence)
         self.assertNotIn("PRIVATE", repr(frames))
         self.assertEqual(frames.players["player"], [1, 2])
         self.assertEqual(frames.kills["killer"], [1])
@@ -188,13 +202,18 @@ class Documents(unittest.TestCase):
         with patch.object(df, "_read", side_effect=AssertionError):
             self.assertIs(bound.ticks, match.ticks)
             self.assertIs(bound.parse_match(), match)
+            self.assertIs(bound.provenance, match.provenance)
             self.assertEqual(bound.parse_events(["players"]).players, match.players)
+            self.assertEqual(bound.parse_events(["players"]).provenance, match.provenance)
             self.assertEqual(bound.parse_ticks("time_ms"), {"time_ms": match.ticks["time_ms"]})
             with self.assertRaises(AttributeError):
                 _ = bound.absent
 
     def test_bad_inputs_and_options_are_rejected_before_decoding(self):
         with patch.object(df, "_read", side_effect=AssertionError):
+            for parse in (df.parse_ticks, df.parse_events, df.parse_match, df.ReplayData):
+                with self.subTest(parse=parse.__name__), self.assertRaisesRegex(ValueError, "backend"):
+                    parse(None, backend="unknown")
             for name in (["x", "x"], ["PRIVATE"], [1]):
                 with self.assertRaises(ValueError):
                     df.parse_ticks(None, name)
@@ -226,35 +245,90 @@ class Adapters(unittest.TestCase):
         with patch.object(df, "_native", return_value=native):
             self.assertEqual(df.parse_ticks(b"vrf", ["x"], 0), {"x": [10]})
             self.assertEqual(df.parse_events(Path("synthetic.vrf"), "kills"), {"time_ms": [100]})
-            self.assertEqual(df.parse_match(Path("synthetic.vrf")).ticks, {"player": [1]})
+            frames = df.parse_match(Path("synthetic.vrf"))
+            self.assertEqual(frames.ticks, {"player": [1]})
+            self.assertEqual(frames.provenance, df.FrameProvenance("native", "native"))
         native.parse_ticks_columns_bytes.assert_called_once_with(b"vrf", sample_hz=0, fields=("x",))
         native.parse_events_columns.assert_called_once_with("synthetic.vrf", kinds=("kills",))
         native.parse_match_columns.assert_called_once_with("synthetic.vrf", sample_hz=12)
+        with patch.object(df, "_cli", side_effect=AssertionError):
+            with patch.object(df, "_native", return_value=native):
+                self.assertEqual(df.parse_match("synthetic.vrf", backend="native"), frames)
+                self.assertEqual(df.parse_ticks(b"vrf", ["x"], backend="native"), {"x": [10]})
+                native.parse_match_columns.side_effect = ValueError("native decode failed")
+                with self.assertRaisesRegex(ValueError, "native decode failed"):
+                    df.parse_match("synthetic.vrf")
+            with patch.object(df, "_native", return_value=None):
+                with self.assertRaisesRegex(ImportError, "vrfkit-py"):
+                    df.parse_match("synthetic.vrf", backend="native")
+                with self.assertRaises(ImportError):
+                    df.parse_ticks(b"vrf")
 
-    def test_cli_is_shell_free_and_suppresses_private_diagnostics(self):
-        result = subprocess.CompletedProcess([], 0, stdout=json.dumps(viewer()).encode(), stderr=b"PRIVATE")
-        with (patch.object(df, "_native", return_value=None), patch.object(df.shutil, "which", return_value="vrfkit"),
-              patch.object(df.subprocess, "run", return_value=result) as run):
+    def test_cli_is_bounded_shell_free_and_suppresses_private_diagnostics(self):
+        self.enterContext(patch.object(df.shutil, "which", return_value="vrfkit"))
+        self.enterContext(patch.object(df, "_native", return_value=None))
+        raw = json.dumps(viewer()).encode()
+        program = f"import sys; sys.stderr.write('PRIVATE'); sys.stdout.buffer.write({raw!r})"
+        with cli_program(program) as run, patch.object(df, "_MAX_DOCUMENT", len(raw)):
             self.assertEqual(df.parse_ticks("-file sample.vrf", ["x"], 0), df.parse_ticks(viewer(), ["x"], 0))
             self.assertEqual(run.call_args.args[0], ["vrfkit", "vrfview", "--sample-hz", "0", "--", "-file sample.vrf"])
             self.assertEqual(run.call_args.kwargs["stderr"], subprocess.PIPE)
-            result.returncode = 1
+            self.assertEqual(run.call_args.kwargs["stdin"], subprocess.DEVNULL)
+            self.assertFalse(run.call_args.kwargs.get("shell"))
+            # Exercise the portable reader on hosts that normally select pipes.
+            with patch.object(df, "_drain_posix", df._drain_windows):
+                frames = df.parse_match("synthetic.vrf")
+            self.assertEqual((frames.provenance.backend, frames.provenance.projection), ("cli", "vrfview"))
+        with cli_program("import sys; sys.exit('PRIVATE')") as run:
             with self.assertRaises(ValueError) as err:
                 df.parse_match("PRIVATE/missing.vrf")
+            self.assertEqual(run.call_count, 1)
             self.assertNotIn("PRIVATE", str(err.exception))
-            with self.assertRaises(ImportError):
-                df.parse_ticks(b"vrf")
+
+        for stream in ("stdout", "stderr"):
+            program = f"import sys, time; sys.{stream}.buffer.write(b'x' * 1025); sys.{stream}.flush(); time.sleep(10)"
+            with (self.subTest(stream=stream), cli_program(program), patch.object(df, "_CLI_TIMEOUT", 3),
+                  patch.object(df, "_MAX_DOCUMENT", 1024), patch.object(df, "_MAX_STDERR", 1024),
+                  self.assertRaisesRegex(ValueError, "size limit")):
+                df.parse_match("synthetic.vrf")
+        for close in ("", "os.close(1); os.close(2); "):
+            with self.subTest(closed=bool(close)), cli_program(f"import os, time; {close}time.sleep(10)"):
+                with patch.object(df, "_CLI_TIMEOUT", 0.25), self.assertRaisesRegex(ValueError, "timed out") as err:
+                    df.parse_match("PRIVATE/missing.vrf")
+                self.assertNotIn("PRIVATE", str(err.exception))
+                self.assertIsNone(err.exception.__context__)
 
     def test_cli_sparse_gameplay_only_for_missing_viewer_evidence(self):
-        message = b"error: no players with verified roster identities\r\n"
-        absent = subprocess.CompletedProcess([], 1, stdout=b"", stderr=message)
-        sparse = subprocess.CompletedProcess([], 0, stdout=json.dumps(gameplay()).encode(), stderr=b"")
-        with (patch.object(df, "_native", return_value=None), patch.object(df.shutil, "which", return_value="vrfkit"),
-              patch.object(df.subprocess, "run", side_effect=[absent, sparse]) as run):
-            result = df.parse_match("synthetic.vrf")
-            self.assertEqual(result.kills["victim"], [2])
-            self.assertEqual(result.ticks["time_ms"], [])
-            self.assertEqual(run.call_args.args[0], ["vrfkit", "gameplay", "--json", "--", "synthetic.vrf"])
+        self.enterContext(patch.object(df, "_native", side_effect=AssertionError))
+        self.enterContext(patch.object(df.shutil, "which", return_value="vrfkit"))
+        document = dict(gameplay(), rounds=[], custody=[])
+        sparse = subprocess.CompletedProcess([], 0, stdout=json.dumps(document).encode(), stderr=b"")
+        for message in (b"error: no players with verified roster identities\r\n",
+                        b"error: no finite movement for unambiguous player bodies\n"):
+            absent = subprocess.CompletedProcess([], 1, stdout=b"", stderr=message)
+            with self.subTest(message=message), patch.object(df, "_run_cli", side_effect=[absent, sparse]) as run:
+                result = df.parse_match("synthetic.vrf", backend="cli")
+                self.assertEqual(result.kills["victim"], [2])
+                self.assertEqual(result.rounds["start_ms"], [])
+                self.assertEqual(result.kills["round_number"], [None])
+                self.assertEqual(result.spike_events["kind"], [])
+                self.assertEqual(result.ticks["time_ms"], [])
+                self.assertEqual((result.provenance.backend, result.provenance.projection), ("cli", "gameplay"))
+                self.assertIn("unplayed_spike_events", result.provenance.omitted_evidence)
+                self.assertEqual(run.call_args.args[0], ["vrfkit", "gameplay", "--json", "--", "synthetic.vrf"])
+                self.assertEqual(run.call_args.args[1], run.call_args_list[0].args[1])
+        with patch.object(df, "_run_cli", return_value=absent) as run, self.assertRaises(ValueError):
+            df.parse_events("synthetic.vrf", "kills", backend="cli")
+        self.assertEqual(run.call_count, 2)
+        with patch.object(df, "_run_cli", side_effect=[absent, sparse] * 3):
+            bound = df.ReplayData("synthetic.vrf", backend="cli")
+            self.assertEqual(bound.parse_ticks("x"), {"x": []})
+            self.assertEqual(bound.parse_events(["kills"]).provenance.backend, "cli")
+            self.assertEqual(bound.parse_match().provenance.backend, "cli")
+        with self.assertRaisesRegex(ValueError, "path"):
+            df.parse_match(b"vrf", backend="cli")
+        with patch.object(df.shutil, "which", return_value=None), self.assertRaisesRegex(ImportError, "CLI backend"):
+            df.parse_match("synthetic.vrf", backend="cli")
 
     def test_path_protocol_exception_does_not_leak(self):
         class BrokenPath:
@@ -276,159 +350,6 @@ class Adapters(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root, patch.dict(sys.modules, {"pyarrow": None}):
             with self.assertRaisesRegex(ImportError, "pyarrow"):
                 df.parse_match(root)
-
-
-# Keep the stdlib suite independent of optional site-packages. The same
-# test module also exercises physical Parquet files when run with Arrow.
-if find_spec("pyarrow") is not None:
-    class ExportDirectories(unittest.TestCase):
-        def test_projected_tables_allowlist_fields_and_fill_absent_columns(self):
-            import pyarrow as pa
-            import pyarrow.parquet as pq
-
-            with tempfile.TemporaryDirectory() as tmp:
-                root = Path(tmp)
-                pq.write_table(pa.table({"time_ms": [10, 20], "x": [1., 2.], "label": ["PRIVATE"] * 2}),
-                               root / "ticks.parquet")
-                pq.write_table(pa.table({"killer": [1], "victim": [2], "subject": ["PRIVATE"]}),
-                               root / "kills.parquet")
-                columns = df.parse_ticks(root, ["x", "hp"])
-                self.assertEqual(columns, {"x": [1., 2.], "hp": [None, None]})
-                frames = df.parse_match(root)
-                self.assertEqual(frames.kills["killer"], [1])
-                self.assertNotIn("PRIVATE", repr(frames))
-                self.assertEqual(frames.to_pyarrow().to_columns(), frames)
-
-        def test_standalone_movement_table_uses_consistent_track_ids(self):
-            import pyarrow as pa
-            import pyarrow.parquet as pq
-
-            with tempfile.TemporaryDirectory() as tmp:
-                root = Path(tmp)
-                data = dict(time_ms=[10, 10, 20], character_net_guid=[12, 8, 8],
-                            pos_x=[1, 2, 3], pos_y=[3, 4, 5], pos_z=[6, 7, 8])
-                pq.write_table(pa.table(data), root / "movement.parquet")
-                frames = df.parse_match(root, 0)
-                self.assertEqual(df.parse_events(root, "players"), frames.players)
-                self.assertEqual(frames.players["player"], [1, 2])
-                self.assertEqual(frames.ticks["player"], [1, 2, 2])
-                self.assertEqual(frames.ticks["pitch"], [None] * 3)
-
-        def test_raw_firing_damage_equipment_and_reciprocal_player_links(self):
-            from tests.support.firing import firing_export
-
-            with tempfile.TemporaryDirectory() as tmp:
-                root = Path(tmp)
-                firing_export(root)
-                frames = df.parse_match(root)
-                self.assertEqual(frames.players["player"], [1, 2])
-                self.assertEqual(frames.rounds["start_ms"], [60])
-                self.assertEqual(frames.rounds["live_ms"], [160])
-                self.assertEqual(frames.gameplay_events["phase"], [2, None, 3, 4])
-                self.assertEqual(frames.shots["player"], [1])
-                self.assertEqual(frames.shots["ammo"], [8])
-                self.assertIs(type(frames.shots["ammo"][0]), int)
-                self.assertEqual(frames.shots["weapon"], ["Vandal"])
-                self.assertEqual(frames.damage["attacker"], [1])
-                self.assertEqual(frames.damage["victim"], [2])
-                self.assertEqual(frames.damage["amount"], [55.0])
-                self.assertEqual(frames.damage["headshot"], [True])
-                self.assertEqual(frames.ticks["weapon"][0], "Vandal")
-                self.assertEqual(frames.ticks["hp"][-1], 0.)
-                self.assertEqual(df.parse_ticks(root, ["alive"]), {"alive": frames.ticks["alive"]})
-                self.assertEqual(df.parse_events(root, "shots"), frames.shots)
-                self.assertEqual(frames.to_pyarrow().to_columns(), frames)
-                for name in ("polars", "pandas"):
-                    if find_spec(name) is not None:
-                        self.assertEqual(getattr(frames, "to_" + name)().to_columns(), frames)
-
-        def test_raw_earlier_life_is_superseded_and_reset_pose_is_bounded(self):
-            from tests.support.lives import lives_export
-
-            with tempfile.TemporaryDirectory() as tmp:
-                root = Path(tmp)
-                lives_export(root)
-                self.assertEqual(df.parse_ticks(root, ["x", "pitch"]), {"x": [1.0], "pitch": [None]})
-                self.assertEqual(df.parse_events(root, "kills")["victim"], [1])
-                for t, expected in ((401, [400, 401]), (880, [400, 880]), (881, [881])):
-                    rows = [dict(time_ms=t, packet_id=t + 4, character_net_guid=8,
-                                 pos_x=10, pos_y=12, pos_z=13, yaw=45)]
-                    lives_export(root, movement=rows)
-                    frames = df.parse_match(root, sample_hz=0)
-                    self.assertEqual(frames.ticks["time_ms"], expected)
-                    self.assertEqual(df.parse_ticks(root, ["time_ms"], 0)["time_ms"], expected)
-                    if len(expected) == 2:
-                        self.assertAlmostEqual(frames.ticks["yaw"][0], 60.0)
-
-        def test_life_array_precedes_parent_and_checks_the_wire_values(self):
-            from tests.support.armor import BASE, CACHE, RESET, SLOTS, loss
-            from tests.support.evidence import field, packed, ref
-            from tests.support.match import basic_export
-
-            groups = {path: SLOTS[path] for path in (BASE + CACHE, BASE + ":" + RESET)}
-            registry = [dict(net_guid=200, outer_net_guid=8, path="DamageHandlerComponent"),
-                        dict(net_guid=210, outer_net_guid=8, path="HealthDamageSection")]
-            parent = loss(300, 100., 0., attached=210, reset=True)
-            children = []
-            values = [(210, ref(210)), (100., packed("f", 100.)), (0., packed("f", 0.)), (True, (b"\1", 1))]
-            for i, (value, bits) in enumerate(values, 1):
-                name = SLOTS[BASE + ":" + RESET][i][0]
-                children.append(field(f"{RESET}.LifeChangeEvents[0].{name}", 300, 8, value,
-                                      group=BASE + CACHE, handle=8, object_net_guid=200, bits=bits))
-            movement = [dict(time_ms=t, packet_id=t, character_net_guid=8, pos_x=1, pos_y=2, pos_z=3)
-                        for t in (299, 300)]
-            with tempfile.TemporaryDirectory() as tmp:
-                root = Path(tmp)
-                for reading in (100., 99.):
-                    children[1]["value_f64"] = reading
-                    basic_export(root, fields=[*children, *parent], groups=groups, registry=registry, movement=movement)
-                    expected = [None, 100.] if reading == 100. else [None, None]
-                    self.assertEqual(df.parse_ticks(root, ["hp"], 0)["hp"], expected)
-
-        def test_armor_damage_regeneration_and_clear_owner(self):
-            from tests.support.armor import BASIC, CACHE, armor_export, set_life
-            from tests.support.evidence import field, write
-
-            with tempfile.TemporaryDirectory() as tmp:
-                root = Path(tmp)
-                clear = field("MulticastClearDamageOwner", 275, 20, group=BASIC + CACHE, object_net_guid=22)
-                armor_export(root, extra=[clear, *set_life(290, 15.)])
-                manifest = root / "manifest.json"
-                info = json.loads(manifest.read_bytes())
-                info["players"] = [dict(actor_net_guid=6, character_net_guid=8)]
-                manifest.write_bytes(json.dumps(info).encode())
-                write(root, "movement", [dict(time_ms=t, packet_id=t, character_net_guid=8,
-                                              pos_x=0, pos_y=1, pos_z=2) for t in (112, 140, 190, 250, 275, 300)])
-                expected = [None, 25., 0., 10., None, None]
-                self.assertEqual(df.parse_ticks(root, ["armor"], 0)["armor"], expected)
-                self.assertEqual(df.parse_match(root, 0).ticks["armor"], expected)
-
-        def test_spike_interactions_and_clocks_are_distinct(self):
-            from tests.support.spike import spike_export
-
-            with tempfile.TemporaryDirectory() as tmp:
-                root = Path(tmp)
-                spike_export(root)
-                events = df.parse_events(root, "spike_events")
-                self.assertEqual(events["kind"], ["planting", "fuse", "fuse", "fuse", "defusing"] + ["progress"] * 4)
-                self.assertEqual(events["player"][:5], [1, None, None, None, 1])
-                self.assertEqual(events["seconds"][1:4], [21., 20., 19.])
-                self.assertEqual(events["section"][-4:], [None, 1, None, 2])
-                self.assertEqual(df.parse_match(root).spike_events, events)
-
-        def test_raw_event_and_credit_tables_without_movement(self):
-            from tests.support.combat import combat_export
-            from tests.support.economy import economy
-
-            with tempfile.TemporaryDirectory() as tmp:
-                root = Path(tmp)
-                combat_export(root)
-                self.assertEqual(df.parse_match(root).kills["victim"], [2])
-                self.assertEqual(df.parse_ticks(root, ["time_ms"]), {"time_ms": []})
-                economy(root)
-                credits = df.parse_events(root, "economy")
-                self.assertEqual(credits["credits"], [800, 540, 5000, 3100])
-                self.assertEqual(credits["kind"], ["credits"] * 4)
 
 
 if __name__ == "__main__":

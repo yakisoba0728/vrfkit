@@ -8,8 +8,18 @@
 
 A source can be a replay path, replay bytes (native SDK), a vrfview v1 or
 gameplay v1 mapping, JSON text/bytes, a JSON or gzip file, or an export
-directory. Replay paths use vrfkit._native when available and the vrfkit
-executable on PATH otherwise. Parquet input requires PyArrow.
+directory. Parquet input requires PyArrow. For replay paths, backend="auto"
+uses vrfkit._native when available and the vrfkit executable on PATH otherwise.
+Choose "native" or "cli" to require that decoder. Raw replay bytes require
+"native" or "auto". Documents and exports are read directly.
+
+The CLI tries vrfview, then retries once with gameplay only for missing
+roster or movement evidence. Both attempts share a 120 second deadline.
+Each can produce up to 512 MiB of JSON and 64 KiB of diagnostics.
+The gameplay report can omit round starts and spike events outside played
+rounds that the SDK can recover from the event stream.
+Empty columns do not establish absence. MatchFrames.provenance records the
+backend, projection and evidence excluded by the format, without input paths.
 
 Rows use replay-local player numbers. Round intervals include start_ms and
 exclude end_ms. The one-based viewer round_number is distinct from the
@@ -30,20 +40,22 @@ import io
 import os
 import shutil
 import subprocess
+import time
 import zlib
 from bisect import bisect_right
 from collections.abc import Iterable, Mapping
 from importlib import import_module
 from operator import itemgetter
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, NamedTuple
 
 __all__ = [
-    "MatchFrames", "ReplayData", "list_event_tables", "list_tick_fields",
+    "FrameProvenance", "MatchFrames", "ReplayData", "list_event_tables", "list_tick_fields",
     "parse_events", "parse_match", "parse_ticks",
 ]
 
 Format = Literal["columns", "pyarrow", "polars", "pandas"]
+Backend = Literal["auto", "native", "cli"]
 Columns = dict[str, list]
 _TICKS = ("time_ms", "round_number", "player", "team", "agent", "x", "y", "z", "yaw", "pitch",
           "alive", "hp", "armor", "weapon", "has_spike")
@@ -68,6 +80,8 @@ _EVENTS = {
 _SPIKE = {"plant", "planting", "defuse", "defusing", "explode", "carry", "drop", "progress", "fuse"}
 _FORMATS = ("columns", "pyarrow", "polars", "pandas")
 _MAX_DOCUMENT = 512 << 20
+_MAX_STDERR = 64 << 10
+_CLI_TIMEOUT = 120
 
 
 def list_tick_fields() -> list[str]:
@@ -99,6 +113,12 @@ def _rate(hz: int) -> int:
     if type(hz) is not int or not 0 <= hz <= 1000:
         raise ValueError("sample_hz must be an integer from 0 through 1000")
     return hz
+
+
+def _backend(backend: Backend) -> Backend:
+    if backend not in ("auto", "native", "cli"):
+        raise ValueError("backend must be auto, native or cli")
+    return backend
 
 
 def _optional(name):
@@ -166,17 +186,32 @@ def _columns(table) -> dict[str, list]:
     return table.to_dict(orient="list")
 
 
+class FrameProvenance(NamedTuple):
+    """How named tables were obtained. Coverage of individual rows can vary."""
+
+    backend: Literal["native", "cli", "document", "parquet"]
+    projection: Literal["native", "vrfview", "gameplay", "parquet"]
+    omitted_evidence: tuple[str, ...] = ()
+
+
 class MatchFrames(dict[str, Any]):
-    """Named tables accessible as match.kills or match["kills"]."""
+    """Named tables accessible as match.kills or match["kills"], with separate provenance."""
+
+    provenance: FrameProvenance | None = None
 
     def __getattr__(self, name: str) -> Any:
         if name in self:
             return self[name]
         raise AttributeError(name)
 
+    def _project(self, names, convert) -> MatchFrames:
+        result = MatchFrames((name, convert(self[name])) for name in names)
+        result.provenance = self.provenance
+        return result
+
     def _convert(self, fmt: Format) -> MatchFrames:
         convert = _converter(fmt)
-        return MatchFrames((key, convert(_columns(value))) for key, value in self.items())
+        return self._project(self, lambda table: convert(_columns(table)))
 
     def to_columns(self) -> MatchFrames:
         """Return Python lists, sharing any tables already in column form."""
@@ -218,9 +253,10 @@ class MatchFrames(dict[str, Any]):
 class ReplayData:
     """Bind a source for repeated queries. Accessing a table caches one full match."""
 
-    def __init__(self, source, sample_hz: int = 12):
+    def __init__(self, source, sample_hz: int = 12, *, backend: Backend = "auto"):
         self.source = source
         self.sample_hz = _rate(sample_hz)
+        self.backend = _backend(backend)
         self._frames: MatchFrames | None = None
 
     def parse_ticks(self, fields=None, sample_hz=None, as_format: Format = "columns"):
@@ -228,20 +264,22 @@ class ReplayData:
         if self._frames is not None and hz == self.sample_hz:
             names = _select(fields, _TICKS)
             return _converter(as_format)({name: self._frames.ticks[name] for name in names})
-        return parse_ticks(self.source, fields, hz, as_format)
+        return parse_ticks(self.source, fields, hz, as_format, backend=self.backend)
 
     def parse_events(self, kind=None, as_format: Format = "columns"):
         if self._frames is None:
-            return parse_events(self.source, kind, as_format)
+            return parse_events(self.source, kind, as_format, backend=self.backend)
         return _event_result(self._frames, kind, _select(kind, _EVENTS), _converter(as_format))
 
     def parse_match(self) -> MatchFrames:
         if self._frames is None:
-            self._frames = parse_match(self.source, self.sample_hz)
+            self._frames = parse_match(self.source, self.sample_hz, backend=self.backend)
         return self._frames
 
     def __getattr__(self, name):
-        if name in _EVENTS or name in ("ticks", "to_columns", "to_pyarrow", "to_polars", "to_pandas", "to_duckdb"):
+        if name in _EVENTS or name in (
+            "ticks", "provenance", "to_columns", "to_pyarrow", "to_polars", "to_pandas", "to_duckdb",
+        ):
             return getattr(self.parse_match(), name)
         raise AttributeError(name)
 
@@ -249,32 +287,34 @@ class ReplayData:
 def _event_result(tables, kind, names, convert):
     if isinstance(kind, str):
         return convert(tables[kind])
-    return MatchFrames((name, convert(tables[name])) for name in names)
+    return tables._project(names, convert)
 
 
 def parse_ticks(source, fields: Iterable[str] | None = None, sample_hz: int = 12,
-                as_format: Format = "columns") -> Any:
+                as_format: Format = "columns", *, backend: Backend = "auto") -> Any:
     """Read selected tick columns, preserving request order. Zero Hz keeps all poses."""
     names = _select(fields, _TICKS)
     convert = _converter(as_format)
-    return convert(_read(source, names, (), _rate(sample_hz))["ticks"])
+    return convert(_read(source, names, (), _rate(sample_hz), _backend(backend))["ticks"])
 
 
-def parse_events(source, kind: str | Iterable[str] | None = None, as_format: Format = "columns") -> Any:
+def parse_events(source, kind: str | Iterable[str] | None = None, as_format: Format = "columns", *,
+                 backend: Backend = "auto") -> Any:
     """Read one event table, or return named tables for an iterable or None."""
     names = _select(kind, _EVENTS)
     convert = _converter(as_format)
-    return _event_result(_read(source, None, names, 12), kind, names, convert)
+    return _event_result(_read(source, None, names, 12, _backend(backend)), kind, names, convert)
 
 
-def parse_match(source, sample_hz: int = 12, as_format: Format = "columns") -> MatchFrames:
-    """Read ticks and all event tables in a single replay decode."""
+def parse_match(source, sample_hz: int = 12, as_format: Format = "columns", *,
+                backend: Backend = "auto") -> MatchFrames:
+    """Read ticks and all event tables. See result.provenance for the selected projection."""
     convert = _converter(as_format)
-    tables = _read(source, _TICKS, tuple(_EVENTS), _rate(sample_hz))
-    return MatchFrames((name, convert(data)) for name, data in tables.items())
+    tables = _read(source, _TICKS, tuple(_EVENTS), _rate(sample_hz), _backend(backend))
+    return tables if as_format == "columns" else tables._project(tables, convert)
 
 
-def _json(raw: bytes) -> dict:
+def _json(raw: bytes | bytearray) -> dict:
     from .parquet._io import loads
 
     try:
@@ -302,15 +342,89 @@ def _file(path: Path) -> bytes:
     raise ValueError("replay document unavailable or oversized")
 
 
+def _read_block(stream, data: bytearray, limit: int) -> bool:
+    block = stream.read(min(64 << 10, limit + 1 - len(data)))
+    if len(data) + len(block) > limit:
+        raise OverflowError
+    data.extend(block)
+    return bool(block)
+
+
+def _remaining(deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError
+    return remaining
+
+
+def _drain_windows(pipes, deadline):
+    # Windows selectors accept sockets only. An inherited pipe handle must
+    # not make cleanup wait for a reader blocked past the process deadline.
+    from queue import Empty, SimpleQueue
+    from threading import Thread
+
+    done = SimpleQueue()
+
+    def drain(*pipe):
+        try:
+            while _read_block(*pipe):
+                pass
+        except Exception as exc:
+            done.put(exc)
+        else:
+            done.put(None)
+
+    for pipe in pipes:
+        Thread(target=drain, args=pipe, daemon=True).start()
+    try:
+        for _ in pipes:
+            error = done.get(timeout=_remaining(deadline))
+            if error is not None:
+                raise error
+    except Empty:
+        raise TimeoutError
+
+
+def _drain_posix(pipes, deadline):
+    import selectors
+
+    with selectors.DefaultSelector() as ready:
+        for stream, data, limit in pipes:
+            ready.register(stream, selectors.EVENT_READ, (data, limit))
+        while ready.get_map():
+            events = ready.select(_remaining(deadline))
+            if not events:
+                raise TimeoutError
+            for key, _ in events:
+                if not _read_block(key.fileobj, *key.data):
+                    ready.unregister(key.fileobj)
+
+
+def _run_cli(command, deadline):
+    from .core.process import managed_process
+
+    _remaining(deadline)
+    with managed_process(
+        command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0
+    ) as child:
+        stdout, stderr = bytearray(), bytearray()
+        pipes = ((child.stdout, stdout, _MAX_DOCUMENT), (child.stderr, stderr, _MAX_STDERR))
+        drain = _drain_windows if os.name == "nt" else _drain_posix
+        drain(pipes, deadline)
+        code = child.wait(timeout=_remaining(deadline))
+        return subprocess.CompletedProcess(command, code, stdout, stderr)
+
+
 def _cli(path: Path, hz: int) -> dict:
     command = shutil.which("vrfkit")
     if not command:
-        raise ImportError("Reading a replay path requires vrfkit-py or the vrfkit CLI on PATH")
+        raise ImportError("The CLI backend requires vrfkit on PATH. The native backend requires vrfkit-py.")
+    deadline = time.monotonic() + _CLI_TIMEOUT
 
     def run(*args):
-        return subprocess.run([command, *args, "--", os.fspath(path)], stdin=subprocess.DEVNULL,
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+        return _run_cli([command, *args, "--", os.fspath(path)], deadline)
 
+    message = "vrfkit could not produce a replay document"
     try:
         result = run("vrfview", "--sample-hz", str(hz))
         # Event-only files have no viewer bundle. Only these two explicit
@@ -319,12 +433,19 @@ def _cli(path: Path, hz: int) -> dict:
             b"error: no players with verified roster identities",
             b"error: no finite movement for unambiguous player bodies",
         ):
+            del result
             result = run("gameplay", "--json")
-    except OSError:
-        result = None
-    if result is None or result.returncode:
-        raise ValueError("vrfkit could not produce a replay document")
-    return _json(result.stdout)
+    except (TimeoutError, subprocess.TimeoutExpired):
+        message = "vrfkit CLI timed out"
+    except OverflowError:
+        message = "vrfkit CLI output exceeds the size limit"
+    except (OSError, subprocess.SubprocessError):
+        pass
+    else:
+        if not result.returncode:
+            return _json(result.stdout)
+    # TimeoutExpired and launch errors may include private arguments.
+    raise ValueError(message)
 
 
 def _source_path(source):
@@ -341,7 +462,7 @@ def _source_path(source):
     raise ValueError("invalid replay path")
 
 
-def _read(source, fields, kinds, hz):
+def _read(source, fields, kinds, hz, backend):
     if isinstance(source, Mapping):
         return _document(source, fields, kinds, hz)
     if isinstance(source, str) and source.lstrip().startswith("{"):
@@ -357,20 +478,30 @@ def _read(source, fields, kinds, hz):
     else:
         path, directory = _source_path(source)
         if directory:
-            return _parquet(path, fields, kinds, hz)
+            tables = MatchFrames(_parquet(path, fields, kinds, hz))
+            tables.provenance = FrameProvenance("parquet", "parquet")
+            return tables
         if path.suffix.lower() in (".json", ".gz", ".vrfview"):
             return _document(_json(_file(path)), fields, kinds, hz)
         data, suffix = str(path), ""
-    native = _native()
+    if backend == "cli" and suffix:
+        raise ValueError("the CLI backend requires a replay path")
+    native = None if backend == "cli" else _native()
     if native is None:
         if suffix:
             raise ImportError("Reading replay bytes requires vrfkit-py")
-        return _document(_cli(path, hz), fields, kinds, hz)
+        if backend == "native":
+            raise ImportError("The native backend requires vrfkit-py")
+        return _document(_cli(path, hz), fields, kinds, hz, backend="cli")
     if fields is None:
-        return getattr(native, "parse_events_columns" + suffix)(data, kinds=kinds)
-    if not kinds:
-        return {"ticks": getattr(native, "parse_ticks_columns" + suffix)(data, sample_hz=hz, fields=fields)}
-    return getattr(native, "parse_match_columns" + suffix)(data, sample_hz=hz)
+        result = getattr(native, "parse_events_columns" + suffix)(data, kinds=kinds)
+    elif not kinds:
+        result = {"ticks": getattr(native, "parse_ticks_columns" + suffix)(data, sample_hz=hz, fields=fields)}
+    else:
+        result = getattr(native, "parse_match_columns" + suffix)(data, sample_hz=hz)
+    tables = MatchFrames(result)
+    tables.provenance = FrameProvenance("native", "native")
+    return tables
 
 
 def _rows(document, name):
@@ -735,17 +866,23 @@ def _game_view(doc):
                 gameplay_events=sorted(stream, key=itemgetter("time_ms")), economy=rewards)
 
 
-def _document(doc, fields, kinds, hz):
+def _document(doc, fields, kinds, hz, *, backend="document"):
     try:
         if doc.get("format") == "vrfview" or "tracks" in doc:
             if doc.get("version", 1) != 1 or doc.get("format", "vrfview") != "vrfview":
                 raise ValueError("unsupported vrfview document")
             view = doc
+            provenance = FrameProvenance(backend, "vrfview", ("native_event_stream",))
         elif doc.get("schema_version", 1) == 1 and ("deaths" in doc or "rounds" in doc and "players" in doc):
             view = _game_view(doc)
+            provenance = FrameProvenance(backend, "gameplay", (
+                "native_event_stream", "movement", "shots", "unplayed_round_starts", "unplayed_spike_events",
+            ))
         else:
             raise ValueError("expected a vrfview or gameplay v1 document")
-        return _viewer(view, fields, kinds, hz)
+        tables = MatchFrames(_viewer(view, fields, kinds, hz))
+        tables.provenance = provenance
+        return tables
     except (AttributeError, IndexError, KeyError, TypeError, OverflowError):
         pass
     raise ValueError("invalid replay document structure")

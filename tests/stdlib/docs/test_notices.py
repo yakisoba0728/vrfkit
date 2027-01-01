@@ -10,7 +10,6 @@ import tarfile
 import tomllib
 import unittest
 import zipfile
-from pathlib import Path
 from unittest.mock import patch
 
 from tests.stdlib.docs.support import Checkout, run

@@ -3,9 +3,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from tests.support.custody import (CALL, GROUPS, INVENTORY, PAWN, REGISTRY, STATE, custody_export, item, pickup,
-                                    role, slot)
-from tests.support.evidence import actor, field, ref
+from tests.support.custody import CALL, GROUPS, INVENTORY, STATE, custody_export, item, pickup, role, slot
+from tests.support.evidence import field
 from tests.support.isolated import typed
 from tests.support.match import CACHE, CONTROL, IDENTITY, PHASES
 from vrfkit_tools.extract.item_custody import build

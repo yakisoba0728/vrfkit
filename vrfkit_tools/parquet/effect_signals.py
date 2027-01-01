@@ -4,14 +4,13 @@ from __future__ import annotations
 import re
 import struct
 from collections import defaultdict
-from dataclasses import replace
 from typing import NamedTuple
 
 from ..wire import (ExactBits, InputError, WireError, array_window, check_typed_column, exact_ref, field_scope,
                     finite_vectors, require_field_keys, same_coordinates)
 from .ability_classes import CHARACTER_CLASSES
 from .property_ids import implied_parent
-from .export_scan import RELEASE_PREFIX, character_asset as asset, release_builds
+from .export_scan import RELEASE_PREFIX, character_asset as asset
 from .inventory_slots import BUILDS, SHIFTED, actor_ref, row_reference
 from .movement_evidence import Lifetime, Position
 from .parameters import CACHE, scalar, small

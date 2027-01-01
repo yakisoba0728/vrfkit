@@ -101,45 +101,6 @@ def discover_exports(inputs, skipped=None, *, include_manifest=False, error=Valu
     return sorted(unique_exports(selected))
 
 
-def field_sources(directory: Path) -> dict:
-    result = {}
-    for name in ("manifest.json", "fields.parquet", "checkpoint_fields.parquet"):
-        path = directory / name
-        if not exists(path):
-            result[name] = None
-            continue
-        info = path.stat()
-        result[name] = dict(size=info.st_size, device=info.st_dev, inode=info.st_ino,
-                            mtime_ns=info.st_mtime_ns, ctime_ns=info.st_ctime_ns)
-    return result
-
-
-def scan_field_exports(scan, jobs, exports, *extra):
-    import pyarrow as pa
-
-    def one(args):
-        path, *params = args
-        try:
-            stamp = field_sources(path)
-            result = scan(path, stamp, *params)
-            if field_sources(path) != stamp:
-                raise InputError("export changed during scan")
-            return result, None
-        except (OSError, ValueError, pa.ArrowException) as exc:
-            return None, {"export": str(path), "error": str(exc)}
-
-    work = zip(exports, *extra, strict=True)
-    if jobs == 1:
-        return list(map(one, work))
-    from concurrent.futures import ThreadPoolExecutor
-
-    pool = ThreadPoolExecutor(max_workers=jobs)
-    try:
-        return list(pool.map(one, work))
-    finally:
-        pool.shutdown(cancel_futures=True)
-
-
 def character_asset(package: str) -> str:
     return "/Game/Characters/" + package + "." + package.split("/")[-1] + "_C"
 
@@ -234,54 +195,3 @@ def join_checkpoint_declarations(groups, fields, *, allow_repeated=False):
         if key not in keys:
             joined = joined.append_column(key, pc.take(groups[key], lookup))
     return joined, duplicates
-
-
-def projected_batches(path, columns, *, batch_size=8192, text_columns=()):
-    from ._io import check_cancel
-    from .reader import projected_file
-
-    with projected_file(path, columns, text_columns=text_columns) as source:
-        for batch in source.iter_batches(columns=list(columns), batch_size=batch_size, use_threads=False):
-            check_cancel()
-            yield batch.select(columns)
-
-
-def read_actor_rows(export, columns, consume, *, text_columns=()):
-    from contextlib import closing
-
-    from .reader import rows
-
-    with closing(rows(Path(export) / "actors.parquet", columns, text=text_columns)) as records:
-        return consume(row for _, row in records)
-
-
-def read_events(path, groups, columns=("group", "time1"), *, layouts=None, all_columns=False, consume=list):
-    """An unexpected group must not hide contradictory payload evidence."""
-    from contextlib import closing
-
-    import pyarrow as pa
-    import pyarrow.compute as pc
-
-    from .events import EVENT_FIELDS
-    from .reader import match_labels, plain, rows
-
-    labels = tuple(groups)
-    select = match_labels("group", labels)
-    text = ("group",)
-    projection = columns
-    if layouts is not None:
-        names = match_labels("payload_name", (layouts[key][2] for key in labels))
-        candidate, tags = select, [layouts[key][1] for key in labels]
-        text = ("group", "payload_name")
-        columns, projection = EVENT_FIELDS, (*EVENT_FIELDS, "time2")
-
-        def select(batch):
-            matched = pc.or_kleene(candidate(batch), names(batch))
-            raw = plain(batch["payload_tag"])
-            if pa.types.is_integer(raw.type):
-                matched = pc.or_kleene(matched, pc.is_in(raw, value_set=pa.array(tags, type=raw.type)))
-            return matched
-
-    with closing(rows(path, None if all_columns else projection, required=columns, select=select,
-                      text=text, batch_size=8192)) as records:
-        return consume(records)

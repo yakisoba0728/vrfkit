@@ -62,6 +62,7 @@ class InputTests(unittest.TestCase):
         self.assertFalse(empty["utility_assists"]["turns"])
         bare = analyze_match_tactics({"rounds": [{}]})
         self.assertEqual(bare["round_strategies"]["rounds"][0]["strategy"], "unknown")
+        self.assertIsNone(bare["round_strategies"]["rounds"][0]["round"])
         self.assertEqual(bare["map_control"]["rounds"][0]["samples"], [])
         self.assertEqual(bare, json.loads(json.dumps(bare, allow_nan=False)))
 
@@ -116,6 +117,42 @@ class InputTests(unittest.TestCase):
         ]
         self.assertEqual(analyze_economy_impact(data)["kills"], [row])
 
+        for numbers in ([1, 2], [1, None], [0, None], [None, None]):
+            with self.subTest(numbers=numbers):
+                rounds = [
+                    dict(round_ordinal=i, round_number=n, open_ms=t, next_open_ms=t + 2000,
+                         buy_end_ms=t + 10, post_round_ms=t + 1500)
+                    for i, (n, t) in enumerate(zip(numbers, (1000, 3000)))
+                ]
+                deaths = [
+                    dict(time_ms=t, killer=17, victim=42, round_number=n)
+                    for t, n in zip((1100, 3100), numbers)
+                ]
+                result = analyze_match_tactics(dict(players=data["players"], rounds=rounds, deaths=deaths))
+                for table in ("round_strategies", "map_control"):
+                    self.assertEqual([r["round"] for r in result[table]["rounds"]], numbers)
+                self.assertEqual([k["round"] for k in result["economy_impact"]["kills"]], numbers)
+
+        # Neither a missing declaration nor an unknown number is a positional alias.
+        data["rounds"] = [dict(round_number=1, open_ms=0, next_open_ms=100),
+                          dict(round_number=None, open_ms=100, next_open_ms=200)]
+        data["contacts"] = []
+        data["deaths"] = [
+            dict(time_ms=t, killer=17, victim=42, round_number=n)
+            for t, n in ((99, 0), (100, 1), (101, 2), (102, None))
+        ]
+        (kill,) = analyze_economy_impact(data)["kills"]
+        self.assertEqual((kill["time_ms"], kill["round"]), (102, None))
+
+        # Local evidence stays with its physical owner even without clocks.
+        data["deaths"] = []
+        data["rounds"] = [
+            dict(round_ordinal=1, round_number=None, kills=[event("kill", 20, 17, 42)]),
+            dict(round_ordinal=0, round_number=7, kills=[event("kill", 10, 17, 42)]),
+        ]
+        kills = analyze_economy_impact(data)["kills"]
+        self.assertEqual([(k["time_ms"], k["round"]) for k in kills], [(10, 7), (20, None)])
+
     def test_nested_envelopes_and_streams(self):
         data = match(live_end_ms=1000)
         data["rounds"][0]["shots"] = [{"time_ms": 10, "actor": 1, "target": 6}]
@@ -151,6 +188,30 @@ class InputTests(unittest.TestCase):
         self.assertEqual(result["map_control"]["rounds"][0]["samples"][0]["attack_pct"], 50)
         self.assertEqual(result["economy_impact"]["kills"][0]["actor"], 1)
 
+        first = dict(number=1, start=0, live=10, post=100, end=120)
+        second = dict(number=2, start=200, live=200, post=300, end=320)
+        for rounds in ([first], [first, second]):
+            data["rounds"] = rounds
+            for t, category in ((99, "open"), (100, "post_round_exit"), (119, "post_round_exit"),
+                                (120, None), (125, None), (199, None)):
+                with self.subTest(count=len(rounds), time_ms=t):
+                    data["events"][0]["t"] = t
+                    kills = analyze_economy_impact(data)["kills"]
+                    self.assertEqual([(k["round"], k["category"]) for k in kills],
+                                     [] if category is None else [(1, category)])
+
+        data["events"][0]["t"] = 200
+        self.assertEqual(analyze_economy_impact(data)["kills"][0]["round"], 2)
+        data["rounds"] = [dict(first, end=220), second]
+        self.assertFalse(analyze_economy_impact(data)["kills"])
+        data["rounds"] = [first]
+        data["events"][0].update(t=120, round=1)
+        self.assertFalse(analyze_economy_impact(data)["kills"])
+        data["rounds"] = [second]
+        data["events"] = [dict(kind="kill", t=t, p=0, target=1) for t in (199, 200)]
+        (kill,) = analyze_economy_impact(data)["kills"]
+        self.assertEqual((kill["time_ms"], kill["round"]), (200, 2))
+
     def test_invalid_options_and_structure(self):
         for f in (analyze_crossfires, analyze_contact_latency, analyze_spike_baits):
             for w in (0, -1, True, 1.5):
@@ -164,6 +225,14 @@ class InputTests(unittest.TestCase):
             analyze_match_tactics({"events": ["UNTRUSTED_MARKER"]})
         with self.assertRaises(ValueError):
             analyze_match_tactics({"rounds": [{"round": 1}, {"round": 1}]})
+        with self.assertRaises(ValueError):
+            analyze_match_tactics({"rounds": [dict(round_ordinal=i, round_number=0) for i in range(2)]})
+        with self.assertRaises(ValueError):
+            analyze_match_tactics(match(event("round", 1, round_ordinal=1, round_number=0)))
+        for rounds in ([{"round_ordinal": 0}, {"round_ordinal": 0}], [{"round_number": []}],
+                       [{"start": 10, "end": 10}], [{"open_ms": 101, "next_open_ms": 100}]):
+            with self.subTest(rounds=rounds), self.assertRaises(ValueError):
+                analyze_match_tactics({"rounds": rounds})
 
 
 class ContactTests(unittest.TestCase):
@@ -549,6 +618,11 @@ class EconomyTests(unittest.TestCase):
         result = analyze_economy_impact(data)
         self.assertEqual(result["upgrades"][0]["value_gain"], 1900)
         self.assertEqual(result["saved_rifles"][0]["value"], 2900)
+        for i in range(2):
+            with self.subTest(missing_number=i):
+                data["rounds"][i]["round_number"] = None
+                self.assertFalse(analyze_economy_impact(data)["saved_rifles"])
+                data["rounds"][i]["round_number"] = i
         data["rounds"][1]["reset"] = True
         self.assertFalse(analyze_economy_impact(data)["saved_rifles"])
         data["events"].append(event("loot", 900, 1, action="drop", **item))

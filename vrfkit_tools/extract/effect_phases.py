@@ -9,7 +9,7 @@ from typing import NamedTuple
 
 from ..parquet import Export, continuous_effects as effects, effect_signals as fields
 from ..parquet.effect_signals import Levitation, Reading, Reference, Refusal, TrailWindow, before
-from ..parquet.gameplay_effects import CHANGE_NAMES, Change, Effect, Effects, effect_changes
+from ..parquet.gameplay_effects import CHANGE_NAMES, Effects, effect_changes
 from ..parquet.inventory_slots import BUILDS
 from ..parquet.movement_evidence import Lifetime, Position
 from ..parquet.reader import FieldScan
