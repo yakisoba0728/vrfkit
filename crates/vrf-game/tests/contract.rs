@@ -80,6 +80,8 @@ mod vision_effects;
 mod voice_cosmetics;
 #[path = "contract/walls.rs"]
 mod walls;
+#[path = "contract/world_use_physics.rs"]
+mod world_use_physics;
 
 use vrf_testkit::{
     Build,
