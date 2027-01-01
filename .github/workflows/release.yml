@@ -54,8 +54,8 @@ jobs:
           PACKAGE_TAG: ${{ needs.verify.outputs.package_tag }}
         run: |
           python -B -S -c '
-          import os, tomllib
-          from pathlib import Path
+          import os
+          from dev.ci.build import check_binding_versions
           from vrfkit_tools.ops.release import require_workspace_version, validate_identity, workspace_version
           tag = os.environ["PACKAGE_TAG"]
           prerelease = validate_identity(tag, os.environ["GITHUB_SHA"])
@@ -63,8 +63,7 @@ jobs:
           version = workspace_version()
           if "+" in version or (os.environ["GITHUB_REF_TYPE"] == "tag" and tag != "v" + version):
               raise ValueError("Use the exact workspace tag without build metadata")
-          if tomllib.loads(Path("crates/vrfkit-ffi/Cargo.toml").read_text())["package"]["version"] != version:
-              raise ValueError("Update the FFI version")
+          check_binding_versions(version)
           print("tag=v" + version)
           print("prerelease=" + str(prerelease).lower())
           ' >> "$GITHUB_OUTPUT"
@@ -210,18 +209,22 @@ jobs:
       - *checkout
       - *python
       - *rust
-      - shell: bash
-        run: cargo +1.86.0 build --manifest-path crates/vrfkit-ffi/Cargo.toml --release --locked --target "$TARGET"
-      - name: Check ABI and package both libraries
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+        if: runner.os == 'Windows'
+        with:
+          arch: x64
+      - name: Build and verify all 12 ABI 1 exports, both headers and linked clients from the archive
         shell: python
         run: |
-          import ctypes, os, sys
+          import os, shutil, sys, tempfile
           from pathlib import Path
           sys.path.insert(0, os.getcwd())
+          from dev.ci.bindings import build_ffi, check_ffi
           from vrfkit_tools.ops.release import _write
           tag, target, platform = map(os.environ.get, ("TAG", "TARGET", "PLATFORM"))
           root = Path("crates/vrfkit-ffi")
-          output = root / "target" / target / "release"
+          libraries = build_ffi(root, "--release", "--target", target)
+          output = Path(os.environ.get("CARGO_TARGET_DIR", root / "target")) / target / "release"
           if platform == "windows-x64":
               names = ["vrfkit_ffi.dll", "vrfkit_ffi.dll.lib", "vrfkit_ffi.lib"]
               suffix = "zip"
@@ -229,14 +232,17 @@ jobs:
               ext = "dylib" if platform == "macos-arm64" else "so"
               names = ["libvrfkit_ffi." + ext, "libvrfkit_ffi.a"]
               suffix = "tar.gz"
-          if ctypes.CDLL(str((output / names[0]).resolve())).vrfkit_abi_version() != 1:
-              raise ValueError("Unexpected FFI ABI")
           files = {name: (output / name).read_bytes() for name in names}
           files["include/vrfkit.h"] = (root / "include/vrfkit.h").read_bytes()
           files["include/vrfkit_bytes.h"] = (root / "include/vrfkit_bytes.h").read_bytes()
           files.update({name: Path(name).read_bytes() for name in ("LICENSE", "NOTICE.md")})
           Path("dist").mkdir()
-          _write(Path("dist", f"vrfkit-ffi-{tag}-{platform}.{suffix}"), files)
+          archive = Path("dist", f"vrfkit-ffi-{tag}-{platform}.{suffix}")
+          _write(archive, files)
+          with tempfile.TemporaryDirectory() as temp:
+              extracted = Path(temp)
+              shutil.unpack_archive(archive, extracted, filter=None if suffix == "zip" else "data")
+              check_ffi(extracted, extracted / "include", libraries)
       - *checksum
       - *upload
 

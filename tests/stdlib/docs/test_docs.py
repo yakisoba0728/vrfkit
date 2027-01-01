@@ -200,6 +200,53 @@ class Publication(Checkout):
             with self.subTest(link=link), self.assertRaises(docs.DocError):
                 docs._links(self.root, {"docs/test.md": page})
 
+    def test_checkout_readme_links_and_anchors_are_checked_without_publishing_them(self):
+        for name in ("bindings/go/README.md", "crates/vrfkit-ffi/README.md",
+                     "bindings/new/README.md", "crates/new/README.md"):
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            original = path.read_bytes() if path.exists() else b"# New binding\n"
+            for link in ("../../missing.md", "../../docs/USAGE.md#missing"):
+                path.write_bytes(original + f"\n[Guide]({link})\n".encode())
+                with self.subTest(name=name, link=link), self.assertRaisesRegex(docs.DocError, "broken or unsafe") as error:
+                    docs.check(self.root)
+                self.assertIn(name, str(error.exception))
+            path.write_bytes(original + b"\n[Guide](../../docs/USAGE.md#inspect)\n")
+        self.assertEqual(set(docs.check(self.root)), set(docs.INVENTORY))
+
+    def test_short_guides_cannot_drift_from_the_history_and_abi_inventories(self):
+        pages = {name: (self.root / name).read_text(encoding="utf-8") for name in docs.INVENTORY}
+        for name, original, changed in (
+            ("llms.txt", "28 opt-in gameplay history modules", "17 additional modules"),
+            ("llms.txt", "17 from those modules", "28 from those modules"),
+            ("llms.txt", "6 others", "5 others"),
+            ("llms.txt", "23 selectable categories", "34 selectable categories"),
+            ("llms.txt", "12 symbols", "8 symbols"),
+            ("CLAUDE.md", "12-export", "eight-export"),
+            ("CLAUDE.md", "8 base functions", "7 base functions"),
+            ("CLAUDE.md", "4 byte readers", "5 byte readers"),
+            ("docs/RUST_API.md", "all 23 categories", "all 28 categories"),
+            ("docs/RUST_API.md", "The 28 modules", "The 17 modules"),
+        ):
+            self.assertIn(original, pages[name])
+            stale = {**pages, name: pages[name].replace(original, changed)}
+            with self.subTest(name=name, text=changed), self.assertRaisesRegex(docs.DocError, "count drift"):
+                docs._contracts(self.root, stale, integrated=False)
+
+    def test_checkout_only_files_still_receive_the_repository_privacy_audit(self):
+        for name in ("AGENTS.md", "crates/vrfkit-wasm/WASM_CONTRACT.md", "bindings/go/README.md"):
+            path = self.root / name
+            original = path.read_bytes()
+            path.write_bytes(original + b"Ab0_" * 20 + b"\n")
+            with self.subTest(name=name), self.assertRaisesRegex(docs.DocError, "privacy issue"):
+                docs.check(self.root)
+            path.write_bytes(original)
+
+    def test_timeline_membership_is_checked_even_when_the_counts_do_not_change(self):
+        self.replace("crates/vrf-game/src/timeline/model.rs", '"footsteps"', '"regions"')
+        with self.assertRaisesRegex(docs.DocError, "timeline registry"):
+            docs.check(self.root)
+
     def test_no_sensitive_values_are_reported(self):
         home = self.root / "README.md"
         body = home.read_bytes()

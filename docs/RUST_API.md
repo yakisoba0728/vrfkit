@@ -180,22 +180,25 @@ action. Use `events` for typed evidence and `to_json()` for a selection
 of public fields with replay-local references. For physical-order
 callbacks use [streaming](#subscribe-to-gameplay).
 
-The following modules under `vrfkit::gameplay` also have independent
-readers. Choose one when you need its detailed history, such as paired
-Spike attempts or status intervals.
+The 28 modules below have independent readers under `vrfkit::gameplay`.
+Use them for details such as paired Spike attempts or status intervals.
+`FullTimeline` selects events from 17 of these modules. Its other six
+categories are gameplay, damage, firing, Spike, economy and doors.
+`EventMask::CORE` selects the first five. Add `EventMask::DOORS` to
+include [door events](#world-doors).
 
-| Evidence to examine | Modules |
-| --- | --- |
-| Replicated crosshair updates, zoom, posture and weapon transitions | `crosshair`, `zoom`, `mechanics` |
-| Footstep events, minimap observations and pings | `footsteps`, `spotting`, `pings` |
-| Ability casts, flashes, nearsight and status changes | `ability_casts`, `vision_effects`, `statuses` |
-| Gadget lifetimes, agent-specific signals and world interactions | `gadgets`, `agent_mechanics`, `world::interactables` |
-| Round transitions, orb pickups and Spike actions | `match_flow`, `spike_actions` |
-| Buy requests, item custody, voice lines and cosmetics | `buy_requests`, `loot`, `voice_cosmetics` |
-| Callout regions, melee impacts/backstabs and server/ping metrics | `regions`, `melee`, `performance` |
-| Ability tuning, rule modifiers and checkpoint saved state | `rules_tuning`, `saved_state` |
-| World clock/dilation, hold/corpse interactions and force/projectile physics | `world_clock`, `interactions`, `physics_forces` |
-| Champion/ceremony recognition, owner loadout/charge state and seed diagnostics | `recognition`, `loadout_state`, `random_state` |
+| Evidence to examine | Modules | In `FullTimeline` |
+| --- | --- | --- |
+| Replicated crosshair updates, zoom, posture and weapon transitions | `crosshair`, `zoom`, `mechanics` | Yes |
+| Footstep events, minimap observations and pings | `footsteps`, `spotting`, `pings` | Yes |
+| Ability casts, flashes, nearsight and status changes | `ability_casts`, `vision_effects`, `statuses` | Yes |
+| Gadget lifetimes, agent-specific signals and world interactions | `gadgets`, `agent_mechanics`, `world::interactables` | Yes |
+| Round transitions, orb pickups and Spike actions | `match_flow`, `spike_actions` | Yes |
+| Buy requests, item custody, voice lines and cosmetics | `buy_requests`, `loot`, `voice_cosmetics` | Yes |
+| Callout regions, melee impacts/backstabs and server/ping metrics | `regions`, `melee`, `performance` | No |
+| Ability tuning, rule modifiers and checkpoint saved state | `rules_tuning`, `saved_state` | No |
+| World clock/dilation, hold/corpse interactions and force/projectile physics | `world_clock`, `interactions`, `physics_forces` | No |
+| Champion/ceremony recognition, owner loadout/charge state and seed diagnostics | `recognition`, `loadout_state`, `random_state` | No |
 
 These histories are opt-in. Coverage varies by branch and event family.
 A footstep cannot establish who heard it. A minimap update alone cannot
@@ -494,7 +497,12 @@ than `vrfkit.MAX_INPUT_BYTES` (256 MiB) for the input limit. Empty inputs
 fail. Viewer output is limited to 512 MiB, including LF or the gzip member.
 Boolean options require booleans and `sample_hz` requires an integer 0–1000.
 
-Inspection with redaction disabled can expose private metadata. Gameplay
+By default, `inspect` and `inspect_json` return the exact registered
+`header.replay_version.branch` or `null` for an unknown branch. The browser
+worker applies the same rule. The CLI can retain unknown labels, while
+redacted Node and C reports always return `null` for the branch. See
+[redacted inspection by API](USAGE.md#redacted-inspection-by-api).
+Disabling inspection redaction can expose private metadata. Gameplay
 omits direct identifiers in either mode. Check `validate(source)["verdict"]`
 and `["exit_code"]` even when no exception was raised. The gameplay
 document instead puts its verdict in `coverage.block_verdict`.
@@ -721,7 +729,8 @@ an owned buffer on success. `vrfkit_version` returns the package version
 as UTF-8 bytes. Inspection, validation and gameplay return compact JSON
 with `schema_version` 1 and no final LF.
 
-- Redacted inspection sets the friendly name, timestamp and branch to null.
+- Passing `true` to either inspection function sets the friendly name,
+  timestamp and branch to `null`, even for a registered branch.
 - For validation, OK means a report exists. Require `block_verdict` equal
   to `passed` before accepting the result.
 - C gameplay exposes `players`, `rounds`, `deaths`, `awarded_rounds`,
@@ -771,8 +780,9 @@ on Node.js 18 or later. Run `npm run build`, `npm test` and `npm pack`
 in `crates/vrfkit-node` on the deployment platform. The native Node-API 8
 addon supports CommonJS and ESM, with TypeScript declarations.
 `supportedBuilds()` lists all registered branches. The async `Path` and
-`Bytes` methods accept files and byte views respectively. Check `passed`
-before interpreting a validation result.
+`Bytes` methods accept files and byte views respectively. With the default
+`{ redact: true }`, all four inspection methods return a null branch.
+Check `passed` before interpreting a validation result.
 
 ```js
 import { validatePath, gameplayPath } from "@vrfkit/node";
@@ -788,8 +798,10 @@ The [Go package](https://github.com/yakisoba0728/vrfkit/blob/main/bindings/go/RE
 uses cgo. `InspectBytes(data, true)` returns `([]byte, error)`. The
 [`Vrfkit.Net` package](https://github.com/yakisoba0728/vrfkit/blob/main/bindings/csharp/README.md)
 targets .NET 8 or later. `Replay.ValidateBytes(data)` returns validation
-JSON. Both wrappers support file paths and memory, copy native results
-and free the original buffers. Deploy the matching ABI 1 shared library
+JSON. Both wrappers use the C inspection policy. Pass `true` explicitly
+in Go. .NET enables redaction by default. Both wrappers support file
+paths and memory, copy native results and free the original buffers.
+Deploy the matching ABI 1 shared library
 for the host architecture. Check `block_verdict` in validation JSON.
 
 ## Migrating from v0.9.0

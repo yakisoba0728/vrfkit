@@ -32,16 +32,16 @@ class Checkout(TestCase):
         inputs = set(docs.INVENTORY) | {
             "LICENSE", "Cargo.toml", "Cargo.lock", "dev/ci/oozextract.lock",
             "crates/vrfkit-ffi/include/vrfkit.h", "crates/vrfkit-ffi/include/vrfkit_bytes.h",
-            "crates/vrfkit-ffi/README.md", "crates/vrfkit-node/README.md",
-            "bindings/go/README.md", "bindings/csharp/README.md",
+            "crates/vrfkit-ffi/tests/c_smoke.c", "crates/vrfkit-ffi/tests/viewer.txt",
+            "crates/vrfkit-node/NOTICE.node.md", "crates/vrf-game/src/timeline/model.rs",
             ".github/workflows/release.yml", "packaging/homebrew/vrfkit.rb",
             "packaging/scoop/vrfkit.json", "packaging/winget/yakisoba0728.vrfkit.yaml",
-            "crates/vrfkit-wasm/WASM_CONTRACT.md",
             "vendor/oozextract/LICENSE", "vendor/oozextract/Cargo.toml",
             "vendor/oozextract/README.md",
         }
-        for pattern in ("crates/*/Cargo.toml", "crates/*/Cargo.lock", "dev/*/Cargo.toml"):
+        for pattern in ("crates/*/Cargo.toml", "crates/*/Cargo.lock", "dev/*/Cargo.toml", *docs._CHECKOUT_LINKS):
             inputs.update(p.relative_to(origin).as_posix() for p in origin.glob(pattern))
+        inputs.discard("AGENTS.md")
         for name in sorted(inputs):
             destination = self.root / name
             destination.parent.mkdir(parents=True, exist_ok=True)

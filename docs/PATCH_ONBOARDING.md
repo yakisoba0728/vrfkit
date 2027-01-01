@@ -9,8 +9,9 @@ route for manual review. No command in this guide enables one.
 
 `vrf-data` owns the measured catalog. `BuildId` uses the complete,
 case-sensitive branch. Each label below follows the literal prefix
-`++Ares-Core+release-`, in coverage-column order. These are 29 discrete
-observations. The gaps have no nearest-build fallback.
+`++Ares-Core+release-`, in coverage-column order. The 29 measured catalog
+columns below each have independent evidence. The gaps have no
+nearest-build fallback.
 
 ```text
 11.06 11.07 11.08 11.09 11.10 11.11
@@ -18,7 +19,7 @@ observations. The gaps have no nearest-build fallback.
 13.00 13.01 13.02 13.04 13.05 13.06 13.08 13.09 13.10 13.11 china-13.11
 ```
 
-`vrfkit::SUPPORTED_BRANCHES` lists 35 exact transform keys. The 28 global
+`vrfkit::SUPPORTED_BRANCHES` lists 35 exact registered branches. The 28 global
 branches and China 13.11 above have their own columns. Six more China
 branches (13.02, 13.04, 13.05, 13.08, 13.09 and 13.10) explicitly share
 the corresponding global columns. Use `BuildId::known_branch` for the
@@ -159,10 +160,12 @@ linked entries, and can find replay files recursively. `--jobs` accepts
 
 Compare adjacent observed builds within each region and matching
 global/regional versions. Retain missing historical branches and
-unobserved routes. `--require-historical` requires all 29 branches with
-complete evidence for both stream kinds. More samples can establish
-coverage but cannot assemble one logical witness from incompatible
-schemas.
+unobserved routes. `--require-historical` requires complete main-stream
+and checkpoint evidence for each of the 29 independently measured
+branches. The six additional regional keys in the 35-branch registry
+share columns and cannot replace a missing historical witness. More
+samples can establish coverage but cannot assemble one logical witness
+from incompatible schemas.
 
 ## Inspect and verify modes
 

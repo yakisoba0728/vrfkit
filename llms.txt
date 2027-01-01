@@ -14,7 +14,7 @@
 
 - [Rust](https://github.com/yakisoba0728/vrfkit/blob/main/docs/RUST_API.md) exposes `vrfkit::gameplay::{read_path,stream_path,doors}`, `vrfview`, `ReplayReader`, `ReplayVisitor`, `RecordSink` and `CheckpointReader`.
 - [Skirmish](https://github.com/yakisoba0728/vrfkit/blob/main/docs/RUST_API.md#skirmish) uses the normal gameplay reader on global 13.11 with mode-specific round, roster, respawn and score evidence.
-- [Opt-in histories](https://github.com/yakisoba0728/vrfkit/blob/main/docs/RUST_API.md#opt-in-gameplay-histories) cover 17 additional modules and `vrfkit::gameplay::timeline::FullTimeline` with 23 selectable categories in one pass.
+- [Independent readers](https://github.com/yakisoba0728/vrfkit/blob/main/docs/RUST_API.md#opt-in-gameplay-histories) cover 28 opt-in gameplay history modules. `vrfkit::gameplay::timeline::FullTimeline` offers 23 selectable categories in one main-stream pass, with 17 from those modules and 6 others (the five in `EventMask::CORE` plus doors).
 - [Interval seeking](https://github.com/yakisoba0728/vrfkit/blob/main/docs/RUST_API.md#interval-seeking) uses `vrf_engine::seek` and inclusive replay times with local packet numbering.
 - [Native export](https://github.com/yakisoba0728/vrfkit/blob/main/docs/RUST_API.md#native-publication-and-cli-dispatch) uses `vrfkit::native::publish` for private Parquet tables and a manifest.
 - [Analytics export](https://github.com/yakisoba0728/vrfkit/blob/main/docs/RUST_API.md#analytics-export) uses `vrfkit::analytics_export` for eight flat CSV or Parquet tables and `ndjson-v10`.

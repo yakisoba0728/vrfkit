@@ -90,6 +90,25 @@ class CommandGuide(unittest.TestCase):
                         if args[:1] == ["vrfkit-tools"]:
                             self.assertNotIn(args[1], source_only, (page, block.line))
 
+    def test_version_bump_rebuilds_the_browser_contract_before_pinning_adapters(self):
+        release = docs._parse(read("docs/RELEASE.md"))
+        commands = [shlex.split(line) for block in release.blocks if block.language == "sh"
+                    for line in block.body.splitlines()]
+        tools = ["python3", "-B", "-S", "-m", "vrfkit_tools"]
+        sequence = [
+            [*tools, "notices", "generate"],
+            ["cargo", "+1.86.0", "run", "--locked", "-q", "-p", "vrf-decode", "--example",
+             "export_contract", "--", "--out", "vrfkit_tools/contracts/routes.v1.json"],
+            ["python3", "-B", "-S", "dev/ci/build.py", "contract"],
+            [*tools, "audit", "shims", "--write"],
+            [*tools, "audit", "shims", "--check"],
+        ]
+        self.assertEqual([cmd for cmd in commands if cmd in sequence], sequence)
+        packages = self.python.split("### Release packages\n")[1]
+        for phrase in ("local producer archives", "release create", "SHA256SUMS.txt",
+                       "RELEASE.md#verify-the-github-release"):
+            self.assertIn(phrase, packages)
+
     def test_native_sections_and_examples_follow_compiled_help_source(self):
         source = read("crates/vrfkit/src/cli/help.rs").split("SUBCOMMANDS:")[0]
         usage = re.sub(r"\n +(?=\[--)", " ", source)

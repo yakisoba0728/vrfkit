@@ -24,6 +24,12 @@ INVENTORY = (
     "docs/USAGE.md", "docs/RUST_API.md", "docs/REVIEW_V1.md", "docs/PATCH_ONBOARDING.md",
     "docs/AI_GUIDE.md", "docs/AGENT_SKILL.md", "docs/RELEASE.md", "dev/licenses/README.md",
 )
+# These pages link to checkout-only headers, test inputs and build instructions.
+# Check their links without shipping the files or treating snippets as manual examples.
+_CHECKOUT_LINKS = (
+    "AGENTS.md", "bindings/*/README.md", "crates/*/README.md",
+    "crates/vrfkit-wasm/WASM_CONTRACT.md", "crates/vrf-synth-suite/SUITE.md",
+)
 _MAIN = "https://github.com/yakisoba0728/vrfkit/blob/main/"
 _NATIVE = {"scan", "inspect", "validate", "diag", "gameplay", "vrfview", "export"}
 _PYTHON = {
@@ -317,6 +323,41 @@ def _sdk_api(source: bytes) -> None:
                  f"SDK {name} signature or default drift")
 
 
+def _api_counts(root: Path, pages: dict[str, str], *, integrated: bool) -> None:
+    """Cross-check the short guides against the history table, event registry and C inventory."""
+    index = " ".join(pages["llms.txt"].split())
+    guide = pages["docs/RUST_API.md"].partition("### Opt-in gameplay histories\n")[2].partition("\n### ")[0]
+    histories, selected = [], set()
+    for cell, flag in re.findall(r"(?m)^\| [^|\n]+ \| ([^|\n]+) \| (Yes|No) \|$", guide):
+        modules = [name.rsplit("::", 1)[-1] for name in re.findall(r"`([\w:]+)`", cell)]
+        _require(modules, "empty gameplay history row")
+        histories.extend(modules)
+        if flag == "Yes":
+            selected.update(modules)
+    # These categories are separate from the independent readers in the table.
+    other = {"gameplay", "damage", "firing", "spike", "economy", "doors"}
+    _require(histories and len(histories) == len(set(histories)) and other.isdisjoint(histories),
+             "invalid gameplay history table")
+    categories = selected | other
+    registry = root / "crates/vrf-game/src/timeline/model.rs"
+    if integrated or registry.is_file():
+        names = re.findall(r'(?m)^\s*\d+\s+[A-Z_]+\s+\w+\s+"(\w+)"\s*\{', registry.read_text(encoding="ascii"))
+        _require(len(names) == len(categories) and set(names) == categories,
+                 "timeline registry differs from history table")
+    guide = " ".join(guide.split())
+    _require(f"The {len(histories)} modules" in guide and f"from {len(selected)} of these modules" in guide
+             and f"all {len(categories)} categories" in guide, "docs/RUST_API.md history count drift")
+    _require(re.search(rf"\b{len(histories)} opt-in gameplay history modules\b", index)
+             and re.search(rf"\b{len(selected)} from those modules and {len(other)} others\b", index)
+             and re.search(rf"\b{len(categories)} selectable categories\b", index), "llms.txt history count drift")
+    total = len(audit.SYMBOLS)
+    readers = sum(name.endswith("_bytes") for name in audit.SYMBOLS)
+    _require(re.search(rf"\b{total} symbols\b", index), "llms.txt ABI count drift")
+    boundary = f"{total}-export C ABI 1 boundary ({total - readers} base functions and {readers} byte readers)"
+    _require(re.search(r"\b" + re.escape(boundary), " ".join(pages["CLAUDE.md"].split())),
+             "CLAUDE.md ABI count drift")
+
+
 def _contracts(root: Path, pages: dict[str, str], *, integrated: bool) -> None:
     from ..core.builds import SAMPLED_29, SHARED_BRANCHES
     from ..review import FAMILIES, SPATIAL
@@ -348,6 +389,7 @@ def _contracts(root: Path, pages: dict[str, str], *, integrated: bool) -> None:
         _require(list(catalog.snapshot["browser_policy"]["builds"]) == builds + sorted(SHARED_BRANCHES),
                  "browser policy differs from supported branches")
 
+    _api_counts(root, pages, integrated=integrated)
     include = root / "crates/vrfkit-ffi/include"
     if integrated or include.is_dir():
         audit.check_headers(include)
@@ -357,17 +399,20 @@ def _contracts(root: Path, pages: dict[str, str], *, integrated: bool) -> None:
 
 
 def check(root: Path = ROOT, *, integrated: bool = False) -> dict[str, str]:
-    """Return the exact checked pages. Reject source links and redact failure diagnostics."""
+    """Return the portable pages after checking manual and checkout links."""
     root = root.resolve()
     pages, documents = {}, {}
-    for name in INVENTORY:
+    local = {path.relative_to(root).as_posix() for pattern in _CHECKOUT_LINKS for path in root.glob(pattern)}
+    for name in (*INVENTORY, *sorted(local)):
         path = root / name
         _require(path.resolve() == path and path.is_file(), f"missing or redirected {name}")
         _require(path.stat().st_size <= 4 << 20, f"oversized {name}")
         data = path.read_bytes()
         _require(data.endswith(b"\n") and b"\r" not in data, f"{name} requires LF")
         text = data.decode()
-        _require(not audit.scan_file(name, data) and not _PRIVATE.search(text), f"privacy issue in {name}")
+        # Internal policy gets the repository audit, including its reviewed exceptions.
+        public_issue = name != "AGENTS.md" and _PRIVATE.search(text)
+        _require(not audit.scan_file(name, data) and not public_issue, f"privacy issue in {name}")
         if name == "README.md":
             _require("<!--" not in text and "https://github.com/yakisoba0728/vrfkit" in text
                      and "## Optional note for AI coding assistants" in text, "missing visible README note")
@@ -375,13 +420,15 @@ def check(root: Path = ROOT, *, integrated: bool = False) -> dict[str, str]:
             documents[name] = _parse(text)
         except DocError as error:
             raise DocError(f"{name} has an {error}") from None
-        pages[name] = text
+        if name in INVENTORY:
+            pages[name] = text
     _links(root, documents)
-    _examples(documents, integrated=integrated)
+    manual = {name: documents[name] for name in pages}
+    _examples(manual, integrated=integrated)
     _contracts(root, pages, integrated=integrated)
     notices.check(root)
     if integrated:
-        _compiled(root, documents)
+        _compiled(root, manual)
     return pages
 
 
