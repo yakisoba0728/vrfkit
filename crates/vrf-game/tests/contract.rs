@@ -50,6 +50,8 @@ mod stream;
 mod support;
 #[path = "contract/ultimates.rs"]
 mod ultimates;
+#[path = "contract/voice_cosmetics.rs"]
+mod voice_cosmetics;
 #[path = "contract/walls.rs"]
 mod walls;
 

@@ -89,6 +89,7 @@ pub mod scores;
 pub mod spike;
 pub mod targets;
 pub mod ultimates;
+pub mod voice_cosmetics;
 pub mod weapons;
 pub mod world;
 
