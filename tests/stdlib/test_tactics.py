@@ -53,7 +53,13 @@ def attack(*events, **meta):
 class InputTests(unittest.TestCase):
     def test_tactics_is_a_public_analytics_module(self):
         self.assertIn("tactics", analytics.__all__)
-        self.assertIs(analytics.tactics.analyze_match_tactics, analyze_match_tactics)
+        functions = (
+            analyze_contact_latency, analyze_crossfires, analyze_economy_impact, analyze_map_control,
+            analyze_match_tactics, analyze_spike_baits, analyze_utility_assists, classify_round_strategies,
+        )
+        self.assertEqual(analytics.tactics.__all__, [fn.__name__ for fn in functions])
+        for fn in functions:
+            self.assertIs(getattr(analytics.tactics, fn.__name__), fn)
 
     def test_empty_and_unknown(self):
         empty = analyze_match_tactics({})

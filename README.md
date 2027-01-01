@@ -25,7 +25,8 @@ The standalone C library isolates its 12 ABI exports in one audited file.
   [GitHub Releases](https://github.com/yakisoba0728/vrfkit/releases) or
   build from source below.
 
-[Command guide](docs/USAGE.md) · [Rust and bindings](docs/RUST_API.md) ·
+[Command guide](docs/USAGE.md) · [Rust API](docs/RUST_API.md) ·
+[Gameplay histories](docs/HISTORIES.md) · [Bindings](docs/BINDINGS.md) ·
 [Review v1](docs/REVIEW_V1.md) · [Patch guide](docs/PATCH_ONBOARDING.md) ·
 [AI guide](docs/AI_GUIDE.md) · [Local MCP setup](docs/AGENT_SKILL.md) · [llms.txt](llms.txt)
 
@@ -64,7 +65,7 @@ vrfkit::gameplay::stream_path(path, &mut sink)?;
 In a CPython 3.11–3.14 virtual environment run
 `python -m pip install ./crates/vrfkit-py`. This builds the native ABI3 SDK.
 The callback runs synchronously and must return `None`. The returned
-[`EventCounts`](docs/RUST_API.md#python-sdk) includes `counts.emitted`.
+[`EventCounts`](docs/BINDINGS.md#python-sdk) includes `counts.emitted`.
 
 ```python
 import vrfkit
@@ -74,7 +75,7 @@ counts = vrfkit.stream_gameplay(path, print)
 
 ### Browser · convert in a dedicated worker
 
-Build the [worker package](docs/RUST_API.md#browser-worker) locally. Resolve
+Build the [worker package](docs/BINDINGS.md#browser-worker) locally. Resolve
 `@vrfkit/browser` to its ES module and serve the adjacent Wasm asset.
 Start a fresh worker for one approved local Blob. Supply its byte `size`,
 a synchronous `readAt` returning fresh `Uint8Array` windows and a `progress`
@@ -93,7 +94,7 @@ Include `<stdio.h>` and `vrfkit.h`, link `vrfkit_ffi` and check ABI 1.
 The C report contains players, rounds and deaths. Use the CLI or Python
 SDK for full gameplay v1 JSON with coverage and rewards.
 Inside an `int` function with a UTF-8 `const char *path`, pass the output
-slot by address and [release the returned pair by value](docs/RUST_API.md#c-abi).
+slot by address and [release the returned pair by value](docs/BINDINGS.md#c-abi).
 
 ```c
 VrfkitBuffer out = {NULL, 0};
@@ -125,16 +126,17 @@ there if they decline or do not respond.
 | **2. Subscribe** to evidence | `vrfkit::gameplay::stream_path` or `vrfkit.stream_gameplay` | Replay → owned events and final counts | Redacted, source order, main only. Wait for success before committing results. | [Streaming](docs/RUST_API.md#subscribe-to-gameplay) |
 | **3. Inspect** records | `vrfkit::ReplayReader`, `vrfkit::CheckpointReader` | Bytes, reader or native file → borrowed rows and schema | Private raw evidence. Keep checkpoint state independent. | [Records](docs/RUST_API.md#inspect-records) |
 | Find compatible recordings | `vrfkit scan --recursive --json --redact` | Directory → sorted header inventory | No payload decoding. Validate each selected file. | [Scan](docs/USAGE.md#scan) |
-| Correlate events | `vrfkit::gameplay::timeline::read_timeline_path` | Replay → `FullTimeline` for a mask of 23 categories | One main-stream read. Counts describe evidence rows. | [Histories](docs/RUST_API.md#opt-in-gameplay-histories) |
-| Read a time interval | `vrf_engine::seek::read_interval_path` | File and inclusive millisecond bounds → visitor callbacks | Checkpoint-backed, with local packet ordinals. | [Seeking](docs/RUST_API.md#interval-seeking) |
+| Check framing | `vrfkit validate --json` | Replay → verdict and block counts | Check the exit code and gameplay coverage separately. | [Validation](docs/USAGE.md#validate) |
+| Correlate events | `vrfkit timeline --json --categories all`, `vrfkit::gameplay::timeline::read_timeline_path` | Replay → JSON or `FullTimeline` for the selected categories | One main-stream read. Counts describe evidence rows. | [CLI](docs/USAGE.md#timeline) · [Histories and masks](docs/HISTORIES.md#fulltimeline) |
+| Read a time interval | `vrfkit::seek::read_interval_path` | File and inclusive millisecond bounds → visitor callbacks | Checkpoint-backed, with local packet ordinals. | [Seeking](docs/RUST_API.md#interval-seeking) |
 | Build a 2D timeline | `vrfkit vrfview`, `vrfkit::vrfview`, `vrfkit.to_vrfview_bytes` | Replay → viewer v1 JSON or gzip | Redacted. Default 12 Hz, 1–1000 Hz or 0 for distinct timestamps. | [Viewer](docs/USAGE.md#vrfview) |
-| Read in a browser | `@vrfkit/browser` | Local byte windows → inspection, validation, gameplay or viewer JSON | Worker only, redacted, 256 MiB input and 48 MiB output. | [Worker](docs/RUST_API.md#browser-worker) |
+| Read in a browser | `@vrfkit/browser` | Local byte windows → inspection, validation, gameplay or viewer JSON | Worker only, redacted, 256 MiB input and 48 MiB output. | [Worker](docs/BINDINGS.md#browser-worker) |
 | Export for Arrow queries | `vrfkit export` or `vrfkit::export` | Replay → six Parquet tables and manifest | Private. Seven additional tables with `--checkpoints`. | [Export](docs/USAGE.md#export) |
-| Query players and events | `vrfkit.dataframes`, `vrfkit::analytics_export` | Replay → columns, eight flat tables or `ndjson-v10` | Local player numbers. Request redaction for Rust exports. | [DataFrames](docs/RUST_API.md#dataframes) · [Tables](docs/RUST_API.md#analytics-export) |
-| Embed in an application | `@vrfkit/node`, Go, `Vrfkit.Net` | Local file or memory → reports and viewer bytes | Keep input stable through the call. Check validation verdicts. | [Bindings](docs/RUST_API.md#nodejs-go-and-net) |
+| Query players and events | `vrfkit.dataframes`, `vrfkit::analytics_export` | Replay → columns, eight flat tables or `ndjson-v10` | Local player numbers. Request redaction for Rust exports. | [DataFrames](docs/BINDINGS.md#dataframes) · [Tables](docs/RUST_API.md#analytics-export) |
+| Embed in an application | `@vrfkit/node`, Go, `Vrfkit.Net` | Local file or memory → reports and viewer bytes | Keep input stable through the call. Check validation verdicts. | [Bindings](docs/BINDINGS.md#nodejs-go-and-net) |
 | Measure rounds and tactics | `vrfkit_tools.analytics`, `vrfkit-tools tactical` | Gameplay JSON or report → rates with denominators | Anonymous slots. Withhold rates without observations. | [Analytics](docs/USAGE.md#analytics) |
 | Verify viewer evidence | `vrfkit-tools review`, `vrfkit_tools.review` | Bundle → validated families or warnings | Review v1 with 16 or 20 families, 256 MiB decoded limit. | [Profiles](docs/REVIEW_V1.md#closed-profiles) |
-| Track doors and a window | `vrfkit::gameplay::doors::read_path` | Replay → map and observed changes | Opt-in 13.11 main stream only. No default CLI changes. | [Doors](docs/RUST_API.md#world-doors) |
+| Track doors and a window | `vrfkit::gameplay::doors::read_path` | Replay → map and observed changes | Opt-in 13.11 main stream only. No default CLI changes. | [Doors](docs/HISTORIES.md#world-doors) |
 
 ## From a replay to a tactical report
 
@@ -159,7 +161,7 @@ the completed match report. For the sequence on the wire, use the stream.
 
 The workspace safety policy covers authored code. Third-party dependencies
 have their own implementations and licenses. C callers must follow the
-[buffer ownership contract](docs/RUST_API.md#c-abi).
+[buffer ownership contract](docs/BINDINGS.md#c-abi).
 
 Redaction removes direct identifiers from selected outputs. Play patterns
 can still identify a match. Keep replays, raw exports, diagnostics and local

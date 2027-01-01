@@ -14,13 +14,16 @@ vrfkit gameplay --json -- match.vrf > gameplay.json
 
 Check each exit status. A shell redirection can create an empty file even
 when the command fails. For a finished report, start with [gameplay](#gameplay).
-To see events before the read finishes, use [Rust or Python streaming](RUST_API.md#subscribe-to-gameplay).
+To see events before the read finishes, use [Rust streaming](RUST_API.md#subscribe-to-gameplay)
+or [Python callbacks](BINDINGS.md#sdk-signatures).
 For tables and tools, jump to [export](#export) or [Python commands](#python-commands).
 
 ## Native CLI
 
-The default binary provides seven commands. A build with
-`--no-default-features` retains `scan`, `inspect`, `validate`, `diag` and `gameplay`.
+The default binary provides eight commands. A build with
+`--no-default-features` retains `scan`, `inspect`, `validate`, `diag`,
+`gameplay` and `timeline`. Earlier binaries with seven commands omit
+`timeline` and offer only text output for `validate`.
 Use `vrfkit help`, `vrfkit --help` or `-h` for the complete command list.
 `--help`, `-h`, `--version` and `-V` also work after a subcommand, before
 the argument separator. Each command displays the same help.
@@ -84,12 +87,20 @@ redaction. Use [scan](#scan) for a directory inventory and
 
 ```sh
 vrfkit validate --redact-identifiers -- match.vrf
+vrfkit validate --json -- match.vrf > validation.json
 ```
 
 Check main ReplayData content framing. The command counts and skips
 checkpoints. `--diagnostics` provides private malformed or skipped event
 context and conflicts with `--redact-identifiers`. The latter suppresses
 paths, branch and detailed event text.
+
+Use `--json` for a compact schema version 1 report without private
+identifiers. It can be combined with `--redact-identifiers` and conflicts
+with `--diagnostics`. Check `verdict` and `exit_code` before interpreting
+the counts. In this JSON, `content_blocks` includes deletions and
+`total_blocks` counts only the classified blocks used as the denominator
+for `passed_blocks`. A failed verdict can still have a full block score.
 
 If no block was classified as RepLayout or ClassNetCache, the verdict
 is `no_content_blocks` (exit 2), even with counted losses. Otherwise the
@@ -139,8 +150,29 @@ missing Spike or economy observations unresolved.
    before reasoning about `counts.matched`. Unsupported, supported with no
    observations and observed with no match are different outcomes.
 4. Use `counts.played` for played-round totals. Keep `counts.awarded`
-   separate. Preserve unknown carriers and unmatched deaths. The CLI
-   never opts into [world doors](RUST_API.md#world-doors).
+   separate. Preserve unknown carriers and unmatched deaths. The gameplay
+   command omits [world doors](HISTORIES.md#world-doors).
+
+### timeline
+
+```sh
+vrfkit timeline --json --categories footsteps,firing,damage -- match.vrf > encounters.json
+vrfkit timeline --json --categories regions,doors --partial -- match.vrf > positions.json
+```
+
+Both `--json` and `--categories` are required. Choose distinct names
+separated by commas, or use one preset. `all` retains the original 23
+categories and JSON schema version 1. `everything` selects all 34.
+Selecting any of the 11 additional categories produces schema version 2.
+See [histories and masks](HISTORIES.md#fulltimeline) for the full list,
+ordering and coverage. The command reads the main stream once and
+skips checkpoints.
+
+By default a category refusal fails the read. With `--partial`, the
+command names refused categories on standard error and writes completed
+categories to standard output. Keep the diagnostics with the JSON.
+A missing count indicates an omitted category. An explicit zero means
+the collector observed no rows in a completed category.
 
 ### vrfview
 
@@ -202,7 +234,7 @@ Parquet, or a line-oriented `ndjson-v10` stream, use the separate Rust
 ## Python commands
 
 The `vrfkit-tools` distribution imports as `vrfkit_tools`. It is separate
-from the native [`vrfkit-py` SDK](RUST_API.md#python-sdk). Use Python 3.11+
+from the native [`vrfkit-py` SDK](BINDINGS.md#python-sdk). Use Python 3.11+
 in a virtual environment. Run the first command directly from a checkout.
 For a console script install `.` or install the Parquet extra once for
 columnar readers, extraction and conversion. If this checkout also hosts
@@ -282,8 +314,11 @@ with open("review.html", "x", encoding="utf-8") as output:
     output.write(html_report("main"))
 ```
 
-Both functions also accept a completed `match-report` directory. Use
-the full export for movement and aim measurements.
+For a completed `match-report` directory, pass its path to
+`analyze_match`. For tactical associations, load the directory with
+`vrfkit_tools.analytics.load_match` and pass the returned match to
+`tactics.analyze_match_tactics`. Use the full export for movement and
+aim measurements.
 `vrfkit_tools.analytics.estimate_sensitivity` accepts signed per-tick yaw
 deltas in degrees. A sparse input can leave an estimate unresolved.
 
@@ -292,7 +327,11 @@ utility assists, round strategies, economy impact and map control. Supply
 timed observations for each question. A gameplay summary alone can lack
 positions, directed shots or visibility intervals. Keep missing rates
 null and treat associations as evidence to review, without inferring intent.
-For direct replay queries see [DataFrames](RUST_API.md#dataframes).
+Tactical reports preserve physical round order and leave missing round
+numbers null. A top-level event without a declared round needs a unique
+time window. The opening instant belongs to the round and the closing
+instant falls outside it.
+For direct replay queries see [DataFrames](BINDINGS.md#dataframes).
 
 #### Local MCP server
 
@@ -310,6 +349,15 @@ pages through that snapshot. Restart the server and list the new slots
 to see files added later. The [agent guide](AGENT_SKILL.md) covers
 initialization, read-only tools, input limits and privacy. Keep paths
 and raw diagnostics out of chat.
+
+`vrf_validate` returns `verdict`, `total_blocks`, `scored_blocks` and
+`passed_blocks` for a recognized [oracle result](#validate). The server
+accepts either a JSON object or the text report and checks the verdict
+against the process exit code. The MCP field `total_blocks` includes
+deletions and corresponds to `content_blocks` in CLI JSON. The MCP
+field `scored_blocks` corresponds to the CLI JSON field `total_blocks`.
+Other replay losses can still cause a failed verdict when all scored
+blocks pass.
 
 ### Extraction, conversion and batch work
 
