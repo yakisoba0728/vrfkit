@@ -19,10 +19,12 @@
 //! # Ok::<(), ExportError>(())
 //! ```
 
+pub mod analytics;
 mod columns;
 mod encode;
 mod error;
 pub mod manifest;
+pub mod ndjson;
 pub mod schema;
 mod stream;
 pub mod tables;
