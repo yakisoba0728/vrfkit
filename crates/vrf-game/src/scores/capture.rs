@@ -6,8 +6,8 @@ use super::{
     source::{self, Key, owned},
 };
 use crate::{
-    counters::{declared, player},
-    groups::{STATE_RPC, SWIFT_RPC},
+    counters::declared,
+    groups::{SKIRMISH_PLAYER, SKIRMISH_RPC, STATE_RPC, SWIFT_RPC, player_state},
     health::{Evidence, EvidenceKind},
 };
 use vrf_decode::{
@@ -54,7 +54,33 @@ impl Builder {
     #[inline]
     fn field(&mut self, schema: PacketSchema<'_>, f: &FieldRecord, row: u64) -> Result<(), Error> {
         let state = f.actor_net_guid;
-        if let Some(e) = Evidence::binding(&self.stream.actors, self.layout.spawn, f, schema, row) {
+        let name = f.field_name.as_deref().unwrap_or_default();
+        let path = f.group_path.as_ref();
+        let binding = if (name == "SpawnedCharacter" || f.handle == self.layout.spawn)
+            && path == SKIRMISH_PLAYER
+        {
+            if self.stream.actors.class_at(f) != Some(path)
+                || !declared(
+                    schema,
+                    f,
+                    self.layout.spawn,
+                    "SpawnedCharacter",
+                    crate::identity::SPAWN_CHECKSUM,
+                )
+            {
+                return Err(Error::Binding { row });
+            }
+            let target = crate::roster::skirmish_spawn(f).map_err(|_| Error::Binding { row })?;
+            Some(Evidence {
+                row_ordinal: row,
+                source: crate::RecordProvenance::of(f),
+                kind: EvidenceKind::SpawnedCharacter,
+                value: Some(crate::health::EvidenceValue::Reference(target)),
+            })
+        } else {
+            Evidence::binding(&self.stream.actors, self.layout.spawn, f, schema, row)
+        };
+        if let Some(e) = binding {
             let edge = Reference::from_binding(e).ok_or(Error::Binding { row })?;
             if e.kind == EvidenceKind::PlayerState {
                 self.links.insert(state, edge);
@@ -72,9 +98,8 @@ impl Builder {
             }
             return Ok(());
         }
-        let name = f.field_name.as_deref().unwrap_or_default();
-        let path = f.group_path.as_ref();
-        let function = f.handle == self.layout.reset && matches!(path, STATE_RPC | SWIFT_RPC);
+        let function = (f.handle == self.layout.reset && matches!(path, STATE_RPC | SWIFT_RPC))
+            || (f.handle == 30 && path == SKIRMISH_RPC);
         let crc = Some(3_160_740_819);
         if name == TARGET
             || function
@@ -125,7 +150,7 @@ impl Builder {
             .stream
             .actors
             .class_at(f)
-            .filter(|c| player(c))
+            .filter(|c| player_state(c))
             .ok_or(binding)?;
         if field == "PlayerScoreComponent" {
             let id = health::field_guid(f).map_err(|_| malformed)?;
@@ -209,7 +234,8 @@ impl Builder {
             return None;
         }
         let state = self.stream.actors.get(edge.target)?;
-        (state.active(at.source) && player(&state.class)).then_some((edge.target, edge.position))
+        (state.active(at.source) && player_state(&state.class))
+            .then_some((edge.target, edge.position))
     }
 
     fn corroborate(&self, pawn: u32, state: u32, at: Position) -> Option<Position> {

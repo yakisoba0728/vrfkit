@@ -102,17 +102,45 @@ fn impact(r: &mut Reader<'_, '_>, h: u32) -> Result<Point> {
     Ok(point)
 }
 
+const MISSILE: &str = "/Game/Characters/Cashew/S0/Ability_E/DmgType_Cashew_E_Missile";
+const SHELL: &str = "/Game/Characters/Cashew/S0/Ability_Q/DmgType_Cashew_Q_ShellShockGrenade";
+const STICKY: &str = "/Game/Characters/Grenadier/S0/Ability_Q/DmgType_Grenadier_StickyGrenade";
+
+fn saturated_package(version: &str, package: &str) -> bool {
+    matches!(
+        (version, package),
+        ("13.01", MISSILE | SHELL) | ("13.02" | "13.11", MISSILE | STICKY)
+    )
+}
+
+fn saturated_direction(
+    version: &str,
+    package: &str,
+    origin: [f64; 3],
+    direction: [f64; 3],
+) -> bool {
+    const MIN: f64 = -32768. / 32767.;
+    // A 13.11 missile hit can also encode the lower endpoint on all
+    // axes when the smoke impact has a positive origin height.
+    let [x, y, z] = origin;
+    (version == "13.11"
+        && package == MISSILE
+        && x < -1.
+        && y < -1.
+        && z > 1.
+        && direction == [MIN; 3])
+        || origin
+            .into_iter()
+            .zip(direction)
+            .all(|(v, d)| v.abs() > 1. && d == if v > 0. { 1. } else { MIN })
+}
+
 fn saturated(r: &Reader<'_, '_>, hit: &Damage, point: &Point, class: Option<&str>) -> Result<()> {
-    const MISSILE: &str = "/Game/Characters/Cashew/S0/Ability_E/DmgType_Cashew_E_Missile";
-    const SHELL: &str = "/Game/Characters/Cashew/S0/Ability_Q/DmgType_Cashew_Q_ShellShockGrenade";
-    const STICKY: &str = "/Game/Characters/Grenadier/S0/Ability_Q/DmgType_Grenadier_StickyGrenade";
     let version = r.proof.catalog.build.version();
     let package = class_package(r.proof.schema, hit.damage_type).ok_or(Error::Declaration)?;
     require(
-        matches!(
-            (version, package),
-            ("13.01", MISSILE | SHELL) | ("13.02", MISSILE | STICKY)
-        ) && hit.damage_type & 1 == 1
+        saturated_package(version, package)
+            && hit.damage_type & 1 == 1
             && class
                 == Some(
                     "/Game/Characters/Mage/S0/Ability_E/GameObject_Mage_E_WorldSmoke.GameObject_Mage_E_WorldSmoke_C",
@@ -129,12 +157,12 @@ fn saturated(r: &Reader<'_, '_>, hit: &Damage, point: &Point, class: Option<&str
             ]
             .iter()
             .all(|v| v.to_array() == [0.; 3])
-            && hit
-                .damage_origin
-                .to_array()
-                .into_iter()
-                .zip(point.direction.to_array())
-                .all(|(v, d)| v.abs() > 1. && d == if v > 0. { 1. } else { -32768. / 32767. }),
+            && saturated_direction(
+                version,
+                package,
+                hit.damage_origin.to_array(),
+                point.direction.to_array(),
+            ),
     )
 }
 
@@ -181,4 +209,41 @@ fn assists(r: &mut Reader<'_, '_>, layout: Assists, kind: Kind, h: u32) -> Resul
         result.push(assist);
     }
     Ok(result)
+}
+
+#[test]
+fn saturated_smoke_packages_are_build_specific() {
+    for (version, expected) in [
+        ("13.01", [true, true, false, false]),
+        ("13.02", [true, false, true, false]),
+        ("13.10", [false; 4]),
+        ("13.11", [true, false, true, false]),
+        ("13.12", [false; 4]),
+    ] {
+        assert_eq!(
+            [MISSILE, SHELL, STICKY, "DmgType_Grenadier_StickyGrenade"]
+                .map(|package| saturated_package(version, package)),
+            expected,
+            "{version}"
+        );
+    }
+}
+
+#[test]
+fn only_the_measured_missile_hit_can_invert_the_vertical_endpoint() {
+    let min = -32768. / 32767.;
+    let origin = [-2., -3., 4.];
+    let allowed = saturated_direction;
+    assert!(allowed("13.11", MISSILE, origin, [min; 3]));
+    assert!(allowed("13.02", MISSILE, origin, [min, min, 1.]));
+    assert!(allowed("13.11", STICKY, [2.; 3], [1.; 3]));
+    for (version, package) in [("13.02", MISSILE), ("13.11", STICKY), ("13.11", SHELL)] {
+        assert!(!allowed(version, package, origin, [min; 3]));
+    }
+    for from in [[2., -3., 4.], [-2., 3., 4.], [-1., -3., 4.], [-2., -3., 1.]] {
+        assert!(!allowed("13.11", MISSILE, from, [min; 3]));
+    }
+    for to in [[-1.; 3], [min, min, 0.], [1., min, min], [min, 1., min]] {
+        assert!(!allowed("13.11", MISSILE, origin, to));
+    }
 }

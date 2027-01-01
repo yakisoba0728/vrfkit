@@ -58,6 +58,8 @@ mod review;
 mod rewards;
 #[path = "contract/saved.rs"]
 mod saved;
+#[path = "contract/skirmish.rs"]
+mod skirmish;
 #[path = "contract/spike_actions.rs"]
 mod spike_actions;
 #[path = "contract/spotting.rs"]

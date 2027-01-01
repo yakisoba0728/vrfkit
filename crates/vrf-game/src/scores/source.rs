@@ -3,7 +3,7 @@
 //! Build-sensitive field keys. Recognize both names and handles before
 //! validating so that a changed declaration is rejected instead of skipped.
 use super::{Counter, Suppression};
-use crate::{classes::Agent, counters::player, identity::spawn_slot};
+use crate::{classes::Agent, groups::player_state, identity::spawn_slot};
 use vrf_decode::{reset_pose, wire::health::Damage};
 use vrf_records::{FieldRecord, PacketSchema};
 
@@ -55,7 +55,7 @@ impl Layout {
             SCORE => (2, "Score", 2_734_335_126),
             COUNTERS => return ASSIGNMENTS.into_iter().find(candidate),
             path if (row.handle == self.pointer || name == "PlayerScoreComponent")
-                && player(path) =>
+                && player_state(path) =>
             {
                 (self.pointer, "PlayerScoreComponent", 2_775_027_286)
             }
