@@ -31,13 +31,27 @@ class Wheel(unittest.TestCase):
         self.assertEqual(info["max_input_bytes"], 256 << 20)
         self.assertEqual(info["pending"], ())
         self.assertIn(BRANCH, info["supported_builds"])
-        self.assertGreaterEqual(len(info["supported_builds"]), 29)
         info.clear()
         self.assertEqual(sdk.abi_info()["gameplay_version"], 1)
         routes = sdk.supported_routes()
         self.assertIsInstance(routes, tuple)
         self.assertEqual(len(routes), len(set(routes)))
         self.assertTrue({"RoundResults", "TrackedRewards"}.issubset(routes))
+
+    def test_supported_builds_preserve_regional_names(self):
+        builds = sdk.abi_info()["supported_builds"]
+        prefix = "++Ares-Core+release-"
+        expected = [f"{prefix}11.{n:02}" for n in range(6, 12)]
+        expected += [f"{prefix}12.{n:02}" for n in range(12)]
+        expected += [f"{prefix}13.{n:02}" for n in range(12) if n not in (3, 7)]
+        regional = [f"{prefix}china-13.{n:02}" for n in (2, 4, 5, 8, 9, 11)]
+        self.assertCountEqual(builds, expected + regional)
+        # The synthetic preamble uses the modern header extension.
+        for branch in regional:
+            with self.subTest(branch=branch):
+                raw = preamble(branch)
+                self.assertEqual(sdk.inspect(raw)["header"]["replay_version"]["branch"], branch)
+                self.assertEqual(sdk.validate(raw)["verdict"], "no_content_blocks")
 
     def test_stub(self):
         root = resources.files(sdk)

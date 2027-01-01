@@ -81,7 +81,7 @@ fn metadata(pre: &Preamble, size: u64, redact: bool) -> Value {
     let v = &h.replay_version;
     let branch = match redact {
         false => Some(v.branch.as_str()),
-        true => BuildId::for_branch(&v.branch).map(BuildId::branch),
+        true => BuildId::known_branch(&v.branch),
     };
     let lengths: Vec<_> = h.game_specific_data.iter().map(String::len).collect();
     let version = json!({

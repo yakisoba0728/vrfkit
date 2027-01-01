@@ -16,7 +16,6 @@ use std::convert::Infallible;
 use std::io;
 use std::sync::Arc;
 use vrf_container::{ChunkType, InflateContext, parse_event_chunk};
-use vrf_data::BuildId;
 use vrf_decode::OverlayErrorReport;
 use vrf_net::Transform;
 use vrf_records::{
@@ -261,9 +260,8 @@ impl<'a> Job<'a> {
         mut target: Target<'_, E>,
         progress: Progress<'_, E>,
     ) -> Result<Outcome, ReadError<E>> {
-        let build = Transform::require(&self.metadata.header.replay_version.branch)
-            .map_err(Fault::from)?
-            .build();
+        let transform =
+            Transform::require(&self.metadata.header.replay_version.branch).map_err(Fault::from)?;
         if let Target::Reader(visitor) = &mut target {
             visitor
                 .visit(ReplayEvent::Metadata(&self.metadata))
@@ -271,14 +269,14 @@ impl<'a> Job<'a> {
         }
         #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
         if !self.options.serial() && !target.snapshots_only() {
-            return crate::native::schedule(self, build, target, progress);
+            return crate::native::schedule(self, transform, target, progress);
         }
-        self.walk(build, target, progress, None)
+        self.walk(transform, target, progress, None)
     }
 
     pub fn walk<E>(
         self,
-        build: BuildId,
+        transform: Transform,
         mut target: Target<'_, E>,
         progress: Progress<'_, E>,
         next: Option<Prefetch<'_>>,
@@ -291,7 +289,7 @@ impl<'a> Job<'a> {
         let data_context = InflateContext::replay_data(info.compressed, info.encrypted);
         let mode = target.mode();
         let mut main = Stream::new(
-            build,
+            transform,
             flags,
             options,
             mode,
@@ -304,7 +302,7 @@ impl<'a> Job<'a> {
             main.defer_movements(prefetch.movements.take());
             prefetch
         });
-        let mut snapshots = SnapshotPass::new(&metadata, build, options, mode);
+        let mut snapshots = SnapshotPass::new(&metadata, transform, options, mode);
         let (mut chunks, mut trailing, mut skipped, mut unknown) = (0, 0, 0, 0);
         let (mut events, mut event_trailing) = (0, 0);
         let mut scratch = Vec::new();
@@ -374,7 +372,7 @@ impl<'a> Job<'a> {
 /// The snapshot namespace has a single owner in either schedule. This keeps
 /// ordinal, offset, failure ordering and resource accounting identical.
 pub(crate) struct SnapshotPass {
-    build: BuildId,
+    transform: Transform,
     flags: u32,
     options: ReadOptions,
     context: InflateContext,
@@ -383,9 +381,9 @@ pub(crate) struct SnapshotPass {
 }
 
 impl SnapshotPass {
-    pub fn new(meta: &Preamble, build: BuildId, options: ReadOptions, mode: Mode) -> Self {
+    pub fn new(meta: &Preamble, transform: Transform, options: ReadOptions, mode: Mode) -> Self {
         Self {
-            build,
+            transform,
             flags: meta.header.flags,
             options,
             context: InflateContext::checkpoint(meta.info.compressed, meta.info.encrypted),
@@ -408,7 +406,7 @@ impl SnapshotPass {
             .map_err(|_| io::Error::other("too many checkpoint chunks to index"))?;
         let (metadata, archive) = source.checkpoint(size, index, self.context, scratch)?;
         let mut snapshot = Snapshot {
-            build: self.build,
+            transform: self.transform,
             flags: self.flags,
             options: self.options,
             metadata,
@@ -439,7 +437,7 @@ impl SnapshotPass {
 }
 
 pub(crate) struct Snapshot {
-    pub build: BuildId,
+    pub transform: Transform,
     pub flags: u32,
     pub options: ReadOptions,
     pub metadata: CheckpointMetadata,
@@ -478,7 +476,7 @@ impl Snapshot {
             (registry, tables)
         };
         let mut stream = Stream::new(
-            self.build,
+            self.transform,
             self.flags,
             self.options,
             target.mode(),

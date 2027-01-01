@@ -176,3 +176,90 @@ fn effect_memo_checks_bit_length_and_kind_and_never_hides_a_bad_repeat() {
     assert_eq!(summary.decode_errors[0].count, 2);
     assert_eq!(summary.decode_errors.len(), 3);
 }
+
+#[test]
+fn china_1309_round_results_agree_in_expanded_fields_and_gameplay_capture() {
+    use vrf_decode::Value;
+    use vrf_engine::Routes;
+    use vrf_testkit::{Header, Info, unpack};
+
+    const GAME: &str = "/Game/GameModes/Bomb/BombGameState.BombGameState_C";
+    // Synthetic actor 5, one round, Red wins by detonation. This is the
+    // regional wire encoding of a complete two-team update (714 bits).
+    const WIRE: &str = concat!(
+        "ba2c26c1fd47c64b23b7859f8ef12badc1324080d110dce180e3f68bd7be",
+        "a8e2bb1cf389cd3db852e71069b47624f70e5046f583be47f79b0d8071c9",
+        "25839b715cd81e1db0c6059cdb916d0c5c6a4556d1603bcf94a91be47700",
+    );
+    let bytes: [u8; WIRE.len() / 2] =
+        std::array::from_fn(|i| u8::from_str_radix(&WIRE[i * 2..i * 2 + 2], 16).unwrap());
+    let mut block = vec![true, true];
+    block.sized(&unpack(&bytes)[..714]);
+    let schema = Snapshot {
+        guids: vec![Guid::new(5, 0, GAME)],
+        groups: vec![
+            Group::new(1, GAME, 142)
+                .field(81, "RoundResults", 1_690_573_007)
+                .field(82, "WinningTeamMode", 3_386_225_255)
+                .field(83, "WinningTeam", 1_483_079_871)
+                .field(84, "WinningTeamRole", 1_956_960_439)
+                .field(85, "TeamResults", 2_407_415_955)
+                .field(86, "TeamName", 1_611_505_282)
+                .field(87, "TeamNumber", 2_649_477_442)
+                .field(88, "TeamRole", 2_303_278_884)
+                .field(89, "TeamOutcome", 188_413_519)
+                .field(91, "RoundResult", 933_158_172),
+        ],
+    };
+    let actor = Actor::new(Build::V1309, 3, 5);
+    let frame = Frame::new(1.)
+        .schema(&schema)
+        .bunch(actor.open(None, &block))
+        .encode();
+    let header = Header {
+        branch: "++Ares-Core+release-china-13.09",
+        ..Header::for_build(actor.build)
+    };
+    let mut replay = Replay::from_parts(&Info::default(), &header);
+    replay.data(0, 1000, &frame);
+    let engine = ReplayReader::new(ReadOptions::default().with_routes(Routes::GAMEPLAY));
+    let mut observed = 0;
+    engine
+        .read(&replay.finish(), &mut |event: ReplayEvent<'_>| {
+            if let ReplayEvent::Records(rows) = event {
+                let value = |name: &str| {
+                    &rows
+                        .fields
+                        .iter()
+                        .find(|row| row.field_name.as_deref() == Some(name))
+                        .unwrap()
+                        .value
+                };
+                assert_eq!(
+                    value("RoundResults[0].WinningTeamMode"),
+                    &FieldValue::I64(2)
+                );
+                assert_eq!(
+                    value("RoundResults[0].TeamResults[1].TeamOutcome"),
+                    &FieldValue::I64(2)
+                );
+                let wire = rows.wire_at(rows.fields.len() - 1).unwrap();
+                let Value::RoundResults(updates) = wire.value.as_ref().unwrap() else {
+                    panic!("wrong route")
+                };
+                assert_eq!(updates.len(), 1);
+                let result = &updates[0].result;
+                assert_eq!(result.winning_team.as_deref(), Some("Red"));
+                assert_eq!(result.winning_team_mode, Some(2));
+                assert_eq!(result.round_result.unwrap().as_str(), "detonate");
+                let teams = result.team_results.as_ref().unwrap();
+                assert_eq!(teams.len(), 2);
+                assert_eq!(teams[1].team_name.as_deref(), Some("Blue"));
+                assert_eq!(teams[1].team_outcome, Some(2));
+                observed += 1;
+            }
+            Ok::<_, ()>(())
+        })
+        .unwrap();
+    assert_eq!(observed, 1);
+}

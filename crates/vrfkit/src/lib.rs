@@ -58,6 +58,10 @@ pub use vrf_records::{
     SchemaLimits, record::*,
 };
 
+/// Exact replay branches with registered payload transforms. Several
+/// regional releases can share one measured [BuildId] catalog column.
+pub const SUPPORTED_BRANCHES: &[&str] = vrf_net::Transform::BRANCHES;
+
 /// The error returned by the replay layer of a [ReadError].
 pub use vrf_base::Fault as ReplayError;
 #[cfg(feature = "vrfview-browser")]

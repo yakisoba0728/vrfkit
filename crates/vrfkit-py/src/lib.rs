@@ -12,7 +12,7 @@ use pyo3::{
     prelude::*,
     types::{PyBytes, PyTuple},
 };
-use vrfkit::{BuildId, Route, vrfview};
+use vrfkit::{Route, SUPPORTED_BRANCHES, vrfview};
 
 #[pyfunction]
 fn supported_routes(py: Python<'_>) -> PyResult<Bound<'_, PyTuple>> {
@@ -21,7 +21,7 @@ fn supported_routes(py: Python<'_>) -> PyResult<Bound<'_, PyTuple>> {
 
 #[pyfunction]
 fn supported_builds(py: Python<'_>) -> PyResult<Bound<'_, PyTuple>> {
-    PyTuple::new(py, BuildId::ALL.into_iter().map(BuildId::branch))
+    PyTuple::new(py, SUPPORTED_BRANCHES.iter().copied())
 }
 
 #[pyfunction]

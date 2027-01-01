@@ -27,7 +27,7 @@ fn only_table_streams_initialize_the_packet_readers() {
         Mode::Tables,
     ] {
         let stream = Stream::new(
-            BuildId::for_version("13.02").unwrap(),
+            Transform::from_build(BuildId::for_version("13.02").unwrap()),
             0,
             ReadOptions::default(),
             mode,
