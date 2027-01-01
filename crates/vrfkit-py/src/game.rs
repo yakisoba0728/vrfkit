@@ -3,7 +3,7 @@
 
 use crate::{error, input::Source, stream::Event};
 use pyo3::prelude::*;
-use vrfkit::gameplay::{EventStream, GameplayEvent, GameplayKind, MatchBuilder};
+use vrfkit::gameplay::{EventStream, GameplayEvent, GameplayKind, MatchBuilder, timeline};
 
 pub fn gameplay(source: Source<'_>) -> PyResult<String> {
     let builder = MatchBuilder::default();
@@ -12,6 +12,15 @@ pub fn gameplay(source: Source<'_>) -> PyResult<String> {
         .value
         .to_json(&decoded.summary)
         .map_err(|_| error::decode())
+}
+
+pub fn timeline(source: Source<'_>, mask: timeline::EventMask) -> PyResult<String> {
+    let builder = timeline::Builder::new(mask);
+    let decoded = source.project(builder.requirements(), builder, |cause| match cause {
+        timeline::Error::Limit => error::limit(),
+        _ => error::decode(),
+    })?;
+    Ok(decoded.value.to_json())
 }
 
 pub fn stream(

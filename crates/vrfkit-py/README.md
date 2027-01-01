@@ -28,6 +28,18 @@ same arguments and returns the CLI-compatible JSON string ending in LF.
 Both identifier settings omit account and session IDs. Use the finalized
 report for kill credit, roster joins and completed rounds.
 
+## Read a timeline
+
+`timeline(source, *, categories="all", max_input_bytes=MAX_INPUT_BYTES)`
+returns a dictionary with an enabled mask, per-category counts and events in
+time order. `timeline_json` takes the same arguments and returns the public
+JSON string ending in LF. Both read the main stream once and skip checkpoints.
+
+Use `categories="gameplay,damage,melee"` to select unique category names.
+The default `"all"` keeps the original 23 categories and schema version 1.
+Use `"everything"` for all 34. Selecting any of the 11 extra categories
+uses schema version 2. A refused category fails the read.
+
 ## Subscribe to gameplay
 
 `stream_gameplay(source, on_event, *, max_input_bytes=MAX_INPUT_BYTES)`
