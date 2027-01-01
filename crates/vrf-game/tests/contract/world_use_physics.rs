@@ -855,3 +855,11 @@ fn a_reopened_placed_channel_expires_when_reused_by_another_actor() {
     assert_eq!(h.refused.len(), 1);
     assert_eq!(h.refused[0].source.packet_id, 4);
 }
+
+pub(super) fn timeline_replays() -> [Vec<u8>; 3] {
+    [
+        world_bytes(STATE, 142, dense(&[])),
+        interaction_bytes(4, &[start(1), reset(2)]),
+        physics_bytes(&[475, 511], prediction(), 2),
+    ]
+}

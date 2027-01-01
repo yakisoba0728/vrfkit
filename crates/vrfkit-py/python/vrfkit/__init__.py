@@ -32,6 +32,8 @@ __all__ = [
     "inspect_json",
     "supported_builds",
     "supported_routes",
+    "timeline",
+    "timeline_json",
     "to_vrfview_bytes",
     "validate",
     "version",
@@ -42,7 +44,13 @@ __all__ = [
     "stream_gameplay",
 ]
 
-__version__ = _native.VERSION.replace("-alpha.", "a")
+
+def _pep440_version(version: str) -> str:
+    """Match maturin's spelling of numbered Cargo prereleases."""
+    return version.replace("-alpha.", "a").replace("-beta.", "b").replace("-rc.", "rc")
+
+
+__version__ = _pep440_version(_native.VERSION)
 MAX_INPUT_BYTES = _native.MAX_INPUT_BYTES
 
 GameplayKind: TypeAlias = Literal[
@@ -132,17 +140,15 @@ def version():
 
 def abi_info():
     """Describe the wheel ABI and linked decoder."""
-    pending = () if _native.GAMEPLAY_AVAILABLE else ("gameplay",)
-    if not _native.VIEWER_AVAILABLE:
-        pending += ("vrfview", "gzip")
     return dict(
         binding_api=_native.BINDING_API,
         version=__version__,
         python_abi="cp311-abi3",
         gameplay_version=1,
+        timeline_versions=(1, 2),
         vrfview_version=1,
-        capabilities=("vrfview", "gzip", "gameplay", "inspect", "validate", "stream_gameplay"),
-        pending=pending,
+        capabilities=("vrfview", "gzip", "gameplay", "inspect", "validate", "stream_gameplay", "timeline"),
+        pending=(),
         supported_builds=supported_builds(),
         max_input_bytes=MAX_INPUT_BYTES,
     )
@@ -219,6 +225,22 @@ def gameplay(source, *, redact_identifiers=True, max_input_bytes=MAX_INPUT_BYTES
     """Return the finalized gameplay report as a dictionary."""
     text = gameplay_json(source, redact_identifiers=redact_identifiers, max_input_bytes=max_input_bytes)
     return _document(text)
+
+
+def timeline_json(source, *, categories="all", max_input_bytes=MAX_INPUT_BYTES):
+    """Read public main-stream timeline JSON for a preset or comma-separated names.
+
+    "all" selects the original 23 categories (v1). "everything" selects all
+    34 categories. Selecting any of the additional histories uses v2.
+    """
+    if type(categories) is not str or not categories.isascii():
+        raise VrfInputError("expected a string of timeline category names")
+    return _native.timeline_json(_input(source, max_input_bytes), max_input_bytes, categories)
+
+
+def timeline(source, *, categories="all", max_input_bytes=MAX_INPUT_BYTES):
+    """Return the selected timeline as a dictionary. See timeline_json for presets."""
+    return _document(timeline_json(source, categories=categories, max_input_bytes=max_input_bytes))
 
 
 def _event(ordinal, time_ms, kind, number, killer, victim, character, completed, phase):

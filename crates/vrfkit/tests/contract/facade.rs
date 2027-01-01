@@ -131,3 +131,23 @@ fn checkpoint_index_retries_the_same_ordinal_after_consumer_stop() {
     assert_eq!(summary.metadata.identity.checkpoint_index, 0);
     assert_eq!(summary.field_rows, 1);
 }
+
+#[test]
+fn seek_indexes_and_reads_are_available_from_the_facade() {
+    use vrfkit::seek::{CheckpointIndex, TimeInterval, index_checkpoints, read_interval};
+
+    let bytes = stream();
+    let index: CheckpointIndex = index_checkpoints(&bytes).unwrap();
+    assert_eq!(index.replay_data.len(), 1);
+    assert_eq!(index.checkpoints.len(), 1);
+    let interval = TimeInterval {
+        start_ms: 0,
+        end_ms: 1000,
+    };
+    let summary = read_interval(&bytes, interval, &mut |_: ReplayEvent<'_>| {
+        Ok::<_, std::convert::Infallible>(())
+    })
+    .unwrap();
+    assert_eq!(summary.chunks_decoded, 1);
+    assert_eq!(summary.checkpoint_used, None);
+}

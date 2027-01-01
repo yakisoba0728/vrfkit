@@ -4,6 +4,7 @@ use crate::error::{Failure, Result};
 use crate::report::{self, Inventory, Validation};
 use std::io::{self, Cursor, Write};
 use vrf_container::ChunkIter;
+use vrfkit::gameplay::timeline;
 use vrfkit::{
     Decoded, Fault, ReadError, ReadOptions, RecordSink, ReplayFile, ReplayReader, gameplay, vrfview,
 };
@@ -94,6 +95,23 @@ impl<'a> Replay<'a> {
         game.value
             .to_json(&game.summary)
             .map_err(|_| Failure::Decode)
+    }
+
+    pub fn timeline(self, mask: timeline::EventMask, max_length: usize) -> Result<String> {
+        let builder = timeline::Builder::new(mask);
+        let decoded =
+            self.project(builder.requirements(), builder)
+                .map_err(|error| match error {
+                    ReadError::Consumer(timeline::Error::Limit) => Failure::Limit,
+                    other => other.into(),
+                })?;
+        let text = decoded.value.to_json();
+        // The projection is ASCII. Its byte length is also the number of
+        // UTF-16 code units V8 must accept for this one string.
+        if text.len() > max_length {
+            return Err(Failure::Limit);
+        }
+        Ok(text)
     }
 
     pub fn view(self, options: vrfview::Options, gzip: bool) -> Result<Vec<u8>> {

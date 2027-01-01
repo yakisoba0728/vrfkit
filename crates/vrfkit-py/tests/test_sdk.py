@@ -19,17 +19,31 @@ def stream(source, **options):
 
 
 READ = (sdk.inspect, sdk.inspect_json, sdk.validate, stream, sdk.gameplay,
-        sdk.gameplay_json, sdk.to_vrfview_bytes)
+        sdk.gameplay_json, sdk.timeline_json, sdk.timeline, sdk.to_vrfview_bytes)
 
 
 class Wheel(unittest.TestCase):
+    def test_pep440_versions(self):
+        for cargo, expected in (
+            ("1.2.3-alpha.4", "1.2.3a4"),
+            ("1.2.3-beta.5", "1.2.3b5"),
+            ("1.2.3-rc.12", "1.2.3rc12"),
+            ("1.2.3", "1.2.3"),
+        ):
+            with self.subTest(cargo=cargo):
+                self.assertEqual(sdk._pep440_version(cargo), expected)
+
     def test_abi(self):
-        self.assertEqual(metadata.version("vrfkit-py"), sdk.version())
-        self.assertEqual(sdk.version(), "0.1.0a1")
+        installed = metadata.version("vrfkit-py")
+        self.assertEqual(sdk.__version__, installed)
+        self.assertEqual(sdk.version(), installed)
         info = sdk.abi_info()
+        self.assertEqual(info["version"], installed)
         self.assertEqual((info["binding_api"], info["python_abi"]), (1, "cp311-abi3"))
         self.assertEqual(info["max_input_bytes"], 256 << 20)
         self.assertEqual(info["pending"], ())
+        self.assertIn("timeline", info["capabilities"])
+        self.assertEqual(info["timeline_versions"], (1, 2))
         self.assertIn(BRANCH, info["supported_builds"])
         info.clear()
         self.assertEqual(sdk.abi_info()["gameplay_version"], 1)
@@ -88,6 +102,34 @@ class Reports(unittest.TestCase):
         self.assertEqual(json.loads(text), sdk.gameplay(raw))
         self.assertEqual(json.loads(text)["coverage"]["block_verdict"], "passed")
 
+    def test_timeline_presets_and_selection(self):
+        raw = preamble() + event() + data() + chunk(2)
+        legacy = sdk.timeline_json(raw)
+        self.assertEqual(legacy, sdk.timeline_json(raw, categories="all"))
+        self.assertEqual(json.loads(legacy), sdk.timeline(raw))
+        for selection, version, mask in (
+            ("all", 1, 0x7FFFFF),
+            ("everything", 2, 0x3FFFFFFFF),
+            ("gameplay,damage", 1, 3),
+            (" RANDOM_STATE, gameplay ", 2, (1 << 33) | 1),
+        ):
+            text = sdk.timeline_json(raw, categories=selection)
+            self.assertTrue(text.isascii() and text.endswith("}\n"))
+            self.assertNotIn(PRIVATE, text)
+            report = sdk.timeline(raw, categories=selection)
+            self.assertEqual(json.loads(text), report)
+            self.assertEqual(report["schema_version"], version)
+            self.assertEqual(report["enabled_mask"], mask)
+            self.assertEqual(len(report["counts"]), mask.bit_count())
+            self.assertEqual(report["counts"]["gameplay"], 1)
+            self.assertEqual(report["events"][0]["time_ms"], 1000)
+            self.assertEqual(report["events"][0]["category"], "gameplay")
+            with tempfile.TemporaryDirectory() as root:
+                path = Path(root) / PRIVATE
+                path.write_bytes(raw)
+                self.assertEqual(sdk.timeline_json(path, categories=selection), text)
+                self.assertEqual(sdk.timeline(path, categories=selection), report)
+
     def test_viewer_requires_evidence(self):
         for hz in (0, 12, 1000):
             for gzip in (False, True):
@@ -124,7 +166,7 @@ class Reports(unittest.TestCase):
         self.assertIsNone(sdk.inspect(raw)["header"]["replay_version"]["branch"])
         self.assertEqual(sdk.inspect(raw, redact_identifiers=False)["header"]["replay_version"]["branch"],
                          PRIVATE)
-        for read in (sdk.validate, stream, sdk.gameplay_json, sdk.to_vrfview_bytes):
+        for read in (sdk.validate, stream, sdk.gameplay_json, sdk.timeline_json, sdk.timeline, sdk.to_vrfview_bytes):
             with self.assertRaises(sdk.VrfUnsupportedVersionError):
                 read(raw)
 
@@ -157,7 +199,8 @@ class Reports(unittest.TestCase):
             path.write_bytes(raw)
             interleaved = bytearray(len(raw) * 2)
             interleaved[::2] = raw
-            for read in (sdk.inspect_json, sdk.inspect, sdk.validate, stream, sdk.gameplay_json):
+            for read in (sdk.inspect_json, sdk.inspect, sdk.validate, stream,
+                         sdk.gameplay_json, sdk.timeline_json, sdk.timeline):
                 expected = read(raw)
                 for source in [path, str(path), FileName(), memoryview(interleaved)[::2],
                                bytearray(raw), memoryview(raw[::-1])[::-1]]:
@@ -242,9 +285,20 @@ class Failure(unittest.TestCase):
         body = bytes.fromhex("0c 0a 00 00 07 88 00 05") + bytes(5)
         archive = words(64, len(body)) + body
         raw = preamble(compressed=True) + chunk(1, words(0, 1000, len(archive), 64) + archive)
-        for call in (sdk.validate, stream, sdk.gameplay_json, sdk.to_vrfview_bytes):
+        for call in (sdk.validate, stream, sdk.gameplay_json, sdk.timeline_json, sdk.timeline, sdk.to_vrfview_bytes):
             with self.assertRaisesRegex(sdk.VrfContainerError, "^invalid replay container$"):
                 call(raw)
+
+    def test_timeline_rejects_invalid_selections_and_failed_projections(self):
+        raw = preamble() + event() + event("roundStarted", 1000, 1)
+        for call in (sdk.timeline_json, sdk.timeline):
+            for invalid in (True, None, b"all", ["gameplay"], "", PRIVATE, "\ud800",
+                            "gameplay,", "gameplay,GAMEPLAY", "all,melee", "everything,all"):
+                self.check(sdk.VrfInputError, call, raw, categories=invalid)
+            with self.assertRaises(TypeError):
+                call(raw, "all")
+            self.check(sdk.VrfDecodeError, call, raw, categories="regions")
+        self.assertEqual(sdk.timeline(raw, categories="gameplay")["counts"], {"gameplay": 2})
 
     def test_options(self):
         for invalid in (True, -1, 1001, 1.5, "12", None):

@@ -16,7 +16,7 @@ PYTHON = ("3.11", "3.12", "3.13", "3.14")
 SINGLE = frozenset({
     "hygiene", "docs", "features", "clippy", "rustdoc", "doctests", "synth-suite",
     "resilience-tests", "wasm-browser", "vendor-oozextract", "public-linux",
-    "windows-package", "windows-smoke",
+    "windows-package", "windows-smoke", "go-cgo", "dotnet",
 })
 
 
@@ -29,6 +29,7 @@ MATRICES = {
     "rust-core": _rows(os=OS, rust=RUST),
     "rust-default": _rows(os=OS),
     "ffi-c-abi": _rows(os=OS),
+    "node-addon": _rows(os=OS),
     "python-sdk": _rows(os=OS),
     "python-bridge": _rows(os=OS, python=PYTHON),
     "bridge": _rows(os=OS),

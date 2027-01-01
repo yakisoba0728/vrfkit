@@ -402,8 +402,7 @@ fn wait_on_character_is_not_the_speaker() {
     );
 }
 
-#[test]
-fn announcer_requires_the_game_state_component() {
+fn announcer_replay(outer: u32, suffix: &str) -> Vec<u8> {
     let class =
         "/Game/Audio/VOComponent/CharacterVOComponents/AnnouncerVOComponent.AnnouncerVOComponent_C";
     let params = "/Game/Audio/VOComponent/BaseVOComponent.BaseVOComponent_C:TriggerVOLineToAll";
@@ -432,33 +431,62 @@ fn announcer_requires_the_game_state_component() {
         (14, uint(47, 32)),
     ]);
     let block = actor.block(Target::Stable(68), false, &calls(3, &[(1, args)]));
+    let name = format!("Play_VO_Announcer_{suffix}");
+    let schema = Snapshot {
+        guids: vec![
+            Guid::new(5, 0, "/Game/GameModes/Bomb/BombGameState"),
+            Guid::new(7, 5, "Default__BombGameState_C"),
+            Guid::new(68, outer, "DefenderAnnouncer"),
+            Guid::new(301, 303, &name),
+            Guid::new(303, 0, format!("/Game/WwiseAudio/Events/VO/Test/{name}")),
+        ],
+        groups: vec![
+            Group::cache(1, class, 3).field(1, "TriggerVOLineToAll", 1677810941),
+            group,
+        ],
+    };
+    let mut frame = Frame::new(1.);
+    frame.schema(&schema).bunch(actor.open(spawn(7), &block));
+    replay(frame)
+}
+
+#[test]
+fn announcer_requires_the_game_state_component() {
     let read = |outer| {
-        let schema = Snapshot {
-            guids: vec![
-                Guid::new(5, 0, "/Game/GameModes/Bomb/BombGameState"),
-                Guid::new(7, 5, "Default__BombGameState_C"),
-                Guid::new(68, outer, "DefenderAnnouncer"),
-                Guid::new(301, 303, "Play_VO_Announcer_Test"),
-                Guid::new(
-                    303,
-                    0,
-                    "/Game/WwiseAudio/Events/VO/Test/Play_VO_Announcer_Test",
-                ),
-            ],
-            groups: vec![
-                Group::cache(1, class, 3).field(1, "TriggerVOLineToAll", 1677810941),
-                group.clone(),
-            ],
-        };
-        let mut frame = Frame::new(1.);
-        frame.schema(&schema).bunch(actor.open(spawn(7), &block));
-        read_voice_cosmetics(&replay(frame)).unwrap().voice_lines
+        read_voice_cosmetics(&announcer_replay(outer, "Test"))
+            .unwrap()
+            .voice_lines
     };
     let lines = read(66);
     assert_eq!(lines.len(), 1);
     assert_eq!(lines[0].audience, Audience::DefenderAnnouncer);
     assert_eq!(lines[0].vo_label.as_deref(), Some("Play_VO_Announcer_Test"));
     assert!(read(88).is_empty());
+}
+
+#[test]
+fn matching_packages_cannot_authorize_unbounded_announcer_suffixes() {
+    for suffix in ["Abc", &"A".repeat(32)] {
+        let report = read_voice_cosmetics(&announcer_replay(66, suffix)).unwrap();
+        assert_eq!(
+            report.voice_lines[0].vo_label,
+            Some(format!("Play_VO_Announcer_{suffix}"))
+        );
+    }
+    for suffix in [
+        "",
+        "Ab",
+        "lowercase",
+        "Test_Extra",
+        "Test123",
+        &"A".repeat(33),
+    ] {
+        let report = read_voice_cosmetics(&announcer_replay(66, suffix)).unwrap();
+        assert_eq!(report.voice_lines.len(), 1);
+        assert_eq!(report.voice_lines[0].event_guid, 301);
+        assert_eq!(report.voice_lines[0].vo_label, None);
+        assert!(!report.to_json().contains("Play_VO_Announcer_"));
+    }
 }
 
 #[test]

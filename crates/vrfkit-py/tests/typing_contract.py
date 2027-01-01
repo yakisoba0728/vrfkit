@@ -22,6 +22,8 @@ def read(path: Path, payload: bytes) -> None:
     assert_type(sdk.validate(bytearray(payload)), dict[str, Any])
     assert_type(sdk.gameplay(memoryview(payload)), dict[str, Any])
     assert_type(sdk.gameplay_json(path, redact_identifiers=True), str)
+    assert_type(sdk.timeline_json(path, categories="gameplay,damage"), str)
+    assert_type(sdk.timeline(payload, categories="everything"), dict[str, Any])
     assert_type(sdk.to_vrfview_bytes(path, sample_hz=0, gzip=True), bytes)
     counts = sdk.stream_gameplay(payload, consume, max_input_bytes=sdk.MAX_INPUT_BYTES)
     assert_type(counts, sdk.EventCounts)

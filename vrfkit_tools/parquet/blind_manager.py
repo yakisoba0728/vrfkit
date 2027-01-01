@@ -8,7 +8,7 @@ from operator import itemgetter
 from ..wire import (GROUP_COORDINATES, MAX_ELEMENTS, ExactBits, WireError, field_scope, same_array_source,
                     same_coordinates, valid_window)
 from . import continuous_effects as fx
-from .export_scan import RELEASE_PREFIX, SAMPLED_12_10_TO_13_00, SAMPLED_26
+from .export_scan import RELEASE_PREFIX, SAMPLED_26
 from .inventory_slots import reference
 from .movement_evidence import Position, snapshot_evidence
 from .parameters import scalar, small

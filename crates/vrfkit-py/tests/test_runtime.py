@@ -30,6 +30,7 @@ sys.addaudithook(reject)
 assert sdk.validate(raw)["passed"]
 assert sdk.inspect(raw)["chunks"]["event"] == 1
 assert sdk.stream_gameplay(raw, lambda event: None).emitted == 1
+assert sdk.timeline(raw, categories="gameplay,random_state")["counts"]["gameplay"] == 1
 """)
 
     def test_interrupt_stops_delivery(self):

@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+#[path = "timeline/extended.rs"]
+mod extended;
+
 use super::{phase_packet, support};
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 use vrf_engine::{
@@ -11,7 +14,8 @@ use vrf_game::{
     classes::Agent,
     gadgets,
     timeline::{
-        Builder, Category, EventMask, NO_PACKET, Payload, Tag, read_timeline, read_timeline_reader,
+        Builder, Category, Error, EventMask, NO_PACKET, Payload, Tag, read_timeline,
+        read_timeline_partial, read_timeline_partial_reader, read_timeline_reader,
     },
 };
 use vrf_records::MovementRecord;
@@ -52,6 +56,14 @@ fn mixed() -> Vec<u8> {
 }
 
 #[test]
+fn legacy_all_is_byte_stable() {
+    // Synthetic mixed replay, captured before adding the opt-in histories.
+    assert_eq!(EventMask::ALL.bits(), 0x7f_ffff);
+    let report = read_timeline(&mixed(), EventMask::ALL).unwrap();
+    assert_eq!(report.to_json(), include_str!("timeline/legacy.json"));
+}
+
+#[test]
 fn masks_compose_routes_without_activating_hidden_outputs() {
     let options = |mask| Builder::new(mask).requirements();
     let empty = options(EventMask::NONE);
@@ -79,8 +91,12 @@ fn masks_compose_routes_without_activating_hidden_outputs() {
         union |= bit;
         routes = routes.union(options(bit).routes());
     }
-    assert_eq!(routes, all.routes());
-    assert_eq!(union, EventMask::ALL);
+    let everything = options(EventMask::EVERYTHING);
+    assert_eq!(everything.checkpoints(), CheckpointMode::Skip);
+    assert!(everything.routes().contains(Route::MeleeImpact));
+    assert!(everything.routes().contains(Route::AbilityTunings));
+    assert_eq!(routes, everything.routes());
+    assert_eq!(union, EventMask::EVERYTHING);
     assert_eq!(EventMask::checked(union.bits()), Some(union));
     assert_eq!(EventMask::checked(1 << 63), None);
     assert_eq!(
@@ -127,7 +143,10 @@ fn native_disorder_equal_times_and_repetitions_use_actual_coordinates() {
 #[test]
 fn every_singleton_and_pair_preserve_rows_and_keys() {
     let bytes = mixed();
-    let all = read_timeline(&bytes, EventMask::ALL).unwrap();
+    let all = read_timeline(&bytes, EventMask::EVERYTHING).unwrap();
+    let partial = read_timeline_partial(&bytes, EventMask::EVERYTHING).unwrap();
+    assert!(partial.refusals.is_empty());
+    assert_eq!(partial.timeline, all);
     assert_eq!(all.counts.len(), Category::ALL.len());
     assert_eq!(
         all.counts[&Category::Gadgets],
@@ -173,6 +192,173 @@ fn every_singleton_and_pair_preserve_rows_and_keys() {
             }
         }
     }
+}
+
+#[test]
+fn repeated_round_starts_refuse_only_the_dependent_categories_in_one_pass() {
+    let mut input = Replay::new(Build::V1311);
+    input
+        .event(&EventKind::RoundStarted(0).at(100))
+        .event(&EventKind::RoundStarted(0).at(900))
+        .event(&EventKind::RoundStarted(1).at(1000));
+    let bytes = input.finish();
+    let mask = EventMask::ALL;
+    let strict = |result| {
+        assert!(matches!(
+            result,
+            Err(ReadError::Consumer(Error::Projection {
+                category: Category::Pings,
+                ..
+            }))
+        ))
+    };
+    strict(read_timeline(&bytes, mask));
+    strict(read_timeline_reader(Cursor::new(&bytes), mask));
+    let partial = read_timeline_partial(&bytes, mask).unwrap();
+    let refused: Vec<_> = partial.refusals.iter().map(|r| r.category).collect();
+    assert_eq!(
+        refused,
+        [
+            Category::Pings,
+            Category::Zoom,
+            Category::Statuses,
+            Category::Spotting,
+            Category::AgentMechanics,
+        ]
+    );
+    assert!(partial.refusals[0].source.is::<vrf_game::pings::Error>());
+    let mut enabled = mask;
+    for category in refused {
+        enabled = enabled - category.mask();
+        assert!(!partial.timeline.counts.contains_key(&category));
+    }
+    assert_eq!(partial.timeline.counts[&Category::MatchFlow], 0);
+    assert_eq!(partial.timeline.counts[&Category::Gameplay], 3);
+    assert_eq!(partial.timeline, read_timeline(&bytes, enabled).unwrap());
+    let none = read_timeline_partial(&bytes, mask - enabled).unwrap();
+    assert_eq!(none.refusals.len(), partial.refusals.len());
+    assert_eq!(
+        none.timeline,
+        read_timeline(&bytes, EventMask::NONE).unwrap()
+    );
+
+    let check = |other: vrf_game::timeline::PartialTimelineReport| {
+        assert_eq!(other.timeline, partial.timeline);
+        assert!(
+            other
+                .refusals
+                .iter()
+                .map(|r| r.category)
+                .eq(partial.refusals.iter().map(|r| r.category))
+        );
+    };
+    let mut source = CountFront {
+        inner: Cursor::new(&bytes),
+        starts: 0,
+    };
+    check(read_timeline_partial_reader(&mut source, mask).unwrap());
+    assert_eq!(source.starts, 1);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let dir = vrf_testkit::TestDir::temp();
+        let path = dir.join("rounds");
+        std::fs::write(&path, &bytes).unwrap();
+        strict(vrf_game::timeline::read_timeline_path(&path, mask));
+        check(vrf_game::timeline::read_timeline_partial_path(&path, mask).unwrap());
+    }
+}
+
+#[test]
+fn a_skipped_round_number_preserves_deferred_agent_evidence() {
+    let mut bytes = mixed();
+    bytes.extend(EventKind::RoundStarted(2).at(1300).chunk());
+    let working = EventMask::GAMEPLAY | EventMask::AGENT_MECHANICS;
+    let report = read_timeline_partial(&bytes, working | EventMask::PINGS).unwrap();
+    assert_eq!(report.refusals.len(), 1);
+    assert_eq!(report.refusals[0].category, Category::Pings);
+    assert_eq!(report.timeline, read_timeline(&bytes, working).unwrap());
+    assert_eq!(report.timeline.counts[&Category::AgentMechanics], 2);
+    assert_eq!(report.timeline.counts[&Category::Gameplay], 2);
+}
+
+#[test]
+fn partial_read_discards_gameplay_prefix_and_keeps_siblings_of_failed_damage() {
+    // The bad native payload refuses gameplay immediately. Combat learns
+    // only at finish that its match evidence is unavailable.
+    let mut invalid = EventKind::SpikePlanted.at(500);
+    invalid.payload.clear();
+    let bomb = Actor::new(Build::V1311, 2, 8);
+    let schema = Snapshot {
+        guids: vec![
+            Guid::new(3, 0, "/Game/GameModes/Bomb/TimedBomb"),
+            Guid::new(5, 3, "Default__TimedBomb_C"),
+        ],
+        groups: vec![
+            Group::new(1, "/Game/GameModes/Bomb/TimedBomb.TimedBomb_C", 23).field(
+                17,
+                "BombHasBeenDefused",
+                3_575_627_530,
+            ),
+        ],
+    };
+    let frame = Frame::new(1.)
+        .schema(&schema)
+        .bunch(bomb.open(
+            Some(Spawn {
+                archetype: 5,
+                ..Default::default()
+            }),
+            &bomb.properties(&[(17, vec![true])]),
+        ))
+        .encode();
+    let mut input = Replay::new(Build::V1311);
+    input
+        .event(&EventKind::RoundStarted(0).at(100))
+        .event(&invalid)
+        .data(501, 1000, &frame)
+        .event(&EventKind::SpikeDefused.at(1000));
+    let bytes = input.finish();
+    let siblings = EventMask::SPIKE | EventMask::ECONOMY;
+    let mask = siblings | EventMask::DAMAGE;
+    assert!(matches!(
+        read_timeline(&bytes, mask),
+        Err(ReadError::Consumer(Error::Projection {
+            category: Category::Damage,
+            ..
+        }))
+    ));
+    let partial = read_timeline_partial(&bytes, mask | EventMask::GAMEPLAY).unwrap();
+    assert_eq!(
+        partial
+            .refusals
+            .iter()
+            .map(|r| r.category)
+            .collect::<Vec<_>>(),
+        [Category::Gameplay, Category::Damage]
+    );
+    assert_eq!(partial.timeline, read_timeline(&bytes, siblings).unwrap());
+    assert_eq!(partial.timeline.counts[&Category::Economy], 0);
+    assert_eq!(partial.timeline.counts[&Category::Spike], 1);
+    assert_eq!(partial.timeline.events[0].tag(), Tag::SpikeWrite);
+}
+
+#[test]
+fn common_clock_and_input_failures_are_fatal_even_after_a_category_refuses() {
+    let mut input = Replay::new(Build::V1311);
+    input
+        .event(&EventKind::RoundStarted(2).at(100))
+        .data(100, 200, &Frame::new(f32::NAN).encode());
+    let mut bytes = input.finish();
+    let mask = EventMask::PINGS | EventMask::MATCH_FLOW;
+    assert!(matches!(
+        read_timeline_partial(&bytes, mask),
+        Err(ReadError::Consumer(Error::Clock))
+    ));
+    bytes.extend_from_slice(&[1, 2, 3]);
+    assert!(matches!(
+        read_timeline_partial_reader(Cursor::new(bytes), mask),
+        Err(ReadError::Replay(_))
+    ));
 }
 
 #[test]

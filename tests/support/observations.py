@@ -1,6 +1,6 @@
 """Generated round arrays, voting receipts, inventory, and purchase evidence."""
 from .evidence import Window, actor, delta, export, field, packed, ref
-from .match import GAME, IDENTITY, PAWN, STATE, basic_export, declarations, observed, snapshot
+from .match import GAME, PAWN, STATE, basic_export, declarations, observed, snapshot
 
 TEAM = "/Script/ShooterGame.BombTeamComponent"
 INFO = "/Script/ShooterGame.OwnerExclusivePlayerInfo"

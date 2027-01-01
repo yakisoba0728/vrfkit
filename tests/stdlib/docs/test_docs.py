@@ -61,9 +61,38 @@ class Markup(unittest.TestCase):
         links = {url for _, url in index.links}
         self.assertTrue(all(url.startswith(docs._MAIN) for url in links))
         expected = {name for name in docs.INVENTORY if name.startswith("docs/")}
-        expected.update("docs/RUST_API.md#" + anchor for anchor in ("python-sdk", "browser-worker", "c-abi"))
+        expected.update("docs/BINDINGS.md#" + anchor for anchor in ("python-sdk", "browser-worker", "c-abi"))
         self.assertLessEqual({docs._MAIN + path for path in expected}, links)
         docs._links(docs.ROOT, {"llms.txt": index})
+
+    def test_rust_guide_preserves_published_anchors_for_extracted_sections(self):
+        rust = docs._parse((docs.ROOT / "docs/RUST_API.md").read_text(encoding="utf-8"))
+        for page, anchors in (
+            ("HISTORIES.md", ("opt-in-gameplay-histories", "world-doors")),
+            ("BINDINGS.md", ("python-sdk", "sdk-signatures", "dataframes", "browser-worker",
+                             "c-abi", "c-prototypes", "nodejs-go-and-net")),
+        ):
+            target = docs._parse((docs.ROOT / "docs" / page).read_text(encoding="utf-8"))
+            self.assertLessEqual(set(anchors), rust.headings)
+            self.assertLessEqual(set(anchors), target.headings)
+            self.assertLessEqual({page + "#" + slug for slug in anchors}, {link for _, link in rust.links})
+
+    def test_timeline_extension_preserves_original_bits_and_requires_all_new_entries(self):
+        original = '0 GAMEPLAY Gameplay "gameplay" {}\n'
+        extension = '1 REGIONS Regions "regions" {}\n'
+        complete = original + extension + "pub const EXTENDED_ALL: Self = Self(3);"
+        for source in (original, complete):
+            docs._timeline_registry(source, {"gameplay"}, {"regions"})
+        for changed in (
+            original + extension,
+            complete.replace(extension, ""),
+            complete.replace("1 REGIONS", "0 REGIONS"),
+            complete.replace("1 REGIONS", "2 REGIONS"),
+            complete.replace("1 REGIONS", "1 NEW"),
+            complete.replace("1 REGIONS", "0 REGIONS").replace("0 GAMEPLAY", "1 GAMEPLAY"),
+        ):
+            with self.subTest(registry=changed), self.assertRaisesRegex(docs.DocError, "timeline registry"):
+                docs._timeline_registry(changed, {"gameplay"}, {"regions"})
 
     def test_programming_language_delimiters(self):
         docs._balance("let msg = \"internal }\"; // )", "rust")
@@ -122,7 +151,14 @@ class Publication(Checkout):
         readme = docs._parse((self.root / "README.md").read_text(encoding="utf-8"))
         with patch("subprocess.run") as launch:
             launch.return_value.stdout = info
-            docs._compiled(self.root, {"README.md": readme})
+            guide = (self.root / "docs/HISTORIES.md").read_text(encoding="utf-8")
+            docs._compiled(self.root, {"README.md": readme}, history_guide=guide)
+            probe, = (call.kwargs["input"] for call in launch.call_args_list
+                      if b"fn readers(" in call.kwargs["input"])
+            self.assertEqual(probe.count(b"(bytes);"), 28)
+            self.assertEqual(probe.count(b"_path(path);"), 28)
+            self.assertIn(b"world::interactables::read(bytes);", probe)
+            self.assertIn(b"spotting::read_spotting_path(path);", probe)
             commands = {call.args[0][0]: call for call in launch.call_args_list}
             self.assertEqual(set(commands), {"cargo", "rustc", "cc", "c++", "node", "bash"})
             self.assertIn("--locked", commands["cargo"].args[0])
@@ -199,6 +235,57 @@ class Publication(Checkout):
             page = docs._parse(f"# Test\n[x]({link})")
             with self.subTest(link=link), self.assertRaises(docs.DocError):
                 docs._links(self.root, {"docs/test.md": page})
+
+    def test_checkout_readme_links_and_anchors_are_checked_without_publishing_them(self):
+        for name in ("bindings/go/README.md", "crates/vrfkit-ffi/README.md",
+                     "bindings/new/README.md", "crates/new/README.md"):
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            original = path.read_bytes() if path.exists() else b"# New binding\n"
+            for link in ("../../missing.md", "../../docs/USAGE.md#missing"):
+                path.write_bytes(original + f"\n[Guide]({link})\n".encode())
+                with self.subTest(name=name, link=link), self.assertRaisesRegex(docs.DocError, "broken or unsafe") as error:
+                    docs.check(self.root)
+                self.assertIn(name, str(error.exception))
+            path.write_bytes(original + b"\n[Guide](../../docs/USAGE.md#inspect)\n")
+        self.assertEqual(set(docs.check(self.root)), set(docs.INVENTORY))
+
+    def test_short_guides_cannot_drift_from_the_history_and_abi_inventories(self):
+        pages = {name: (self.root / name).read_text(encoding="utf-8") for name in docs.INVENTORY}
+        for name, original, changed in (
+            ("llms.txt", "28 opt-in gameplay history modules", "17 additional modules"),
+            ("llms.txt", "17 from those modules", "28 from those modules"),
+            ("llms.txt", "6 others", "5 others"),
+            ("llms.txt", "23 selectable categories", "34 selectable categories"),
+            ("llms.txt", "11 additional categories", "12 additional categories"),
+            ("llms.txt", "selects all 34", "selects all 23"),
+            ("llms.txt", "12 symbols", "8 symbols"),
+            ("CLAUDE.md", "12-export", "eight-export"),
+            ("CLAUDE.md", "8 base functions", "7 base functions"),
+            ("CLAUDE.md", "4 byte readers", "5 byte readers"),
+            ("docs/HISTORIES.md", "The 28 modules", "The 17 modules"),
+            ("docs/HISTORIES.md", "`EventMask::ALL` | 23", "`EventMask::ALL` | 34"),
+            ("docs/HISTORIES.md", "`EventMask::EXTENDED` | 11", "`EventMask::EXTENDED` | 23"),
+            ("docs/HISTORIES.md", "`EventMask::EXTENDED_ALL` | 34", "`EventMask::EXTENDED_ALL` | 11"),
+        ):
+            self.assertIn(original, pages[name])
+            stale = {**pages, name: pages[name].replace(original, changed)}
+            with self.subTest(name=name, text=changed), self.assertRaisesRegex(docs.DocError, "count drift"):
+                docs._contracts(self.root, stale, integrated=False)
+
+    def test_checkout_only_files_still_receive_the_repository_privacy_audit(self):
+        for name in ("AGENTS.md", "crates/vrfkit-wasm/WASM_CONTRACT.md", "bindings/go/README.md"):
+            path = self.root / name
+            original = path.read_bytes()
+            path.write_bytes(original + b"Ab0_" * 20 + b"\n")
+            with self.subTest(name=name), self.assertRaisesRegex(docs.DocError, "privacy issue"):
+                docs.check(self.root)
+            path.write_bytes(original)
+
+    def test_timeline_membership_is_checked_even_when_the_counts_do_not_change(self):
+        self.replace("crates/vrf-game/src/timeline/model.rs", '"footsteps"', '"regions"')
+        with self.assertRaisesRegex(docs.DocError, "timeline registry"):
+            docs.check(self.root)
 
     def test_no_sensitive_values_are_reported(self):
         home = self.root / "README.md"

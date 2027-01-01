@@ -7,22 +7,23 @@
 - [Quick starts](https://github.com/yakisoba0728/vrfkit/blob/main/README.md) cover the CLI, Rust, native Python, WebAssembly and C.
 - [Ecosystem](https://github.com/yakisoba0728/vrfkit/blob/main/README.md#ecosystem) links to `vrfview`, the offline 2D browser `.vrf` drag-and-drop viewer built on `@vrfkit/browser`.
 - [AI guide](https://github.com/yakisoba0728/vrfkit/blob/main/docs/AI_GUIDE.md) selects the right entry point and explains privacy and withheld evidence.
-- [Commands](https://github.com/yakisoba0728/vrfkit/blob/main/docs/USAGE.md) cover `vrfkit scan --json --redact`, validation, `vrfkit gameplay --json -- match.vrf`, vrfview JSON/gzip, Parquet export and `python -m vrfkit_tools`.
+- [Commands](https://github.com/yakisoba0728/vrfkit/blob/main/docs/USAGE.md) cover `vrfkit scan --json --redact`, `vrfkit validate --json`, `vrfkit gameplay --json -- match.vrf`, `vrfkit timeline --json --categories all`, vrfview JSON/gzip, Parquet export and `python -m vrfkit_tools`.
 - [Agent skill](https://github.com/yakisoba0728/vrfkit/blob/main/docs/AGENT_SKILL.md) explains the read-only `vrfkit_tools.mcp_server` stdio tools and their local input boundary.
 
 ## APIs
 
 - [Rust](https://github.com/yakisoba0728/vrfkit/blob/main/docs/RUST_API.md) exposes `vrfkit::gameplay::{read_path,stream_path,doors}`, `vrfview`, `ReplayReader`, `ReplayVisitor`, `RecordSink` and `CheckpointReader`.
 - [Skirmish](https://github.com/yakisoba0728/vrfkit/blob/main/docs/RUST_API.md#skirmish) uses the normal gameplay reader on global 13.11 with mode-specific round, roster, respawn and score evidence.
-- [Opt-in histories](https://github.com/yakisoba0728/vrfkit/blob/main/docs/RUST_API.md#opt-in-gameplay-histories) cover 17 additional modules and `vrfkit::gameplay::timeline::FullTimeline` with 23 selectable categories in one pass.
-- [Interval seeking](https://github.com/yakisoba0728/vrfkit/blob/main/docs/RUST_API.md#interval-seeking) uses `vrf_engine::seek` and inclusive replay times with local packet numbering.
+- [Independent readers](https://github.com/yakisoba0728/vrfkit/blob/main/docs/HISTORIES.md) cover 28 opt-in gameplay history modules. `vrfkit::gameplay::timeline::FullTimeline` combines selected observations in one main-stream pass. `EventMask::ALL` keeps 23 selectable categories (17 from those modules and 6 others). `EventMask::EXTENDED` selects 11 additional categories. `EventMask::EXTENDED_ALL` selects all 34.
+- [Interval seeking](https://github.com/yakisoba0728/vrfkit/blob/main/docs/RUST_API.md#interval-seeking) uses `vrfkit::seek` and inclusive replay times with local packet numbering.
 - [Native export](https://github.com/yakisoba0728/vrfkit/blob/main/docs/RUST_API.md#native-publication-and-cli-dispatch) uses `vrfkit::native::publish` for private Parquet tables and a manifest.
 - [Analytics export](https://github.com/yakisoba0728/vrfkit/blob/main/docs/RUST_API.md#analytics-export) uses `vrfkit::analytics_export` for eight flat CSV or Parquet tables and `ndjson-v10`.
-- [Native Python](https://github.com/yakisoba0728/vrfkit/blob/main/docs/RUST_API.md#python-sdk) exposes `vrfkit.supported_builds()`, `vrfkit.gameplay`, `vrfkit.stream_gameplay` and `vrfkit.to_vrfview_bytes`.
-- [DataFrames](https://github.com/yakisoba0728/vrfkit/blob/main/docs/RUST_API.md#dataframes) covers `vrfkit.dataframes`, tick and event selection, match tables and optional PyArrow, Polars, pandas and DuckDB.
-- [Dedicated worker](https://github.com/yakisoba0728/vrfkit/blob/main/docs/RUST_API.md#browser-worker) covers `@vrfkit/browser` ABI 1, redacted inspect, validate and gameplay reports and `convert_vrf_to_vrfview_json`. Limits include 256 MiB input, 48 MiB output and 131,072 viewer events.
+- [Binding guide](https://github.com/yakisoba0728/vrfkit/blob/main/docs/BINDINGS.md) compares gameplay and validation reports across runtimes.
+- [Native Python](https://github.com/yakisoba0728/vrfkit/blob/main/docs/BINDINGS.md#python-sdk) exposes `vrfkit.supported_builds()`, `vrfkit.gameplay`, `vrfkit.stream_gameplay` and `vrfkit.to_vrfview_bytes`.
+- [DataFrames](https://github.com/yakisoba0728/vrfkit/blob/main/docs/BINDINGS.md#dataframes) covers `vrfkit.dataframes`, tick and event selection, match tables and optional PyArrow, Polars, pandas and DuckDB.
+- [Dedicated worker](https://github.com/yakisoba0728/vrfkit/blob/main/docs/BINDINGS.md#browser-worker) covers `@vrfkit/browser` ABI 1, redacted inspect, validate and gameplay reports and `convert_vrf_to_vrfview_json`. Limits include 256 MiB input, 48 MiB output and 131,072 viewer events.
 - [Node.js](https://github.com/yakisoba0728/vrfkit/blob/main/crates/vrfkit-node/README.md) explains building `@vrfkit/node` for the target platform and using its file and byte APIs.
-- [C ABI](https://github.com/yakisoba0728/vrfkit/blob/main/docs/RUST_API.md#c-abi) covers all 12 symbols. Install `vrfkit.h` and `vrfkit_bytes.h` together and release each successful output with `vrfkit_buffer_free(out)` by value.
+- [C ABI](https://github.com/yakisoba0728/vrfkit/blob/main/docs/BINDINGS.md#c-abi) covers all 12 symbols. Install `vrfkit.h` and `vrfkit_bytes.h` together and release each successful output with `vrfkit_buffer_free(out)` by value.
 - [Go](https://github.com/yakisoba0728/vrfkit/blob/main/bindings/go/README.md) and [.NET](https://github.com/yakisoba0728/vrfkit/blob/main/bindings/csharp/README.md) use the native ABI 1 library with buffer support.
 - [Analytics](https://github.com/yakisoba0728/vrfkit/blob/main/docs/USAGE.md#analytics) covers `vrfkit_tools.analytics.tactics`, mechanics, sensitivity estimation, offline HTML reports, cards, comparisons, maps and sessions.
 

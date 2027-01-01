@@ -18,43 +18,45 @@
   player links for combat reports and kills. Handle overlapping flash
   replacements, paired blind updates and saturated smoke hits in the
   13.11 viewer.
-- Add 28 [opt-in gameplay histories](docs/RUST_API.md#opt-in-gameplay-histories)
-  for crosshairs, footsteps and jumps, vision effects, pings, zoom,
-  ability casts, world interactables, Spike actions, statuses, gadgets,
-  match flow (including explicit global 13.11 Skirmish recognition),
-  player mechanics, spotting, buy requests, loot, voice and cosmetics,
-  agent mechanics, callout regions, melee impacts and backstabs,
-  server/ping performance, runtime ability tuning and match modifiers,
-  checkpoint saved state, world clock and dilation, hold/corpse
-  interactions, physics/force modules, champion/ceremony recognition,
-  owner loadout/charge state, and random-seed diagnostics. Flash evidence
-  includes Breach exit hits following
+- Add 28 [opt-in gameplay histories](docs/HISTORIES.md#independent-readers),
+  including explicit global 13.11 Skirmish recognition in `match_flow`.
+  Flash evidence includes Breach exit hits following
   [upstream PR #29](https://github.com/michel-giehl/ValorantReplayParser/pull/29).
-- Collect any of 23 event categories in one main-stream read with
-  `gameplay::timeline::FullTimeline`. Keep physical-order callbacks
-  available through `gameplay::stream`.
+- Collect selected categories in one main-stream read with
+  [`gameplay::timeline::FullTimeline`](docs/HISTORIES.md#fulltimeline).
+  `EventMask::ALL` retains the original 23 categories. `EXTENDED` selects
+  the 11 additional categories and `EXTENDED_ALL` selects all 34.
+  Use partial reads to distinguish refused categories from zero counts.
+  Physical-order callbacks remain available through `gameplay::stream`.
+- Add [`vrfkit timeline`](docs/USAGE.md#timeline) for selected categories
+  and [`vrfkit validate --json`](docs/USAGE.md#validate) for framing
+  verdicts and counts. Keep the text validation report as the default.
 - Add [`vrfkit scan`](docs/USAGE.md#scan) for header-only directory
-  inventories and [`vrf_engine::seek`](docs/RUST_API.md#interval-seeking)
+  inventories and [`vrfkit::seek`](docs/RUST_API.md#interval-seeking)
   for checkpoint-backed, inclusive time windows.
 - Add [`vrfkit::analytics_export`](docs/RUST_API.md#analytics-export)
   with eight flat Parquet or CSV tables, streaming rows and `ndjson-v10`.
 
 ### Bindings and tools
 
-- Add inspection, validation and gameplay JSON to the [browser worker](docs/RUST_API.md#browser-worker).
+- Add inspection, validation and gameplay JSON to the [browser worker](docs/BINDINGS.md#browser-worker).
   Raise the input limit to 256 MiB, output to 48 MiB and viewer events
   to 131,072. Preserve exact regional names in the browser policy.
-- Extend [C ABI 1](docs/RUST_API.md#c-abi) to 12 symbols with four
+- Extend [C ABI 1](docs/BINDINGS.md#c-abi) to 12 symbols with four
   in-memory readers. Ship `vrfkit_bytes.h` beside `vrfkit.h`. Add
-  [Go, .NET and native Node.js bindings](docs/RUST_API.md#nodejs-go-and-net).
-- Add [`vrfkit.dataframes`](docs/RUST_API.md#dataframes) for tick,
+  [Go, .NET and native Node.js bindings](docs/BINDINGS.md#nodejs-go-and-net).
+- Add [`vrfkit.dataframes`](docs/BINDINGS.md#dataframes) for tick,
   event and match columns with optional PyArrow, Polars, pandas and
-  DuckDB integration. Support decoded inputs through `vrfkit_tools.dataframes`.
+  DuckDB integration. `vrfkit_tools.dataframes` supports decoded inputs,
+  explicit backend selection, bounded CLI reads and projection provenance.
 - Add [mechanics and tactical analysis](docs/USAGE.md#mechanics-and-cross-event-analysis),
   signed yaw sensitivity estimates and self-contained HTML reports.
   Seven cross-event analyses cover contact latency, crossfires, Spike
   baits, utility assists, round strategies, economy impact and map control.
+  Keep missing round numbers distinct from physical ordinals and exclude
+  events at the end of a round's time window.
 - Add a read-only MCP server over stdio and a [local agent skill](docs/AGENT_SKILL.md).
+  The validation tool accepts both text and JSON reports.
 
 ### Packaging and compatibility
 
@@ -84,7 +86,7 @@ separate [verification gates](CONTRIBUTING.md#ci-and-release-evidence).
   [upstream PR #28](https://github.com/michel-giehl/ValorantReplayParser/pull/28).
 - Add opt-in global 13.11 proximity-door observations on Bind, Breeze
   and Fracture plus the Ascent A Heaven window through
-  [`gameplay::doors`](docs/RUST_API.md#world-doors), following
+  [`gameplay::doors`](docs/HISTORIES.md#world-doors), following
   [upstream PR #27](https://github.com/michel-giehl/ValorantReplayParser/pull/27).
   Default CLI routes remain unchanged.
 - Add `GameplayEventSink` and `stream`/`stream_path` for ordered, owned,
@@ -100,7 +102,7 @@ separate [verification gates](CONTRIBUTING.md#ci-and-release-evidence).
 ### Applications and tools
 
 - Expose synchronous typed callbacks through
-  [`vrfkit.stream_gameplay`](docs/RUST_API.md#python-sdk) in the native ABI3
+  [`vrfkit.stream_gameplay`](docs/BINDINGS.md#python-sdk) in the native ABI3
   SDK. Keep the dedicated-worker browser ABI and eight-symbol C ABI at 1.
   Isolate pointer transfer in the standalone C library.
 - Consolidate Python analytics, extraction, conversion, review and

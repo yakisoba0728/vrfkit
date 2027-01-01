@@ -137,12 +137,11 @@ def _inspect(data):
     }
 
 
-def _validation(code, raw):
-    # A process failure can also exit 1. Require the oracle's own verdict.
-    text = raw.decode("utf-8")
+def _legacy_blocks(code, text):
+    """Extract total, scored and passed counts from the text oracle."""
     labels = ("PASS", "FAIL", "CANNOT VALIDATE")
     verdicts = re.findall(r"(?m)^[ \t]*VERDICT: (PASS|FAIL|CANNOT VALIDATE) - [^\n]+$", text)
-    if code not in range(3) or verdicts != [labels[code]]:
+    if verdicts != [labels[code]]:
         raise ValueError
     total, = re.findall(r"(?m)^[ \t]*Total content blocks: *([0-9]{1,20})$", text)
     rates = re.findall(r"(?m)^ *ORACLE PASS RATE: +[0-9.]+% +\(([0-9]{1,20}) / "
@@ -150,14 +149,45 @@ def _validation(code, raw):
     if code == 2:
         if rates or "No content blocks found - cannot validate." not in text:
             raise ValueError
-        passed = scored = 0
+        return int(total), 0, 0
+    rate, = rates
+    passed, scored = map(int, rate)
+    return int(total), scored, passed
+
+
+def _json_blocks(code, verdict, text):
+    report = strict_json_loads(text, max_depth=32)
+    if not isinstance(report, dict) or report.get("verdict") != verdict:
+        raise ValueError
+    version = report.get("schema_version", 1)
+    status = report.get("exit_code", code)
+    success = code == 0
+    if (type(version) is not int or version != 1 or not unsigned(status, 2) or status != code
+            or report.get("passed", success) is not success):
+        raise ValueError
+    # CLI JSON calls the score denominator total_blocks. The text report
+    # and the MCP result use the raw count, including deletions, as total.
+    scored = report.get("total_blocks")
+    return report.get("content_blocks", scored), scored, report.get("passed_blocks")
+
+
+def _validation(code, raw):
+    # A process failure can also exit 1. Require the oracle's own verdict.
+    if not unsigned(code, 2):
+        raise ValueError
+    verdict = ("passed", "failed", "no_content_blocks")[code]
+    text = raw.decode("utf-8")
+    if text.lstrip().startswith(("{", "[")):
+        total, scored, passed = _json_blocks(code, verdict, text)
     else:
-        rate, = rates
-        passed, scored = map(int, rate)
-        if not scored or passed > scored or (code == 0 and passed != scored):
-            raise ValueError
-    return {"verdict": ("passed", "failed", "no_content_blocks")[code],
-            "total_blocks": int(total), "scored_blocks": scored, "passed_blocks": passed}
+        total, scored, passed = _legacy_blocks(code, text.replace("\r\n", "\n"))
+    # Deletions count toward the total but have no stream to score. Other
+    # replay losses can fail validation even when every scored block passed.
+    if (not all(unsigned(n, (1 << 64) - 1) for n in (total, scored, passed))
+            or not passed <= scored <= total or (scored == 0) != (code == 2)
+            or code == 0 and passed != scored):
+        raise ValueError
+    return {"verdict": verdict, "total_blocks": total, "scored_blocks": scored, "passed_blocks": passed}
 
 
 def _economy(rewards, row, players):

@@ -3,8 +3,8 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from tests.support.abilities import (ABILITY, CHARGE, COOL, ELAPSED, GAME, REGISTRY, ability_export, cast,
-                                     item, observations, setup_fields, synthetic_token)
+from tests.support.abilities import (CHARGE, COOL, ELAPSED, GAME, ability_export, cast, item, observations,
+                                     setup_fields, synthetic_token)
 from tests.support.evidence import export, write
 from tests.support.isolated import invoke, read_stream, receipt
 from vrfkit_tools.extract import write_view

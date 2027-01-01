@@ -90,19 +90,44 @@ class CommandGuide(unittest.TestCase):
                         if args[:1] == ["vrfkit-tools"]:
                             self.assertNotIn(args[1], source_only, (page, block.line))
 
+    def test_version_bump_rebuilds_the_browser_contract_before_pinning_adapters(self):
+        release = docs._parse(read("docs/RELEASE.md"))
+        commands = [shlex.split(line) for block in release.blocks if block.language == "sh"
+                    for line in block.body.splitlines()]
+        tools = ["python3", "-B", "-S", "-m", "vrfkit_tools"]
+        sequence = [
+            [*tools, "notices", "generate"],
+            ["cargo", "+1.86.0", "run", "--locked", "-q", "-p", "vrf-decode", "--example",
+             "export_contract", "--", "--out", "vrfkit_tools/contracts/routes.v1.json"],
+            ["python3", "-B", "-S", "dev/ci/build.py", "contract"],
+            [*tools, "audit", "shims", "--write"],
+            [*tools, "audit", "shims", "--check"],
+        ]
+        self.assertEqual([cmd for cmd in commands if cmd in sequence], sequence)
+        packages = self.python.split("### Release packages\n")[1]
+        for phrase in ("local producer archives", "release create", "SHA256SUMS.txt",
+                       "RELEASE.md#verify-the-github-release"):
+            self.assertIn(phrase, packages)
+
     def test_native_sections_and_examples_follow_compiled_help_source(self):
         source = read("crates/vrfkit/src/cli/help.rs").split("SUBCOMMANDS:")[0]
         usage = re.sub(r"\n +(?=\[--)", " ", source)
         expected = {name: flags(body) for name, body in
                     re.findall(r"vrfkit (\w+)\s+(?:<file\.vrf>|\[DIR\])(.*)", usage)}
-        self.assertEqual(expected.keys(), docs._NATIVE)
         intro, *sections = re.split(r"(?m)^### (\w+)\n", self.native)
-        self.assertCountEqual(sections[::2], expected.keys())
+        self.assertCountEqual(sections[::2], docs._NATIVE)
+        documented = {name: flags(body) for name, body in zip(sections[::2], sections[1::2], strict=True)}
+        self.assertEqual(documented["timeline"], {"--categories", "--json", "--partial"})
+        self.assertEqual(documented["validate"], {"--diagnostics", "--json", "--redact-identifiers"})
+        # The guide covers both CLI generations. Use the command parser,
+        # independently of the help text, to select the applicable surface.
+        available = documented.copy()
+        if not re.search(r'(?m)^\s*"timeline"\s*=>', read("crates/vrfkit/src/cli/args.rs")):
+            del available["timeline"]
+            available["validate"] = documented["validate"] - {"--json"}
+        self.assertEqual(available, expected)
         common = flags(usage) - set.union(*expected.values())
         self.assertLessEqual(common, flags(intro))
-        for name, body in zip(sections[::2], sections[1::2], strict=True):
-            with self.subTest(command=name):
-                self.assertEqual(flags(body), expected[name])
 
         for page in docs.INVENTORY:
             for block in docs._parse(read(page)).blocks:
@@ -117,7 +142,7 @@ class CommandGuide(unittest.TestCase):
                             self.assertEqual(len(args), 2)
                             continue
                         options = args[2:args.index("--") if "--" in args else None]
-                        self.assertLessEqual(flags(" ".join(options)), expected[args[1]] | common)
+                        self.assertLessEqual(flags(" ".join(options)), documented[args[1]] | common)
 
 
 class EvidenceGuides(unittest.TestCase):
@@ -159,12 +184,13 @@ def exports(tree):
 class BindingReference(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.guide = read("docs/RUST_API.md")
+        cls.guide = read("docs/BINDINGS.md")
         cls.declarations = [b.body for b in docs._parse(cls.guide).blocks if b.language == "text"]
 
     def test_facade_features_match_the_manifest(self):
         features = tomllib.loads(read("crates/vrfkit/Cargo.toml"))["features"]
-        section = self.guide.split("## Install and select features\n")[1].split("## Read a match\n")[0]
+        rust = read("docs/RUST_API.md")
+        section = rust.split("## Install and select features\n")[1].split("## Read a match\n")[0]
         rows = re.findall(r"(?m)^\| `([\w-]+)`( \(default\))? \|", section)
         self.assertCountEqual([name for name, _ in rows], features.keys() - {"default"})
         self.assertCountEqual([name for name, default in rows if default], features["default"])

@@ -6,10 +6,46 @@ use super::CommandError;
 use crate::{
     Fault, ReadError,
     command::{at, safe},
-    gameplay,
+    gameplay::{self, timeline},
 };
 use std::io::{self, Write};
 use std::path::Path;
+
+#[inline(never)]
+pub(super) fn timeline(
+    file: &str,
+    mask: timeline::EventMask,
+    partial: bool,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<(), CommandError> {
+    let failed = |error| match error {
+        ReadError::Replay(fault) => CommandError::Replay(fault),
+        ReadError::Consumer(timeline::Error::Projection { .. }) => {
+            CommandError::Redacted("timeline category refused the replay (try --partial)")
+        }
+        ReadError::Consumer(timeline::Error::Limit) | ReadError::InputLimit { .. } => {
+            CommandError::Redacted("timeline limit exceeded")
+        }
+        _ => CommandError::Redacted("timeline evidence error"),
+    };
+    let report = if partial {
+        let report = timeline::read_timeline_partial_path(file, mask).map_err(failed)?;
+        for refusal in report.refusals {
+            let _ = writeln!(
+                err,
+                "timeline omitted unavailable category {}",
+                refusal.category.as_str()
+            );
+        }
+        report.timeline
+    } else {
+        timeline::read_timeline_path(file, mask).map_err(failed)?
+    };
+    out.write_all(report.to_json().as_bytes())?;
+    out.flush()?;
+    Ok(())
+}
 
 fn match_error(error: gameplay::MatchError, json: bool) -> CommandError {
     if json {

@@ -420,7 +420,7 @@ fn performance_keeps_raw_values_separate_and_counts_repeated_writes() {
     assert!(!json.contains("ping_ms"));
 }
 
-fn combined() -> Vec<u8> {
+pub(super) fn combined() -> Vec<u8> {
     let schema = schema();
     let mut first = start(&schema);
     arm(&mut first);

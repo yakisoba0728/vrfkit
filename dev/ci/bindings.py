@@ -40,16 +40,29 @@ def native_libs(output: str) -> list[str]:
 
 def ffi() -> None:
     from dev.ci.build import tree
-    from vrfkit_tools.ops.audit import SYMBOLS, check_headers
 
     crate = ROOT / "crates/vrfkit-ffi"
     tree("vrfkit-ffi", cwd=crate)
-    check_headers(crate / "include")
-    result = subprocess.run([*CARGO, "rustc", "--locked", "--color", "never", "--lib", "--", "--print=native-static-libs"],
-                            cwd=crate, capture_output=True, check=True)
-    libraries = native_libs((result.stdout + result.stderr).decode("utf-8"))
-    lib = _target(crate) / "debug"
-    msvc = os.name == "nt"
+    check_ffi(_target(crate) / "debug", crate / "include", build_ffi(crate))
+
+
+def build_ffi(crate: Path, *flags: str) -> list[str]:
+    """Build both libraries and retain rustc's platform-specific static linker flags."""
+    result = subprocess.run([*CARGO, "rustc", "--locked", "--color", "never", "--lib", *flags,
+                             "--", "--print=native-static-libs"], cwd=crate,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8")
+    print(result.stdout, end="")
+    result.check_returncode()
+    return native_libs(result.stdout)
+
+
+def check_ffi(lib: Path, include: Path, libraries: list[str]) -> None:
+    """Check the actual headers, exact shared exports and linked C and C++ consumers."""
+    from vrfkit_tools.ops.audit import SYMBOLS, check_headers
+
+    check_headers(include)
+    msvc = sys.platform == "win32"
+    mac = sys.platform == "darwin"
     dll: list[str | Path]
     listing: list[str | Path]
     if msvc:
@@ -58,14 +71,16 @@ def ffi() -> None:
         archive = lib / "vrfkit_ffi.lib"
         listing = ["dumpbin.exe", "/nologo", "/exports", shared]
     else:
-        shared = lib / "libvrfkit_ffi.so"
+        shared = lib / ("libvrfkit_ffi.dylib" if mac else "libvrfkit_ffi.so")
         dll = [shared, f"-Wl,-rpath,{lib}"]
         archive = lib / "libvrfkit_ffi.a"
-        listing = ["nm", "-D", "--defined-only", "-P", shared]
+        listing = ["nm", "-gUj", shared] if mac else ["nm", "-D", "--defined-only", "-P", shared]
     names = exports(subprocess.check_output(listing, text=True), msvc=msvc)
+    if mac:
+        names = [name.removeprefix("_") for name in names]
     if Counter(names) != Counter(SYMBOLS):
         raise ValueError(f"shared library must export exactly {len(SYMBOLS)} ABI 1 symbols")
-    source = crate / "tests/c_smoke.c"
+    source = ROOT / "crates/vrfkit-ffi/tests/c_smoke.c"
     for language, linkage in (("c", "shared"), ("c", "static"), ("cpp", "shared")):
         cmd: list[str | Path]
         binary = lib / (language + "_" + linkage + (".exe" if msvc else ""))
@@ -75,10 +90,10 @@ def ffi() -> None:
             standard = ["/std:c11"] if language == "c" else ["/std:c++17", "/EHsc"]
             # /WX alone lets cl ignore linker switches such as rustc's /defaultlib:msvcrt.
             cmd = ["cl.exe", "/nologo", "/options:strict", "/W4", "/WX", "/MD", *standard,
-                   "/I", crate / "include", f"{flag}{source}", "/Fe:" + str(binary), "/link", *linked]
+                   "/I", include, f"{flag}{source}", "/Fe:" + str(binary), "/link", *linked]
         else:
             standard = ["cc", "-std=c11"] if language == "c" else ["c++", "-std=c++17", "-x", "c++"]
-            cmd = [*standard, "-Wall", "-Wextra", "-Werror", "-I", crate / "include", source, "-x", "none",
+            cmd = [*standard, "-Wall", "-Wextra", "-Werror", "-I", include, source, "-x", "none",
                    *linked, "-o", binary]
         subprocess.run(cmd, cwd=lib, check=True)
         subprocess.run([binary], cwd=lib, timeout=60, check=True)

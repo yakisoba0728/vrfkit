@@ -733,7 +733,6 @@ dependencies = [
  "thiserror",
  "vrf-base",
  "vrf-container",
- "vrf-engine",
  "vrf-net",
  "vrf-records",
 ]

@@ -153,6 +153,45 @@ Review all changed dependency attributions in the
 bytes inside the built artifacts. Report actual pass, failure and skip
 counts with the toolchain and revision.
 
+### Native binding checks
+
+Use Node.js 24 and npm to reproduce the Ubuntu and Windows addon jobs.
+The Rust tests run without a Node host. Build the release addon before
+running the JavaScript suite so it loads the native library.
+
+```sh
+(
+  set -e
+  cd crates/vrfkit-node
+  cargo +1.86.0 clippy --locked --all-targets -- -D warnings
+  cargo +1.86.0 test --locked
+  npm run build
+  npm test
+  npm pack
+)
+```
+
+On Linux, use a C compiler, Go 1.20 or later and the .NET 8 SDK. Both
+wrappers load the same ABI 1 shared library with the four byte readers.
+From the checkout root, keep the Cargo target directory absolute.
+
+```sh
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target/ffi}"
+cargo +1.86.0 build --manifest-path crates/vrfkit-ffi/Cargo.toml --release --locked
+export LD_LIBRARY_PATH="$CARGO_TARGET_DIR/release${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export CGO_ENABLED=1
+export CGO_LDFLAGS="-L$CARGO_TARGET_DIR/release"
+(cd bindings/go && go test -count=1 ./...)
+(cd bindings/csharp && dotnet test Vrfkit.Net.Tests -c Release)
+```
+
+See the [Go](https://github.com/yakisoba0728/vrfkit/blob/main/bindings/go/README.md)
+and [.NET](https://github.com/yakisoba0728/vrfkit/blob/main/bindings/csharp/README.md)
+guides for Windows library paths. In the Python SDK job, test the minimal
+wheel first. The Linux job then installs the pinned conversion packages,
+requires zero skipped tests and runs `mypy --strict` on
+`crates/vrfkit-py/tests/typing_contract.py` outside the checkout.
+
 ### Bridge installation
 
 Use a clean checkout and an active Python 3.12 virtual environment. The

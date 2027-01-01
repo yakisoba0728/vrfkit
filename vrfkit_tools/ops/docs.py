@@ -21,11 +21,18 @@ from . import audit, notices
 ROOT = Path(__file__).resolve().parents[2]
 INVENTORY = (
     "README.md", "CLAUDE.md", "CONTRIBUTING.md", "CHANGELOG.md", "NOTICE.md", "llms.txt",
-    "docs/USAGE.md", "docs/RUST_API.md", "docs/REVIEW_V1.md", "docs/PATCH_ONBOARDING.md",
+    "docs/USAGE.md", "docs/RUST_API.md", "docs/HISTORIES.md", "docs/BINDINGS.md",
+    "docs/REVIEW_V1.md", "docs/PATCH_ONBOARDING.md",
     "docs/AI_GUIDE.md", "docs/AGENT_SKILL.md", "docs/RELEASE.md", "dev/licenses/README.md",
 )
+# These pages link to checkout-only headers, test inputs and build instructions.
+# Check their links without shipping the files or treating snippets as manual examples.
+_CHECKOUT_LINKS = (
+    "AGENTS.md", "bindings/*/README.md", "crates/*/README.md",
+    "crates/vrfkit-wasm/WASM_CONTRACT.md", "crates/vrf-synth-suite/SUITE.md",
+)
 _MAIN = "https://github.com/yakisoba0728/vrfkit/blob/main/"
-_NATIVE = {"scan", "inspect", "validate", "diag", "gameplay", "vrfview", "export"}
+_NATIVE = {"scan", "inspect", "validate", "diag", "gameplay", "timeline", "vrfview", "export"}
 _PYTHON = {
     "aggregate", "tactical", "card", "export-formats", "diff", "map", "session",
     "extract", "match-report", "jsonl", "valplay", "export-replays", "review",
@@ -44,6 +51,9 @@ _SHIMS = frozenset(
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})\s*([\w+-]*)\s*$")
 _INLINE = re.compile(r"(`+)(.+?)\1")
 _HEADING = re.compile(r"^ {0,3}#{1,6}\s+(.+?)\s*$")
+_HISTORY_ROW = re.compile(
+    r"(?m)^\| `([a-z_]+(?:::[a-z_]+)*)` \| `(read(?:_[a-z_]+)?)` \| `(ALL|EXTENDED)` \|"
+)
 _LINK = re.compile(r"""\]\(\s*(?:<([^>]+)>|((?:[^\s()]|\([^()\s]*\))+))(?:\s+["'][^"']*["'])?\s*\)""")
 _REFERENCE = re.compile(r"^ {0,3}\[([^\]]+)\]:\s*(?:<([^>]+)>|(\S+))")
 _PRIVATE = re.compile(
@@ -242,7 +252,7 @@ def _examples(documents: dict[str, Document], *, integrated: bool) -> None:
              "incorrect C result or ownership example")
 
 
-def _compiled(root: Path, documents: dict[str, Document]) -> None:
+def _compiled(root: Path, documents: dict[str, Document], *, history_guide: str = "") -> None:
     """Type-check against locked Rust metadata and the shipping C header. Never run examples."""
     def run(command: list[str], label: str, code: str = "") -> bytes:
         try:
@@ -262,6 +272,23 @@ def _compiled(root: Path, documents: dict[str, Document]) -> None:
             metadata.extend(Path(p) for p in event["filenames"] if p.endswith(".rmeta"))
     _require(len(metadata) == 1 and metadata[0].is_file(), "missing facade metadata")
     library = metadata[0]
+
+    def rust(code: str, label: str) -> None:
+        with TemporaryDirectory() as folder:
+            run(["rustc", "+1.86.0", "--edition=2024", "--crate-type=lib", "--emit=metadata",
+                 "--extern", f"vrfkit={library}", "-L", f"dependency={library.parent}",
+                 "-o", str(Path(folder) / "example.rmeta"), "-"], label,
+                "#![forbid(unsafe_code)]\n" + code)
+
+    if history_guide:
+        # The reader table documents two call forms per module without
+        # repeating all the signatures in fenced examples.
+        calls = ["fn readers(bytes: &[u8], path: &str) {"]
+        for module, reader, _ in _HISTORY_ROW.findall(history_guide):
+            prefix = f"vrfkit::gameplay::{module}::{reader}"
+            calls.extend((f"let _ = {prefix}(bytes);", f"let _ = {prefix}_path(path);"))
+        rust("\n".join([*calls, "}"]), "docs/HISTORIES.md reader table")
+
     for name, document in documents.items():
         for block in document.blocks:
             label = f"{name} line {block.line}"
@@ -271,11 +298,7 @@ def _compiled(root: Path, documents: dict[str, Document]) -> None:
                     code = ("use vrfkit::gameplay::GameplayEvent;\n"
                             "fn run() -> Result<(), vrfkit::ReadError<()>> {\n"
                             + code + "\nOk(())\n}\n")
-                with TemporaryDirectory() as folder:
-                    run(["rustc", "+1.86.0", "--edition=2024", "--crate-type=lib", "--emit=metadata",
-                         "--extern", f"vrfkit={library}", "-L", f"dependency={library.parent}",
-                         "-o", str(Path(folder) / "example.rmeta"), "-"], label,
-                        "#![forbid(unsafe_code)]\n" + code)
+                rust(code, label)
             elif block.language in ("c", "cpp"):
                 if name == "README.md":
                     code = ('#include <stdio.h>\n#include "vrfkit.h"\n'
@@ -317,6 +340,66 @@ def _sdk_api(source: bytes) -> None:
                  f"SDK {name} signature or default drift")
 
 
+def _timeline_registry(source: str, base: set[str], extended: set[str]) -> None:
+    entries = re.findall(r'(?m)^\s*(\d+)\s+([A-Z_]+)\s+\w+\s+"(\w+)"\s*\{', source)
+    # Earlier registries expose the additional histories only through
+    # independent readers. Once extended masks exist, require every bit.
+    expected = base | extended if "EXTENDED_ALL" in source else base
+    _require(len(entries) == len(expected)
+             and {int(bit) for bit, _, _ in entries} == set(range(len(expected)))
+             and {name for _, flag, name in entries if flag == name.upper()} == expected
+             and {name for bit, _, name in entries if int(bit) < len(base)} == base,
+             "timeline registry differs from history table")
+
+
+def _histories(root: Path, guide: str, index: str, *, integrated: bool) -> None:
+    """Check reader membership, the original mask and the optional extension as distinct sets."""
+    rows = _HISTORY_ROW.findall(guide)
+    original = {name.rsplit("::", 1)[-1] for name, _, mask in rows if mask == "ALL"}
+    extended = {name for name, _, mask in rows if mask == "EXTENDED"}
+    histories = original | extended
+    # These categories are separate from the independent readers in the table.
+    other = {"gameplay", "damage", "firing", "spike", "economy", "doors"}
+    _require(original and extended and len(rows) == len(histories) and other.isdisjoint(histories),
+             "invalid gameplay history table")
+    base = original | other
+    masks = {"ALL": len(base), "EXTENDED": len(extended), "EXTENDED_ALL": len(base | extended)}
+    _require(f"The {len(histories)} modules" in " ".join(guide.split()) and all(
+        f"| `EventMask::{mask}` | {count} |" in guide for mask, count in masks.items()
+    ), "docs/HISTORIES.md history count drift")
+    _require(re.search(rf"\b{len(histories)} opt-in gameplay history modules\b", index)
+             and re.search(rf"\b{len(original)} from those modules and {len(other)} others\b", index)
+             and f"`EventMask::ALL` keeps {len(base)} selectable categories" in index
+             and f"`EventMask::EXTENDED` selects {len(extended)} additional categories" in index
+             and f"`EventMask::EXTENDED_ALL` selects all {masks['EXTENDED_ALL']}." in index,
+             "llms.txt history count drift")
+
+    game = root / "crates/vrf-game/src"
+    registry = game / "timeline/model.rs"
+    if integrated or registry.is_file():
+        _timeline_registry(registry.read_text(encoding="ascii"), base, extended)
+    library = game / "lib.rs"
+    if integrated or library.is_file():
+        source = library.read_text(encoding="ascii")
+        modules = set(re.findall(r"(?m)^pub mod (\w+);", source))
+        for group in re.findall(r"(?m)^pub use \w+::\{([^{}]+)\};", source):
+            modules.update(name.strip() for name in group.split(","))
+        _require(all(name.partition("::")[0] in modules for name, _, _ in rows),
+                 "missing public history module")
+
+
+def _api_counts(root: Path, pages: dict[str, str], *, integrated: bool) -> None:
+    """Cross-check the short guides against the history table, event registry and C inventory."""
+    index = " ".join(pages["llms.txt"].split())
+    _histories(root, pages["docs/HISTORIES.md"], index, integrated=integrated)
+    total = len(audit.SYMBOLS)
+    readers = sum(name.endswith("_bytes") for name in audit.SYMBOLS)
+    _require(re.search(rf"\b{total} symbols\b", index), "llms.txt ABI count drift")
+    boundary = f"{total}-export C ABI 1 boundary ({total - readers} base functions and {readers} byte readers)"
+    _require(re.search(r"\b" + re.escape(boundary), " ".join(pages["CLAUDE.md"].split())),
+             "CLAUDE.md ABI count drift")
+
+
 def _contracts(root: Path, pages: dict[str, str], *, integrated: bool) -> None:
     from ..core.builds import SAMPLED_29, SHARED_BRANCHES
     from ..review import FAMILIES, SPATIAL
@@ -348,6 +431,7 @@ def _contracts(root: Path, pages: dict[str, str], *, integrated: bool) -> None:
         _require(list(catalog.snapshot["browser_policy"]["builds"]) == builds + sorted(SHARED_BRANCHES),
                  "browser policy differs from supported branches")
 
+    _api_counts(root, pages, integrated=integrated)
     include = root / "crates/vrfkit-ffi/include"
     if integrated or include.is_dir():
         audit.check_headers(include)
@@ -357,17 +441,20 @@ def _contracts(root: Path, pages: dict[str, str], *, integrated: bool) -> None:
 
 
 def check(root: Path = ROOT, *, integrated: bool = False) -> dict[str, str]:
-    """Return the exact checked pages. Reject source links and redact failure diagnostics."""
+    """Return the portable pages after checking manual and checkout links."""
     root = root.resolve()
     pages, documents = {}, {}
-    for name in INVENTORY:
+    local = {path.relative_to(root).as_posix() for pattern in _CHECKOUT_LINKS for path in root.glob(pattern)}
+    for name in (*INVENTORY, *sorted(local)):
         path = root / name
         _require(path.resolve() == path and path.is_file(), f"missing or redirected {name}")
         _require(path.stat().st_size <= 4 << 20, f"oversized {name}")
         data = path.read_bytes()
         _require(data.endswith(b"\n") and b"\r" not in data, f"{name} requires LF")
         text = data.decode()
-        _require(not audit.scan_file(name, data) and not _PRIVATE.search(text), f"privacy issue in {name}")
+        # Internal policy gets the repository audit, including its reviewed exceptions.
+        public_issue = name != "AGENTS.md" and _PRIVATE.search(text)
+        _require(not audit.scan_file(name, data) and not public_issue, f"privacy issue in {name}")
         if name == "README.md":
             _require("<!--" not in text and "https://github.com/yakisoba0728/vrfkit" in text
                      and "## Optional note for AI coding assistants" in text, "missing visible README note")
@@ -375,13 +462,15 @@ def check(root: Path = ROOT, *, integrated: bool = False) -> dict[str, str]:
             documents[name] = _parse(text)
         except DocError as error:
             raise DocError(f"{name} has an {error}") from None
-        pages[name] = text
+        if name in INVENTORY:
+            pages[name] = text
     _links(root, documents)
-    _examples(documents, integrated=integrated)
+    manual = {name: documents[name] for name in pages}
+    _examples(manual, integrated=integrated)
     _contracts(root, pages, integrated=integrated)
     notices.check(root)
     if integrated:
-        _compiled(root, documents)
+        _compiled(root, manual, history_guide=pages["docs/HISTORIES.md"])
     return pages
 
 

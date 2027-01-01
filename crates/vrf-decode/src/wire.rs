@@ -7,17 +7,19 @@
 use vrf_records::{ActorRecord, FieldRecord, NetFieldExportGroup, PacketSchema, Registry};
 
 pub use crate::{Route, Routes, Scope};
-pub mod corpus_1311_expansion;
-pub mod corpus_downed_combat;
-pub mod corpus_masks;
-pub mod corpus_match_cosmetics;
-pub mod corpus_world_instances;
-pub mod enums;
-pub mod final_combat_abilities;
-pub mod final_economy;
-pub mod final_tail;
+mod decoders;
+mod dispatch;
 pub mod reflection;
 pub mod tables;
+
+pub use decoders::{
+    aliases, combat, corpus_1311_expansion, corpus_downed_combat, corpus_masks,
+    corpus_match_cosmetics, corpus_world_instances, enums, final_combat_abilities, final_economy,
+    final_tail, health, projection,
+};
+use dispatch::{
+    actors, calls, capture, checks, evidence, gameplay, location, parameters, properties,
+};
 
 /// Maximum combined size of the field rows in one packet, including
 /// captured payloads, repeated paths and all projected strings.
@@ -102,19 +104,6 @@ fn code(row: &FieldRecord, width: u8) -> Option<u8> {
     .then_some(*n)
 }
 
-mod actors;
-mod calls;
-mod capture;
-mod checks;
-pub mod combat;
-mod evidence;
-mod gameplay;
-pub mod health;
-mod location;
-mod parameters;
-pub mod projection;
-mod properties;
-
 pub use actors::{ArmorUpdate, Resurrection, handler_owner};
 pub use calls::{BEEP_RPC, HALO_RPC, INPUT_RPC, MELEE_RPC, STOP_RPC, TRIP_RPC, input_rows};
 pub use capture::{Call, Capture, WireInput};
@@ -124,4 +113,3 @@ pub use gameplay::{
     UNPARSED_REP_LAYOUT_TAIL_FIELD_NAME,
 };
 pub use location::{FiringParameters, LocationPlay};
-pub mod aliases;

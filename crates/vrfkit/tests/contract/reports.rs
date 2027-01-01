@@ -132,6 +132,18 @@ fn inspect_skips_sparse_unknown_extents_across_the_four_gib_boundary() {
     assert_eq!(report["chunks"]["header_extra"], 1);
 }
 
+fn failing_validation() -> Vec<u8> {
+    let mut replay = Replay::default();
+    let main = frame(
+        f32::NAN,
+        &[(9, 3)],
+        4,
+        &[&unresolved_packet(), &unfinished_partial_packet()],
+    );
+    replay.data(0, 1, &main).checkpoint(0, 5, b"bad");
+    replay.finish()
+}
+
 #[test]
 fn validation_scores_the_main_stream_and_redacts_the_diagnostic_detail() {
     let root = TestDir::temp();
@@ -159,15 +171,7 @@ fn validation_scores_the_main_stream_and_redacts_the_diagnostic_detail() {
     assert!(detailed.code(0).out.contains("=== Diagnostic Events ("));
     assert!(detailed.out.contains("Branch:"));
     assert!(detailed.err.contains(file));
-    let mut replay = Replay::default();
-    let main = frame(
-        f32::NAN,
-        &[(9, 3)],
-        4,
-        &[&unresolved_packet(), &unfinished_partial_packet()],
-    );
-    replay.data(0, 1, &main).checkpoint(0, 5, b"bad");
-    fs::write(&path, replay.finish()).unwrap();
+    fs::write(&path, failing_validation()).unwrap();
     let failed = invoke(&["validate", HIDE, file]);
     assert!(
         failed
@@ -386,4 +390,79 @@ fn unsupported_builds_are_inspectable_and_bad_compression_is_reported_once() {
         );
         assert!(!stderr.contains("private-") && !stderr.contains("panicked"));
     }
+}
+
+#[test]
+fn json_validation_matches_the_block_score_and_preserves_all_three_exit_codes() {
+    let root = TestDir::temp();
+    let path = root.join("private-input");
+    for (bytes, code, verdict) in [
+        (stream(), 0, "passed"),
+        (failing_validation(), 1, "failed"),
+        (Replay::default().finish(), 2, "no_content_blocks"),
+    ] {
+        fs::write(&path, &bytes).unwrap();
+        let run = invoke(&["validate", "--json", "--", name(&path)]);
+        run.code(code);
+        assert!(run.err.is_empty());
+        assert!(run.out.is_ascii() && run.out.ends_with('\n'));
+        assert_eq!(run.out.lines().count(), 1);
+        assert!(!run.out.contains("private-"));
+        assert!(!run.out.contains("elapsed"));
+        let report: Value = serde_json::from_str(&run.out).unwrap();
+        assert_eq!(report["schema_version"], 1);
+        assert_eq!(report["verdict"], verdict);
+        assert_eq!(report["passed"], code == 0);
+        assert_eq!(report["exit_code"], code);
+        let summary = vrfkit::ReplayReader::default().validate(&bytes).unwrap();
+        assert_eq!(summary.block_verdict().exit_code(), code);
+        let total = summary.network.classified_content_blocks();
+        let lost = summary.network.lost_content_blocks();
+        assert_eq!(report["total_blocks"], total);
+        assert_eq!(report["passed_blocks"], total.saturating_sub(lost));
+        assert_eq!(report["lost_content_blocks"], lost);
+        assert_eq!(
+            report["skipped_checkpoints"],
+            summary.skipped_checkpoint_chunks
+        );
+        assert_eq!(report["unfinished_partials"], u64::from(code == 1));
+        let process = std::process::Command::new(env!("CARGO_BIN_EXE_vrfkit"))
+            .args(["validate", HIDE, "--json"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert_eq!(process.status.code(), Some(i32::from(code)));
+        assert!(process.stderr.is_empty());
+        assert_eq!(process.stdout, run.out.as_bytes());
+    }
+}
+
+#[test]
+fn validation_json_counts_a_lost_block_separately_from_a_preserved_block() {
+    use vrf_testkit::{
+        actor::{Actor, Target},
+        frame::Frame,
+    };
+
+    let actor = Actor::new(Build::V1311, 2, 3);
+    let mut blocks = actor.properties(&[(1, vec![true])]);
+    // A second layout with no terminating handle loses just that block.
+    blocks.extend(actor.block(Target::Actor, true, &[false]));
+    let frame = Frame::new(1.0).bunch(actor.open(None, &blocks)).encode();
+    let mut replay = Replay::new(Build::V1311);
+    replay.data(0, 1_000, &frame);
+    let dir = TestDir::temp();
+    let path = dir.join("two-blocks");
+    fs::write(&path, replay.finish()).unwrap();
+    let report = invoke(&["validate", "--json", name(&path)]);
+    let doc: Value = serde_json::from_str(&report.code(1).out).unwrap();
+    assert_eq!(doc["total_blocks"], 2);
+    assert_eq!(doc["lost_content_blocks"], 1);
+    assert_eq!(doc["passed_blocks"], 1);
+    let text = invoke(&["validate", HIDE, name(&path)]);
+    assert!(
+        text.code(1)
+            .out
+            .contains("50.000000% (1 / 2 blocks passed)")
+    );
 }

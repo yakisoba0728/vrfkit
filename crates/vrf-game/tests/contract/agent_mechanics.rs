@@ -67,6 +67,47 @@ fn empty_and_invalid_inputs() {
 }
 
 #[test]
+fn standalone_and_timeline_readers_reject_non_finite_packetless_frames() {
+    use vrf_engine::ReadError;
+    use vrf_game::{
+        agent_mechanics::Error,
+        timeline::{self, EventMask},
+    };
+
+    let input = |clock| {
+        let mut replay = Replay::stored(Build::V1311);
+        replay.data(0, 0, &Frame::new(clock).encode());
+        replay.finish()
+    };
+    assert!(read_agent_mechanics(&input(0.)).unwrap().events.is_empty());
+    for clock in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let bytes = input(clock);
+        assert!(matches!(
+            read_agent_mechanics(&bytes),
+            Err(ReadError::Consumer(Error::Clock))
+        ));
+        assert!(matches!(
+            read_agent_mechanics_reader(Cursor::new(&bytes)),
+            Err(ReadError::Consumer(Error::Clock))
+        ));
+        assert!(matches!(
+            timeline::read_timeline(&bytes, EventMask::AGENT_MECHANICS),
+            Err(ReadError::Consumer(timeline::Error::Clock))
+        ));
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let dir = vrf_testkit::TestDir::temp();
+            let path = dir.join("clock");
+            std::fs::write(&path, &bytes).unwrap();
+            assert!(matches!(
+                vrf_game::agent_mechanics::read_agent_mechanics_path(path),
+                Err(ReadError::Consumer(Error::Clock))
+            ));
+        }
+    }
+}
+
+#[test]
 fn repeated_calls_round_and_readers() {
     let groups = vec![Group::cache(1, STIM, 1).field(0, "OnActivateDropPod", 1_483_478_136)];
     let bytes = replay(STIM, groups, actor().calls(1, &[(0, vec![]), (0, vec![])]));

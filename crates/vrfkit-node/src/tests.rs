@@ -30,6 +30,7 @@ fn incomplete_and_reused_requests_refuse_work() {
     request.append(&[0; 3]).unwrap();
     assert!(request.validate(true).is_ok());
     assert!(request.gameplay().is_err());
+    assert!(request.timeline("all".into(), 1_000).is_err());
 }
 
 #[test]
@@ -89,6 +90,12 @@ fn identical_header_ceiling_for_memory_and_file() {
         Replay::bytes(&bytes).unwrap().gameplay(),
         Err(Failure::Container)
     );
+    assert_eq!(
+        Replay::bytes(&bytes)
+            .unwrap()
+            .timeline(EventMask::EVERYTHING, usize::MAX),
+        Err(Failure::Container)
+    );
 }
 
 #[test]
@@ -105,4 +112,47 @@ fn panic_and_panicking_payload_stay_inside_the_boundary() {
         assert_eq!(error.reason, "ERR_VRF_INTERNAL");
     }
     assert_eq!(guard(|| Ok(1)).unwrap(), 1);
+}
+
+#[test]
+fn timelines_match_the_facade_and_reject_conflicting_categories() {
+    let bytes = viewer_replay(Build::V1311);
+    let dir = TestDir::temp();
+    let file = dir.join("fixture");
+    fs::write(&file, &bytes).unwrap();
+    for mask in [
+        EventMask::ALL,
+        EventMask::EVERYTHING,
+        EventMask::GAMEPLAY | EventMask::RANDOM_STATE,
+    ] {
+        let expected = vrfkit::gameplay::timeline::read_timeline(&bytes, mask)
+            .unwrap()
+            .to_json();
+        assert_eq!(
+            Replay::bytes(&bytes)
+                .unwrap()
+                .timeline(mask, expected.len())
+                .unwrap(),
+            expected
+        );
+        assert_eq!(
+            Replay::bytes(&bytes)
+                .unwrap()
+                .timeline(mask, expected.len() - 1),
+            Err(Failure::Limit)
+        );
+        assert_eq!(
+            Replay::path(file.to_str().unwrap())
+                .unwrap()
+                .timeline(mask, expected.len())
+                .unwrap(),
+            expected
+        );
+    }
+    let mut request = Request::new(Either::A(file.to_str().unwrap().into())).unwrap();
+    let Err(error) = request.timeline("all,melee".into(), 1_000) else {
+        panic!("conflicting selection was accepted");
+    };
+    assert_eq!(error.reason, "ERR_VRF_ARGUMENT");
+    assert!(request.timeline("everything".into(), 1_000).is_ok());
 }

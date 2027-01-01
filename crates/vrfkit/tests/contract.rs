@@ -16,6 +16,8 @@ mod gameplay;
 mod reports;
 #[path = "contract/scan.rs"]
 mod scan;
+#[path = "contract/timeline.rs"]
+mod timeline;
 #[cfg(feature = "vrfview")]
 #[path = "contract/vrfview.rs"]
 mod vrfview;

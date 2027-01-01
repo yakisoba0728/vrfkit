@@ -14,13 +14,16 @@ vrfkit gameplay --json -- match.vrf > gameplay.json
 
 Check each exit status. A shell redirection can create an empty file even
 when the command fails. For a finished report, start with [gameplay](#gameplay).
-To see events before the read finishes, use [Rust or Python streaming](RUST_API.md#subscribe-to-gameplay).
+To see events before the read finishes, use [Rust streaming](RUST_API.md#subscribe-to-gameplay)
+or [Python callbacks](BINDINGS.md#sdk-signatures).
 For tables and tools, jump to [export](#export) or [Python commands](#python-commands).
 
 ## Native CLI
 
-The default binary provides seven commands. A build with
-`--no-default-features` retains `scan`, `inspect`, `validate`, `diag` and `gameplay`.
+The default binary provides eight commands. A build with
+`--no-default-features` retains `scan`, `inspect`, `validate`, `diag`,
+`gameplay` and `timeline`. Earlier binaries with seven commands omit
+`timeline` and offer only text output for `validate`.
 Use `vrfkit help`, `vrfkit --help` or `-h` for the complete command list.
 `--help`, `-h`, `--version` and `-V` also work after a subcommand, before
 the argument separator. Each command displays the same help.
@@ -40,7 +43,8 @@ List regular `.vrf` files in path order without decompressing replay data.
 The default directory is `%LOCALAPPDATA%\VALORANT\Saved\Demos` on Windows
 and the current directory elsewhere. `--recursive` includes subdirectories.
 `--redact` replaces paths with indices and suppresses unrecognized map
-names and branch strings outside the release naming pattern.
+names and branch strings outside the release naming pattern. A branch
+that matches the pattern can still be absent from the registry.
 
 The text table marks compression and encryption with `CE`. `H/D/C/E/U`
 counts headers, ReplayData, checkpoints, events and unknown chunks.
@@ -57,20 +61,46 @@ vrfkit inspect --redact-identifiers --json -- match.vrf > header.json
 
 Read replay information, header, version branch and chunk inventory without
 decoding gameplay. Text is the default. `--json` emits a document to stdout.
-Redaction hides the friendly name, timestamp and session identifier. Build
-and protocol information remains useful for [patch analysis](PATCH_ONBOARDING.md).
-Treat unredacted inspection as private.
+Redaction hides the friendly name, timestamp and session identifier.
+The CLI keeps the input branch and platform even for an unknown build.
+Treat these strings as untrusted and keep raw reports local.
+
+#### Redacted inspection by API
+
+The value of `header.replay_version.branch` depends on the reader.
+The [35 registered branches](PATCH_ONBOARDING.md#build-and-scope)
+include regional names that share a measured column.
+
+| Redacted call | Registered branch | Unregistered branch |
+| --- | --- | --- |
+| CLI `inspect --json --redact-identifiers` | Input string | Input string |
+| Python SDK `inspect` or `inspect_json` (default) | Exact registered name | `None` in Python, `null` in JSON |
+| WASM `inspect_vrf_json` | Exact registered name | `null` with `supported: false` |
+| Node `inspectPath` or `inspectBytes`, including sync forms (default) | `null` | `null` |
+| C `vrfkit_inspect_path` or `vrfkit_inspect_bytes` with redaction set to `true` | `null` | `null` |
+
+Go and .NET follow the C rule. Pass `true` in Go. .NET defaults to
+redaction. Use [scan](#scan) for a directory inventory and
+[validate](#validate) for framing. Each command filters different fields.
 
 ### validate
 
 ```sh
 vrfkit validate --redact-identifiers -- match.vrf
+vrfkit validate --json -- match.vrf > validation.json
 ```
 
 Check main ReplayData content framing. The command counts and skips
 checkpoints. `--diagnostics` provides private malformed or skipped event
 context and conflicts with `--redact-identifiers`. The latter suppresses
 paths, branch and detailed event text.
+
+Use `--json` for a compact schema version 1 report without private
+identifiers. It can be combined with `--redact-identifiers` and conflicts
+with `--diagnostics`. Check `verdict` and `exit_code` before interpreting
+the counts. In this JSON, `content_blocks` includes deletions and
+`total_blocks` counts only the classified blocks used as the denominator
+for `passed_blocks`. A failed verdict can still have a full block score.
 
 If no block was classified as RepLayout or ClassNetCache, the verdict
 is `no_content_blocks` (exit 2), even with counted losses. Otherwise the
@@ -120,8 +150,29 @@ missing Spike or economy observations unresolved.
    before reasoning about `counts.matched`. Unsupported, supported with no
    observations and observed with no match are different outcomes.
 4. Use `counts.played` for played-round totals. Keep `counts.awarded`
-   separate. Preserve unknown carriers and unmatched deaths. The CLI
-   never opts into [world doors](RUST_API.md#world-doors).
+   separate. Preserve unknown carriers and unmatched deaths. The gameplay
+   command omits [world doors](HISTORIES.md#world-doors).
+
+### timeline
+
+```sh
+vrfkit timeline --json --categories footsteps,firing,damage -- match.vrf > encounters.json
+vrfkit timeline --json --categories regions,doors --partial -- match.vrf > positions.json
+```
+
+Both `--json` and `--categories` are required. Choose distinct names
+separated by commas, or use one preset. `all` retains the original 23
+categories and JSON schema version 1. `everything` selects all 34.
+Selecting any of the 11 additional categories produces schema version 2.
+See [histories and masks](HISTORIES.md#fulltimeline) for the full list,
+ordering and coverage. The command reads the main stream once and
+skips checkpoints.
+
+By default a category refusal fails the read. With `--partial`, the
+command names refused categories on standard error and writes completed
+categories to standard output. Keep the diagnostics with the JSON.
+A missing count indicates an omitted category. An explicit zero means
+the collector observed no rows in a completed category.
 
 ### vrfview
 
@@ -183,7 +234,7 @@ Parquet, or a line-oriented `ndjson-v10` stream, use the separate Rust
 ## Python commands
 
 The `vrfkit-tools` distribution imports as `vrfkit_tools`. It is separate
-from the native [`vrfkit-py` SDK](RUST_API.md#python-sdk). Use Python 3.11+
+from the native [`vrfkit-py` SDK](BINDINGS.md#python-sdk). Use Python 3.11+
 in a virtual environment. Run the first command directly from a checkout.
 For a console script install `.` or install the Parquet extra once for
 columnar readers, extraction and conversion. If this checkout also hosts
@@ -263,8 +314,11 @@ with open("review.html", "x", encoding="utf-8") as output:
     output.write(html_report("main"))
 ```
 
-Both functions also accept a completed `match-report` directory. Use
-the full export for movement and aim measurements.
+For a completed `match-report` directory, pass its path to
+`analyze_match`. For tactical associations, load the directory with
+`vrfkit_tools.analytics.load_match` and pass the returned match to
+`tactics.analyze_match_tactics`. Use the full export for movement and
+aim measurements.
 `vrfkit_tools.analytics.estimate_sensitivity` accepts signed per-tick yaw
 deltas in degrees. A sparse input can leave an estimate unresolved.
 
@@ -273,7 +327,11 @@ utility assists, round strategies, economy impact and map control. Supply
 timed observations for each question. A gameplay summary alone can lack
 positions, directed shots or visibility intervals. Keep missing rates
 null and treat associations as evidence to review, without inferring intent.
-For direct replay queries see [DataFrames](RUST_API.md#dataframes).
+Tactical reports preserve physical round order and leave missing round
+numbers null. A top-level event without a declared round needs a unique
+time window. The opening instant belongs to the round and the closing
+instant falls outside it.
+For direct replay queries see [DataFrames](BINDINGS.md#dataframes).
 
 #### Local MCP server
 
@@ -286,8 +344,20 @@ the client's JSON-RPC messages.
 python3 -B -S -W error -m vrfkit_tools.mcp_server --root "$ROOT" --vrfkit-bin "$VRFKIT"
 ```
 
-The [agent guide](AGENT_SKILL.md) covers initialization, read-only tools,
-input limits and privacy. Keep paths and raw diagnostics out of chat.
+The server takes a directory snapshot at startup. `vrf_list_replays`
+pages through that snapshot. Restart the server and list the new slots
+to see files added later. The [agent guide](AGENT_SKILL.md) covers
+initialization, read-only tools, input limits and privacy. Keep paths
+and raw diagnostics out of chat.
+
+`vrf_validate` returns `verdict`, `total_blocks`, `scored_blocks` and
+`passed_blocks` for a recognized [oracle result](#validate). The server
+accepts either a JSON object or the text report and checks the verdict
+against the process exit code. The MCP field `total_blocks` includes
+deletions and corresponds to `content_blocks` in CLI JSON. The MCP
+field `scored_blocks` corresponds to the CLI JSON field `total_blocks`.
+Other replay losses can still cause a failed verdict when all scored
+blocks pass.
 
 ### Extraction, conversion and batch work
 
@@ -399,9 +469,9 @@ python3 -B -S -m vrfkit_tools audit shims --check
 
 | Route | Contract |
 | --- | --- |
-| `docs check` | Check the Markdown inventory, internal links and anchors, privacy, code fences and reviewed notices offline. `--integrated` also requires the complete tool routes, adapters, catalog, C header and Python stubs, then [checks examples with native tools](../CONTRIBUTING.md#verification). |
+| `docs check` | Check the Markdown inventory, history and ABI counts, privacy, code fences and reviewed notices offline. Link and anchor checks include crate and binding READMEs. `--integrated` also requires the complete tool routes, adapters, catalog, C headers and Python stubs, then [checks examples with native tools](../CONTRIBUTING.md#verification). |
 | `docs build` | Run the same checks, optionally with `--integrated`, and stage a portable Markdown copy in a new `--out DIR`. Default `build/docs`. |
-| `notices check` | Check review pins, lock identities, recorded target graphs and `NOTICE.md`. Add `--trees` for a locked Cargo comparison. `--artifact PATH` accepts a directory containing `LICENSE` and `NOTICE.md`, a Windows ZIP, an SDK wheel or a browser tarball. For Linux CLI archives use `release verify`. |
+| `notices check` | Check review pins, lock identities, recorded target graphs and `NOTICE.md`. Add `--trees` for a locked Cargo comparison. `--artifact PATH` accepts a directory containing `LICENSE` and `NOTICE.md`, a Windows ZIP, an SDK wheel or a browser tarball. Use `release verify` for a local Linux CLI archive from `release create`. |
 | `notices generate` | Refresh the recorded target graphs and root notice after review. `--bundle DIR` instead copies the current verified `LICENSE` and `NOTICE.md` into a new directory. See the [review ledger](../dev/licenses/README.md). |
 | `audit ascii` | Check authored Rust source for non-ASCII bytes. |
 | `audit privacy` | Scan indexed paths and content for private data. |
@@ -414,8 +484,14 @@ python3 -B -S -m vrfkit_tools audit shims --check
 
 ### Release packages
 
-See the [release guide](RELEASE.md) for the multi-platform artifact list,
-checksums, optional publishers and Homebrew, Scoop and Winget templates.
+For **final GitHub Release downloads**, check `SHA256SUMS.txt` against
+the approved workflow summary and verify the downloaded files as shown
+in the [release guide](RELEASE.md#verify-the-github-release).
+
+`vrfkit_tools release verify` checks **local producer archives** made by
+`release create`. It requires the original four entries, including
+`build-info.json`. Final CLI archives include a README and have a
+different layout, even when the filenames match.
 
 From the checkout, set `TAG`, `COMMIT` and `EXE` for the Windows build.
 Before the verification command, set `DIGEST` to the archive SHA-256

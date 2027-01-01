@@ -44,6 +44,7 @@ pub use vrf_container::{
 pub use vrf_decode::{
     BuildId, Counts, MovementMode, Observation, OverlayErrorRow, Route, Routes, wire,
 };
+pub use vrf_engine::seek;
 pub use vrf_engine::{
     ActorListComparator, ActorListComparison, ActorListHistory, ActorListState,
     CheckpointComparator, CheckpointComparison, CheckpointEvent, CheckpointMetadata,

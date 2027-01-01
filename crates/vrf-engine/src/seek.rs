@@ -39,7 +39,9 @@ use vrf_container::{
     ChunkType, InflateContext, parse_event_chunk, parse_replay_data_meta,
     read_checkpoint_header_with_id, read_chunk_header, read_preamble_seek,
 };
-use vrf_net::{FrameError, ReplicationReader, Transform, walk_demo_frames};
+use vrf_net::{
+    DemoPacket, FrameError, ReplicationReader, Transform, walk_demo_frames, walk_frames_detailed,
+};
 use vrf_records::{Registry, read_checkpoint_tables};
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -167,13 +169,15 @@ impl TimeInterval {
 
 /// Physical work on ReplayData only. Frame and packet totals include the
 /// out-of-window portions of decoded chunks, even empty frames and packets.
-/// Skipped chunks include both the prefix and the unread suffix.
+/// Skipped chunks include both the prefix and the uninflated suffix.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct SeekSummary {
     pub checkpoint_used: Option<u32>,
     pub chunks_skipped: u64,
     pub chunks_decoded: u64,
     pub frames_visited: u64,
+    /// Visited frames with no usable timestamp, including packetless frames.
+    pub non_finite_frame_times: u64,
     pub packets_visited: u64,
     /// Wall time including the scan and visitor. Zero on wasm32 without a clock.
     pub elapsed_ms: u64,
@@ -181,7 +185,10 @@ pub struct SeekSummary {
 
 /// Send metadata once, then only container events (by time1) and packet
 /// batches inside the interval. Snapshot rows and untimed end-of-stream
-/// fragment drains are private to the seek. Visitor errors stop delivery.
+/// fragment drains are private to the seek. Packets with non-finite frame
+/// clocks update replication state but never match a window, even at zero.
+/// Container events can follow later data chunks. All observations remain
+/// provisional until the read succeeds. Visitor errors stop delivery.
 ///
 /// Choose the latest checkpoint at or before the start that precedes the
 /// first overlapping chunk. At a shared endpoint the snapshot following
@@ -194,7 +201,19 @@ pub fn read_interval<V: ReplayVisitor>(
     interval: TimeInterval,
     visitor: &mut V,
 ) -> Result<SeekSummary, ReadError<V::Error>> {
-    read(&mut Cursor::new(bytes), interval, visitor)
+    read_interval_with(bytes, interval, ReadOptions::default(), visitor)
+}
+
+/// Like [read_interval] with explicit routes, movement mode and schema limits.
+/// Seeking is always serial and the seed snapshot stays internal regardless
+/// of the checkpoint delivery policy.
+pub fn read_interval_with<V: ReplayVisitor>(
+    bytes: &[u8],
+    interval: TimeInterval,
+    options: ReadOptions,
+    visitor: &mut V,
+) -> Result<SeekSummary, ReadError<V::Error>> {
+    read(&mut Cursor::new(bytes), interval, options, visitor)
 }
 
 /// Seek directly on a stable file without buffering the replay.
@@ -204,12 +223,24 @@ pub fn read_interval_path<V: ReplayVisitor>(
     interval: TimeInterval,
     visitor: &mut V,
 ) -> Result<SeekSummary, ReadError<V::Error>> {
-    read(&mut File::open(path)?, interval, visitor)
+    read_interval_path_with(path, interval, ReadOptions::default(), visitor)
+}
+
+/// File-backed equivalent of [read_interval_with].
+#[cfg(not(target_arch = "wasm32"))]
+pub fn read_interval_path_with<V: ReplayVisitor>(
+    path: impl AsRef<Path>,
+    interval: TimeInterval,
+    options: ReadOptions,
+    visitor: &mut V,
+) -> Result<SeekSummary, ReadError<V::Error>> {
+    read(&mut File::open(path)?, interval, options, visitor)
 }
 
 fn read<V: ReplayVisitor>(
     input: &mut (impl Read + Seek),
     interval: TimeInterval,
+    options: ReadOptions,
     visitor: &mut V,
 ) -> Result<SeekSummary, ReadError<V::Error>> {
     #[cfg(not(target_arch = "wasm32"))]
@@ -219,7 +250,7 @@ fn read<V: ReplayVisitor>(
     }
     let index = scan(input)?;
     let (meta, mut source) = Source::seek(input)?;
-    let mut stream = Window::new(&meta)?;
+    let mut stream = Window::new(&meta, options)?;
     visitor
         .visit(ReplayEvent::Metadata(&meta))
         .map_err(ReadError::Consumer)?;
@@ -248,7 +279,6 @@ fn read<V: ReplayVisitor>(
     let context = InflateContext::replay_data(meta.info.compressed, meta.info.encrypted);
     let mut summary = SeekSummary {
         checkpoint_used: checkpoint.map(|cp| cp.checkpoint_index),
-        chunks_skipped: index.replay_data.len() as u64,
         ..Default::default()
     };
     let mut data = index.replay_data.iter();
@@ -261,18 +291,20 @@ fn read<V: ReplayVisitor>(
                 {
                     return Err(changed().into());
                 }
-                if entry.time1_ms > interval.end_ms {
-                    break;
-                }
-                if checkpoint.is_some() && entry.time2_ms < interval.start_ms {
+                // Only ReplayData bounds are ordered. Native events can
+                // still fall in the window after any number of late chunks.
+                if entry.time1_ms > interval.end_ms
+                    || (checkpoint.is_some() && entry.time2_ms < interval.start_ms)
+                {
                     source.skip()?;
+                    summary.chunks_skipped += 1;
                     continue;
                 }
                 source.data(size, context, &mut scratch)?;
                 let counts = stream.walk(&scratch, Some(interval), &mut Target::Reader(visitor))?;
                 summary.chunks_decoded += 1;
-                summary.chunks_skipped -= 1;
                 summary.frames_visited += u64::from(counts.frames);
+                summary.non_finite_frame_times += u64::from(counts.non_finite_times);
                 summary.packets_visited += u64::from(counts.packets);
             }
             ChunkType::Event => {
@@ -311,9 +343,8 @@ struct Window {
 }
 
 impl Window {
-    fn new(meta: &Preamble) -> Result<Self, Fault> {
+    fn new(meta: &Preamble, options: ReadOptions) -> Result<Self, Fault> {
         let build = Transform::require(&meta.header.replay_version.branch)?.build();
-        let options = ReadOptions::default();
         Ok(Self {
             flags: meta.header.flags,
             registry: Registry::with_limits(options.schema_limits()),
@@ -345,7 +376,7 @@ impl Window {
     ) -> Result<vrf_net::FrameWalk, ReadError<E>> {
         let mut result = Ok(());
         let decoder = &mut self.decoder;
-        let counts = walk_demo_frames(bytes, self.flags, &mut self.registry, |packet, registry| {
+        let mut process = |packet: DemoPacket<'_>, registry: &mut Registry, deliver: bool| {
             if result.is_err() {
                 return;
             }
@@ -369,13 +400,28 @@ impl Window {
                 });
                 return;
             }
-            if interval.is_some_and(|window| window.contains(packet.time_ms)) {
+            if deliver {
                 decoder.buffers.end_block(registry);
                 result = target
                     .packet(&mut decoder.buffers, registry, None)
                     .map_err(ReadError::Consumer);
             }
-        });
+        };
+        // The compact walker maps unknown clocks to zero. Only windows
+        // containing zero need the raw clock and detailed level metadata.
+        let counts = match interval {
+            Some(window) if window.start_ms == 0 => {
+                walk_frames_detailed(bytes, self.flags, &mut self.registry, |detail, registry| {
+                    let deliver = detail.frame.time_seconds.is_finite()
+                        && window.contains(detail.packet.time_ms);
+                    process(detail.packet, registry, deliver);
+                })
+            }
+            _ => walk_demo_frames(bytes, self.flags, &mut self.registry, |packet, registry| {
+                let deliver = interval.is_some_and(|window| window.contains(packet.time_ms));
+                process(packet, registry, deliver);
+            }),
+        };
         result?;
         Ok(counts.map_err(Fault::from)?)
     }

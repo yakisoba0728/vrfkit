@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 import tomllib
 from pathlib import Path
+from xml.etree import ElementTree
 
 ROOT = Path(__file__).resolve().parents[2]
 CARGO = ("cargo", "+1.86.0")
@@ -17,6 +18,20 @@ WASM = "wasm32-unknown-unknown"
 WRITERS = ("arrow", "parquet", "zstd", "vrf-export")
 GZIP = ("flate2", "miniz_oxide", "libz")
 BROWSER_FORBIDDEN = (*WRITERS, *GZIP, "wasi", "wasip", "cc", "pkg-config", "getrandom")
+
+
+def check_binding_versions(version: str, root: Path = ROOT) -> None:
+    """Check the native bindings that share the engine version. The Python SDK has its own version."""
+    for name in ("crates/vrfkit-ffi/Cargo.toml", "crates/vrfkit-node/Cargo.toml"):
+        with (root / name).open("rb") as manifest:
+            if tomllib.load(manifest)["package"]["version"] != version:
+                raise ValueError(f"Update the version in {name}")
+    package = root / "crates/vrfkit-node/package.json"
+    if json.loads(package.read_bytes())["version"] != version:
+        raise ValueError("Update the Node package version")
+    project = ElementTree.parse(root / "bindings/csharp/Vrfkit.Net/Vrfkit.Net.csproj")
+    if [node.text for node in project.findall("./PropertyGroup/Version")] != [version]:
+        raise ValueError("Update the Vrfkit.Net project version")
 
 
 def tree(package: str, *flags: str, forbidden: tuple[str, ...] = WRITERS, cwd: Path = ROOT) -> None:

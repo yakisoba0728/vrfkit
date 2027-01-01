@@ -9,8 +9,9 @@ pub(super) fn usage() -> String {
 USAGE:
     vrfkit scan     [DIR] [--recursive] [--json] [--redact]
     vrfkit inspect  <file.vrf> [--redact-identifiers] [--json]
-    vrfkit validate <file.vrf> [--diagnostics | --redact-identifiers]
+    vrfkit validate <file.vrf> [--json | --diagnostics] [--redact-identifiers]
     vrfkit gameplay <file.vrf> [--json]
+    vrfkit timeline <file.vrf> --json --categories <csv> [--partial]
     vrfkit diag     <file.vrf> [--json <path>] [--include-payloads | --redact-identifiers]
 ",
     );
@@ -42,11 +43,33 @@ SUBCOMMANDS:
               block. Exits 0 on a pass, 1 on any counted failure, and 2
               when the file carried no content blocks to check.
               --redact-identifiers  Hide paths, branch and detailed event text
-              --diagnostics  Print full context for every malformed/skipped event
+              --json  Print a compact verdict and counts without private data
+              --diagnostics  Print full context for every malformed/skipped event.
+                             Conflicts with --json and --redact-identifiers.
     gameplay  Summarize the roster, rounds, spike, deaths and reward updates
               --json  Print a main-stream report with replay-local references.
                       Account identifiers and player names are omitted.
-    diag      Walk ReplayData and every Checkpoint chunk and aggregate every
+    timeline  Collect chronological main-stream observations in one read.
+              --json  Print one public JSON report. Required.
+              --partial  Keep completed categories and name refusals on stderr.
+              --categories  Supply unique names separated by commas, or use
+                  all for the original 23 categories (JSON v1) or everything
+                  for all 34. Selecting any additional category uses JSON v2.
+                  Available names are
+",
+    );
+    for group in crate::gameplay::timeline::Category::ALL.chunks(4) {
+        help.push_str("                  ");
+        for (index, category) in group.iter().enumerate() {
+            if index != 0 {
+                help.push_str(", ");
+            }
+            help.push_str(category.as_str());
+        }
+        help.push('\n');
+    }
+    help.push_str(
+        "    diag      Walk ReplayData and every Checkpoint chunk and aggregate every
               stream failure (kind, cause, group, function count, handle)
               into one bounded JSON document. Writes no table.
               --json  Write the aggregate to a file instead of stdout

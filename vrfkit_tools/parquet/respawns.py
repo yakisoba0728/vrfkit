@@ -6,7 +6,7 @@ from collections import defaultdict
 from ..wire import WireError, check_typed_column, require_u32_keys
 from .ability_classes import CHARACTER_CLASSES
 from .events import event_candidate, event_issue
-from .export_scan import RELEASE_PREFIX, SAMPLED_26
+from .export_scan import SAMPLED_26
 from .inventory_slots import BUILDS, INVENTORY, SHIFTED
 from .parameters import scalar, witness
 from .reader import match_labels

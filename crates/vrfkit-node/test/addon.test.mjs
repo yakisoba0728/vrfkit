@@ -28,7 +28,7 @@ function file(name, data) {
 const viewer = Buffer.from(fixtures.viewer);
 const branches = [...fixtures.catalog, ...fixtures.regional].map(([branch]) => branch);
 const viewerPath = file('synthetic-\uac00-\u{1f3ae}', viewer);
-const methods = ['inspect', 'validate', 'gameplay', 'toVrfview'];
+const methods = ['inspect', 'validate', 'gameplay', 'timeline', 'toVrfview'];
 
 function isError(code) {
   return error => {
@@ -91,14 +91,14 @@ test('every measured build has path and byte parity on compressed movement data'
     const bytes = Buffer.from(data);
     const path = file('build-' + index, bytes);
     const options = { redact: false };
-    const [metadata, check, game, view] = await Promise.all([
+    const [metadata, check, game, timeline, view] = await Promise.all([
       addon.inspectBytes(bytes, options), addon.validateBytes(bytes),
-      addon.gameplayBytes(bytes), addon.toVrfviewBytes(bytes),
+      addon.gameplayBytes(bytes), addon.timelineBytes(bytes), addon.toVrfviewBytes(bytes),
     ]);
     assert.deepEqual(await Promise.all([
       addon.inspectPath(path, options), addon.validatePath(path),
-      addon.gameplayPath(path), addon.toVrfviewPath(path),
-    ]), [metadata, check, game, view]);
+      addon.gameplayPath(path), addon.timelinePath(path), addon.toVrfviewPath(path),
+    ]), [metadata, check, game, timeline, view]);
     assert.equal(JSON.parse(metadata).header.replay_version.branch, branch);
     assert.equal(JSON.parse(metadata).replay_info.compressed, true);
     assert.equal(check.verdict, 'passed');
@@ -177,6 +177,45 @@ test('gameplay bytes match the facade and omit the synthetic subject', async () 
   assert.equal(game.players.length, 1);
   assert.equal(game.counts.unplaced_starts, 1);
   assert.equal(game.rounds.length, 0);
+});
+
+test('timeline uses the facade presets, high mask bits and strict category selection', async () => {
+  const padded = Buffer.concat([Buffer.alloc(3), viewer, Buffer.alloc(1)]);
+  const view = new Uint8Array(padded.buffer, padded.byteOffset + 3, viewer.length);
+  assert.equal(await addon.timelinePath(viewerPath), fixtures.timeline);
+  assert.equal(await addon.timelineBytes(view), fixtures.timeline);
+  for (const [categories, mask, version, count] of [
+    ['all', 0x7fffff, 1, 23],
+    ['everything', 0x3ffffffff, 2, 34],
+    ['gameplay,damage', 3, 1, 2],
+    [' RANDOM_STATE, gameplay ', 2 ** 33 + 1, 2, 2],
+  ]) {
+    const pending = addon.timelineBytes(view, categories);
+    assert.ok(pending instanceof Promise);
+    const text = await pending;
+    assert.equal(await addon.timelinePath(viewerPath, categories), text);
+    if (categories === 'everything') assert.equal(text, fixtures.everything);
+    if (categories === 'all') assert.equal(text, fixtures.timeline);
+    assert.ok(text.endsWith('}\n'));
+    assert.doesNotMatch(text, /synthetic|a{8}-a{4}|\/Game\/|\/Script\//i);
+    const report = JSON.parse(text);
+    assert.equal(report.schema_version, version);
+    assert.equal(report.enabled_mask, mask);
+    assert.equal(Object.keys(report.counts).length, count);
+    assert.ok(report.counts.gameplay > 0);
+    assert.ok(report.events.some(event => event.category === 'gameplay'));
+  }
+  const refused = Buffer.from(fixtures.refused);
+  await rejected(addon.timelineBytes(refused, 'regions'), 'ERR_VRF_DECODE');
+  assert.equal(JSON.parse(await addon.timelineBytes(refused, 'gameplay')).counts.gameplay, 2);
+});
+
+test('timeline rejects invalid categories without echoing input', async () => {
+  for (const invalid of [null, false, 34, ['gameplay'], {}, '', 'synthetic', '\ud800',
+    'gameplay,', 'gameplay,GAMEPLAY', 'all,melee', 'everything,all']) {
+    await rejected(addon.timelineBytes(viewer, invalid), 'ERR_VRF_ARGUMENT');
+    await rejected(addon.timelinePath(viewerPath, invalid), 'ERR_VRF_ARGUMENT');
+  }
 });
 
 test('viewer rate, gzip, final LF and bytes agree with the native facade', async () => {
@@ -380,6 +419,7 @@ test('256 MiB is inclusive across all routes and one more byte fails before deco
   assert.equal(report.frames, count + 2);
   assert.deepEqual(await addon.validateBytes(bytes), validation);
   assert.equal(await addon.gameplayBytes(bytes), await addon.gameplayPath(path));
+  assert.equal(await addon.timelineBytes(bytes, 'gameplay'), await addon.timelinePath(path, 'gameplay'));
   assert.deepEqual(await addon.toVrfviewBytes(bytes), await addon.toVrfviewPath(path));
 
   truncateSync(path, limit + 1);

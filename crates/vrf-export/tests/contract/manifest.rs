@@ -80,7 +80,7 @@ fn exact_header_order_opaque_data_and_compact_lists() {
         },
     ];
     let (text, value) = encode(&doc);
-    assert_eq!(PRODUCER_VERSION, "0.10.0");
+    assert_eq!(PRODUCER_VERSION, env!("CARGO_PKG_VERSION"));
     let keys: Vec<_> = text
         .lines()
         .filter_map(|line| line.strip_prefix("  \"")?.split_once("\": ").map(|p| p.0))

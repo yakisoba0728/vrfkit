@@ -15,6 +15,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from dev.ci import bindings, bridge, build, gate
+from vrfkit_tools.ops import audit, release
 
 ROOT = Path(__file__).resolve().parents[3]
 
@@ -142,6 +143,7 @@ class WorkflowPolicy(unittest.TestCase):
                         self.assertIs(step["with"]["persist-credentials"], False)
         self.assertEqual(set(actions), {
             "actions/checkout", "actions/setup-python", "dtolnay/rust-toolchain", "Swatinem/rust-cache",
+            "actions/setup-node", "actions/setup-go", "actions/setup-dotnet",
             "softprops/action-gh-release", "actions/upload-artifact", "actions/download-artifact", "ilammy/msvc-dev-cmd",
         })
 
@@ -220,8 +222,6 @@ class WorkflowPolicy(unittest.TestCase):
                     compile(step["run"], name, "exec")
         self.assertIn("--version", commands(jobs["build-cli"]))
         self.assertIn("verify_package", commands(jobs["build-cli"]))
-        self.assertIn("include/vrfkit.h", commands(jobs["build-ffi"]))
-        self.assertIn("include/vrfkit_bytes.h", commands(jobs["build-ffi"]))
         self.assertIn("manylinux_2_28", commands(jobs["build-python-wheels"]))
         # npm treats a bare dist/name as GitHub shorthand, even for tarballs.
         for name in ("build-wasm-pkg", "publish-npm"):
@@ -243,6 +243,81 @@ class WorkflowPolicy(unittest.TestCase):
         for platform in triples.keys() - {"windows-x64"}:
             self.assertIn("vrfkit-v#{version}-" + platform + ".tar.gz", formula)
         self.assertEqual(len(re.findall(r'sha256 "[a-f0-9]{64}"', formula)), 4)
+
+    def test_binding_versions_must_match_before_release(self):
+        self.assertIn("check_binding_versions(version)", commands(self.release["jobs"]["policy"]))
+        version = release.workspace_version()
+        build.check_binding_versions(version)
+        paths = ("crates/vrfkit-ffi/Cargo.toml", "crates/vrfkit-node/Cargo.toml",
+                 "crates/vrfkit-node/package.json", "bindings/csharp/Vrfkit.Net/Vrfkit.Net.csproj")
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            for name in paths:
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_bytes((ROOT / name).read_bytes())
+            # The independently versioned Python SDK is intentionally absent.
+            build.check_binding_versions(version, root)
+            for name in paths:
+                path = root / name
+                original = path.read_bytes()
+                path.write_bytes(original.replace(version.encode(), b"0.0.0-mismatch", 1))
+                with self.subTest(name=name), self.assertRaises(ValueError):
+                    build.check_binding_versions(version, root)
+                path.write_bytes(original)
+
+    def test_release_checks_the_extracted_ffi_libraries_and_both_headers(self):
+        job = self.release["jobs"]["build-ffi"]
+        script = commands(job)
+        self.assertIn('build_ffi(root, "--release", "--target", target)', script)
+        self.assertTrue(any(step.get("uses", "").startswith("ilammy/msvc-dev-cmd@")
+                            and step.get("if") == "runner.os == 'Windows'" for step in job["steps"]))
+        for header in audit.HEADERS:
+            self.assertIn(f'files["include/{header}"]', script)
+        self.assertLess(script.index("_write(archive, files)"), script.index("shutil.unpack_archive(archive"))
+        self.assertLess(script.index("shutil.unpack_archive(archive"),
+                        script.index('check_ffi(extracted, extracted / "include", libraries)'))
+        smoke = (ROOT / "crates/vrfkit-ffi/tests/c_smoke.c").read_text(encoding="ascii")
+        self.assertEqual(set(re.findall(r"\b(vrfkit_\w+)\(", smoke)), audit.SYMBOLS)
+        self.assertIn("vrfkit_abi_version() == VRFKIT_ABI_VERSION", smoke)
+        self.assertEqual(len(audit.SYMBOLS), 12)
+
+    def test_ffi_checks_require_the_staged_headers_and_all_twelve_names(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            include = folder / "include"
+            include.mkdir()
+            for name in audit.HEADERS:
+                with self.subTest(header=name), self.assertRaises(FileNotFoundError):
+                    bindings.check_ffi(folder, include, [])
+                (include / name).write_bytes((ROOT / "crates/vrfkit-ffi/include" / name).read_bytes())
+            for missing in audit.SYMBOLS:
+                listing = "\n".join(f"{name} T 0 10" for name in audit.SYMBOLS - {missing})
+                with (
+                    self.subTest(missing=missing),
+                    patch.object(sys, "platform", "linux"),
+                    patch.object(subprocess, "check_output", return_value=listing),
+                    self.assertRaisesRegex(ValueError, "12 ABI"),
+                ):
+                    bindings.check_ffi(folder, include, [])
+            for platform, library, archive, line in (
+                ("linux", "libvrfkit_ffi.so", "libvrfkit_ffi.a", "{} T 0 10"),
+                ("darwin", "libvrfkit_ffi.dylib", "libvrfkit_ffi.a", "_{}"),
+                ("win32", "vrfkit_ffi.dll.lib", "vrfkit_ffi.lib", "1 0 00000001 {}"),
+            ):
+                listing = "\n".join(line.format(name) for name in audit.SYMBOLS)
+                with (
+                    self.subTest(platform=platform),
+                    patch.object(sys, "platform", platform),
+                    patch.object(subprocess, "check_output", return_value=listing),
+                    patch.object(subprocess, "run") as run,
+                    patch("builtins.print"),
+                ):
+                    bindings.check_ffi(folder, include, ["native-link-flag"])
+                    self.assertEqual(run.call_count, 6)
+                    for call, file in zip(run.call_args_list[::2], (library, archive, library), strict=True):
+                        self.assertIn(include, call.args[0])
+                        self.assertIn(folder / file, call.args[0])
+                        self.assertEqual("native-link-flag" in call.args[0], file == archive)
 
     def test_job_dependencies_and_matrix_population(self):
         self.assertEqual(set(self.jobs), gate.REQUIRED | {"ci-complete"})
@@ -280,13 +355,61 @@ class WorkflowPolicy(unittest.TestCase):
             self.assertIn("refs/heads/main", cache["save-if"])
             variants.append(job["env"]["CACHE_VARIANT"])
         self.assertEqual(len(set(variants)), len(variants))
-        for job, path in (("ffi-c-abi", "vrfkit-ffi"), ("python-sdk", "vrfkit-py"),
+        for job, path in (("ffi-c-abi", "vrfkit-ffi"), ("python-sdk", "vrfkit-py"), ("node-addon", "vrfkit-node"),
+                          ("go-cgo", "vrfkit-ffi"), ("dotnet", "vrfkit-ffi"),
                           ("synth-suite", "vrf-synth-suite"), ("resilience-tests", "vrf-resilience-tests")):
             self.assertIn("crates/" + path, self.jobs[job]["env"]["CARGO_WORKSPACES"])
         self.assertNotRegex(commands(self.jobs["hygiene"]) + commands(self.jobs["docs"]),
                             r"cargo [^\n]*(?: build| doc | test | check )")
         self.assertIn("fmt --all --check", commands(self.jobs["hygiene"]))
         self.assertIn("audit shims --check", commands(self.jobs["hygiene"]))
+
+    def test_required_host_bindings_build_and_run_on_their_native_runners(self):
+        node = self.jobs["node-addon"]
+        self.assertEqual(node["strategy"]["matrix"], {"os": list(gate.OS)})
+        setup, = [step["with"] for step in node["steps"] if step.get("uses", "").startswith("actions/setup-node@")]
+        self.assertEqual(setup["node-version"], "24")
+        self.assertIs(setup["package-manager-cache"], False)
+        runs = [s["run"] for s in node["steps"] if s.get("working-directory") == "crates/vrfkit-node"]
+        self.assertIn("cargo +1.86.0 clippy --locked --all-targets -- -D warnings", runs)
+        self.assertIn("cargo +1.86.0 test --locked", runs)
+        self.assertLess(runs.index("npm run build"), runs.index("npm test"))
+        for command in ("npm pack", "npm install --ignore-scripts", "tsc --strict", "node consumer.mjs"):
+            self.assertIn(command, runs[-1])
+        for name, folder, command in (("go-cgo", "go", "go test -count=1 ./..."),
+                                      ("dotnet", "csharp", "dotnet test Vrfkit.Net.Tests -c Release")):
+            job = self.jobs[name]
+            self.assertEqual(job["runs-on"], "ubuntu-24.04")
+            self.assertEqual(job["env"]["CARGO_TARGET_DIR"], "${{ github.workspace }}/target/ffi")
+            script = commands(job)
+            build_ffi = "cargo +1.86.0 build --manifest-path crates/vrfkit-ffi/Cargo.toml --release --locked"
+            self.assertLess(script.index(build_ffi), script.index(command))
+            step = job["steps"][-1]
+            self.assertIn(command, step["run"])
+            self.assertEqual(step["working-directory"], "bindings/" + folder)
+            self.assertEqual(step["env"]["LD_LIBRARY_PATH"], "${{ env.CARGO_TARGET_DIR }}/release")
+        go = self.jobs["go-cgo"]["steps"][-1]["env"]
+        self.assertEqual(go["CGO_ENABLED"], "1")
+        self.assertEqual(go["CGO_LDFLAGS"], "-L" + go["LD_LIBRARY_PATH"])
+        dotnet = self.jobs["dotnet"]["steps"]
+        sdk, = [s for s in dotnet if s.get("uses", "").startswith("actions/setup-dotnet@")]
+        self.assertEqual(sdk["with"]["dotnet-version"], "8.0.x")
+        self.assertEqual(dotnet[-1]["env"]["SDK_VERSION"], "${{ steps.dotnet.outputs.dotnet-version }}")
+        self.assertIn('globaljson --sdk-version "$SDK_VERSION"', dotnet[-1]["run"])
+
+    def test_sdk_optional_converters_and_types_follow_the_minimal_install(self):
+        job = self.jobs["python-sdk"]
+        step, = [step for step in job["steps"] if "typing_contract.py" in step.get("run", "")]
+        self.assertEqual(step["if"], "runner.os == 'Linux'")
+        self.assertEqual(step["shell"], "bash")
+        self.assertLess(commands(job).index("dev.ci.bindings sdk"), commands(job).index("pandas=="))
+        for package in ("pandas", "polars", "duckdb", "mypy"):
+            self.assertRegex(step["run"], rf"\b{package}==\d+\.\d+\.\d+\b")
+        self.assertIn("-r dev/ci/python-3.12.txt", step["run"])
+        self.assertIn('cd "$RUNNER_TEMP"', step["run"])
+        self.assertIn('python -I -B -W error -m unittest discover -s "$tests" 2>&1 |', step["run"])
+        self.assertIn("dev/ci/suite.py", step["run"])
+        self.assertIn('mypy --strict "$tests/typing_contract.py"', step["run"])
 
     def test_pinned_python_lanes_and_empty_discovery_guard(self):
         script = commands(self.jobs["python-bridge"])

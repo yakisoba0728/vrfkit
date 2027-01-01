@@ -37,6 +37,10 @@ export function validateBytes(buf: Buffer | Uint8Array, options?: ReportOptions)
 export function gameplayPath(path: string): Promise<string>;
 export function gameplayBytes(buf: Buffer | Uint8Array): Promise<string>;
 
+/** Public timeline JSON ending in LF. Use a comma-separated list, "all" (default, 23) or "everything" (34). */
+export function timelinePath(path: string, categories?: string): Promise<string>;
+export function timelineBytes(buf: Buffer | Uint8Array, categories?: string): Promise<string>;
+
 /** Redacted vrfview v1 JSON bytes, optionally gzip compressed. */
 export function toVrfviewPath(path: string, options?: VrfviewOptions): Promise<Buffer>;
 export function toVrfviewBytes(buf: Buffer | Uint8Array, options?: VrfviewOptions): Promise<Buffer>;

@@ -14,7 +14,7 @@ use napi::{Env, Result, Task};
 use napi_derive::napi;
 use replay::{Replay, check_size};
 use report::Validation;
-use vrfkit::{SUPPORTED_BRANCHES, vrfview};
+use vrfkit::{SUPPORTED_BRANCHES, gameplay::timeline::EventMask, vrfview};
 
 #[napi(catch_unwind)]
 pub fn abi_version() -> u32 {
@@ -99,6 +99,16 @@ impl Request {
     }
 
     #[napi(catch_unwind)]
+    pub fn timeline(
+        &mut self,
+        categories: String,
+        max_length: u32,
+    ) -> Result<AsyncTask<DecodeTask>> {
+        let mask = categories.parse().map_err(|_| Failure::Argument)?;
+        self.start(Operation::Timeline(mask, max_length as usize))
+    }
+
+    #[napi(catch_unwind)]
     pub fn view(&mut self, hz: u16, gzip: bool) -> Result<AsyncTask<DecodeTask>> {
         let options = vrfview::Options::default()
             .with_sample_hz(hz)
@@ -127,6 +137,7 @@ enum Operation {
     Inspect(bool),
     Validate(bool),
     Gameplay,
+    Timeline(EventMask, usize),
     View(vrfview::Options, bool),
 }
 
@@ -152,6 +163,9 @@ impl Task for DecodeTask {
                 Operation::Inspect(redact) => replay.inspect(redact).map(Either3::A),
                 Operation::Validate(redact) => replay.validate(redact).map(Either3::B),
                 Operation::Gameplay => replay.gameplay().map(Either3::A),
+                Operation::Timeline(mask, max_length) => {
+                    replay.timeline(mask, max_length).map(Either3::A)
+                }
                 Operation::View(options, gzip) => {
                     Ok(Either3::C(Buffer::from(replay.view(options, gzip)?)))
                 }
