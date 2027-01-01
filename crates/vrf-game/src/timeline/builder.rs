@@ -6,8 +6,9 @@ use super::{
 };
 use crate::{
     ability_casts, agent_mechanics, buy_requests, crosshair, doors, firing, footsteps, gadgets,
-    interactables, loot, match_flow, mechanics, pings, review, spike_actions, spotting, statuses,
-    vision_effects, voice_cosmetics, zoom,
+    interactables, interactions, loadout_state, loot, match_flow, mechanics, melee, performance,
+    physics_forces, pings, random_state, recognition, regions, review, rules_tuning, saved_state,
+    spike_actions, spotting, statuses, vision_effects, voice_cosmetics, world_clock, zoom,
 };
 use vrf_engine::{
     MovementMode, ReadOptions, RecordOrder, RecordSink, ReplayEvent, ReplaySummary, ReplayVisitor,
@@ -88,6 +89,17 @@ layer!(spotting::Capture, Spotting);
 layer!(buy_requests::Builder, BuyRequests);
 layer!(loot::Builder, Loot);
 layer!(voice_cosmetics::Builder, VoiceCosmetics);
+layer!(regions::Builder, Regions);
+layer!(melee::Builder, Melee);
+layer!(performance::Builder, Performance);
+layer!(rules_tuning::Builder, RulesTuning);
+layer!(saved_state::Builder, SavedState);
+layer!(world_clock::Builder, WorldClock);
+layer!(interactions::Builder, Interactions);
+layer!(physics_forces::Builder, PhysicsForces);
+layer!(recognition::Builder, Recognition);
+layer!(loadout_state::Builder, LoadoutState);
+layer!(random_state::Builder, RandomState);
 
 impl Layer for review::Builder {
     fn observe(&mut self, event: &ReplayEvent<'_>) -> Result<(), Error> {
@@ -248,6 +260,13 @@ impl Builder {
                     plan.layers.push($builder);
                 }
             };
+            ($flag:ident, $module:ident, main_only) => {
+                if mask.contains(EventMask::$flag) {
+                    let builder = Box::new($module::Builder::main_only());
+                    plan.include(builder.requirements());
+                    plan.layers.push(builder);
+                }
+            };
             ($flag:ident, $module:ident) => {
                 add!($flag, $module::Builder, b => b.requirements());
             };
@@ -270,6 +289,17 @@ impl Builder {
         add!(BUY_REQUESTS, buy_requests);
         add!(LOOT, loot);
         add!(VOICE_COSMETICS, voice_cosmetics::Builder, b => voice_cosmetics::reader().options());
+        add!(REGIONS, regions, main_only);
+        add!(MELEE, melee);
+        add!(PERFORMANCE, performance, main_only);
+        add!(RULES_TUNING, rules_tuning, main_only);
+        add!(SAVED_STATE, saved_state, main_only);
+        add!(WORLD_CLOCK, world_clock);
+        add!(INTERACTIONS, interactions);
+        add!(PHYSICS_FORCES, physics_forces);
+        add!(RECOGNITION, recognition);
+        add!(LOADOUT_STATE, loadout_state);
+        add!(RANDOM_STATE, random_state);
         if mask.contains(EventMask::AGENT_MECHANICS) {
             plan.include(agent_mechanics::reader().options());
             plan.agent = Some(Box::default());

@@ -158,7 +158,7 @@ fn spawn() -> Option<Spawn> {
     })
 }
 
-fn skirmish_replay(saved_crc: u32, main_crc: u32) -> Vec<u8> {
+pub(super) fn skirmish_replay(saved_crc: u32, main_crc: u32) -> Vec<u8> {
     let actor = Actor::new(Build::V1311, 2, 8);
     let outer = Group::cache(2, SKIRMISH, 33).field(11, "MulticastEndRound", 838_897_005);
     let params = Group::new(3, END, 6)
@@ -726,7 +726,7 @@ fn enablement_keeps_absent_members_separate_from_explicit_false_and_null() {
     }
 }
 
-fn modifier_replay(extra_group: bool) -> Vec<u8> {
+pub(super) fn modifier_replay(extra_group: bool) -> Vec<u8> {
     let build = Build::V1301;
     let actor = Actor::new(build, 2, 8);
     let choices = "/Game/GameModes/Modifiers/CharacterChangeModifier.CharacterChangeModifier_C";

@@ -1,7 +1,9 @@
 #![forbid(unsafe_code)]
 
 //! Explicit public projection. Do not serialize whole histories or metadata.
-use super::{Payload, TimelineReport};
+mod extended;
+
+use super::{EventMask, Payload, TimelineReport};
 use crate::{GameplayKind, buy_requests};
 use std::fmt::{self, Display, Write};
 use vrf_base::json::{Optional as Opt, ascii};
@@ -35,11 +37,18 @@ impl TimelineReport {
     /// Deterministic ASCII JSON ending in LF. Payloads contain selected
     /// public fields. Use the typed rows for full evidence. Missing values
     /// are null, locations are in centimeters and identifiers are replay-local.
+    /// Reports selecting any [EventMask::EXTENDED] bit use schema version 2.
+    /// All other selections retain the original schema version 1 bytes.
     pub fn to_json(&self) -> String {
         let mut out = String::new();
         write!(
             out,
-            "{{\"schema_version\":1,\"enabled_mask\":{},\"counts\":{{",
+            "{{\"schema_version\":{},\"enabled_mask\":{},\"counts\":{{",
+            if self.enabled.intersects(EventMask::EXTENDED) {
+                2
+            } else {
+                1
+            },
             self.enabled.bits()
         )
         .unwrap();
@@ -351,6 +360,17 @@ impl Payload {
                 category = Label(r.category),
                 source = Label(r.source)
             ),
+            RegionObservation(r) => extended::region(out, r),
+            MeleeImpact(r) => extended::melee(out, r),
+            PerformanceReading(r) => extended::performance(out, r),
+            RuleObservation(r) => extended::rule(out, r),
+            SavedStateObservation(r) => extended::saved(out, r),
+            WorldClockEvent(r) => extended::clock(out, r),
+            InteractionEvent(r) => extended::interaction(out, r),
+            PhysicsForceEvent(r) => extended::force(out, r),
+            RecognitionObservation(r) => extended::recognition(out, r),
+            LoadoutWrite(r) => extended::loadout(out, r),
+            RandomStateChange(r) => extended::random(out, r),
             AgentMechanic(r) => fields!(
                 round = Opt(r.round_number),
                 actor = r.actor_net_guid,

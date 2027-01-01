@@ -2,6 +2,8 @@
 
 //! Collect live gameplay and completed histories. Each category uses its own
 //! deterministic order before the global sort, even in a larger mask.
+mod extended;
+
 use super::{
     Category, CategoryRefusal, Error, EventMask, MAX_EVENTS, NO_PACKET, PartialTimelineReport,
     Payload, TimelineEvent, TimelineReport,

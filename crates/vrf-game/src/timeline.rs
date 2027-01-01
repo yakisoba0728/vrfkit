@@ -9,6 +9,11 @@
 //! By default a refusal fails the entire read. Use [read_timeline_partial]
 //! to retain the categories that completed successfully.
 //!
+//! [EventMask::ALL] keeps the original 23 categories and the v1 JSON format.
+//! [EventMask::EXTENDED] selects eleven additional histories. [EventMask::EVERYTHING]
+//! selects all 34. A timeline always skips checkpoints, even when a standalone
+//! history includes them. Only observations from the main stream participate.
+//!
 //! The report contains event rows, not a replay summary. Derived tables such
 //! as attempt pairings and status intervals remain in their dedicated readers.
 //! Gadget lifetimes are anchored at spawn and retain their nested signals.
@@ -30,9 +35,11 @@ mod builder;
 mod collect;
 mod json;
 mod model;
+mod rules;
 
 pub use builder::{Builder, Error};
-pub use model::{Category, EventMask, Payload, Tag};
+pub use model::{Category, EventMask, ParseMaskError, Payload, Tag};
+pub use rules::{RuleChange, RuleObservation, RuleValue};
 
 use std::{
     collections::BTreeMap,

@@ -2,9 +2,10 @@
 
 use crate::{
     CustodyInterval, GameplayEvent, ability_casts, agent_mechanics, buy_requests, combat,
-    crosshair, doors, economy, firing, footsteps, gadgets, interactables, loot, match_flow,
-    mechanics, pings, scores, spike, spike_actions, spotting, statuses, vision_effects as vision,
-    voice_cosmetics as voice, zoom,
+    crosshair, doors, economy, firing, footsteps, gadgets, interactables, interactions,
+    loadout_state, loot, match_flow, mechanics, melee, performance, physics_forces, pings,
+    random_state, recognition, regions, saved_state, scores, spike, spike_actions, spotting,
+    statuses, vision_effects as vision, voice_cosmetics as voice, world_clock, zoom,
 };
 use std::ops::{BitAnd, BitOr, BitOrAssign, Sub};
 
@@ -31,7 +32,8 @@ macro_rules! registry {
         }
         impl EventMask {
             $(pub const $flag: Self = Category::$category.mask();)+
-            pub const ALL: Self = Self(0 $(| Self::$flag.0)+);
+            /// Every registered category, including opt-in histories.
+            pub const EVERYTHING: Self = Self(0 $(| Self::$flag.0)+);
         }
         /// Numeric discriminants are the tie-break order within a packet.
         #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -121,10 +123,27 @@ registry! {
         42 Cosmetic(voice::CosmeticEvent) "cosmetic";
     }
     22 AGENT_MECHANICS AgentMechanics "agent_mechanics" { 43 AgentMechanic(agent_mechanics::AgentMechanicEvent) "agent_mechanic"; }
+    23 REGIONS Regions "regions" { 44 RegionObservation(regions::Observation) "region_observation"; }
+    24 MELEE Melee "melee" { 45 MeleeImpact(Box<melee::Impact>) "melee_impact"; }
+    25 PERFORMANCE Performance "performance" { 46 PerformanceReading(performance::Observation) "performance_reading"; }
+    26 RULES_TUNING RulesTuning "rules_tuning" { 47 RuleObservation(super::RuleObservation) "rule_observation"; }
+    27 SAVED_STATE SavedState "saved_state" { 48 SavedStateObservation(saved_state::Observation) "saved_state_observation"; }
+    28 WORLD_CLOCK WorldClock "world_clock" { 49 WorldClockEvent(world_clock::Event) "world_clock_event"; }
+    29 INTERACTIONS Interactions "interactions" { 50 InteractionEvent(interactions::Event) "interaction_event"; }
+    30 PHYSICS_FORCES PhysicsForces "physics_forces" { 51 PhysicsForceEvent(physics_forces::Event) "physics_force_event"; }
+    31 RECOGNITION Recognition "recognition" { 52 RecognitionObservation(recognition::Observation) "recognition_observation"; }
+    32 LOADOUT_STATE LoadoutState "loadout_state" { 53 LoadoutWrite(Box<loadout_state::Write>) "loadout_write"; }
+    33 RANDOM_STATE RandomState "random_state" { 54 RandomStateChange(random_state::Write) "random_state_change"; }
 }
 
 impl EventMask {
     pub const NONE: Self = Self(0);
+    /// The original 23 categories. This preset is frozen for v1 consumers.
+    pub const ALL: Self = Self(0x7f_ffff);
+    /// The eleven opt-in histories beyond [Self::ALL].
+    pub const EXTENDED: Self = Self(Self::EVERYTHING.0 & !Self::ALL.0);
+    /// Alias for [Self::EVERYTHING].
+    pub const EXTENDED_ALL: Self = Self::EVERYTHING;
     pub const COMBAT: Self = Self::DAMAGE.union(Self::FIRING);
     pub const CORE: Self = Self::GAMEPLAY
         .union(Self::COMBAT)
@@ -144,7 +163,7 @@ impl EventMask {
         self.0
     }
     pub const fn checked(bits: u64) -> Option<Self> {
-        if bits & !Self::ALL.0 == 0 {
+        if bits & !Self::EVERYTHING.0 == 0 {
             Some(Self(bits))
         } else {
             None
@@ -182,5 +201,49 @@ impl Sub for EventMask {
     type Output = Self;
     fn sub(self, rhs: Self) -> Self {
         Self(self.0 & !rhs.0)
+    }
+}
+
+/// Category selections never include user-supplied text in error messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum ParseMaskError {
+    #[error("empty timeline category")]
+    Empty,
+    #[error("unknown timeline category or combined preset")]
+    Unknown,
+    #[error("duplicate timeline category")]
+    Duplicate,
+}
+
+impl std::str::FromStr for EventMask {
+    type Err = ParseMaskError;
+
+    /// Accept a comma-separated list of unique [Category::as_str] names
+    /// or a single preset of `all` (23) or `everything` (34).
+    fn from_str(selection: &str) -> Result<Self, Self::Err> {
+        let selection = selection.trim();
+        if selection.eq_ignore_ascii_case("all") {
+            return Ok(Self::ALL);
+        }
+        if selection.eq_ignore_ascii_case("everything") {
+            return Ok(Self::EVERYTHING);
+        }
+        let mut mask = Self::NONE;
+        for name in selection.split(',').map(str::trim) {
+            if name.is_empty() {
+                return Err(ParseMaskError::Empty);
+            }
+            let bit = Category::ALL
+                .iter()
+                .find(|category| category.as_str().eq_ignore_ascii_case(name))
+                .ok_or(ParseMaskError::Unknown)?
+                .mask();
+            if mask.intersects(bit) {
+                return Err(ParseMaskError::Duplicate);
+            }
+            mask |= bit;
+        }
+        Ok(mask)
     }
 }

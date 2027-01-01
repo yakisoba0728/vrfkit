@@ -3,6 +3,7 @@
 //! Packet accounting for the optional histories that include saved writes.
 //! A checkpoint has its own clock, actor table, field offsets and packet IDs.
 
+use super::Coverage;
 use crate::{
     actors::Actors,
     checkpoint,
@@ -25,6 +26,7 @@ pub enum Error {
 
 #[derive(Default)]
 pub(crate) struct Streams {
+    coverage: Coverage,
     main: Stream,
     current: Option<(CheckpointIdentity, Stream)>,
     chunks: u64,
@@ -40,6 +42,17 @@ pub(crate) struct Packet<'a> {
 }
 
 impl Streams {
+    pub fn main_only() -> Self {
+        Self {
+            coverage: Coverage::MainOnly,
+            ..Self::default()
+        }
+    }
+
+    pub fn requirements(&self) -> vrf_engine::ReadOptions {
+        crate::counts_only().with_checkpoints(self.coverage.mode())
+    }
+
     pub fn actors(&self) -> &Actors {
         self.current
             .as_ref()
@@ -58,6 +71,9 @@ impl Streams {
                     first: self.main.record(*rows).ok_or(Incomplete)?,
                     checkpoint_index: None,
                 }));
+            }
+            ReplayEvent::Checkpoint(_) if self.coverage == Coverage::MainOnly => {
+                return Err(Incomplete);
             }
             ReplayEvent::Checkpoint(CheckpointEvent::Metadata(meta)) => {
                 let id = &meta.identity;
@@ -108,7 +124,7 @@ impl Streams {
         if self.current.is_some()
             || !self.main.complete(summary, Origin::FirstWrite)
             || self.events != summary.event_chunks
-            || summary.skipped_checkpoint_chunks != 0
+            || !self.coverage.complete(summary)
             || (self.chunks, self.fields, self.actors)
                 != (saved.chunks, saved.field_rows, saved.actor_rows)
         {
@@ -140,8 +156,15 @@ macro_rules! saved_history {
         }
 
         impl Builder {
+            pub(crate) fn main_only() -> Self {
+                Self {
+                    streams: Streams::main_only(),
+                    ..Self::default()
+                }
+            }
+
             pub fn requirements(&self) -> vrf_engine::ReadOptions {
-                crate::counts_only().with_checkpoints(vrf_engine::CheckpointMode::Include)
+                self.streams.requirements()
             }
         }
 

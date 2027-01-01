@@ -3,13 +3,14 @@
 //! One main stream and an independent actor registry per checkpoint. Positions
 //! use the engine's two physical field sequences, never a merged timeline.
 
+use super::Coverage;
 use crate::{actors::Actors, checkpoint, counters::Stream, projection};
 use std::ops::Range;
 use vrf_data::Scope;
 use vrf_decode::wire::reflection::{self, Decoder};
 use vrf_engine::{
-    CheckpointEvent, CheckpointMetadata, CheckpointMode, CheckpointSummary, Counts, ReadError,
-    ReadOptions, ReplayEvent, ReplayRecords, ReplaySummary, Route, Routes,
+    CheckpointEvent, CheckpointMetadata, CheckpointSummary, Counts, ReadError, ReadOptions,
+    ReplayEvent, ReplayRecords, ReplaySummary, Route, Routes,
 };
 use vrf_records::{CheckpointBlockRecord, CheckpointIdentity, FieldRecord};
 
@@ -354,6 +355,7 @@ impl<T: Extract> Active<T> {
 }
 
 pub(crate) struct Capture<T> {
+    coverage: Coverage,
     main: Population<T>,
     decoder: Option<Decoder>,
     current: Option<Active<T>>,
@@ -368,6 +370,7 @@ pub(crate) struct Capture<T> {
 impl<T: Extract> Default for Capture<T> {
     fn default() -> Self {
         Self {
+            coverage: Coverage::default(),
             main: Population::default(),
             decoder: None,
             current: None,
@@ -382,9 +385,16 @@ impl<T: Extract> Default for Capture<T> {
 }
 
 impl<T: Extract> Capture<T> {
+    pub fn main_only() -> Self {
+        Self {
+            coverage: Coverage::MainOnly,
+            ..Self::default()
+        }
+    }
+
     pub fn requirements(&self) -> ReadOptions {
         crate::counts_only()
-            .with_checkpoints(CheckpointMode::Include)
+            .with_checkpoints(self.coverage.mode())
             .with_routes(Routes::only(T::ROUTES))
     }
 
@@ -405,7 +415,7 @@ impl<T: Extract> Capture<T> {
                 self.main.packet(*rows, decoder, Scope::Main, 0).map(|_| ())
             }
             ReplayEvent::ContainerEvent(_) if self.current.is_none() => Ok(()),
-            ReplayEvent::Checkpoint(part) => {
+            ReplayEvent::Checkpoint(part) if self.coverage == Coverage::WithSnapshots => {
                 let index = u32::try_from(self.snapshots.len()).map_err(|_| Error::Incomplete)?;
                 self.part(part, decoder, index)?;
                 if let CheckpointEvent::Summary(end) = part {
@@ -496,7 +506,7 @@ impl<T: Extract> Capture<T> {
         projection::check_clock(self.error, replay, Error::Clock)?;
         let totals = &replay.checkpoints;
         if self.current.is_some()
-            || replay.skipped_checkpoint_chunks != 0
+            || !self.coverage.complete(replay)
             || self.main.stream.branch.as_deref() != Some(projection::branch(replay))
             || self.snapshots.len() as u64 != totals.chunks
             || self.blocks != totals.block_rows
@@ -531,6 +541,10 @@ macro_rules! reader {
         sink!(Builder, History, Error);
 
         impl Builder {
+            pub(crate) fn main_only() -> Self {
+                Self(capture::Capture::main_only())
+            }
+
             pub fn requirements(&self) -> vrf_engine::ReadOptions {
                 self.0.requirements()
             }

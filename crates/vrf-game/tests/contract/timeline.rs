@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+#[path = "timeline/extended.rs"]
+mod extended;
+
 use super::{phase_packet, support};
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 use vrf_engine::{
@@ -88,8 +91,12 @@ fn masks_compose_routes_without_activating_hidden_outputs() {
         union |= bit;
         routes = routes.union(options(bit).routes());
     }
-    assert_eq!(routes, all.routes());
-    assert_eq!(union, EventMask::ALL);
+    let everything = options(EventMask::EVERYTHING);
+    assert_eq!(everything.checkpoints(), CheckpointMode::Skip);
+    assert!(everything.routes().contains(Route::MeleeImpact));
+    assert!(everything.routes().contains(Route::AbilityTunings));
+    assert_eq!(routes, everything.routes());
+    assert_eq!(union, EventMask::EVERYTHING);
     assert_eq!(EventMask::checked(union.bits()), Some(union));
     assert_eq!(EventMask::checked(1 << 63), None);
     assert_eq!(
@@ -136,8 +143,8 @@ fn native_disorder_equal_times_and_repetitions_use_actual_coordinates() {
 #[test]
 fn every_singleton_and_pair_preserve_rows_and_keys() {
     let bytes = mixed();
-    let all = read_timeline(&bytes, EventMask::ALL).unwrap();
-    let partial = read_timeline_partial(&bytes, EventMask::ALL).unwrap();
+    let all = read_timeline(&bytes, EventMask::EVERYTHING).unwrap();
+    let partial = read_timeline_partial(&bytes, EventMask::EVERYTHING).unwrap();
     assert!(partial.refusals.is_empty());
     assert_eq!(partial.timeline, all);
     assert_eq!(all.counts.len(), Category::ALL.len());

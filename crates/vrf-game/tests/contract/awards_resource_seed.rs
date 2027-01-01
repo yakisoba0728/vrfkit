@@ -69,7 +69,7 @@ where
     builder.finish(&replay).unwrap()
 }
 
-fn champions(crc: u32, component_outer: u32) -> Vec<u8> {
+pub(super) fn champions(crc: u32, component_outer: u32) -> Vec<u8> {
     let build = Build::V1311;
     let declarations = Snapshot {
         guids: vec![
@@ -594,9 +594,7 @@ fn seeds() -> Snapshot {
     }
 }
 
-#[test]
-fn seed_changes_are_independent_and_values_do_not_escape() {
-    use random::{Change::*, Field::*};
+pub(super) fn seed_replay(word: u64) -> Vec<u8> {
     let item = Actor::new(Build::V1311, 3, 6);
     let block = |object, a, b| {
         item.block(
@@ -609,7 +607,6 @@ fn seed_changes_are_independent_and_values_do_not_escape() {
             &layout(&[(2, uint(a, 32)), (3, uint(b, 32))]),
         )
     };
-    let word = 987_654_321;
     let mut file = Replay::new(Build::V1311);
     let data = Frame::new(1.0)
         .schema(&seeds())
@@ -619,7 +616,14 @@ fn seed_changes_are_independent_and_values_do_not_escape() {
         .bunch(item.update([block(10, word, 1), block(12, word, 1), block(10, 2, 1)].concat()))
         .encode();
     file.data(0, 2500, &[data, later].concat());
-    let bytes = file.finish();
+    file.finish()
+}
+
+#[test]
+fn seed_changes_are_independent_and_values_do_not_escape() {
+    use random::{Change::*, Field::*};
+    let word = 987_654_321;
+    let bytes = seed_replay(word);
     let history = random::read(&bytes).unwrap().value;
     assert_eq!(
         history
@@ -858,9 +862,7 @@ fn malformed_clocks_and_unmeasured_builds_fail_closed() {
     );
 }
 
-#[test]
-fn read_loadout_from_actor_and_component_blocks() {
-    use loadout::{Receiver, Value};
+pub(super) fn loadout_replay() -> Vec<u8> {
     let mut declarations = inventory();
     declarations.guids.extend([
         Guid::new(3, 0, "/Script/ShooterGame"),
@@ -890,7 +892,13 @@ fn read_loadout_from_actor_and_component_blocks() {
         .encode();
     let mut file = Replay::new(Build::V1311);
     file.data(0, 1000, &frame);
-    let data = file.finish();
+    file.finish()
+}
+
+#[test]
+fn read_loadout_from_actor_and_component_blocks() {
+    use loadout::{Receiver, Value};
+    let data = loadout_replay();
     let decoded = loadout::read(&data).unwrap();
     assert!(decoded.summary.wire_counts.is_none());
     assert_eq!(decoded.value.refused, 0);
