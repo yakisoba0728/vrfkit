@@ -3,7 +3,7 @@
 use super::{
     Change, Component, Event, History, Kind, Position, UserReference, UserUpdate, holds::Active,
 };
-use crate::{RecordProvenance, counters::declared, rpc, world_clock::stream::Packet};
+use crate::{RecordProvenance, counters::declared, rpc, support::stream::world::Packet};
 use vrf_data::Scope;
 use vrf_decode::{health, reflection::Value};
 use vrf_records::{FieldRecord, FxHashMap};

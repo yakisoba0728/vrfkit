@@ -34,12 +34,10 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
-pub(crate) mod stream;
-
 pub use crate::counters::Position;
+pub use crate::support::stream::world::Error;
+use crate::support::stream::world::{Packet, Stream};
 use crate::{counters::declared, groups, rpc};
-pub use stream::Error;
-use stream::{Packet, Stream};
 use vrf_data::Scope;
 pub use vrf_decode::reflection::SlowTime as SlowTimeRequest;
 use vrf_decode::{

@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use super::{History, Reading, Stats};
-use crate::regions::json::{array, source};
+use crate::support::json::{array, source};
 use std::fmt::{self, Display, Write};
 use vrf_base::json::{Optional, finite, finite64};
 

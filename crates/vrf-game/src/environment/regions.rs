@@ -33,14 +33,14 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
-pub(crate) mod json;
-pub(crate) mod players;
-pub(crate) mod stream;
+mod json;
 
+pub use crate::support::stream::saved::Error;
+use crate::support::{
+    players::{Link, Players},
+    stream::saved::{self, Packet, Streams},
+};
 use crate::{IdentityError, RecordProvenance, counters::declared, identity::checked_guid};
-use players::{Link, Players};
-pub use stream::Error;
-use stream::{Packet, Streams};
 use vrf_engine::{ReplayEvent, ReplaySummary};
 use vrf_records::{FieldRecord, FxHashMap, PacketSchema};
 
@@ -120,7 +120,7 @@ pub struct Builder {
     error: Option<Error>,
 }
 
-stream::saved_history!();
+saved::saved_history!();
 
 fn current(schema: PacketSchema<'_>, row: &FieldRecord) -> Option<u32> {
     let component = row.object_net_guid?;

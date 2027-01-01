@@ -12,14 +12,13 @@
 
 mod json;
 
-pub use crate::regions::Error;
+pub use crate::support::stream::saved::Error;
 use crate::{
     RecordProvenance,
     actors::Actors,
     counters::declared,
-    groups,
-    regions::stream::{self, Streams},
-    rpc,
+    groups, rpc,
+    support::stream::saved::{self, Streams},
 };
 use std::collections::BTreeMap;
 use vrf_decode::wire::health::{field_bool, field_float, field_int};
@@ -107,7 +106,7 @@ pub struct Builder {
     error: Option<Error>,
 }
 
-stream::saved_history!();
+saved::saved_history!();
 
 fn state(path: &str) -> bool {
     matches!(

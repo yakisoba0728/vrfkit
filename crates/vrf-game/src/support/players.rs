@@ -3,7 +3,7 @@
 //! Main-stream body proof shared with melee. The prior declaration is useful
 //! only while both actors, their channels and the live schema still agree.
 
-use super::Error;
+use super::stream::saved::Error;
 use crate::{
     ActorReference, GameplayKind, IdentityError, IdentityResolution, MainIdentityTimeline,
     RecordProvenance, actors::Actors, identity::spawn_slot, native_event,

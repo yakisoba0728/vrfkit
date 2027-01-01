@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use super::{Application, Error, Event, History, IgnoreEdit, Kind, Position, Prediction, Receiver};
-use crate::{counters::declared, rpc, world_clock::stream::Packet};
+use crate::{counters::declared, rpc, support::stream::world::Packet};
 use vrf_data::Scope;
 use vrf_decode::{
     Route, RouteCounts, Value, health,

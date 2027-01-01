@@ -4,9 +4,10 @@
 //! TransitionState write snapshots the latest preceding component values.
 //! Unwritten levels remain absent. A transmitted -1 is preserved.
 
-pub use crate::pings::Error;
+pub use crate::support::stream::character::Error;
 use crate::{
-    RecordProvenance, classes::Agent, counters, health::EvidenceKind, pings::CharacterStream,
+    RecordProvenance, classes::Agent, counters, health::EvidenceKind,
+    support::stream::character::CharacterStream,
 };
 use vrf_decode::{Route, RouteCounts, Routes, Value, wire::health};
 use vrf_engine::{Decoded, ReadError, ReplayEvent, ReplayReader, ReplaySummary};

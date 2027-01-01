@@ -9,9 +9,8 @@
 //! full traversal, or offer the events from [Builder::requirements] to
 //! [Builder::observe] in physical order.
 
-pub(crate) mod capture;
+use crate::support::stream::capture::{self, Extract, Packet};
 use crate::{groups, rpc};
-use capture::{Extract, Packet};
 use vrf_data::Scope;
 use vrf_decode::{
     replicated::delta::{self, Delta, Field, Layout, Resize},

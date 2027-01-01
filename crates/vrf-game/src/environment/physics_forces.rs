@@ -14,8 +14,8 @@
 
 mod capture;
 
-use crate::world_clock::stream::Stream;
-pub use crate::{counters::Position, world_clock::Error};
+use crate::support::stream::world::Stream;
+pub use crate::{counters::Position, support::stream::world::Error};
 use std::collections::BTreeMap;
 use vrf_decode::{Route, RouteCounts, Routes};
 use vrf_engine::{ReplayEvent, ReplaySummary};

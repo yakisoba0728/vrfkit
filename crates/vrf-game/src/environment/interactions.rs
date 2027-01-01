@@ -15,8 +15,8 @@
 mod capture;
 mod holds;
 
-use crate::world_clock::stream::Stream;
-pub use crate::{counters::Position, world_clock::Error};
+use crate::support::stream::world::Stream;
+pub use crate::{counters::Position, support::stream::world::Error};
 use capture::Capture;
 pub use holds::{End, Hold};
 use std::collections::BTreeMap;
