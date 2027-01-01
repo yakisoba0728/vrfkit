@@ -7,6 +7,7 @@
 use vrf_records::{ActorRecord, FieldRecord, NetFieldExportGroup, PacketSchema, Registry};
 
 pub use crate::{Route, Routes, Scope};
+pub mod corpus_1311_expansion;
 pub mod corpus_downed_combat;
 pub mod corpus_masks;
 pub mod corpus_match_cosmetics;
