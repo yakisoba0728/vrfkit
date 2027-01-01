@@ -28,6 +28,8 @@ mod doors;
 mod evidence;
 #[path = "contract/footsteps.rs"]
 mod footsteps;
+#[path = "contract/gadgets.rs"]
+mod gadgets;
 #[path = "contract/grouping.rs"]
 mod grouping;
 #[path = "contract/lineage.rs"]

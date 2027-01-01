@@ -83,6 +83,7 @@ pub mod economy;
 pub mod effects;
 pub mod firing;
 pub mod footsteps;
+pub mod gadgets;
 pub mod health;
 pub mod items;
 pub mod lives;
