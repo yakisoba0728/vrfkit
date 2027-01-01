@@ -1,6 +1,6 @@
 ---
 name: vrfkit
-description: Inspect, validate, analyze and visualize authorized local VALORANT .vrf replays with the read-only vrfkit MCP server, CLI and companion tools.
+description: Inspect, validate, analyze and visualize authorized local VALORANT .vrf replays with the read-only vrfkit MCP server, CLI and vrfview.
 ---
 
 # Local replay review
@@ -71,19 +71,12 @@ the bundle into the viewer. Keep replay files outside the web root.
 python3 -m http.server 4173 --bind 127.0.0.1 --directory dist
 ```
 
-## Optional companion recipes
+## Additional local workflows
 
-Use separately installed tools only for the requested analysis. Keep all
-outputs private. For vrfdesk, retain the scan locally. For vrfscout, use the
-bundle to retain map context and select Blue only if that is the chosen team.
-Use vrfclip for highlights, vrfhub for an offline scorecard and vrfcoach for
-a redacted review. Leave sharing, webhooks and model integrations disabled.
+Keep all generated scans, Parquet exports and reports in a private local
+directory outside the repository and replay directory.
 
 ```sh
-vrfdesk scan "$ROOT" --vault "$WORK/vault" --json > "$WORK/scan.json"
-vrfscout ingest "$WORK/viewer.json.gz" --db "$WORK/scout.sqlite3" --team Blue
-vrfscout stats --db "$WORK/scout.sqlite3"
-vrfclip detect "$WORK/gameplay.json" --json > "$WORK/highlights.json"
-python3 -m vrfhub render-card "$WORK/gameplay.json" --out "$WORK/scorecard.svg"
-vrfcoach analyze "$WORK/gameplay.json" --redact --out "$WORK/report.json" --html "$WORK/report.html"
+vrfkit scan --json --redact -- "$ROOT" > "$WORK/scan.json" 2> "$WORK/scan.err"
+vrfkit export --checkpoints --out "$WORK/export" -- "$REPLAY" 2> "$WORK/export.err"
 ```
