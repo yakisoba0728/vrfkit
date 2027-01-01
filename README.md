@@ -105,9 +105,6 @@ Open-source tools built on `vrfkit`:
 | Project | Purpose | Links |
 | --- | --- | --- |
 | **vrfview** | Offline 2D interactive VALORANT `.vrf` replay viewer with direct browser drag-and-drop (WASM) | [Live viewer](https://yaki.kr/vrfview/) · [Repository](https://github.com/yakisoba0728/vrfview) |
-| **vrfscout** | Multi-match SQLite scouting warehouse, anti-strat dossiers, and AI coach MCP server | [Repository](https://github.com/yakisoba0728/vrfscout) |
-| **vrfclip** | Highlight detector, CMX 3600 EDL / Apple FCPXML / Resolve / FFmpeg exporter, and OBS 2D minimap overlay | [Repository](https://github.com/yakisoba0728/vrfclip) |
-| **vrfhub** | Self-hosted team replay portal, SVG scorecards, share links, and Discord webhooks | [Repository](https://github.com/yakisoba0728/vrfhub) |
 
 ## Optional note for AI coding assistants
 

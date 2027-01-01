@@ -5,7 +5,7 @@
 ## Start here
 
 - [Quick starts](https://github.com/yakisoba0728/vrfkit/blob/main/README.md) cover the CLI, Rust, native Python, WebAssembly and C.
-- [Ecosystem](https://github.com/yakisoba0728/vrfkit/blob/main/README.md#ecosystem) lists companion projects built on vrfkit: `vrfview` (offline 2D browser `.vrf` drag-and-drop viewer), `vrfscout` (SQLite scouting warehouse and AI coach MCP server), `vrfclip` (highlight detector, EDL/FCPXML/Resolve/FFmpeg exporter and OBS minimap overlay) and `vrfhub` (self-hosted replay portal).
+- [Ecosystem](https://github.com/yakisoba0728/vrfkit/blob/main/README.md#ecosystem) links to `vrfview`, the offline 2D browser `.vrf` drag-and-drop viewer built on `@vrfkit/browser`.
 - [AI guide](https://github.com/yakisoba0728/vrfkit/blob/main/docs/AI_GUIDE.md) selects the right entry point and explains privacy and withheld evidence.
 - [Commands](https://github.com/yakisoba0728/vrfkit/blob/main/docs/USAGE.md) include `vrfkit gameplay --json -- match.vrf`, vrfview JSON/gzip, Parquet export and `python -m vrfkit_tools` analytics.
 
