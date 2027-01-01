@@ -12,7 +12,6 @@ publish = false
 workspace = true
 
 [dependencies]
-vrf-base = { workspace = true }
 oozextract = { workspace = true }
 cityhasher = { workspace = true }
 

@@ -53,7 +53,7 @@ VrfkitStatus vrfkit_inspect_path(const char *path_utf8, bool redact_identifiers,
                                 VrfkitBuffer *out);
 
 /* Main-stream JSON. OK indicates report availability. Check block_verdict
- * for "passed", "failed", "no_content_blocks" or "unknown". */
+ * for "passed", "failed" or "no_content_blocks". */
 VrfkitStatus vrfkit_validate_path(const char *path_utf8, VrfkitBuffer *out);
 
 /* Gameplay JSON uses replay-local player references. */

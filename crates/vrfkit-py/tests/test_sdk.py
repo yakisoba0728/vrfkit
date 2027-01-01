@@ -23,10 +23,22 @@ READ = (sdk.inspect, sdk.inspect_json, sdk.validate, stream, sdk.gameplay,
 
 
 class Wheel(unittest.TestCase):
+    def test_pep440_versions(self):
+        for cargo, expected in (
+            ("1.2.3-alpha.4", "1.2.3a4"),
+            ("1.2.3-beta.5", "1.2.3b5"),
+            ("1.2.3-rc.12", "1.2.3rc12"),
+            ("1.2.3", "1.2.3"),
+        ):
+            with self.subTest(cargo=cargo):
+                self.assertEqual(sdk._pep440_version(cargo), expected)
+
     def test_abi(self):
-        self.assertEqual(metadata.version("vrfkit-py"), sdk.version())
-        self.assertEqual(sdk.version(), "0.1.0a1")
+        installed = metadata.version("vrfkit-py")
+        self.assertEqual(sdk.__version__, installed)
+        self.assertEqual(sdk.version(), installed)
         info = sdk.abi_info()
+        self.assertEqual(info["version"], installed)
         self.assertEqual((info["binding_api"], info["python_abi"]), (1, "cp311-abi3"))
         self.assertEqual(info["max_input_bytes"], 256 << 20)
         self.assertEqual(info["pending"], ())

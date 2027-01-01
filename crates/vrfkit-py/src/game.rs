@@ -5,8 +5,6 @@ use crate::{error, input::Source, stream::Event};
 use pyo3::prelude::*;
 use vrfkit::gameplay::{EventStream, GameplayEvent, GameplayKind, MatchBuilder};
 
-pub const AVAILABLE: bool = true;
-
 pub fn gameplay(source: Source<'_>) -> PyResult<String> {
     let builder = MatchBuilder::default();
     let decoded = source.project(builder.requirements(), builder, |_| error::decode())?;
