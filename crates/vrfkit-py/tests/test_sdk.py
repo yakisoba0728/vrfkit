@@ -44,7 +44,7 @@ class Wheel(unittest.TestCase):
         expected = [f"{prefix}11.{n:02}" for n in range(6, 12)]
         expected += [f"{prefix}12.{n:02}" for n in range(12)]
         expected += [f"{prefix}13.{n:02}" for n in range(12) if n not in (3, 7)]
-        regional = [f"{prefix}china-13.{n:02}" for n in (2, 4, 5, 8, 9, 11)]
+        regional = [f"{prefix}china-13.{n:02}" for n in (2, 4, 5, 8, 9, 10, 11)]
         self.assertCountEqual(builds, expected + regional)
         # The synthetic preamble uses the modern header extension.
         for branch in regional:

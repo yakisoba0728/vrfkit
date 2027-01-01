@@ -77,7 +77,7 @@ impl BuildId {
         }
     }
 
-    /// Select the catalog column for an exact replay branch. The five early
+    /// Select the catalog column for an exact replay branch. The six early
     /// China releases share layouts with their global counterparts. Keep the
     /// original branch for payload transforms and replay provenance.
     pub fn for_branch(branch: &str) -> Option<Self> {
@@ -94,12 +94,13 @@ impl BuildId {
         if let Ok(i) = BUILDS.binary_search(&branch) {
             return Some((Self(i as u8), BUILDS[i]));
         }
-        const REGIONAL: [&str; 5] = [
+        const REGIONAL: [&str; 6] = [
             "++Ares-Core+release-china-13.02",
             "++Ares-Core+release-china-13.04",
             "++Ares-Core+release-china-13.05",
             "++Ares-Core+release-china-13.08",
             "++Ares-Core+release-china-13.09",
+            "++Ares-Core+release-china-13.10",
         ];
         let name = REGIONAL.into_iter().find(|&name| name == branch)?;
         let (_, version) = name.rsplit_once('-')?;

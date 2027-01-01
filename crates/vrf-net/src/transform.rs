@@ -400,4 +400,7 @@ programs! {
     "china-13.05" 0xf677_61c9 => add(8).left(4).left(6).right(2).right(7).sub(1);
     "china-13.08" 0x4a67_f535 => flip().pairs().add(5).sub(7).lookup(bytes!(Map)).xor(3);
     "china-13.09" 0x350f_7d3f => flip().sub(6).rev().add(4).lookup(bytes!(Rev, Map));
+
+    // ValorantReplayParser, ValorantSeededTransformChina13_10.cs (MIT).
+    "china-13.10" 0x6ed9_9667 => right(7).pairs().sub(5).rev().sub(3);
 }

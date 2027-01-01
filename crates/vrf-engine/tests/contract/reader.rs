@@ -355,6 +355,7 @@ fn regional_replays() -> impl Iterator<Item = (&'static str, Vec<u8>)> {
         (Build::V1305, "++Ares-Core+release-china-13.05", 0x0154_13a4),
         (Build::V1308, "++Ares-Core+release-china-13.08", 0x1641_6ce1),
         (Build::V1309, "++Ares-Core+release-china-13.09", 0x27c2_2e10),
+        (Build::V1310, "++Ares-Core+release-china-13.10", 0xa018_e94c),
     ]
     .into_iter()
     .map(|(base, branch, word)| {

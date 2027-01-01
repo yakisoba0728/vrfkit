@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+mod china_1310;
+
 use vrf_base::{Cursor, Fault};
 use vrf_data::{BUILDS, BuildId};
 use vrf_net::{ReplicationReader, Transform, UnsupportedBranch, seed_for};
@@ -8,7 +10,7 @@ use vrf_testkit::{BitBuf, BitWrite, Build, pack};
 #[test]
 fn exact_builds_have_distinct_profiles_and_diagnostics() {
     assert_eq!(Build::ALL.len(), 29);
-    assert_eq!(Transform::BRANCHES.len(), 34);
+    assert_eq!(Transform::BRANCHES.len(), 35);
     assert_eq!(&Transform::BRANCHES[..29], BUILDS);
     for (build, id) in Build::ALL.iter().zip(BuildId::ALL) {
         let transform = Transform::require(build.branch()).unwrap();
@@ -126,9 +128,6 @@ fn failed_decode_is_transactional_on_both_sides() {
 // One input, actor 2, and eleven boundaries per independent regional profile.
 #[test]
 fn china_golden_vectors_select_the_wire_profile_and_base_catalog() {
-    const HEX: &str = "bfdf6f9ea1f27ba00000c66eafaf2e0000339c0dd34b0c45c48063038003562a43c0c949";
-    let payload: [u8; HEX.len() / 2] =
-        std::array::from_fn(|i| u8::from_str_radix(&HEX[2 * i..2 * i + 2], 16).unwrap());
     const BITS: [usize; 11] = [0, 1, 7, 8, 31, 32, 63, 64, 65, 287, 288];
     let profiles = [
         (
@@ -218,48 +217,70 @@ fn china_golden_vectors_select_the_wire_profile_and_base_catalog() {
         ),
     ];
     for (branch, base, outputs) in profiles {
-        let transform = Transform::require(branch).unwrap();
-        let build = BuildId::for_branch(base.branch()).unwrap();
-        assert_eq!(BuildId::for_branch(branch), Some(build));
-        assert_eq!(transform.build(), build);
-        assert_eq!(transform.branch(), branch);
-        assert_eq!(BuildId::known_branch(branch), Some(branch));
-        assert_ne!(transform, Transform::from_build(build));
-        assert!(ReplicationReader::from_branch(branch).is_ok());
+        let transform = regional_profile(branch, base);
         for (bits, expected) in BITS.into_iter().zip(outputs) {
-            let mut input = Cursor::new(&payload);
-            let mut output = [0xff; HEX.len() / 2 + 1];
-            let len = Transform::output_byte_count(bits);
-            transform
-                .decode_from(&mut input, bits, seed_for(bits, 2), &mut output)
-                .unwrap();
-            assert_eq!(input.bit_pos(), bits as u64);
-            assert_eq!(output[len], 0xff);
-            assert_eq!(
-                vrf_base::json::hex_digits(&output[..len]).collect::<String>(),
-                expected,
-                "{branch} at {bits} bits"
-            );
-            let mut packed = payload;
-            transform
-                .apply(&mut packed, bits, seed_for(bits, 2))
-                .unwrap();
-            if bits % 8 != 0 {
-                let padding = u8::MAX << (bits % 8);
-                assert_eq!(packed[len - 1] & padding, payload[len - 1] & padding);
-                packed[len - 1] &= !padding;
-            }
-            assert_eq!(packed[..len], output[..len]);
-            assert_eq!(packed[len..], payload[len..]);
+            check_vector(transform, bits, seed_for(bits, 2), expected);
         }
     }
+}
+
+fn regional_profile(branch: &str, base: Build) -> Transform {
+    let transform = Transform::require(branch).unwrap();
+    let build = BuildId::for_branch(base.branch()).unwrap();
+    assert_eq!(BuildId::for_branch(branch), Some(build));
+    assert_eq!(transform.build(), build);
+    assert_eq!(transform.branch(), branch);
+    assert_eq!(BuildId::known_branch(branch), Some(branch));
+    assert_ne!(transform, Transform::from_build(build));
+    assert!(ReplicationReader::from_branch(branch).is_ok());
+    transform
+}
+
+fn check_vector(transform: Transform, bits: usize, seed: u32, expected: &str) {
+    const HEX: &str = "bfdf6f9ea1f27ba00000c66eafaf2e0000339c0dd34b0c45c48063038003562a43c0c949";
+    let payload: [u8; HEX.len() / 2] =
+        std::array::from_fn(|i| u8::from_str_radix(&HEX[2 * i..2 * i + 2], 16).unwrap());
+    let mut input = Cursor::new(&payload);
+    let mut output = [0xa5; HEX.len() / 2 + 3];
+    let len = Transform::output_byte_count(bits);
+    transform
+        .decode_from(&mut input, bits, seed, &mut output)
+        .unwrap();
+    assert_eq!(input.bit_pos(), bits as u64);
+    assert!(output[len..].iter().all(|&v| v == 0xa5));
+    assert_eq!(
+        vrf_base::json::hex_digits(&output[..len]).collect::<String>(),
+        expected,
+        "{} at {bits} bits with seed {seed}",
+        transform.branch()
+    );
+
+    let mut bounded = Cursor::with_bit_len(&payload, bits as u64).unwrap();
+    let remaining = bounded.remaining() as usize;
+    let mut exact = [0xa5; HEX.len() / 2 + 3];
+    transform
+        .decode_from(&mut bounded, remaining, seed, &mut exact[..len + 3])
+        .unwrap();
+    assert!(bounded.at_end());
+    assert_eq!(exact, output);
+
+    let mut packed = payload;
+    transform.apply(&mut packed, bits, seed).unwrap();
+    if bits % 8 != 0 {
+        let padding = u8::MAX << (bits % 8);
+        assert_eq!(packed[len - 1] & padding, payload[len - 1] & padding);
+        packed[len - 1] &= !padding;
+    }
+    assert_eq!(packed[..len], output[..len]);
+    assert_eq!(packed[len..], payload[len..]);
 }
 
 #[test]
 fn regional_catalog_sharing_is_exact() {
     for branch in [
         "++Ares-Core+release-china-13.06",
-        "++Ares-Core+release-china-13.10",
+        "++Ares-Core+release-china-13.12",
+        "++ares-core+release-china-13.10",
         "++Ares-Core+release-China-13.09",
         "++Ares-Core+release-china-13.09 ",
         "++Ares-Core+release-china-13.09.0",
