@@ -37,6 +37,7 @@ mod index;
 mod native;
 mod packet;
 mod reader;
+pub mod seek;
 mod source;
 mod stream;
 mod summary;
