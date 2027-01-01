@@ -89,6 +89,8 @@ pub struct History {
 pub enum Error {
     #[error("incomplete main stream for door observations")]
     Incomplete,
+    #[error("non-finite door observation frame time")]
+    Clock,
 }
 
 fn scope(metadata: &Preamble) -> Option<(BuildId, Map)> {
@@ -322,6 +324,7 @@ impl Builder {
         {
             return Err(Error::Incomplete);
         }
+        crate::projection::check_clock(None, replay, Error::Clock)?;
         Ok(History {
             map: self.active.map(|s| s.1),
             events: self.events,

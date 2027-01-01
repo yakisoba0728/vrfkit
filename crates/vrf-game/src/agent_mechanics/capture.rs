@@ -6,10 +6,10 @@ use super::{
 use crate::{
     GameplayKind, RecordProvenance,
     context::{Context, Cursor},
-    counters::Position,
+    counters::{Origin, Position},
     groups,
     health::EvidenceKind,
-    native_event,
+    native_event, projection,
 };
 use vrf_data::client::{self, Agent};
 use vrf_decode::{
@@ -19,7 +19,7 @@ use vrf_decode::{
         reflection::{Decoder, InstanceReader, MethodCall, Value as Scalar},
     },
 };
-use vrf_engine::{ReplayEvent, ReplayRecords, ReplayVisitor};
+use vrf_engine::{RecordSink, ReplayEvent, ReplayRecords, ReplaySummary, ReplayVisitor};
 use vrf_records::{CLASS_NET_CACHE_SUFFIX, FieldRecord, FxHashMap};
 
 #[derive(Clone, Copy)]
@@ -531,8 +531,14 @@ impl Links<'_> {
     }
 }
 
-impl Collector {
-    pub(crate) fn finish(self) -> AgentMechanicsReport {
+impl RecordSink for Collector {
+    type Output = AgentMechanicsReport;
+
+    fn finish(self, replay: &ReplaySummary) -> Result<Self::Output, Error> {
+        projection::check_clock(None, replay, Error::Clock)?;
+        if !self.context.stream.complete(replay, Origin::FirstWrite) {
+            return Err(Error::Incomplete);
+        }
         let mut report = AgentMechanicsReport::default();
         let mut links = Links {
             context: &self.context,
@@ -551,6 +557,6 @@ impl Collector {
             *report.by_kind.entry(event.kind).or_default() += 1;
             report.events.push(event);
         }
-        report
+        Ok(report)
     }
 }

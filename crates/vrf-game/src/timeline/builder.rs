@@ -1,12 +1,13 @@
 #![forbid(unsafe_code)]
 
 use super::{
-    Category, EventMask, MAX_EVENTS, NO_PACKET, Payload, TimelineReport, collect::Collect,
+    Category, EventMask, NO_PACKET, PartialTimelineReport, Payload, TimelineReport,
+    collect::{Collect, Output},
 };
 use crate::{
-    GameplayEvent, GameplayKind, ability_casts, agent_mechanics, buy_requests, crosshair, doors,
-    firing, footsteps, gadgets, interactables, loot, match_flow, mechanics, pings, review,
-    spike_actions, spotting, statuses, vision_effects, voice_cosmetics, zoom,
+    ability_casts, agent_mechanics, buy_requests, crosshair, doors, firing, footsteps, gadgets,
+    interactables, loot, match_flow, mechanics, pings, review, spike_actions, spotting, statuses,
+    vision_effects, voice_cosmetics, zoom,
 };
 use vrf_engine::{
     MovementMode, ReadOptions, RecordOrder, RecordSink, ReplayEvent, ReplaySummary, ReplayVisitor,
@@ -48,11 +49,7 @@ impl Error {
 /// constructed nor visited. The engine owns all packet and schema borrows.
 trait Layer: Send {
     fn observe(&mut self, event: &ReplayEvent<'_>) -> Result<(), Error>;
-    fn collect(
-        self: Box<Self>,
-        summary: &ReplaySummary,
-        out: &mut TimelineReport,
-    ) -> Result<(), Error>;
+    fn collect(self: Box<Self>, summary: &ReplaySummary, out: &mut Output) -> Result<(), Error>;
 }
 
 macro_rules! layer {
@@ -66,7 +63,7 @@ macro_rules! layer {
             fn collect(
                 self: Box<Self>,
                 summary: &ReplaySummary,
-                out: &mut TimelineReport,
+                out: &mut Output,
             ) -> Result<(), Error> {
                 RecordSink::finish(*self, summary)
                     .map_err(|e| Error::projection(Category::$category, e))?
@@ -96,11 +93,7 @@ impl Layer for review::Builder {
     fn observe(&mut self, event: &ReplayEvent<'_>) -> Result<(), Error> {
         Ok(self.observe(event)?)
     }
-    fn collect(
-        self: Box<Self>,
-        summary: &ReplaySummary,
-        out: &mut TimelineReport,
-    ) -> Result<(), Error> {
+    fn collect(self: Box<Self>, summary: &ReplaySummary, out: &mut Output) -> Result<(), Error> {
         self.finish(summary)?.collect_into(out)
     }
 }
@@ -149,7 +142,7 @@ macro_rules! anchored {
             fn collect(
                 self: Box<Self>,
                 summary: &ReplaySummary,
-                out: &mut TimelineReport,
+                out: &mut Output,
             ) -> Result<(), Error> {
                 let h = self
                     .inner
@@ -195,11 +188,7 @@ impl Layer for Gadgets {
         }
         Ok(())
     }
-    fn collect(
-        self: Box<Self>,
-        summary: &ReplaySummary,
-        out: &mut TimelineReport,
-    ) -> Result<(), Error> {
+    fn collect(self: Box<Self>, summary: &ReplaySummary, out: &mut Output) -> Result<(), Error> {
         let report = self
             .inner
             .finish(summary)
@@ -226,7 +215,7 @@ pub struct Builder {
     failed: bool,
     layers: Vec<Box<dyn Layer>>,
     agent: Option<Box<agent_mechanics::Collector>>,
-    report: TimelineReport,
+    output: Output,
 }
 
 impl Builder {
@@ -239,16 +228,7 @@ impl Builder {
             failed: false,
             layers: Vec::new(),
             agent: None,
-            report: TimelineReport {
-                enabled: mask,
-                counts: Category::ALL
-                    .iter()
-                    .copied()
-                    .filter(|c| mask.contains(c.mask()))
-                    .map(|c| (c, 0))
-                    .collect(),
-                events: Vec::new(),
-            },
+            output: Output::new(mask),
         };
         if mask.intersects(EventMask::DAMAGE | EventMask::SPIKE | EventMask::ECONOMY) {
             let selection = review::Selection {
@@ -297,6 +277,12 @@ impl Builder {
         plan
     }
 
+    pub(super) fn partial(mask: EventMask) -> Self {
+        let mut plan = Self::new(mask);
+        plan.output.collect_refusals();
+        plan
+    }
+
     fn include(&mut self, other: ReadOptions) {
         use MovementMode::*;
         let movement = match (self.options.movement(), other.movement()) {
@@ -334,18 +320,29 @@ impl ReplayVisitor for Builder {
             }
             _ => {}
         }
-        if self.report.enabled.contains(EventMask::GAMEPLAY) {
-            self.report.gameplay(&event)?;
+        if let Err(error) = self.output.gameplay(&event) {
+            self.output.refuse(error)?;
         }
-        for layer in &mut self.layers {
-            layer.observe(&event)?;
+        // Remove a refused observer before the next notification. Preserve
+        // the order of the remaining observers, including strict first error.
+        let mut index = 0;
+        while index < self.layers.len() {
+            match self.layers[index].observe(&event) {
+                Ok(()) => index += 1,
+                Err(error) => {
+                    self.output.refuse(error)?;
+                    self.layers.remove(index);
+                }
+            }
         }
         // The collector takes ownership of the notification. Move it last
         // so the other observers need no clones of native event metadata.
         if let Some(agent) = &mut self.agent {
-            agent
-                .visit(event)
-                .map_err(|e| Error::projection(Category::AgentMechanics, e))?;
+            if let Err(error) = agent.visit(event) {
+                self.output
+                    .refuse(Error::projection(Category::AgentMechanics, error))?;
+                self.agent = None;
+            }
         }
         self.failed = false;
         Ok(())
@@ -354,10 +351,17 @@ impl ReplayVisitor for Builder {
 
 impl RecordSink for Builder {
     type Output = TimelineReport;
-    fn finish(mut self, summary: &ReplaySummary) -> Result<TimelineReport, Error> {
-        if summary.non_finite_frame_times != 0 {
-            return Err(Error::Clock);
-        }
+    fn finish(self, summary: &ReplaySummary) -> Result<TimelineReport, Error> {
+        Ok(self.finish_report(summary)?.timeline)
+    }
+}
+
+impl Builder {
+    pub(super) fn finish_report(
+        mut self,
+        summary: &ReplaySummary,
+    ) -> Result<PartialTimelineReport, Error> {
+        crate::projection::check_clock(None, summary, Error::Clock)?;
         if self.failed
             || self.branch.as_deref() != Some(crate::projection::branch(summary))
             || self.native != summary.event_chunks
@@ -368,79 +372,18 @@ impl RecordSink for Builder {
             return Err(Error::Incomplete);
         }
         for layer in self.layers {
-            layer.collect(summary, &mut self.report)?;
+            if let Err(error) = layer.collect(summary, &mut self.output) {
+                self.output.refuse(error)?;
+            }
         }
         if let Some(agent) = self.agent {
-            agent.finish().collect_into(&mut self.report)?;
-        }
-        self.report
-            .events
-            .sort_unstable_by_key(super::TimelineEvent::key);
-        Ok(self.report)
-    }
-}
-
-impl TimelineReport {
-    fn gameplay(&mut self, event: &ReplayEvent<'_>) -> Result<(), Error> {
-        let mut emit = |time_ms, packet_id, kind| {
-            let ordinal = self.events.len() as u64;
-            self.push(
-                time_ms,
-                packet_id,
-                Payload::Gameplay(GameplayEvent {
-                    ordinal,
-                    time_ms,
-                    kind,
-                }),
-            )
-        };
-        let invalid = |e| Error::projection(Category::Gameplay, e);
-        match event {
-            ReplayEvent::ContainerEvent(chunk) => {
-                if let Some(observation) =
-                    crate::native_event_with_activity(chunk).map_err(invalid)?
-                {
-                    emit(observation.time_ms(), NO_PACKET, observation.kind)?;
-                }
+            match agent.finish(summary) {
+                Ok(history) => history.collect_into(&mut self.output)?,
+                Err(error) => self
+                    .output
+                    .refuse(Error::projection(Category::AgentMechanics, error))?,
             }
-            ReplayEvent::Records(rows) => {
-                for row in rows.fields {
-                    if let Some(phase) = crate::events::phase(row).map_err(invalid)? {
-                        emit(
-                            row.time_ms,
-                            row.packet_id,
-                            GameplayKind::RoundPhaseObserved(phase),
-                        )?;
-                    }
-                }
-            }
-            _ => {}
         }
-        Ok(())
-    }
-
-    pub(super) fn push(
-        &mut self,
-        time_ms: u32,
-        packet_id: u32,
-        payload: Payload,
-    ) -> Result<(), Error> {
-        if self.events.len() >= MAX_EVENTS {
-            return Err(Error::Limit);
-        }
-        self.events.try_reserve(1).map_err(|_| Error::Limit)?;
-        let count = self
-            .counts
-            .get_mut(&payload.tag().category())
-            .ok_or(Error::Incomplete)?;
-        let sequence = *count as u64;
-        *count += 1;
-        self.events.push(super::TimelineEvent {
-            time_ms,
-            packet_id,
-            sequence,
-            payload,
-        });
-        Ok(())
+        Ok(self.output.finish())
     }
 }

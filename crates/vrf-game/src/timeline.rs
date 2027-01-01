@@ -6,6 +6,8 @@
 //! and resolution of deferred evidence do we sort by [TimelineEvent::key].
 //! Native container events have no packet and sort last at their timestamp.
 //! Use [crate::stream] for immediate, physical-order gameplay callbacks.
+//! By default a refusal fails the entire read. Use [read_timeline_partial]
+//! to retain the categories that completed successfully.
 //!
 //! The report contains event rows, not a replay summary. Derived tables such
 //! as attempt pairings and status intervals remain in their dedicated readers.
@@ -36,7 +38,7 @@ use std::{
     collections::BTreeMap,
     io::{Read, Seek},
 };
-use vrf_engine::{ReadError, ReplayReader};
+use vrf_engine::{ReadError, ReplayReader, ReplaySummary};
 
 /// Sort coordinate for container observations with no packet provenance.
 pub const NO_PACKET: u32 = u32::MAX;
@@ -86,6 +88,28 @@ pub struct TimelineReport {
 /// The complete collected timeline for the requested mask.
 pub type FullTimeline = TimelineReport;
 
+/// The first error from an individual category. The source is the same
+/// projection error exposed by [Error::Projection] in a strict read.
+#[derive(Debug, thiserror::Error)]
+#[error("{category:?} projection failed: {source}")]
+#[non_exhaustive]
+pub struct CategoryRefusal {
+    pub category: Category,
+    #[source]
+    pub source: Box<dyn std::error::Error + Send + Sync>,
+}
+
+/// A single pass over the requested categories, with local failures isolated.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct PartialTimelineReport {
+    /// Only successful categories are enabled. Their counts include measured
+    /// zeroes. Refused categories contribute neither counts nor event prefixes.
+    pub timeline: TimelineReport,
+    /// One entry per refused category, ordered by [Category].
+    pub refusals: Vec<CategoryRefusal>,
+}
+
 /// Decode an in-memory replay. No events are returned on failure.
 pub fn read_timeline(bytes: &[u8], mask: EventMask) -> Result<TimelineReport, ReadError<Error>> {
     let builder = Builder::new(mask);
@@ -113,4 +137,58 @@ pub fn read_timeline_path(
 ) -> Result<TimelineReport, ReadError<Error>> {
     let builder = Builder::new(mask);
     crate::paths::project(ReplayReader::new(builder.requirements()), path, builder).map(|d| d.value)
+}
+
+/// Keep successful categories when an individual projection refuses the input.
+/// Reader errors, shared stream or clock failures, and the timeline event limit
+/// still fail the entire read. Check [PartialTimelineReport::refusals] before
+/// interpreting an absent category.
+///
+/// ```
+/// #![forbid(unsafe_code)]
+/// use vrf_game::timeline::{Category, EventMask, read_timeline_partial};
+/// # let bytes = vrf_testkit::replay_preamble();
+/// let mask = EventMask::GAMEPLAY | EventMask::PINGS;
+/// let report = read_timeline_partial(&bytes, mask)?;
+/// for refusal in &report.refusals {
+///     eprintln!("{} was unavailable", refusal.category.as_str());
+/// }
+/// // A successful observation of zero pings is distinct from a refusal.
+/// let pings = report.timeline.counts.get(&Category::Pings).copied();
+/// # assert_eq!(pings, Some(0));
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub fn read_timeline_partial(
+    bytes: &[u8],
+    mask: EventMask,
+) -> Result<PartialTimelineReport, ReadError<Error>> {
+    partial(mask, |reader, builder| reader.read(bytes, builder))
+}
+
+/// Seekable equivalent of [read_timeline_partial]. The reader is traversed once.
+pub fn read_timeline_partial_reader(
+    input: impl Read + Seek,
+    mask: EventMask,
+) -> Result<PartialTimelineReport, ReadError<Error>> {
+    partial(mask, |reader, builder| reader.read_seek(input, builder))
+}
+
+/// Native file equivalent of [read_timeline_partial].
+#[cfg(not(target_arch = "wasm32"))]
+pub fn read_timeline_partial_path(
+    path: impl AsRef<std::path::Path>,
+    mask: EventMask,
+) -> Result<PartialTimelineReport, ReadError<Error>> {
+    partial(mask, |reader, builder| {
+        crate::paths::visit(reader, path, builder)
+    })
+}
+
+fn partial(
+    mask: EventMask,
+    read: impl FnOnce(ReplayReader, &mut Builder) -> Result<ReplaySummary, ReadError<Error>>,
+) -> Result<PartialTimelineReport, ReadError<Error>> {
+    let mut builder = Builder::partial(mask);
+    let summary = read(ReplayReader::new(builder.requirements()), &mut builder)?;
+    builder.finish_report(&summary).map_err(ReadError::Consumer)
 }

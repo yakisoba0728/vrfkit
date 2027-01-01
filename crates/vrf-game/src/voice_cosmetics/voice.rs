@@ -83,6 +83,22 @@ pub(super) fn character(
     })
 }
 
+// Measured announcer suffixes are short, capitalized ASCII words. Bound
+// the exposed text even when an untrusted package repeats the same name.
+fn announcer_label(name: &str, package: &str) -> bool {
+    let Some(suffix) = name.strip_prefix("Play_VO_Announcer_") else {
+        return false;
+    };
+    (3..=32).contains(&suffix.len())
+        && suffix
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_uppercase)
+        && suffix.bytes().all(|b| b.is_ascii_alphabetic())
+        && package.starts_with("/Game/WwiseAudio/Events/VO/")
+        && package.rsplit('/').next() == Some(name)
+}
+
 // Announcers are unresolved component payloads with independent declarations.
 // Their parameter slots move between releases. Use the validated names.
 pub(super) fn announcer(
@@ -131,12 +147,7 @@ pub(super) fn announcer(
         speaker_player: None,
         audience,
         event_guid: *id,
-        vo_label: label(schema, *id, |name, package| {
-            // The instance catalog includes builds without character ToAll.
-            name.starts_with("Play_VO_Announcer_")
-                && package.starts_with("/Game/WwiseAudio/Events/VO/")
-                && package.rsplit('/').next() == Some(name)
-        }),
+        vo_label: label(schema, *id, announcer_label),
         wait_on_character: None,
         priority: *priority,
         random_seed: *seed,

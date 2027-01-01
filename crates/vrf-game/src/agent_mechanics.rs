@@ -95,6 +95,8 @@ pub enum Error {
     Unsupported,
     #[error("incomplete or inconsistent agent mechanics stream")]
     Incomplete,
+    #[error("non-finite agent mechanics frame time")]
+    Clock,
 }
 
 pub(crate) fn reader() -> ReplayReader {
@@ -104,18 +106,18 @@ pub(crate) fn reader() -> ReplayReader {
 
 /// Collect mechanic evidence from an in-memory replay.
 pub fn read_agent_mechanics(bytes: &[u8]) -> Result<AgentMechanicsReport, ReadError<Error>> {
-    let mut collector = capture::Collector::default();
-    reader().read(bytes, &mut collector)?;
-    Ok(collector.finish())
+    reader()
+        .project(bytes, Collector::default())
+        .map(|d| d.value)
 }
 
 /// Collect mechanic evidence from a seekable replay without buffering the file.
 pub fn read_agent_mechanics_reader(
     input: impl Read + Seek,
 ) -> Result<AgentMechanicsReport, ReadError<Error>> {
-    let mut collector = capture::Collector::default();
-    reader().read_seek(input, &mut collector)?;
-    Ok(collector.finish())
+    reader()
+        .project_seek(input, Collector::default())
+        .map(|d| d.value)
 }
 
 /// Collect mechanic evidence from a native replay file.
@@ -123,7 +125,5 @@ pub fn read_agent_mechanics_reader(
 pub fn read_agent_mechanics_path(
     path: impl AsRef<std::path::Path>,
 ) -> Result<AgentMechanicsReport, ReadError<Error>> {
-    let mut collector = capture::Collector::default();
-    crate::paths::visit(reader(), path, &mut collector)?;
-    Ok(collector.finish())
+    crate::paths::project(reader(), path, Collector::default()).map(|d| d.value)
 }

@@ -35,7 +35,9 @@ pub enum GameMode {
 #[non_exhaustive]
 pub struct Player {
     pub player_state_net_guid: u32,
-    /// Last nonnegative tier. A missing or negative tier is distinct from zero.
+    /// Latest declared tier if nonnegative, including zero. This is `None`
+    /// if never observed or if the latest write was negative or undecodable.
+    /// Only -1 and 0 count as explicit unranked evidence for mode inference.
     pub competitive_tier: Option<i32>,
 }
 
@@ -329,6 +331,7 @@ impl Builder {
             }
         }
         for (i, row) in rows.fields.iter().enumerate() {
+            self.timeline.observe_link(rows.schema, row);
             let group = row.group_path.as_ref();
             if group.starts_with("/Game/GameModes/Components/Comp_GameMode_")
                 && row.object_net_guid.is_some()

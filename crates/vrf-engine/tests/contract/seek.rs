@@ -69,7 +69,8 @@ fn window_replay() -> Vec<u8> {
 
 #[test]
 fn hydrates_only_the_selected_snapshot_and_filters_inclusively() {
-    let bytes = window_replay();
+    let mut bytes = window_replay();
+    bytes.extend(EventKind::SpikeDefused.at(3500).chunk());
     let mut trace = Vec::new();
     let window = interval(3000, 4000);
     let summary = read_interval(&bytes, window, &mut |event: ReplayEvent<'_>| {
@@ -97,12 +98,249 @@ fn hydrates_only_the_selected_snapshot_and_filters_inclusively() {
             ("event", 3000),
             ("field", 3000),
             ("field", 4000),
-            ("event", 4000)
+            ("event", 4000),
+            ("event", 3500)
         ]
     );
     assert_eq!(summary.checkpoint_used, Some(1));
     assert_eq!((summary.chunks_skipped, summary.chunks_decoded), (2, 2));
     assert_eq!((summary.frames_visited, summary.packets_visited), (5, 4));
+}
+
+#[test]
+fn events_before_between_and_after_late_data_keep_physical_order() {
+    fn collect(trace: &mut Vec<(String, u32)>) -> impl vrf_engine::ReplayVisitor<Error = ()> {
+        |event: ReplayEvent<'_>| {
+            if let ReplayEvent::ContainerEvent(chunk) = event {
+                trace.push((chunk.group, chunk.time1));
+            }
+            Ok(())
+        }
+    }
+
+    let mut replay = Replay::stored(BUILD);
+    // A late event can have an earlier time than any preceding data bounds.
+    // Neither of the malformed compressed archives may be inflated.
+    replay
+        .event(&EventKind::SpikePlanted.at(399))
+        .data(0, 900, &Frame::new(0.5).encode())
+        .event(&EventKind::SpikePlanted.at(600))
+        .push_chunk(1, &replay_data_at(1000, 2000, &[1], 50))
+        .event(&EventKind::SpikeDefused.at(599))
+        .event(&EventKind::SpikeExploded.at(599))
+        .event(&EventKind::SpikePlanted.at(601))
+        .push_chunk(1, &replay_data_at(2001, 3000, &[1], 50))
+        .event(&EventKind::SpikePlanted.at(400))
+        .event(&EventKind::SpikeDefused.at(399));
+    let bytes = replay.finish();
+    let window = interval(400, 600);
+    let mut trace = Vec::new();
+    let summary = read_interval(&bytes, window, &mut collect(&mut trace)).unwrap();
+    assert_eq!((summary.chunks_decoded, summary.chunks_skipped), (1, 2));
+    assert_eq!(summary.frames_visited, 1);
+    assert_eq!(
+        trace,
+        [
+            ("spikePlanted".into(), 600),
+            ("spikeDefused".into(), 599),
+            ("spikeExploded".into(), 599),
+            ("spikePlanted".into(), 400),
+        ]
+    );
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let dir = vrf_testkit::TestDir::temp();
+        let path = dir.join("events");
+        std::fs::write(&path, &bytes).unwrap();
+        let mut file_trace = Vec::new();
+        let file = read_interval_path(&path, window, &mut collect(&mut file_trace)).unwrap();
+        assert_eq!((file.chunks_decoded, file.chunks_skipped), (1, 2));
+        assert_eq!(file_trace, trace);
+    }
+}
+
+#[test]
+fn inclusive_packet_and_event_boundaries_match_a_filtered_full_read() {
+    let actor = Actor::new(BUILD, 3, 5);
+    let prefix = Frame::new(0.399)
+        .schema(&declarations(MAIN, "MainValue"))
+        .bunch(actor.open(None, &[]))
+        .encode();
+    let mut replay = Replay::stored(BUILD);
+    replay
+        .event(&EventKind::SpikePlanted.at(399))
+        .data(
+            399,
+            601,
+            &[prefix, update(0.4), update(0.6), update(0.601)].concat(),
+        )
+        .event(&EventKind::SpikePlanted.at(600))
+        .data(700, 800, &update(0.75))
+        .event(&EventKind::SpikeDefused.at(400))
+        .event(&EventKind::SpikeExploded.at(601));
+    let bytes = replay.finish();
+    let collect = |seek| {
+        let mut trace = Vec::new();
+        let mut record = |kind, time| {
+            if seek || (400..=600).contains(&time) {
+                trace.push((kind, time));
+            }
+        };
+        let mut visitor = |event: ReplayEvent<'_>| {
+            match event {
+                ReplayEvent::ContainerEvent(e) => record("event", e.time1),
+                ReplayEvent::Records(rows) => {
+                    for row in rows.actors {
+                        record("actor", row.time_ms);
+                    }
+                    for row in rows.fields {
+                        record("field", row.time_ms);
+                    }
+                }
+                _ => {}
+            }
+            Ok::<_, ()>(())
+        };
+        if seek {
+            read_interval(&bytes, interval(400, 600), &mut visitor).unwrap();
+        } else {
+            ReplayReader::default().read(&bytes, &mut visitor).unwrap();
+        }
+        trace
+    };
+    let expected = collect(false);
+    assert_eq!(
+        expected,
+        [
+            ("field", 400),
+            ("field", 600),
+            ("event", 600),
+            ("event", 400)
+        ]
+    );
+    assert_eq!(collect(true), expected);
+}
+
+#[test]
+fn non_finite_frames_seed_state_but_do_not_match_a_real_zero_clock() {
+    let actor = Actor::new(BUILD, 3, 5);
+    let opens = Frame::new(f32::NAN)
+        .schema(&declarations(MAIN, "MainValue"))
+        .bunch(actor.open(None, &[]))
+        .bunch(actor.update(actor.properties(&[(1, vec![true])])))
+        .encode();
+    let mut replay = Replay::stored(BUILD);
+    replay
+        .data(0, 0, &opens)
+        .data(
+            0,
+            0,
+            &[
+                update(f32::INFINITY),
+                Frame::new(f32::NEG_INFINITY).encode(),
+                update(0.),
+            ]
+            .concat(),
+        )
+        .event(&EventKind::SpikePlanted.at(0));
+    let bytes = replay.finish();
+    let mut fields = Vec::new();
+    let mut events = Vec::new();
+    let summary = read_interval(&bytes, interval(0, 0), &mut |event: ReplayEvent<'_>| {
+        match event {
+            ReplayEvent::Records(rows) => {
+                assert!(rows.actors.is_empty());
+                fields.extend(
+                    rows.fields
+                        .iter()
+                        .map(|f| (f.packet_id, f.time_ms, f.field_name.clone())),
+                );
+            }
+            ReplayEvent::ContainerEvent(e) => events.push(e.time1),
+            _ => {}
+        }
+        Ok::<_, ()>(())
+    })
+    .unwrap();
+    assert_eq!(fields, [(3, 0, Some("MainValue".into()))]);
+    assert_eq!(events, [0]);
+    assert_eq!((summary.frames_visited, summary.packets_visited), (4, 4));
+    assert_eq!(summary.non_finite_frame_times, 3);
+    let linear = ReplayReader::default().read(&bytes, &mut accept).unwrap();
+    assert_eq!(
+        summary.non_finite_frame_times,
+        linear.non_finite_frame_times
+    );
+    let later = read_interval(&bytes, interval(1, 1), &mut |event: ReplayEvent<'_>| {
+        assert!(matches!(event, ReplayEvent::Metadata(_)));
+        Ok::<_, ()>(())
+    })
+    .unwrap();
+    assert_eq!(later.non_finite_frame_times, 3);
+}
+
+#[test]
+fn interval_options_control_capture_movement_and_snapshot_limits() {
+    use vrf_engine::{MovementMode, Routes, SchemaLimits};
+
+    let bytes = vrf_testkit::movement::viewer_replay(BUILD);
+    let options = ReadOptions::default()
+        .with_movement(MovementMode::Counts)
+        .with_routes(Routes::GAMEPLAY);
+    let mut moves = 0;
+    let summary = read_interval_with(
+        &bytes,
+        interval(1250, 1500),
+        options,
+        &mut |event: ReplayEvent<'_>| {
+            if let ReplayEvent::Records(rows) = event {
+                assert_eq!(rows.wire_routes, Routes::GAMEPLAY);
+                assert!(rows.wire_values.is_some());
+                assert!(rows.movement.is_empty());
+                moves += rows.movement_count;
+            }
+            Ok::<_, ()>(())
+        },
+    )
+    .unwrap();
+    assert_eq!(moves, 2);
+    assert_eq!(summary.non_finite_frame_times, 0);
+
+    let limits = options.with_schema_limits(SchemaLimits::default().with_max_groups(0));
+    assert!(matches!(
+        read_interval_with(&window_replay(), interval(3000, 4000), limits, &mut accept),
+        Err(ReadError::Replay(Fault::Checkpoint {
+            checkpoint_index: 1,
+            ..
+        }))
+    ));
+}
+
+#[test]
+fn stopping_on_a_late_event_precedes_any_following_event_error() {
+    let mut replay = Replay::stored(BUILD);
+    replay
+        .push_chunk(1, &replay_data_at(501, 600, &[1], 50))
+        .event(&EventKind::SpikePlanted.at(500))
+        .event(&EventKind::SpikeDefused.at(500))
+        .push_chunk(3, &[0]);
+    let bytes = replay.finish();
+    let window = interval(500, 500);
+    let mut calls = 0;
+    let result = read_interval(&bytes, window, &mut |event: ReplayEvent<'_>| {
+        calls += 1;
+        if let ReplayEvent::ContainerEvent(chunk) = event {
+            return Err(chunk.group);
+        }
+        Ok(())
+    });
+    assert!(matches!(result, Err(ReadError::Consumer(group)) if group == "spikePlanted"));
+    assert_eq!(calls, 2);
+    assert!(matches!(
+        read_interval(&bytes, window, &mut accept),
+        Err(ReadError::Replay(_))
+    ));
 }
 
 #[test]
@@ -177,6 +415,8 @@ fn consumer_stop_preserves_the_error_and_prevents_later_callbacks() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn file_and_slice_use_the_same_extents_and_window() {
+    use vrf_engine::Routes;
+
     let dir = vrf_testkit::TestDir::temp();
     let path = dir.join("input");
     let bytes = window_replay();
@@ -190,6 +430,30 @@ fn file_and_slice_use_the_same_extents_and_window() {
     file.elapsed_ms = 0;
     slice.elapsed_ms = 0;
     assert_eq!(file, slice);
+    let options = ReadOptions::default()
+        .with_checkpoints(CheckpointMode::Include)
+        .with_routes(Routes::ALL);
+    let mut packets = 0;
+    let mut configured = read_interval_path_with(
+        &path,
+        interval(3000, 4000),
+        options,
+        &mut |event: ReplayEvent<'_>| {
+            match event {
+                ReplayEvent::Records(rows) => {
+                    assert_eq!(rows.wire_routes, Routes::ALL);
+                    packets += 1;
+                }
+                ReplayEvent::Checkpoint(_) => panic!("snapshot leaked"),
+                _ => {}
+            }
+            Ok::<_, ()>(())
+        },
+    )
+    .unwrap();
+    configured.elapsed_ms = 0;
+    assert_eq!(configured, slice);
+    assert_eq!(packets, 2);
 }
 
 #[test]

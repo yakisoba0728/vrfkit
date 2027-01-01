@@ -62,6 +62,51 @@ fn exact_classes_independent_functions_and_default_bytes() {
 }
 
 #[test]
+fn a_non_finite_clock_cannot_place_door_transitions_at_zero() {
+    use vrf_engine::ReadError;
+    use vrf_game::timeline::{self, EventMask};
+
+    let actor = Actor::new(Build::V1311, 2, 3);
+    let input = |clock| {
+        let header = Header {
+            levels: vec![("Duality", 0)],
+            ..Header::for_build(actor.build)
+        };
+        let frame = Frame::new(clock)
+            .schema(&Site::Bind.schema(1, actor.guid))
+            .bunch(actor.open(None, &actor.properties(&timed_fields(1, 0))))
+            .encode();
+        let mut replay = Replay::from_parts(&Info::default(), &header);
+        replay.data(0, 0, &frame);
+        replay.finish()
+    };
+    let valid = doors::read(&input(0.)).unwrap().value;
+    assert_eq!(valid.events.len(), 2);
+    assert!(valid.events.iter().all(|event| event.time_ms == 0));
+    for clock in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let bytes = input(clock);
+        assert!(matches!(
+            doors::read(&bytes),
+            Err(ReadError::Consumer(doors::Error::Clock))
+        ));
+        assert!(matches!(
+            timeline::read_timeline_partial(&bytes, EventMask::DOORS),
+            Err(ReadError::Consumer(timeline::Error::Clock))
+        ));
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let dir = vrf_testkit::TestDir::temp();
+            let path = dir.join("clock");
+            std::fs::write(&path, &bytes).unwrap();
+            assert!(matches!(
+                doors::read_path(&path),
+                Err(ReadError::Consumer(doors::Error::Clock))
+            ));
+        }
+    }
+}
+
+#[test]
 fn known_level_conflicts_disable_even_direct_class_observations() {
     let site = Site::Bind;
     let actor = Actor::new(Build::V1311, 2, 3);

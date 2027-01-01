@@ -10,8 +10,8 @@ use crate::{
 };
 use std::collections::BTreeMap;
 use vrf_decode::wire::health::field_guid;
-use vrf_engine::{ReplayEvent, ReplayRecords, ReplaySummary};
-use vrf_records::FxHashMap;
+use vrf_engine::{ReplayEvent, ReplaySummary};
+use vrf_records::{FieldRecord, FxHashMap, PacketSchema};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
@@ -51,32 +51,32 @@ impl Timeline {
                     }
                 }
             }
-            ReplayEvent::Records(batch) => self.packet(*batch)?,
+            ReplayEvent::Records(batch) => {
+                self.stream.record(*batch).ok_or(Error::Incomplete)?;
+            }
             _ => {}
         }
         Ok(())
     }
 
-    fn packet(&mut self, rows: ReplayRecords<'_>) -> Result<(), Error> {
-        self.stream.record(rows).ok_or(Error::Incomplete)?;
-        for row in rows.fields {
-            if row.field_name.as_deref() != Some("PlayerState") || row.object_net_guid.is_some() {
-                continue;
-            }
-            let pawn = row.actor_net_guid;
-            if self.stream.actors.class_at(row) != Some(&row.group_path)
-                || Agent::from_character_class(&row.group_path).is_none()
-            {
-                continue;
-            }
-            self.players.remove(&pawn);
-            if counters::declared(rows.schema, row, 14, "PlayerState", 3_964_024_390) {
-                if let Ok(state) = field_guid(row) {
-                    self.players.insert(pawn, state);
-                }
+    // Advance the link at its field ordinal. An earlier RPC in the same
+    // packet must see the previous owner even if this write clears it.
+    pub fn observe_link(&mut self, schema: PacketSchema<'_>, row: &FieldRecord) {
+        if row.field_name.as_deref() != Some("PlayerState")
+            || row.object_net_guid.is_some()
+            || self.stream.actors.class_at(row) != Some(&row.group_path)
+            || Agent::from_character_class(&row.group_path).is_none()
+        {
+            return;
+        }
+        let pawn = row.actor_net_guid;
+        if counters::declared(schema, row, 14, "PlayerState", 3_964_024_390) {
+            if let Ok(state @ 1..) = field_guid(row) {
+                self.players.insert(pawn, state);
+                return;
             }
         }
-        Ok(())
+        self.players.remove(&pawn);
     }
 
     pub fn class(&self, actor: u32, packet: u32) -> Option<&str> {

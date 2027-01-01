@@ -146,6 +146,7 @@ impl Builder {
 
     fn packet(&mut self, rows: ReplayRecords<'_>) {
         for row in rows.fields {
+            self.timeline.observe_link(rows.schema, row);
             let Some(name) = row.field_name.as_deref() else {
                 continue;
             };

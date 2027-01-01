@@ -73,20 +73,28 @@ fn modes_require_specific_classes_and_empty_inputs_stay_empty() {
     );
 }
 
-#[test]
-fn paired_and_sparse_orb_calls_keep_local_attribution() {
-    let pawn = Agent::Sarge.character_class();
-    let registry = schema(&Snapshot {
+fn orb_schema() -> Snapshot {
+    Snapshot {
         guids: vec![],
         groups: vec![
             Group::cache(1, STATE, 36).field(9, "OrbPickedUpRPC", 1_724_495_172),
             Group::new(2, "/Game/BaseGameState.BaseGameState_C:OrbPickedUpRPC", 3)
                 .field(0, "Orb Gatherer", 2_930_585_102)
                 .field(1, "Collectable Orb", 2_066_098_074),
-            Group::new(3, pawn, 15).field(14, "PlayerState", 3_964_024_390),
+            Group::new(3, Agent::Sarge.character_class(), 15).field(
+                14,
+                "PlayerState",
+                3_964_024_390,
+            ),
             Group::new(4, PLAYER, 22).field(21, "CompetitiveTier", 1_219_835_014),
         ],
-    });
+    }
+}
+
+#[test]
+fn paired_and_sparse_orb_calls_keep_local_attribution() {
+    let pawn = Agent::Sarge.character_class();
+    let registry = schema(&orb_schema());
     let mut orb = open(8, ORB);
     orb.spawn_x = Some(4.);
     orb.spawn_y = Some(8.);
@@ -123,6 +131,147 @@ fn paired_and_sparse_orb_calls_keep_local_attribution() {
     assert_eq!(flow.orbs[0].location, Some([4., 8., 12.]));
     assert_eq!(flow.orbs[2].orb_net_guid, None);
     assert_eq!(flow.orbs[2].round, None);
+}
+
+#[test]
+fn each_pickup_uses_only_preceding_links_regardless_of_packet_boundaries() {
+    use std::io::Cursor;
+    use vrf_engine::ReplayReader;
+    use vrf_game::timeline::{EventMask, Payload, read_timeline};
+    use vrf_testkit::{
+        actor::{Actor, Spawn},
+        frame::Frame,
+        packet::packet,
+        replication::{guid, layout},
+    };
+
+    let mut declarations = orb_schema();
+    for (id, class) in [
+        (3, STATE),
+        (7, PLAYER),
+        (11, Agent::Sarge.character_class()),
+    ] {
+        let (package, leaf) = class.rsplit_once('.').unwrap();
+        declarations.guids.push(Guid::new(id, 0, package));
+        declarations
+            .guids
+            .push(Guid::new(id + 2, id, format!("Default__{leaf}")));
+    }
+    let actor = |id| Actor::new(Build::V1311, id, id);
+    let state = actor(2);
+    let pawn = actor(8);
+    let spawn = |archetype| {
+        Some(Spawn {
+            archetype,
+            ..Default::default()
+        })
+    };
+    let opens = Frame::new(0.5)
+        .schema(&declarations)
+        .packet(packet(&[
+            state.open(spawn(5), &[]),
+            actor(4).open(spawn(9), &[]),
+            actor(6).open(spawn(9), &[]),
+            pawn.open(spawn(13), &[]),
+        ]))
+        .encode();
+    let link = |id| pawn.update(pawn.properties(&[(14, guid(id))]));
+    let pickup = || state.update(state.calls(36, &[(9, layout(&[(0, guid(pawn.guid))]))]));
+    for (updates, expected) in [
+        (vec![link(4), pickup()], vec![Some(4)]),
+        (
+            vec![link(4), pickup(), link(6), pickup()],
+            vec![Some(4), Some(6)],
+        ),
+        (vec![pickup(), link(4)], vec![None]),
+        (vec![link(4), pickup(), link(0)], vec![Some(4)]),
+    ] {
+        for packed in [false, true] {
+            let mut frame = Frame::new(1.);
+            if packed {
+                frame.packet(packet(&updates));
+            } else {
+                for bunch in &updates {
+                    frame.packet(bunch.packet());
+                }
+            }
+            let mut replay = Replay::new(Build::V1311);
+            replay.data(0, 500, &opens).data(501, 1000, &frame.encode());
+            let bytes = replay.finish();
+            let flow = match_flow::read(&bytes).unwrap().value;
+            let owners: Vec<_> = flow.orbs.iter().map(|o| o.player_state_net_guid).collect();
+            assert_eq!(owners, expected, "packed={packed}");
+            let builder = match_flow::Builder::default();
+            let seek = ReplayReader::new(builder.requirements())
+                .project_seek(Cursor::new(&bytes), builder)
+                .unwrap();
+            assert_eq!(seek.value, flow);
+
+            let timeline = read_timeline(&bytes, EventMask::MATCH_FLOW).unwrap();
+            let merged = EventMask::MATCH_FLOW | EventMask::MECHANICS | EventMask::PINGS;
+            assert_eq!(
+                read_timeline(&bytes, merged).unwrap().events,
+                timeline.events
+            );
+            let packets = updates
+                .iter()
+                .enumerate()
+                .filter(|(_, bunch)| bunch.channel == state.channel)
+                .map(|(i, _)| if packed { 1 } else { i as u32 + 1 });
+            assert!(timeline.events.iter().map(|e| e.packet_id).eq(packets));
+            let orbs: Vec<_> = timeline
+                .events
+                .iter()
+                .map(|e| match e.payload {
+                    Payload::Orb(orb) => orb,
+                    _ => panic!("unexpected match flow event"),
+                })
+                .collect();
+            assert_eq!(orbs, flow.orbs, "packed={packed}");
+        }
+    }
+}
+
+#[test]
+fn latest_tier_observation_distinguishes_unranked_from_unobserved() {
+    let registry = schema(&orb_schema());
+    let tier = |id, value| {
+        int(
+            field(id, PLAYER, 21, "CompetitiveTier", 1_219_835_014),
+            value,
+        )
+    };
+    let mut actors = vec![open(2, STATE), open(4, PLAYER)];
+    let mut lobby = Vec::new();
+    for id in (6..=22).step_by(2) {
+        actors.push(open(id, PLAYER));
+        lobby.push(tier(id, 0));
+    }
+    let invalid = field(4, PLAYER, 21, "CompetitiveTier", 1_219_835_014);
+    for (observations, expected, mode) in [
+        (vec![tier(4, 17), tier(4, -1)], None, GameMode::Unrated),
+        (
+            vec![tier(4, 0), tier(4, 17)],
+            Some(17),
+            GameMode::Competitive,
+        ),
+        (vec![tier(4, -1), tier(4, 0)], Some(0), GameMode::Unrated),
+        (vec![tier(4, 0), tier(4, -2)], None, GameMode::Unknown),
+        (vec![tier(4, 17), invalid], None, GameMode::Unknown),
+        (vec![], None, GameMode::Unknown),
+    ] {
+        let mut fields = lobby.clone();
+        fields.extend(observations);
+        let (flow, _) = read(ReplayRecords {
+            actors: &actors,
+            fields: &fields,
+            schema: registry.packet_schema(),
+            ..Default::default()
+        });
+        assert_eq!(flow.players[0].competitive_tier, expected);
+        assert_eq!(flow.mode, mode);
+        assert_eq!(flow.mode_inferred, mode != GameMode::Unknown);
+    }
 }
 
 #[test]
@@ -276,6 +425,46 @@ fn reload_exit_and_custody_are_distinct_from_initial_ownership() {
         m.weapons
             .iter()
             .all(|e| e.player_state_net_guid == Some(2) && e.weapon_net_guid == Some(6))
+    );
+}
+
+#[test]
+fn posture_changes_use_the_link_at_each_field() {
+    let pawn = Agent::Sarge.character_class();
+    let registry = schema(&Snapshot {
+        guids: vec![],
+        groups: vec![
+            Group::new(1, pawn, 62)
+                .field(14, "PlayerState", 3_964_024_390)
+                .field(34, "bCrouchHeld", 1_111_509_696),
+        ],
+    });
+    let actors = [open(2, PLAYER), open(4, pawn), open(6, PLAYER)];
+    let link = |id| reference(field(4, pawn, 14, "PlayerState", 3_964_024_390), id);
+    let crouch = |n| code(field(4, pawn, 34, "bCrouchHeld", 1_111_509_696), n, 1);
+    let fields = [
+        crouch(0),
+        crouch(1),
+        link(2),
+        crouch(0),
+        link(6),
+        crouch(1),
+        link(0),
+        crouch(0),
+    ];
+    let (_, mechanics) = read(ReplayRecords {
+        actors: &actors,
+        fields: &fields,
+        schema: registry.packet_schema(),
+        ..Default::default()
+    });
+    assert_eq!(
+        mechanics
+            .transitions
+            .iter()
+            .map(|t| t.player_state_net_guid)
+            .collect::<Vec<_>>(),
+        [None, Some(2), Some(6), None]
     );
 }
 
@@ -546,7 +735,7 @@ fn effects_are_scoped_to_the_actor_and_the_live_asset() {
             Group::new(3, PARAMS, 33).field(0, "EffectContainer", 2_464_220_081),
         ],
     });
-    let actors = [open(2, PLAYER), open(4, pawn)];
+    let actors = [open(2, PLAYER), open(4, pawn), open(6, PLAYER)];
     let cue = |asset| {
         let mut row = reference(
             field(
@@ -573,8 +762,11 @@ fn effects_are_scoped_to_the_actor_and_the_live_asset() {
             8,
         ),
         cue(11),
+        reference(field(4, pawn, 14, "PlayerState", 3_964_024_390), 6),
+        cue(11),
         cue(15),
         cue(99),
+        reference(field(4, pawn, 14, "PlayerState", 3_964_024_390), 2),
         kill,
     ];
     let (_, m) = read(ReplayRecords {
@@ -585,11 +777,18 @@ fn effects_are_scoped_to_the_actor_and_the_live_asset() {
     });
     assert_eq!(m.transitions.len(), 1);
     assert_eq!(m.transitions[0].to_state, Posture::RopeAscender);
+    assert_eq!(m.transitions[0].player_state_net_guid, Some(6));
     assert_eq!(
-        m.weapons.iter().map(|e| e.action).collect::<Vec<_>>(),
-        [Action::InspectStarted, Action::Finisher]
+        m.weapons
+            .iter()
+            .map(|e| (e.action, e.player_state_net_guid))
+            .collect::<Vec<_>>(),
+        [
+            (Action::InspectStarted, Some(2)),
+            (Action::InspectStarted, Some(6)),
+            (Action::Finisher, Some(2)),
+        ]
     );
-    assert!(m.weapons.iter().all(|e| e.player_state_net_guid == Some(2)));
 }
 
 #[test]
