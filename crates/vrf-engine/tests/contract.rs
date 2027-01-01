@@ -26,6 +26,8 @@ mod native;
 mod packets;
 #[path = "contract/reader.rs"]
 mod reader;
+#[path = "contract/seek.rs"]
+mod seek;
 #[path = "contract/snapshots.rs"]
 mod snapshots;
 #[path = "contract/verdict.rs"]
