@@ -1,13 +1,13 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.singleton.1.10.0.schema.json
 # Template only. Replace the zero digest with the verified Windows ZIP SHA-256.
 PackageIdentifier: yakisoba0728.vrfkit
-PackageVersion: 0.10.0
+PackageVersion: 0.11.0
 PackageLocale: en-US
 Publisher: yakisoba0728
 PackageName: vrfkit
 PackageUrl: https://github.com/yakisoba0728/vrfkit
 License: Apache-2.0
-LicenseUrl: https://github.com/yakisoba0728/vrfkit/blob/v0.10.0/LICENSE
+LicenseUrl: https://github.com/yakisoba0728/vrfkit/blob/v0.11.0/LICENSE
 ShortDescription: Decode VALORANT replay files and export gameplay data
 InstallerType: zip
 NestedInstallerType: portable
@@ -16,7 +16,7 @@ NestedInstallerFiles:
     PortableCommandAlias: vrfkit
 Installers:
   - Architecture: x64
-    InstallerUrl: https://github.com/yakisoba0728/vrfkit/releases/download/v0.10.0/vrfkit-v0.10.0-windows-x64.zip
+    InstallerUrl: https://github.com/yakisoba0728/vrfkit/releases/download/v0.11.0/vrfkit-v0.11.0-windows-x64.zip
     InstallerSha256: "0000000000000000000000000000000000000000000000000000000000000000"
 ManifestType: singleton
 ManifestVersion: 1.10.0

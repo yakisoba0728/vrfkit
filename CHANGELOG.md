@@ -1,6 +1,6 @@
 # Change log
 
-## [Unreleased]
+## v0.11.0 · 35-build support, 28 opt-in histories, 34-category timeline & multi-language bindings
 
 ### Replay support and analysis
 

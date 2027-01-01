@@ -2,7 +2,7 @@
 class Vrfkit < Formula
   desc "Decode VALORANT replay files and export gameplay data"
   homepage "https://github.com/yakisoba0728/vrfkit"
-  version "0.10.0"
+  version "0.11.0"
   license "Apache-2.0"
 
   base = "https://github.com/yakisoba0728/vrfkit/releases/download/v#{version}"
