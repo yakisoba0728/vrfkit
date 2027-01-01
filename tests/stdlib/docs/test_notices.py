@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import json
 import subprocess
 import tarfile
 import tomllib
@@ -82,6 +83,35 @@ class Ledger(unittest.TestCase):
             launch.return_value.stdout = b"unexpected-line"
             with self.assertRaises(notices.NoticeError):
                 notices._cargo_tree(notices.ROOT, graph)
+
+    def test_windows_inventory_adds_only_cross_host_build_dependencies(self):
+        graph = notices.Graph("root", "vrfkit", notices.WINDOWS)
+
+        def resolve(args, **kwargs):
+            self.assertIn("--locked", args)
+            if args[2] == "tree":
+                return subprocess.CompletedProcess(args, 0, b"vrfkit v1\ntool v1\nhelper v1\nwin v1\n")
+            self.assertEqual(args[2], "metadata")
+            host = args[args.index("--filter-platform") + 1]
+            self.assertIn(host, (notices.LINUX, notices.WINDOWS))
+            platform = "unix" if host == notices.LINUX else "win"
+            # Only the active build tool's host-specific input should be added.
+            edges = {
+                "vrfkit": [("tool", "build"), ("inactive", "build"), (platform + "-runtime", None)],
+                "tool": [("helper", None), (platform + "-test", "dev")],
+                "helper": [(platform, None), ("common", None)],
+                "inactive": [(platform + "-extra", None)],
+            }
+            names = set(edges) | {p for deps in edges.values() for p, _ in deps}
+            nodes = [{"id": n, "deps": [{"pkg": p, "dep_kinds": [{"kind": k}]}
+                                         for p, k in edges.get(n, [])]} for n in names]
+            data = {"packages": [{"id": n, "name": n, "version": "1"} for n in names],
+                    "resolve": {"nodes": nodes}}
+            return subprocess.CompletedProcess(args, 0, json.dumps(data).encode())
+
+        with patch.object(notices.sys, "platform", "win32"), patch.object(subprocess, "run", resolve):
+            self.assertEqual(notices._cargo_tree(notices.ROOT, graph),
+                             {(name, "1") for name in ("vrfkit", "tool", "helper", "win", "unix")})
 
 
 class Mismatch(Checkout):
