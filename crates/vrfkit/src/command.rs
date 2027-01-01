@@ -142,6 +142,53 @@ pub(crate) fn is_link(metadata: &std::fs::Metadata) -> bool {
     metadata.is_symlink()
 }
 
+// A single output component must denote the same entry before and after
+// joining it to a canonical (verbatim) Windows path.
+#[cfg(any(windows, test))]
+pub(crate) fn reserved_windows_name(name: &std::ffi::OsStr) -> bool {
+    let text = name.to_string_lossy().to_ascii_lowercase();
+    let base = text
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches(' ');
+    let port = base
+        .strip_prefix("com")
+        .or_else(|| base.strip_prefix("lpt"));
+    text.ends_with([' ', '.'])
+        || text.chars().any(|c| c < ' ' || r#"<>:"/\|?*"#.contains(c))
+        || matches!(base, "con" | "prn" | "nul" | "aux" | "conin$" | "conout$")
+        || port.is_some_and(|n| n.chars().count() == 1 && "123456789\u{b9}\u{b2}\u{b3}".contains(n))
+}
+
+#[test]
+fn windows_output_names_exclude_devices_streams_and_normalized_aliases() {
+    for bad in [
+        "trailing.",
+        "space ",
+        "data:extra",
+        "C:tables",
+        "nested/name",
+        "nested\\name",
+        "CoN.txt",
+        "nul",
+        "LPT1",
+        "com\u{b2}",
+        "COM1 .txt",
+        "LPT\u{b3}.log",
+        "CONIN$",
+        "aux",
+        "conout$",
+        "prn",
+        "wild*",
+    ] {
+        assert!(reserved_windows_name(bad.as_ref()), "{bad}");
+    }
+    for allowed in ["output", ".data", "com10", "printer", "console"] {
+        assert!(!reserved_windows_name(allowed.as_ref()), "{allowed}");
+    }
+}
+
 pub(crate) fn safe(text: &str) -> Cow<'_, str> {
     fn escape(c: char) -> bool {
         c.is_control()

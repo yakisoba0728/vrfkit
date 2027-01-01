@@ -6,8 +6,6 @@
 pub(super) use crate::command::Identity;
 use crate::command::{at, is_link};
 use std::collections::BTreeMap;
-#[cfg(any(windows, test))]
-use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, File, Metadata};
@@ -56,29 +54,6 @@ pub(super) fn exists(path: &Path) -> io::Result<bool> {
     }
 }
 
-#[cfg(any(windows, test))]
-pub(super) fn check_windows_name(name: &OsStr) -> io::Result<()> {
-    // A verbatim Windows path and a Win32 path must address the same file.
-    let text = name.to_string_lossy().to_ascii_lowercase();
-    let base = text
-        .split('.')
-        .next()
-        .unwrap_or_default()
-        .trim_end_matches(' ');
-    let numbered = base
-        .strip_prefix("com")
-        .or_else(|| base.strip_prefix("lpt"));
-    if text.ends_with([' ', '.'])
-        || text.chars().any(|c| c < ' ' || r#"<>:"|?*"#.contains(c))
-        || matches!(base, "con" | "prn" | "nul" | "aux" | "conin$" | "conout$")
-        || numbered
-            .is_some_and(|n| n.chars().count() == 1 && "123456789\u{b9}\u{b2}\u{b3}".contains(n))
-    {
-        return Err(invalid("export destination has a reserved Windows name"));
-    }
-    Ok(())
-}
-
 /// Check each named component before creating missing parents and again at
 /// the publication boundary. A dangling link is an entry, never free space.
 pub(super) fn direct(path: &Path) -> io::Result<()> {
@@ -96,7 +71,9 @@ pub(super) fn direct(path: &Path) -> io::Result<()> {
             continue;
         };
         #[cfg(windows)]
-        check_windows_name(_name)?;
+        if crate::command::reserved_windows_name(_name) {
+            return Err(invalid("export destination has a reserved Windows name"));
+        }
         match fs::symlink_metadata(&prefix) {
             Ok(metadata) if is_link(&metadata) => {
                 if let Ok(to) = fs::read_link(&prefix) {

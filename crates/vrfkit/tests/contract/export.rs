@@ -623,7 +623,35 @@ fn windows_refuses_hard_links_to_the_open_replay_and_between_tables() {
     assert_eq!(fs::read(&file).unwrap(), stream());
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(windows)]
+#[test]
+fn windows_embedded_drive_cannot_redirect_export_to_the_working_directory() {
+    use std::path::{Component, Prefix};
+    let root = TestDir::temp();
+    let file = replay(&root);
+    let Some(Component::Prefix(prefix)) = root.components().next() else {
+        unreachable!()
+    };
+    let drive = match prefix.kind() {
+        Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => char::from(drive),
+        _ => return, // No drive-relative spelling on a share.
+    };
+    let malformed = format!(r"nested\{drive}:tables");
+    let run = std::process::Command::new(env!("CARGO_BIN_EXE_vrfkit"))
+        .current_dir(&root)
+        .args(["export", "--out", &malformed, "--", name(&file)])
+        .output()
+        .unwrap();
+    assert_eq!(run.status.code(), Some(1));
+    assert!(
+        String::from_utf8(run.stderr)
+            .unwrap()
+            .contains("reserved Windows name")
+    );
+    assert_eq!(entry_count(&root), 1);
+}
+
+#[cfg(any(target_os = "linux", windows))]
 #[test]
 fn a_full_length_directory_name_supports_new_output_and_replacement() {
     let root = TestDir::temp();

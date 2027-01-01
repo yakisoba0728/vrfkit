@@ -90,7 +90,9 @@ impl Transaction {
                 destination.display()
             ))
         })?;
-        direct(&dest)?;
+        // Inspect the original components. Collecting them into a PathBuf
+        // can discard the parent when a later component looks like a drive.
+        direct(destination)?;
         let containing = parent(&dest);
         fs::create_dir_all(containing).map_err(|e| at(containing, e))?;
         direct(&dest)?;

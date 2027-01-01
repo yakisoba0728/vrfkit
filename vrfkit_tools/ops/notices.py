@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import re
 import subprocess
 import sys
@@ -199,6 +200,28 @@ def _resolution(root: Path, review: Review) -> Resolution:
     return Resolution(fingerprint.hexdigest(), locked, graphs)
 
 
+def _build_inputs(directory: Path, graph: Graph, active: set[Package], host: str) -> set[Package]:
+    """Follow the non-dev dependencies of build tools present in the selected tree."""
+    command = ["cargo", "+1.86.0", "metadata", "--locked", "--format-version", "1",
+               "--filter-platform", host, *graph.flags()]
+    data = json.loads(subprocess.run(command, cwd=directory, capture_output=True, check=True, timeout=180).stdout)
+    packages = {p["id"]: (p["name"], p["version"]) for p in data["packages"]}
+    edges = {node["id"]: node["deps"] for node in data["resolve"]["nodes"]}
+    # Metadata covers the whole workspace. Seed only active build edges.
+    pending = [dep["pkg"] for owner, deps in edges.items() if packages[owner] in active
+               for dep in deps if packages[dep["pkg"]] in active
+               and any(k["kind"] == "build" for k in dep["dep_kinds"])]
+    seen = set()
+    while pending:
+        package = pending.pop()
+        if package in seen:
+            continue
+        seen.add(package)
+        pending.extend(dep["pkg"] for dep in edges[package]
+                       if any(k["kind"] in (None, "build") for k in dep["dep_kinds"]))
+    return {packages[p] for p in seen}
+
+
 def _cargo_tree(root: Path, graph: Graph) -> set[Package]:
     directory = root if graph.workspace == "root" else root / "crates" / graph.workspace
     command = [
@@ -212,6 +235,12 @@ def _cargo_tree(root: Path, graph: Graph) -> set[Package]:
         match = re.match(r"^([\w-]+) v([\w.+-]+)(?: |$)", line)
         _require(match, "unknown Cargo tree output")
         packages.add((match[1], match[2]))
+    if sys.platform == "win32" and graph.target == WINDOWS:
+        # Cargo evaluates build tools for the host even with --target. The
+        # reviewed Windows inventory also covers the Linux CI host. Retain
+        # the entire live tree and supplement only the host-specific delta.
+        packages |= (_build_inputs(directory, graph, packages, LINUX)
+                     - _build_inputs(directory, graph, packages, WINDOWS))
     return packages
 
 
